@@ -712,11 +712,13 @@ def load_scene(path=None):
     if path is None:
         configured = os.environ.get("FARBSPIEL_SCENE_FILE", "")
         normalized = os.path.normpath(configured)
+        if not normalized.startswith("/nix/store/"):
+            raise ValueError()
         name = Path(normalized).name
         if (configured != normalized or normalized != "/nix/store/" + name
                 or re.fullmatch(r"[0-9a-z]{32}-farbspiel-scene\.js", name) is None):
             raise ValueError()
-        path = Path(normalized)
+        path = Path("/nix/store/" + name)
     try:
         # Bound the read as well as the accepted size; this asset is optional.
         with Path(path).open("rb") as source:

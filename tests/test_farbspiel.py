@@ -12,6 +12,8 @@ from pathlib import Path
 import queue
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -61,6 +63,21 @@ class BundleTests(unittest.TestCase):
         self.check()
         self.check(SCENE + b';document.createElementNS("http://www.w3.org/1999/xhtml","canvas");')
         self.check(SCENE + b";document.createElementNS('http://www.w3.org/1999/xhtml','canvas');")
+
+    def test_minified_ws_case_labels_are_not_urls(self):
+        self.check(SCENE + b';switch(e){case ws:case Ws:break}')
+
+    def test_command_checks_fixed_build_directory_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for body, accepted in ((SCENE, True), (SCENE + b';fetch(target)', False)):
+                (root / "bundle.js").write_bytes(body)
+                (root / "meta.json").write_text(json.dumps({
+                    "outputs": {"bundle.js": dict(bytes=len(body), imports=[], exports=["createLampScene"])},
+                }))
+                result = subprocess.run([sys.executable, str(ROOT / "hosts/lights-host/farbspiel-bundle-check.py")],
+                                        cwd=root, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
     def test_import_statements_dynamic_imports_and_require_fail(self):
         for kind, body in (("import-statement", b'import {x} from "three";'),
@@ -1536,16 +1553,23 @@ class HTTPTests(unittest.TestCase):
                 self.assertEqual(self.request(path="/scene.js", headers=headers)[::2], (200, SCENE))
 
     def test_response_write_failures_never_send_a_second_response_or_log_exception(self):
-        for path, conditional in (("/scene.js", False), ("/scene.js", True), ("/", False),
-                                  ("/api/status", False), ("/missing", False)):
+        self.controller.connection(True)
+        for method, path, conditional in (("GET", "/scene.js", False), ("GET", "/scene.js", True),
+                                          ("GET", "/", False), ("GET", "/api/status", False),
+                                          ("GET", "/missing", False), ("POST", "/api/start", False)):
             for error in (TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
                 for fail_headers in (False, True):
                     if conditional and not fail_headers:
                         continue  # A 304 has no body write.
-                    with self.subTest(path=path, cached=conditional, error=error, headers=fail_headers):
+                    with self.subTest(method=method, path=path, cached=conditional, error=error, headers=fail_headers):
                         headers = [("Host", "localhost:8766")]
                         if conditional:
                             headers.append(("If-None-Match", self.server.scene_etag))
+                        if method == "POST":
+                            self.controller.stop("off")
+                            self.assertFalse(self.controller.running)
+                            headers += [("X-Farbspiel", "1"), ("Content-Type", "application/json"),
+                                        ("Content-Length", "2")]
                         writes = []
                         def send(data, output):
                             writes.append(data)
@@ -1557,11 +1581,14 @@ class HTTPTests(unittest.TestCase):
                         # by HTTPResponse; inspect the actual writes instead.
                         with contextlib.redirect_stderr(io.StringIO()) as logs:
                             try:
-                                self.request(path=path, headers=headers, send=send)
+                                self.request(method, path, b"{}" if method == "POST" else b"", headers, send=send)
                             except (http.client.HTTPException, ValueError):
                                 pass
                         self.assertEqual(len(writes), 1 if fail_headers else 2)
                         self.assertEqual(b"".join(writes).count(b"HTTP/1.0 "), 1)
+                        if method == "POST":
+                            self.assertTrue(self.controller.running)
+                            self.assertTrue(writes[0].startswith(b"HTTP/1.0 200 "))
                         self.assertNotIn(b"sensitive-fixture", b"".join(writes))
                         self.assertEqual(logs.getvalue(), "")
 

@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 import re
-import sys
 
 
 def check_bundle(bundle, metadata):
@@ -26,7 +25,7 @@ def check_bundle(bundle, metadata):
     # No network URLs survive in the three 0.180.0 bundle; fail on new ones,
     # including documentation URLs, until they have been explicitly reviewed.
     namespace = b'http://www.w3.org/1999/xhtml'
-    for match in re.finditer(rb'''\b(?:https?|wss?):[^\s"'`<>\\]*''', bundle, re.I):
+    for match in re.finditer(rb'''\b(?:https?:|wss?://)[^\s"'`<>\\]*''', bundle, re.I):
         prefix = bundle[max(0, match.start() - 32):match.start()]
         if match[0] != namespace or not prefix.endswith((b'document.createElementNS("', b"document.createElementNS('")):
             raise ValueError("scene bundle unreviewed URL")
@@ -35,4 +34,4 @@ def check_bundle(bundle, metadata):
 
 
 if __name__ == "__main__":
-    check_bundle(Path(sys.argv[1]).read_bytes(), json.loads(Path(sys.argv[2]).read_text()))
+    check_bundle(Path("bundle.js").read_bytes(), json.loads(Path("meta.json").read_text()))
