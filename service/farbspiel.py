@@ -747,6 +747,7 @@ def allowed_request(headers):
 class Handler(BaseHTTPRequestHandler):
     server_version = "Farbspiel"
     sys_version = ""
+    scene_write_timeout = 30
 
     def setup(self):
         self.request.settimeout(5)
@@ -761,16 +762,20 @@ class Handler(BaseHTTPRequestHandler):
     def reply(self, value, code=200, html=False):
         body = value if html else json.dumps(value, allow_nan=False).encode()
         self.close_connection = True
-        self.send_response(code)
-        self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if html:
-            self.send_header("Content-Security-Policy", self.server.csp)
-            self.send_header("X-Frame-Options", "DENY")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if html:
+                self.send_header("Content-Security-Policy", self.server.csp)
+                self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            # Headers may already be on the wire; never splice in an error reply.
+            return
 
     def do_OPTIONS(self):
         self.send_error(403)
@@ -787,17 +792,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         cached = self.headers.get_all("If-None-Match", []) == [self.server.scene_etag]
         self.close_connection = True
-        self.send_response(304 if cached else 200)
-        self.send_header("Content-Type", "text/javascript; charset=utf-8")
-        if not cached:
-            self.send_header("Content-Length", str(len(self.server.scene)))
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("ETag", self.server.scene_etag)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.end_headers()
-        if not cached:
-            self.wfile.write(self.server.scene)
+        deadline = time.monotonic() + self.scene_write_timeout
+        try:
+            self.connection.settimeout(self.scene_write_timeout)
+            self.send_response(304 if cached else 200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            if not cached:
+                self.send_header("Content-Length", str(len(self.server.scene)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("ETag", self.server.scene_etag)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            self.end_headers()
+            if not cached:
+                for offset in range(0, len(self.server.scene), 64 * 1024):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    # sendall's timeout covers the whole chunk, including a
+                    # peer accepting occasional bytes. No writer thread needed.
+                    self.connection.settimeout(remaining)
+                    self.wfile.write(self.server.scene[offset:offset + 64 * 1024])
+        except OSError:
+            return
 
     def handle_api(self):
         try:
