@@ -606,6 +606,7 @@
 
         const FRESH_MS = 7000; // older than this, the last status is no longer shown as live
         const LIMIT_MS = 4000;
+        const MISSED_MS = 6000;
         const PARTY_SHIFT = { 0: 0, 90: 1, 180: 3 };
 
         let status = null; // last status from the service
@@ -616,8 +617,16 @@
         let seenClock = 0; // server time of the last good reply
         let seq = 0; // newest request number
         let settled = 0; // newest request whose reply or failure was used
-        let fault = ""; // "", "down" or "mqtt"
-        const dirty = new Map(); // key -> {value, version}: chosen here, not confirmed yet
+        let fault = ""; // "", "down", "mqtt" or "stale"
+        let missed = -Infinity; // performance.now() of the last change that did not get through
+        // key -> {value, version, acked}: chosen here. acked is the request number after which a
+        // status is sure to contain the saved value; until then the choice stays on top.
+        const dirty = new Map();
+        const unsent = () => [...dirty.values()].some((item) => !item.acked);
+        const page = [...crypto.getRandomValues(new Uint8Array(8))]
+          .map((byte) => byte.toString(16).padStart(2, "0"))
+          .join("");
+        let op = 0; // order of the changes made here; the service refuses a late older one
         let version = 0;
         let wanted = null; // the newest start or stop that is still to be sent
         let saving = false;
@@ -634,11 +643,6 @@
           if (program.kind === "ring") return (h[0] + (h[1] - h[0]) * u) % 360;
           if (program.kind === "swing") return (h[0] + (h[1] - h[0]) * tri(u)) % 360;
           return h[Math.min(h.length - 1, Math.floor(u * h.length))];
-        }
-        function hueBelow(program, phase, offset) {
-          if (program.kind !== "steps") return hueAt(program, frac(phase + offset / 360));
-          const n = program.hues.length;
-          return program.hues[(Math.floor(phase * n) + PARTY_SHIFT[offset]) % n];
         }
         const paintOf = (program, hue) =>
           "hsl(" + hue.toFixed(1) + " " + program.saturation + "% 55%)";
@@ -682,6 +686,7 @@
         const setting = (key) => (dirty.has(key) ? dirty.get(key).value : status.settings[key]);
         const fresh = () =>
           performance.now() - seenAt < FRESH_MS && Math.abs(Date.now() - seenWall) < FRESH_MS;
+        const serverNow = () => status.server_time + (performance.now() - anchor) / 1000;
         // Unchanged text stays untouched, so screen readers hear changes only.
         function say(id, text) {
           const el = typeof id === "string" ? $(id) : id;
@@ -741,18 +746,21 @@
         // One settings request at a time; later choices go out together afterwards.
         async function save() {
           clearTimeout(sendTimer);
-          if (saving || !dirty.size) return;
+          if (saving || !unsent()) return;
           saving = true;
-          const sent = new Map(dirty);
+          const sent = new Map([...dirty].filter(([, item]) => !item.acked));
           const body = {};
           for (const [key, item] of sent) body[key] = item.value;
           const ok = await call("/api/settings", body);
-          for (const [key, item] of sent)
-            if (dirty.has(key) && dirty.get(key).version === item.version) dirty.delete(key);
+          for (const [key, item] of sent) {
+            if (dirty.get(key) !== item) continue;
+            if (ok) item.acked = seq;
+            else dirty.delete(key);
+          }
           saving = false;
           if (!ok && wanted && wanted.path === "/api/start") wanted = null;
           render();
-          if (dirty.size && dragging === null) save();
+          if (unsent() && dragging === null) save();
           else act();
           poll();
         }
@@ -761,7 +769,7 @@
         async function act(next) {
           if (next) wanted = next;
           if (!wanted || switching) return;
-          if (wanted.path === "/api/start" && (saving || dirty.size)) {
+          if (wanted.path === "/api/start" && (saving || unsent())) {
             save();
             return;
           }
@@ -787,7 +795,11 @@
               headers:
                 body === undefined
                   ? {}
-                  : { "Content-Type": "application/json", "X-Farbspiel": "1" },
+                  : {
+                      "Content-Type": "application/json",
+                      "X-Farbspiel": "1",
+                      "X-Farbspiel-Op": page + "." + ++op,
+                    },
               body: body === undefined ? undefined : JSON.stringify(body),
               cache: "no-store",
               signal: abort.signal,
@@ -803,11 +815,18 @@
               seenWall = Date.now();
               anchor = (sent + seenAt) / 2;
               seenClock = data.server_time;
+              for (const [key, item] of dirty)
+                if (item.acked && mine > item.acked) dirty.delete(key);
             }
           } catch (error) {
             if (mine > settled) {
               settled = mine;
-              fault = error && error.message === "mqtt_disconnected" ? "mqtt" : "down";
+              const code = error ? error.message : "";
+              fault = code === "mqtt_disconnected" ? "mqtt" : code === "stale" ? "stale" : "down";
+              if (fault === "mqtt" && status) status.mqtt = "disconnected";
+            }
+            if (body !== undefined && error && error.message !== "mqtt_disconnected") {
+              missed = performance.now();
             }
           } finally {
             clearTimeout(limit);
@@ -842,7 +861,7 @@
         }
 
         function render() {
-          const live = status !== null && fresh();
+          const live = status !== null && fresh() && fault !== "down";
           const broker = status !== null && status.mqtt === "connected";
           const late = status !== null && !live && performance.now() - resumed > LIMIT_MS;
           const note =
@@ -850,8 +869,8 @@
               ? "Der Dienst antwortet nicht. Die Seite versucht es weiter."
               : status !== null && !broker
                 ? "Keine Verbindung zum MQTT-Broker. Die Lampen lassen sich gerade nicht steuern."
-                : fault === "mqtt"
-                  ? "Der MQTT-Broker war kurz nicht verbunden. Bitte noch einmal drücken."
+                : performance.now() - missed < MISSED_MS
+                  ? "Die letzte Eingabe ist nicht angekommen. Bitte noch einmal versuchen."
                   : "";
           $("note").classList.toggle("show", note !== "");
           say("note-t", note);
@@ -860,20 +879,27 @@
             say("st1", fault ? "Nicht verbunden" : "Wird geladen");
             return;
           }
-          const running = live && status.running;
+          const over = live && status.running && status.ends_at !== null && serverNow() >= status.ends_at;
+          const running = live && status.running && !over;
           attr($("b-start"), "aria-pressed", String(running));
           $("stage").classList.toggle("on", running && broker);
-          $("stage").style.setProperty("--glow", String(0.45 + 0.0055 * setting("brightness")));
+          $("stage").style.setProperty(
+            "--glow",
+            String(0.45 + 0.0055 * status.settings.brightness),
+          );
           if (!live) {
             say("st1", fault || late ? "Stand unbekannt" : "Wird aktualisiert");
             say("st2", "Letzte Antwort um " + clock(seenClock));
+          } else if (over) {
+            say("st1", "Endzeit erreicht");
+            say("st2", "Wird aktualisiert");
           } else if (running) {
-            const name = LABEL[setting("program")];
+            const name = LABEL[status.settings.program];
             say("st1", broker ? name + " läuft" : name + " wartet auf den Broker");
             say(
               "st2",
               status.ends_at
-                ? "Endet um " + clock(status.ends_at) + " mit " + LOOK[setting("end")]
+                ? "Endet um " + clock(status.ends_at) + " mit " + LOOK[status.settings.end]
                 : "Seit " + clock(status.started_at) + ", ohne Ende",
             );
           } else {
@@ -913,20 +939,39 @@
         }
 
         // Preview: the service's phase, carried on by a clock that wall-time changes cannot move.
+        // Party shows the colours the service has sent, then the slots that follow them.
+        const FADE_S = 0.3;
         function paint() {
-          if (!status) return;
-          const program =
-            status.programs.find((p) => p.id === setting("program")) || status.programs[0];
-          const run = status.running
-            ? (performance.now() - anchor) / 1000 / status.settings.round
-            : 0;
-          const phase = frac(status.now.phase + run);
-          const stage = $("stage");
-          stage.style.setProperty("--up", css(program, phase));
-          stage.style.setProperty(
-            "--down",
-            paintOf(program, hueBelow(program, phase, setting("offset"))),
-          );
+          if (!status || !status.running) return;
+          const set = status.settings;
+          const program = status.programs.find((p) => p.id === set.program) || status.programs[0];
+          const first = status.now.phase;
+          const run = (performance.now() - anchor) / 1000 / set.round;
+          const phase = frac(first + run);
+          let up = css(program, phase);
+          let down = css(program, frac(phase + set.offset / 360));
+          if (program.kind === "steps") {
+            const n = program.hues.length;
+            const slot = Math.floor((first + run) * n);
+            const start = Math.floor(first * n);
+            const sent = status.now.sent;
+            const at = (k) => {
+              if (k === start && sent) return [sent.up, sent.down];
+              const i = ((k % n) + n) % n;
+              return [program.hues[i], program.hues[(i + PARTY_SHIFT[set.offset]) % n]];
+            };
+            const mix = (i) => {
+              const now = paintOf(program, at(slot)[i]);
+              const part = (((first + run) * n - slot) * set.round) / n / FADE_S;
+              if (slot === start || part >= 1) return now;
+              const before = paintOf(program, at(slot - 1)[i]);
+              return "color-mix(in srgb, " + now + " " + (100 * part).toFixed(0) + "%, " + before + ")";
+            };
+            up = mix(0);
+            down = mix(1);
+          }
+          $("stage").style.setProperty("--up", up);
+          $("stage").style.setProperty("--down", down);
         }
         const slow = window.matchMedia("(prefers-reduced-motion: reduce)");
         (function loop() {
