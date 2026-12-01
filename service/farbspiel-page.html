@@ -675,7 +675,10 @@
         let lit = false; // the stage shows colours
         let resting = false; // the preview is paused
         let walked = 0; // rounds the preview has gone through
-        let painted = 0; // performance.now() of the last paint
+        let walkedAt = null; // performance.now() of the last moving paint of the preview
+        let judged = null; // the status that "proven" belongs to
+        let proven = false; // its settings explain the colours that were sent
+        let again = 0; // timer of one early poll
         let colours = { up: [0, 0, 0], down: [0, 0, 0] }; // shown now
         let scene = null; // the 3D preview, once it runs
         let tried = false;
@@ -913,8 +916,16 @@
           );
         }
 
+        const isLive = () => status !== null && fresh() && fault !== "down";
+        const isOver = () =>
+          isLive() && status.running && status.ends_at !== null && serverNow() >= status.ends_at;
+        function modeNow() {
+          if (!isLive()) return "";
+          if (!status.running) return "preview";
+          return status.mqtt === "connected" && !isOver() ? "live" : "";
+        }
         function render() {
-          const live = status !== null && fresh() && fault !== "down";
+          const live = isLive();
           const broker = status !== null && status.mqtt === "connected";
           const late = status !== null && !live && performance.now() - resumed > LIMIT_MS;
           const note =
@@ -932,17 +943,16 @@
             say("st1", fault ? "Nicht verbunden" : "Wird geladen");
             return;
           }
-          const over = live && status.running && status.ends_at !== null && serverNow() >= status.ends_at;
+          const over = isOver();
           const running = live && status.running && !over;
           attr($("b-start"), "aria-pressed", String(running));
-          const free = live && !status.running;
           attr($("b-pause"), "aria-label", resting ? "Vorschau abspielen" : "Vorschau anhalten");
           attr($("b-pause").querySelector("use"), "href", resting ? "#i-run" : "#i-pause");
-          $("b-pause").hidden = !free;
-          mode = running && broker ? "live" : free ? "preview" : "";
+          mode = modeNow();
+          $("b-pause").hidden = mode !== "preview";
           $("chip").hidden = mode === "";
           say("chip", mode === "live" ? "Live" : "Vorschau");
-          lit = mode !== "";
+          lit = mode === "preview" || (mode === "live" && status.now.sent !== null);
           $("stage").classList.toggle("on", lit);
           load3d();
           $("stage").style.setProperty(
@@ -1010,16 +1020,55 @@
           for (const key of Object.keys(status.settings)) set[key] = setting(key);
           return set;
         }
+        // Do the settings in this status explain the colours that were sent last? Right after a
+        // change they do not: the service waits for its next step before it sends again.
+        function explained(program, set) {
+          const sent = status.now.sent;
+          if (program.kind === "steps") {
+            const n = program.hues.length;
+            return program.hues.some(
+              (hue, k) =>
+                hue === sent.up && program.hues[(k + PARTY_SHIFT[set.offset]) % n] === sent.down,
+            );
+          }
+          const fade = status.now.interval / set.round;
+          const close = (a, b) => Math.abs(((a - b + 540) % 360) - 180) <= 1 + 15 * fade;
+          // The last step was sent for the end of the fade that runs now.
+          for (let i = -2; i <= 26; i++) {
+            const u = status.now.phase + (i / 24) * fade;
+            if (
+              close(hueAt(program, frac(u)), sent.up) &&
+              close(hueAt(program, frac(u + set.offset / 360)), sent.down)
+            )
+              return true;
+          }
+          return false;
+        }
         function paint() {
           const now = performance.now();
-          const passed = now - painted;
-          painted = now;
-          if (!status) return;
+          const walking = mode === "preview" && !resting && !document.hidden;
+          const passed = walking && walkedAt !== null ? now - walkedAt : 0;
+          walkedAt = walking ? now : null;
+          if (!status || document.hidden) return;
           // Not known: the last colours stay, unlit.
           if (mode === "") return show();
           const set = shownSettings();
           const program = status.programs.find((p) => p.id === set.program) || status.programs[0];
-          if (mode === "preview" && !resting) walked += Math.min(passed, 2000) / 1000 / set.round;
+          walked += Math.min(passed, 2000) / 1000 / set.round;
+          if (mode === "live" && judged !== status) {
+            judged = status;
+            proven = status.now.sent !== null && explained(program, set);
+            if (!proven && !again)
+              again = setTimeout(() => {
+                again = 0;
+                poll();
+              }, 400);
+          }
+          if (mode === "live" && !proven) {
+            const sent = status.now.sent;
+            if (sent) tint(paintOf(program, sent.up), paintOf(program, sent.down));
+            return show();
+          }
           const first = status.running ? status.now.phase : 0;
           const run = status.running ? (now - anchor) / 1000 / set.round : walked;
           const phase = frac(first + run);
@@ -1045,10 +1094,13 @@
             up = mix(0);
             down = mix(1);
           }
+          tint(up, down);
+          show();
+        }
+        function tint(up, down) {
           colours = { up, down };
           $("stage").style.setProperty("--up", toCss(up));
           $("stage").style.setProperty("--down", toCss(down));
-          show();
         }
 
         // 3D preview. The drawing above stays whenever the module, WebGL or the graphics
@@ -1078,13 +1130,24 @@
             paint();
           } catch (error) {
             scene = null;
+            $("stage").classList.remove("solid");
           }
         }
         const slow = window.matchMedia("(prefers-reduced-motion: reduce)");
+        // The state is checked every time, so an end or an outage shows at once; with
+        // prefers-reduced-motion the colours move in slow steps.
+        let drawn = -Infinity;
         (function loop() {
-          if (!document.hidden && fresh() && (mode === "live" || (mode === "preview" && !resting)))
-            paint();
-          setTimeout(loop, slow.matches ? 1500 : 80);
+          if (!document.hidden && status) {
+            if (mode !== modeNow()) render();
+            else if (mode === "live" || (mode === "preview" && !resting)) {
+              if (performance.now() - drawn >= (slow.matches ? 1500 : 0)) {
+                drawn = performance.now();
+                paint();
+              }
+            }
+          }
+          setTimeout(loop, 80);
         })();
 
         function bind(id, key, read) {
@@ -1161,6 +1224,7 @@
           poll();
         }, 2000);
         document.addEventListener("visibilitychange", () => {
+          walkedAt = null;
           if (document.hidden) return;
           resumed = performance.now();
           render();

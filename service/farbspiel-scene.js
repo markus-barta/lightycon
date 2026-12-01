@@ -17,6 +17,7 @@ const VIEW = { radius: 4.7, target: [0, 1.3, 0], azimuth: 0.32, polar: 1.4 };
 const LIMIT = { azimuth: 0.85, polarMin: 1.14, polarMax: 1.6 };
 const FADE_MS = 800;
 const SPOTS = [-0.44, 0, 0.44];
+const unit = (x) => Math.min(1, Math.max(0, x));
 
 function plankTexture() {
   const canvas = document.createElement("canvas");
@@ -82,8 +83,7 @@ function haloMaterial() {
   });
 }
 
-function buildRoom(scene) {
-  const own = [];
+function buildRoom(scene, own) {
   const keep = (thing) => {
     own.push(thing);
     return thing;
@@ -260,14 +260,28 @@ function buildRoom(scene) {
       new THREE.BoxGeometry(BAR.length - 0.01, 0.011, BAR.depth + 0.004),
     );
     const lipMesh = new THREE.Mesh(lip, material);
-    lipMesh.position.set(0, BAR.y + sign * (BAR.height / 2 - 0.006), 0);
+    lipMesh.position.set(0, BAR.y + sign * (BAR.height / 2 - 0.005), 0);
     scene.add(lipMesh);
     strips[name] = material;
   }
-  return { own, strips };
+  return strips;
 }
 
 export function createLampScene(container, options = {}) {
+  // Every resource adds its own way out, so a failure halfway leaves nothing behind.
+  const undo = [];
+  const dispose = () => {
+    while (undo.length) undo.pop()();
+  };
+  try {
+    return start(container, options, undo, dispose);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
+function start(container, options, undo, dispose) {
   const {
     reducedMotion = false,
     allowSoftware = false,
@@ -291,6 +305,10 @@ export function createLampScene(container, options = {}) {
     context,
     antialias: true,
   });
+  undo.push(() => {
+    renderer.dispose();
+    if (!context.isContextLost()) renderer.forceContextLoss();
+  });
   renderer.toneMapping = THREE.NeutralToneMapping;
   renderer.toneMappingExposure = 1.15;
   renderer.shadowMap.enabled = true;
@@ -307,9 +325,12 @@ export function createLampScene(container, options = {}) {
   const scene = new THREE.Scene();
   scene.background = new THREE.Color("#05090b");
   const camera = new THREE.PerspectiveCamera(34, 4 / 3, 0.5, 20);
-  const { own, strips } = buildRoom(scene);
+  const own = [];
+  undo.push(() => own.forEach((thing) => thing.dispose()));
+  const strips = buildRoom(scene, own);
   const halo = haloMaterial();
   const haloShape = new THREE.PlaneGeometry(BAR.length + 1.04, 1.04);
+  own.push(halo, haloShape);
   const haloMesh = new THREE.Mesh(haloShape, halo);
   haloMesh.position.set(0, BAR.y, 0);
   haloMesh.renderOrder = 2;
@@ -331,6 +352,7 @@ export function createLampScene(container, options = {}) {
     const down = new THREE.SpotLight(0, 0, 0, 1.22, 1, 2);
     down.position.set(x, BAR.y - 0.03, 0);
     down.target.position.set(x, 0, 0);
+    own.push(down);
     down.castShadow = true;
     down.shadow.mapSize.set(1024, 1024);
     down.shadow.camera.near = 0.1;
@@ -364,6 +386,10 @@ export function createLampScene(container, options = {}) {
   const scratch = new THREE.Color();
   let frame = 0;
   let dead = false;
+  undo.push(() => {
+    dead = true;
+    cancelAnimationFrame(frame);
+  });
 
   function place() {
     camera.position
@@ -383,7 +409,9 @@ export function createLampScene(container, options = {}) {
     let moving = false;
     for (const name of ["up", "down"]) {
       const lamp = state[name];
-      const part = reducedMotion ? 1 : Math.min(1, (now - lamp.at) / FADE_MS);
+      const part = reducedMotion
+        ? 1
+        : Math.min(1, Math.max(0, (now - lamp.at) / FADE_MS));
       lamp.level =
         lamp.from + (lamp.target - lamp.from) * (1 - Math.pow(1 - part, 3));
       if (part < 1) moving = true;
@@ -408,6 +436,7 @@ export function createLampScene(container, options = {}) {
   function draw(now) {
     frame = 0;
     if (dead) return;
+    if (renderer.getPixelRatio() !== ratio()) resize();
     const moving = apply(now);
     renderer.render(scene, camera);
     if (moving) ask();
@@ -415,11 +444,12 @@ export function createLampScene(container, options = {}) {
   function ask() {
     if (!frame && !dead) frame = requestAnimationFrame(draw);
   }
+  const ratio = () => Math.min(window.devicePixelRatio || 1, 2);
   function resize() {
     const w = container.clientWidth;
     const h = container.clientHeight;
     if (!w || !h || dead) return;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(ratio());
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
@@ -431,13 +461,14 @@ export function createLampScene(container, options = {}) {
     for (const name of ["up", "down"]) {
       const lamp = state[name];
       const wanted = next[name];
-      if (!wanted) continue;
-      scratch.setRGB(...wanted.rgb, THREE.SRGBColorSpace);
+      if (!wanted || ![...wanted.rgb, wanted.level].every(Number.isFinite))
+        continue;
+      scratch.setRGB(...wanted.rgb.map(unit), THREE.SRGBColorSpace);
       if (!scratch.equals(lamp.colour)) {
         lamp.colour.copy(scratch);
         changed = true;
       }
-      const level = Math.min(1, Math.max(0, wanted.level));
+      const level = unit(wanted.level);
       if (level !== lamp.target) {
         lamp.from = lamp.level;
         lamp.target = level;
@@ -495,26 +526,31 @@ export function createLampScene(container, options = {}) {
     dblclick: home,
     webglcontextlost: lost,
   };
-  for (const [name, handler] of Object.entries(events))
+  for (const [name, handler] of Object.entries(events)) {
     canvas.addEventListener(name, handler);
-  const observer = new ResizeObserver(resize);
-
-  function dispose() {
-    if (dead) return;
-    dead = true;
-    cancelAnimationFrame(frame);
-    observer.disconnect();
-    for (const [name, handler] of Object.entries(events))
-      canvas.removeEventListener(name, handler);
-    for (const thing of own) thing.dispose();
-    for (const light of lamps.down) light.dispose();
-    halo.dispose();
-    haloShape.dispose();
-    renderer.dispose();
-    canvas.remove();
+    undo.push(() => canvas.removeEventListener(name, handler));
   }
+  const observer = new ResizeObserver(resize);
+  undo.push(() => observer.disconnect());
+
+  // Another screen can change the pixel density without changing the size in CSS pixels.
+  let density = null;
+  const watch = () => {
+    if (density) density.removeEventListener("change", moved);
+    density = window.matchMedia(
+      `(resolution: ${window.devicePixelRatio || 1}dppx)`,
+    );
+    density.addEventListener("change", moved);
+  };
+  function moved() {
+    watch();
+    resize();
+  }
+  undo.push(() => density?.removeEventListener("change", moved));
+  watch();
 
   place();
+  undo.push(() => canvas.remove());
   container.append(canvas);
   observer.observe(container);
   resize();
