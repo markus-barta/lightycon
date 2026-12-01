@@ -1036,8 +1036,17 @@
           const set = shownSettings();
           const program = status.programs.find((p) => p.id === set.program) || status.programs[0];
           walked += Math.min(passed, 2000) / 1000 / set.round;
-          // Nothing sent yet: no colour to show.
-          if (mode === "live" && !status.now.sent) return show();
+          if (mode === "live") {
+            const sent = status.now.sent;
+            // Nothing sent yet: no colour to show.
+            if (!sent) return show();
+            // The service's phase already runs at a tempo that was not sent yet: the last
+            // colours that were sent stay until the next step.
+            if (sent.round !== status.settings.round) {
+              tint(paintOf(program, sent.up), paintOf(program, sent.down));
+              return show();
+            }
+          }
           const first = status.running ? status.now.phase : 0;
           const run = status.running ? (now - anchor) / 1000 / set.round : walked;
           const phase = frac(first + run);
@@ -1136,7 +1145,8 @@
 
         $("b-start").addEventListener("click", () => {
           // Running already and nothing else pressed: the timer keeps its end.
-          if (modeNow() === "live" && !switching && !wanted) return;
+          const over = status.ends_at !== null && serverNow() >= status.ends_at;
+          if (status.running && !over && fresh() && !switching && !wanted) return;
           act({ path: "/api/start", body: {} });
         });
         for (const look of ["warm", "off"])
