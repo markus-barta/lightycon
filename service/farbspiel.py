@@ -524,7 +524,9 @@ class Controller:
                         payloads[lamp] = dict(color_temp=427, transition=2)
                 self.foreign = None
             elif self.running and now >= self.last_step + 1.0 and now + 1e-9 >= self.next_step:
-                payloads = step_payloads(self.settings, self.phase)
+                # Keep the payloads and their settings from the same locked step.
+                step_settings = {key: self.settings[key] for key in ("program", "round", "brightness", "offset")}
+                payloads = step_payloads(step_settings, self.phase)
                 step = True
                 delay = interval(self.settings)
                 if self.settings["program"] == "party":
@@ -570,7 +572,7 @@ class Controller:
             if step:
                 with self.lock:
                     if generation == self.generation and sent.keys() == TOPICS.keys():
-                        self.sent = sent
+                        self.sent = dict(sent, **step_settings)
             if pending is not None:
                 with self.lock:
                     if generation == self.generation and self.pending is pending:

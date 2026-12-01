@@ -1171,25 +1171,193 @@ class ControllerTests(unittest.TestCase):
         self.c.tick()
         expected = {lamp: payload["color"]["hue"] for lamp, payload in
                     zip(f.TOPICS, self.payloads()[-2:])}
+        expected.update(program="rainbow", round=48, brightness=80, offset=0)
         self.assertEqual(self.c.status()["now"]["sent"], expected)
         self.clock.advance(.5)
-        status = self.c.configure(dict(offset=180, program="sea"))
+        changes = dict(program="sea", round=24, brightness=37, offset=180)
+        status = self.c.configure(changes)
         self.assertEqual(status["now"]["sent"], expected)
         self.c.tick()
         self.assertEqual(self.c.status()["now"]["sent"], expected)
         self.advance(.5)
+        self.assertEqual(status["now"]["sent"], expected)
         expected = {lamp: payload["color"]["hue"] for lamp, payload in
                     zip(f.TOPICS, self.payloads()[-2:])}
+        expected.update(changes)
         self.assertNotEqual(expected["up"], expected["down"])
         status = self.c.status()
         self.assertEqual(status["now"]["sent"], expected)
-        status["now"]["sent"]["up"] = -1
-        self.assertEqual(self.c.status()["now"]["sent"], expected)
+        for key in ("round", "brightness", "offset"):
+            self.assertIs(type(status["now"]["sent"][key]), int)
+        for result in (status, self.c.configure({})):
+            self.assertIsNot(result["now"]["sent"], self.c.sent)
+            result["now"]["sent"].update(up=-1, down=-2, program="party", round=8, brightness=5, offset=90)
+            result["settings"].update(program="sunset", round=300, brightness=100, offset=0)
+            self.assertEqual(self.c.status()["now"]["sent"], expected)
+            self.assertEqual({key: self.c.settings[key] for key in changes}, changes)
         self.assertIsNone(self.c.start()["now"]["sent"])
         self.advance(1)
         self.assertIsNotNone(self.c.status()["now"]["sent"])
         self.assertIsNone(self.c.stop("off")["now"]["sent"])
         self.c.tick()
+        self.assertIsNone(self.c.status()["now"]["sent"])
+
+    def test_sent_settings_are_captured_before_computation_lock_is_released(self):
+        self.play()
+        previous = self.c.status()["now"]["sent"]
+        self.clock.advance(2)
+        changes = dict(program="sea", round=24, brightness=37, offset=180)
+        lock, compute = self.c.lock, f.step_payloads
+        computed = False
+        observed = []
+
+        def payloads(settings, phase):
+            nonlocal computed
+            self.assertTrue(lock.locked())
+            result = compute(settings, phase)
+            computed = True
+            return result
+
+        def unlock(*args):
+            nonlocal computed
+            result = lock.__exit__(*args)
+            if computed:
+                computed = False
+                observed.append(self.c.configure(changes)["now"]["sent"])
+            return result
+
+        gate = mock.MagicMock(wraps=lock)
+        gate.__enter__.side_effect = lock.__enter__
+        gate.__exit__.side_effect = unlock
+        with mock.patch.object(self.c, "lock", gate), mock.patch.object(f, "step_payloads", side_effect=payloads):
+            self.c.tick()
+        self.assertEqual(observed, [previous])
+        self.assertEqual(self.c.status()["settings"], dict(f.DEFAULTS, **changes))
+        self.assertEqual([p["color"]["hue"] for p in self.payloads()], [30.0, 30.0])
+        self.assertEqual([p["brightness"] for p in self.payloads()], [203, 203])
+        self.assertEqual(self.c.status()["now"]["sent"],
+                         dict(up=30.0, down=30.0, program="rainbow", round=48, brightness=80, offset=0))
+        self.advance(1)
+        self.assertEqual({key: self.c.status()["now"]["sent"][key] for key in changes}, changes)
+
+    def test_sent_settings_change_between_handoffs_applies_to_the_next_step(self):
+        self.play()
+        previous = self.c.status()["now"]["sent"]
+        self.clock.advance(2)
+        changes = dict(program="party", round=24, brightness=37, offset=180)
+        observed = []
+
+        def configure():
+            observed.append(self.c.status()["now"]["sent"])
+            if len(observed) == 1:
+                self.c.configure(changes)
+
+        self.client.hook = configure
+        self.c.tick()
+        self.client.hook = None
+        self.assertEqual(observed, [previous, previous])
+        self.assertEqual([p["color"]["hue"] for p in self.payloads()], [30.0, 30.0])
+        self.assertEqual([p["brightness"] for p in self.payloads()], [203, 203])
+        self.assertEqual(self.c.status()["now"]["sent"],
+                         dict(up=30.0, down=30.0, program="rainbow", round=48, brightness=80, offset=0))
+        self.advance(1)
+        self.assertEqual(self.c.status()["now"]["sent"], dict(up=0, down=190, **changes))
+        self.assertEqual([p["color"]["hue"] for p in self.payloads()[-2:]], [0, 190])
+        self.assertEqual([p["brightness"] for p in self.payloads()[-2:]], [94, 94])
+
+    def test_failed_step_handoffs_preserve_the_previous_sent_snapshot(self):
+        for prior in (False, True):
+            for fail_at in (1, 2):
+                for failure in ("rc", "exception"):
+                    with self.subTest(prior=prior, fail_at=fail_at, failure=failure):
+                        self.clock.advance(4)
+                        self.c.configure(f.DEFAULTS.copy())
+                        self.c.start()
+                        if prior:
+                            self.c.tick()
+                            self.clock.advance(2)
+                        previous = self.c.status()["now"]["sent"]
+                        self.c.configure(dict(program="sea", round=24, brightness=37, offset=180))
+                        publish = self.client.publish
+                        calls = 0
+
+                        def failing_publish(*args, **kwargs):
+                            nonlocal calls
+                            calls += 1
+                            receipt = publish(*args, **kwargs)
+                            if calls == fail_at:
+                                if failure == "exception":
+                                    raise RuntimeError("fixture failure")
+                                return SimpleNamespace(rc=4)
+                            return receipt
+
+                        with mock.patch.object(self.client, "publish", side_effect=failing_publish), \
+                                contextlib.redirect_stderr(io.StringIO()):
+                            self.c.tick()
+                        self.assertEqual(calls, fail_at)
+                        self.assertEqual(self.c.status()["now"]["sent"], previous)
+
+    def test_superseded_step_handoffs_cannot_record_a_sent_snapshot(self):
+        for supersede in ("start", "stop", "foreign", "reconnect"):
+            for at in (1, 2):
+                with self.subTest(supersede=supersede, at=at):
+                    self.clock.advance(4)
+                    self.c.configure(f.DEFAULTS.copy())
+                    self.play()
+                    previous = self.c.status()["now"]["sent"]
+                    self.clock.advance(2)
+                    self.c.configure(dict(program="sea", round=24, brightness=37, offset=180))
+                    calls = 0
+
+                    def invalidate():
+                        nonlocal calls
+                        calls += 1
+                        if calls != at:
+                            return
+                        self.client.hook = None
+                        if supersede == "start":
+                            self.c.start()
+                        elif supersede == "stop":
+                            self.c.stop("off")
+                        elif supersede == "foreign":
+                            self.command(b"OFF")
+                        else:
+                            self.c.connection(False)
+                            self.c.connection(True)
+
+                    self.client.hook = invalidate
+                    self.c.tick()
+                    self.assertEqual(calls, at)
+                    self.assertEqual(self.c.status()["now"]["sent"], previous if supersede == "reconnect" else None)
+
+    def test_sent_snapshot_rechecks_generation_after_both_handoffs(self):
+        self.play()
+        self.clock.advance(2)
+        lock = self.c.lock
+        restart = False
+        restarted = []
+
+        def publish():
+            nonlocal restart
+            restart = len(self.client.sent) == 2
+
+        def unlock(*args):
+            nonlocal restart
+            result = lock.__exit__(*args)
+            if restart:
+                restart = False
+                self.client.hook = None
+                restarted.append(self.c.start()["now"]["sent"])
+            return result
+
+        gate = mock.MagicMock(wraps=lock)
+        gate.__enter__.side_effect = lock.__enter__
+        gate.__exit__.side_effect = unlock
+        self.client.hook = publish
+        with mock.patch.object(self.c, "lock", gate):
+            self.c.tick()
+        self.assertEqual(restarted, [None])
+        self.assertEqual(len(self.client.sent), 2)
         self.assertIsNone(self.c.status()["now"]["sent"])
 
     def test_commanded_colours_clear_for_timer_foreign_and_shutdown(self):
@@ -1237,7 +1405,8 @@ class ControllerTests(unittest.TestCase):
                                  [hues[slot % 6], hues[(slot + 3) % 6]])
                 self.assertEqual(self.client.sent[-1][0], boundary)
                 self.assertEqual(self.c.status()["now"]["sent"],
-                                 dict(up=hues[slot % 6], down=hues[(slot + 3) % 6]))
+                                 dict(up=hues[slot % 6], down=hues[(slot + 3) % 6],
+                                      program="party", round=8, brightness=5 + 99 % 96, offset=180))
 
 
 class CredentialTests(unittest.TestCase):
