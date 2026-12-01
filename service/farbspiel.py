@@ -149,6 +149,7 @@ def credentials(text):
             raise ValueError()
         return host, values["MQTT_USER"], values["MQTT_PASS"]
     except Exception:
+        log("farbspiel: credential configuration invalid")
         raise ValueError("farbspiel: credential configuration invalid") from None
 
 
@@ -161,26 +162,35 @@ def foreign_summary(topic_suffix, payload):
             raise ValueError()
         text = payload.decode("utf-8").strip()
         if text.upper() in ("ON", "OFF", "TOGGLE"):
-            state = "ON" if text.upper() == "ON" else "OFF"
+            state = text.upper()
         else:
             value = json.loads(text)
             if isinstance(value, str) and value.upper() in ("ON", "OFF", "TOGGLE"):
-                state = "ON" if value.upper() == "ON" else "OFF"
+                state = value.upper()
             elif isinstance(value, dict):
                 has_colour |= bool(value.keys() & COLOUR_KEYS)
                 if isinstance(value.get("state"), str) and value["state"].upper() in ("ON", "OFF", "TOGGLE"):
-                    state = "ON" if value["state"].upper() == "ON" else "OFF"
-                if type(value.get("brightness")) in (int, float) and value["brightness"] == 0:
-                    state = "OFF"
+                    state = value["state"].upper()
+                if type(value.get("brightness")) in (int, float):
+                    if value["brightness"] == 0:
+                        state = "OFF"
+                    elif value["brightness"] > 0 and "state" not in value:
+                        state = "ON"
             elif topic_suffix == "brightness" and type(value) in (int, float):
                 if value == 0:
                     state = "OFF"
+                elif value > 0:
+                    state = "ON"
             else:
                 raise ValueError()
     except Exception:
         # An opaque command must stop play without a speculative warm overwrite.
         has_colour = True
     return state, has_colour
+
+
+class StaleOperation(Exception):
+    pass
 
 
 class Controller:
@@ -198,6 +208,9 @@ class Controller:
         self.started_at = self.started_mono = self.end_mono = None
         self.phase, self.phase_at = 0.0, clock.monotonic()
         self.last_step, self.last_look, self.next_step = -math.inf, -math.inf, 0.0
+        self.last_warm = -math.inf
+        self.sent = None
+        self.operations = {}  # Insertion order is the bounded client LRU.
         self.generation = 0
         self.pending = self.foreign = None
         self.receipts = []  # At most one pair in flight; no disconnected backlog.
@@ -273,6 +286,7 @@ class Controller:
 
     def _end(self, reason, look, now):
         self.running = False
+        self.sent = None
         self.started_at = self.started_mono = self.end_mono = None
         self.last_end = dict(at=self.clock.time(), reason=reason, look=look)
         self.generation += 1
@@ -296,7 +310,8 @@ class Controller:
                     ends_at=(self.started_at + self.settings["duration"] * 60
                              if self.running and self.settings["duration"] else None),
                     server_time=self.clock.time(), last_end=self.last_end,
-                    settings=self.settings.copy(), now=dict(phase=self.phase, interval=interval(self.settings)),
+                    settings=self.settings.copy(), now=dict(phase=self.phase, interval=interval(self.settings),
+                                                           sent=self.sent.copy() if self.sent is not None else None),
                     lamps=self.lamps.copy(), mqtt="connected" if self.connected else "disconnected",
                     programs=PROGRAMS)
 
@@ -307,10 +322,36 @@ class Controller:
             self._timer(now)
             return self._status()
 
-    def configure(self, changes):
-        if not valid_settings(changes):
-            raise ValueError()
+    def _operation(self, operation, kind):
+        # Called with the state lock held, together with validation and effect.
+        if operation is None:
+            return
+        client, number = operation
+        previous = self.operations.pop(client, {})
+        self.operations[client] = previous
+        if len(self.operations) > 32:
+            self.operations.pop(next(iter(self.operations)))
+        if number <= previous.get(kind, 0):
+            raise StaleOperation()
+        previous[kind] = number
+
+    def _request_step(self, now):
+        self.next_step = now
+        if self.settings["program"] == "party":
+            earliest = max(now, self.last_step + 1)
+            position = round(self.phase * 6, 10)
+            slot = self.settings["round"] / 6
+            boundary = now + (math.ceil(position) - position) * slot
+            if boundary + 1e-9 < earliest:
+                boundary += slot
+            # An extra settings step must leave the next slot its full floor.
+            self.next_step = earliest if boundary - earliest + 1e-9 >= 1 else boundary
+
+    def configure(self, changes, operation=None):
         with self.lock:
+            self._operation(operation, "settings")
+            if not valid_settings(changes):
+                raise ValueError()
             now = self.clock.monotonic()
             self._advance(now)
             self.settings.update(changes)
@@ -320,33 +361,38 @@ class Controller:
                 if "duration" in changes and self.end_mono is not None:
                     self.end_mono = max(now, self.end_mono)
                 self._timer(now)
-            self.next_step = now
+            self._request_step(now)
             self.dirty = True
             result = self._status()
         self.wake.set()
         return result
 
-    def start(self):
+    def start(self, operation=None, value=None):
         with self.lock:
+            self._operation(operation, "play")
+            if value:
+                raise ValueError()
             if not self.connected or self.closing:
                 raise ConnectionError()
             now = self.clock.monotonic()
             self._advance(now)
             self._timer(now)
             self.running = True
+            self.sent = None
             self.started_at, self.started_mono = self.clock.time(), now
             self.end_mono = now + self.settings["duration"] * 60 if self.settings["duration"] else None
             self.pending = self.foreign = None
             self.generation += 1
-            self.next_step = now
+            self._request_step(now)
             result = self._status()
         self.wake.set()
         return result
 
-    def stop(self, look):
-        if type(look) is not str or look not in LOOKS:
-            raise ValueError()
+    def stop(self, look, operation=None):
         with self.lock:
+            self._operation(operation, "play")
+            if type(look) is not str or look not in LOOKS:
+                raise ValueError()
             if not self.connected or self.closing:
                 raise ConnectionError()
             now = self.clock.monotonic()
@@ -376,7 +422,7 @@ class Controller:
                     else:
                         self.pending = None
             else:
-                self.next_step = self.clock.monotonic()
+                self._request_step(now)
         self.wake.set()
 
     def message(self, topic, payload, retained=False):
@@ -403,12 +449,17 @@ class Controller:
                 # Even while idle, a foreign message invalidates a delayed look.
                 self.pending = None
                 self.generation += 1
-                if self.running:
+                was_running = self.running
+                if was_running:
                     self._end("foreign", "none", now)
-                    self.foreign = dict(due=arrived + 0.7, lamps={}, correct_off=arrived - self.last_step < 1.0)
+                if self.foreign is None and (was_running or arrived - self.last_warm < 1.0):
+                    self.foreign = dict(due=arrived + 0.7, lamps={}, off_only=not was_running,
+                                        correct_off=arrived - max(self.last_step, self.last_warm) < 1.0)
                 if self.foreign is not None:
                     state, coloured = foreign_summary(topic[len(root):].lstrip("/"), payload)
                     summary = self.foreign["lamps"].setdefault(lamp, dict(state=None, colour=False))
+                    if state == "TOGGLE":
+                        state = "ON" if summary["state"] == "OFF" else "OFF"
                     if state is not None:
                         summary["state"] = state
                     summary["colour"] |= coloured
@@ -434,6 +485,12 @@ class Controller:
         self.wake.set()
 
     def tick(self):
+        try:
+            self._tick()
+        finally:
+            self._save()
+
+    def _tick(self):
         # Paho calls and receipt inspection are outside the controller lock.
         try:
             self.busy = any(not receipt.is_published() for receipt in self.receipts)
@@ -443,7 +500,6 @@ class Controller:
             log("farbspiel: MQTT publish failed")
         if not self.busy:
             self.receipts = []
-        self._save()
         with self.lock:
             now = self.clock.monotonic()
             self._advance(now)
@@ -464,7 +520,7 @@ class Controller:
                     if summary["state"] == "OFF":
                         if self.foreign["correct_off"]:
                             payloads[lamp] = dict(state="OFF")
-                    elif not summary["colour"]:
+                    elif not self.foreign["off_only"] and not summary["colour"]:
                         payloads[lamp] = dict(color_temp=427, transition=2)
                 self.foreign = None
             elif self.running and now >= self.last_step + 1.0 and now + 1e-9 >= self.next_step:
@@ -482,6 +538,7 @@ class Controller:
             self.receipts = []
             failed = False
             handed = False
+            sent = {}
             for lamp, payload in payloads.items():
                 with self.handoff:
                     with self.lock:
@@ -492,6 +549,8 @@ class Controller:
                                 self.last_step = self.clock.monotonic()
                             elif pending is not None:
                                 self.last_look = self.clock.monotonic()
+                        if pending is not None and pending["look"] == "warm":
+                            self.last_warm = self.clock.monotonic()
                     handed = True
                     try:
                         receipt = self.client.publish(TOPICS[lamp] + "/set", json.dumps(payload), qos=0, retain=False)
@@ -499,6 +558,8 @@ class Controller:
                             with self.lock:
                                 if generation == self.generation and self.connected:
                                     self.receipts.append(receipt)
+                                    if step:
+                                        sent[lamp] = payload["color"]["hue"]
                         else:
                             failed = True
                     except Exception:
@@ -506,6 +567,10 @@ class Controller:
                         log("farbspiel: MQTT publish failed")
                     if failed:
                         break
+            if step:
+                with self.lock:
+                    if generation == self.generation and sent.keys() == TOPICS.keys():
+                        self.sent = sent
             if pending is not None:
                 with self.lock:
                     if generation == self.generation and self.pending is pending:
@@ -558,7 +623,10 @@ class Controller:
                     if due is None or not self.clock.monotonic() < due < deadline:
                         break
                     self.sleep(due - self.clock.monotonic())
-                    self.tick()
+                    try:
+                        self.tick()
+                    except Exception:
+                        log("farbspiel: shutdown publish incomplete")
                 self._save()
                 for receipt in self.receipts:
                     try:
@@ -623,11 +691,16 @@ class MQTT:
 def load_page(path=None):
     if path is None:
         configured = os.environ.get("FARBSPIEL_PAGE_FILE", "")
-        if re.fullmatch(r"/nix/store/[0-9a-z]{32}-farbspiel-page\.html", configured) is None:
+        normalized = os.path.normpath(configured)
+        if not normalized.startswith("/nix/store/"):
             raise ValueError()
-        path = Path(configured)
+        name = Path(normalized).name
+        if (configured != normalized or normalized != "/nix/store/" + name
+                or re.fullmatch(r"[0-9a-z]{32}-farbspiel-page\.html", name) is None):
+            raise ValueError()
+        path = Path("/nix/store/" + name)
     page = Path(path).read_bytes()
-    scripts = re.findall(rb"<script\b[^>]*>(.*?)</script\s*>", page, re.S | re.I)
+    scripts = re.findall(rb"<script\b[^>]*>(.*?)</script\b[^>]*>", page, re.S | re.I)
     if len(scripts) != 1 or re.search(rb"<script\b[^>]*\bsrc\s*=", page, re.I):
         raise ValueError()
     digest = base64.b64encode(hashlib.sha256(scripts[0]).digest()).decode()
@@ -707,6 +780,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_all("X-Farbspiel", []) != ["1"]:
                 self.send_error(403)
                 return
+            operations = self.headers.get_all("X-Farbspiel-Op", [])
+            operation = None
+            if operations:
+                if len(operations) != 1:
+                    raise ValueError()
+                match = re.fullmatch(r"([0-9a-f]{16})\.([1-9][0-9]{0,8})", operations[0])
+                if match is None:
+                    raise ValueError()
+                operation = (match[1], int(match[2]))
             lengths = self.headers.get_all("Content-Length", [])
             if (self.headers.get_all("Content-Type", []) != ["application/json"]
                     or self.headers.get_all("Transfer-Encoding", [])
@@ -722,17 +804,15 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(value, dict):
                 raise ValueError()
             if self.path == "/api/settings":
-                self.reply(controller.configure(value))
+                self.reply(controller.configure(value, operation))
             elif self.path == "/api/start":
-                if value:
-                    raise ValueError()
-                self.reply(controller.start())
+                self.reply(controller.start(operation, value))
             elif self.path == "/api/stop":
-                if value.keys() != {"look"}:
-                    raise ValueError()
-                self.reply(controller.stop(value["look"]))
+                self.reply(controller.stop(value["look"] if value.keys() == {"look"} else None, operation))
             else:
                 self.send_error(404)
+        except StaleOperation:
+            self.reply(dict(error="stale"), 409)
         except (ValueError, TypeError, UnicodeError):
             self.send_error(400)
         except ConnectionError:
@@ -756,7 +836,7 @@ class Server(ThreadingHTTPServer):
 
 def serve():
     page, csp = load_page()
-    auth = credentials((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "mqtt").read_text())
+    auth = credentials(Path("/run/credentials/farbspiel.service/mqtt").read_text())
     addresses = os.environ.get("FARBSPIEL_LISTEN_ADDRESSES", ",".join(ADDRESSES)).split(",")
     if tuple(addresses) != ADDRESSES or os.environ.get("FARBSPIEL_PORT", "8766") != "8766":
         raise ValueError()
