@@ -676,9 +676,7 @@
         let resting = false; // the preview is paused
         let walked = 0; // rounds the preview has gone through
         let walkedAt = null; // performance.now() of the last moving paint of the preview
-        let judged = null; // the status that "proven" belongs to
-        let proven = false; // its settings explain the colours that were sent
-        let again = 0; // timer of one early poll
+        let again = 0; // timer of the one early poll after a change made here
         let colours = { up: [0, 0, 0], down: [0, 0, 0] }; // shown now
         let scene = null; // the 3D preview, once it runs
         let tried = false;
@@ -845,6 +843,7 @@
           const abort = new AbortController();
           const limit = setTimeout(() => abort.abort(), LIMIT_MS);
           let ok = false;
+          let data = null;
           try {
             const reply = await fetch(path, {
               method: body === undefined ? "GET" : "POST",
@@ -860,7 +859,7 @@
               cache: "no-store",
               signal: abort.signal,
             });
-            const data = await reply.json();
+            data = await reply.json();
             if (!reply.ok) throw new Error(data && data.error ? String(data.error) : "internal");
             ok = true;
             if (mine > settled) {
@@ -886,6 +885,11 @@
             }
           } finally {
             clearTimeout(limit);
+          }
+          // The service sends a change with its next step, at the earliest a second after the last.
+          if (ok && body !== undefined && data.running) {
+            clearTimeout(again);
+            again = setTimeout(poll, 1200);
           }
           render();
           return ok;
@@ -1013,36 +1017,13 @@
         // Preview: the service's phase, carried on by a clock that wall-time changes cannot move.
         // Party shows the colours the service has sent, then the slots that follow them.
         const FADE_S = 0.3;
-        // Without a play the preview runs on its own clock through what is chosen here.
+        // A play shows the settings of the last step that was sent, not those still waiting for
+        // the next one. Without a play the preview runs through what is chosen here.
         function shownSettings() {
-          if (status.running) return status.settings;
+          if (status.running) return status.now.sent || status.settings;
           const set = {};
           for (const key of Object.keys(status.settings)) set[key] = setting(key);
           return set;
-        }
-        // Do the settings in this status explain the colours that were sent last? Right after a
-        // change they do not: the service waits for its next step before it sends again.
-        function explained(program, set) {
-          const sent = status.now.sent;
-          if (program.kind === "steps") {
-            const n = program.hues.length;
-            return program.hues.some(
-              (hue, k) =>
-                hue === sent.up && program.hues[(k + PARTY_SHIFT[set.offset]) % n] === sent.down,
-            );
-          }
-          const fade = status.now.interval / set.round;
-          const close = (a, b) => Math.abs(((a - b + 540) % 360) - 180) <= 1 + 15 * fade;
-          // The last step was sent for the end of the fade that runs now.
-          for (let i = -2; i <= 26; i++) {
-            const u = status.now.phase + (i / 24) * fade;
-            if (
-              close(hueAt(program, frac(u)), sent.up) &&
-              close(hueAt(program, frac(u + set.offset / 360)), sent.down)
-            )
-              return true;
-          }
-          return false;
         }
         function paint() {
           const now = performance.now();
@@ -1055,20 +1036,8 @@
           const set = shownSettings();
           const program = status.programs.find((p) => p.id === set.program) || status.programs[0];
           walked += Math.min(passed, 2000) / 1000 / set.round;
-          if (mode === "live" && judged !== status) {
-            judged = status;
-            proven = status.now.sent !== null && explained(program, set);
-            if (!proven && !again)
-              again = setTimeout(() => {
-                again = 0;
-                poll();
-              }, 400);
-          }
-          if (mode === "live" && !proven) {
-            const sent = status.now.sent;
-            if (sent) tint(paintOf(program, sent.up), paintOf(program, sent.down));
-            return show();
-          }
+          // Nothing sent yet: no colour to show.
+          if (mode === "live" && !status.now.sent) return show();
           const first = status.running ? status.now.phase : 0;
           const run = status.running ? (now - anchor) / 1000 / set.round : walked;
           const phase = frac(first + run);
@@ -1167,7 +1136,7 @@
 
         $("b-start").addEventListener("click", () => {
           // Running already and nothing else pressed: the timer keeps its end.
-          if (status.running && fresh() && !switching && !wanted) return;
+          if (modeNow() === "live" && !switching && !wanted) return;
           act({ path: "/api/start", body: {} });
         });
         for (const look of ["warm", "off"])
