@@ -704,8 +704,29 @@ def load_page(path=None):
     if len(scripts) != 1 or re.search(rb"<script\b[^>]*\bsrc\s*=", page, re.I):
         raise ValueError()
     digest = base64.b64encode(hashlib.sha256(scripts[0]).digest()).decode()
-    return page, ("default-src 'none'; script-src 'sha256-" + digest + "'; style-src 'unsafe-inline'; "
+    return page, ("default-src 'none'; script-src 'sha256-" + digest + "' 'self'; style-src 'unsafe-inline'; "
                   "img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def load_scene(path=None):
+    if path is None:
+        configured = os.environ.get("FARBSPIEL_SCENE_FILE", "")
+        normalized = os.path.normpath(configured)
+        name = Path(normalized).name
+        if (configured != normalized or normalized != "/nix/store/" + name
+                or re.fullmatch(r"[0-9a-z]{32}-farbspiel-scene\.js", name) is None):
+            raise ValueError()
+        path = Path(normalized)
+    try:
+        # Bound the read as well as the accepted size; this asset is optional.
+        with Path(path).open("rb") as source:
+            scene = source.read(4 * 1024 * 1024 + 1)
+        if 0 < len(scene) <= 4 * 1024 * 1024:
+            return scene, '"' + hashlib.sha256(scene).hexdigest() + '"'
+    except OSError:
+        pass
+    log("farbspiel: scene unavailable; /scene.js returns 404")
+    return None, None
 
 
 def allowed_peer(address):
@@ -760,6 +781,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_api()
 
+    def scene(self):
+        if self.server.scene is None:
+            self.send_error(404)
+            return
+        cached = self.headers.get_all("If-None-Match", []) == [self.server.scene_etag]
+        self.close_connection = True
+        self.send_response(304 if cached else 200)
+        self.send_header("Content-Type", "text/javascript; charset=utf-8")
+        if not cached:
+            self.send_header("Content-Length", str(len(self.server.scene)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", self.server.scene_etag)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.end_headers()
+        if not cached:
+            self.wfile.write(self.server.scene)
+
     def handle_api(self):
         try:
             if not allowed_peer(self.client_address[0]) or not allowed_request(self.headers):
@@ -772,6 +811,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "GET":
                 if self.path == "/":
                     self.reply(self.server.page, html=True)
+                elif self.path == "/scene.js":
+                    self.scene()
                 elif self.path == "/api/status":
                     self.reply(controller.status())
                 else:
@@ -836,6 +877,7 @@ class Server(ThreadingHTTPServer):
 
 def serve():
     page, csp = load_page()
+    scene, scene_etag = load_scene()
     auth = credentials(Path("/run/credentials/farbspiel.service/mqtt").read_text())
     addresses = os.environ.get("FARBSPIEL_LISTEN_ADDRESSES", ",".join(ADDRESSES)).split(",")
     if tuple(addresses) != ADDRESSES or os.environ.get("FARBSPIEL_PORT", "8766") != "8766":
@@ -849,6 +891,7 @@ def serve():
         servers = [stack.enter_context(Server((address, 8766), Handler)) for address in addresses]
         for server in servers:
             server.controller, server.page, server.csp = mqtt.controller, page, csp
+            server.scene, server.scene_etag = scene, scene_etag
             threading.Thread(target=server.serve_forever, daemon=True).start()
         mqtt.client.loop_start()
         mqtt.controller.start_worker()

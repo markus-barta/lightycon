@@ -22,6 +22,52 @@ SPEC = importlib.util.spec_from_file_location("farbspiel", ROOT / "hosts/lights-
 f = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(f)
 FIXTURE = b'<!doctype html><title>Farbspiel</title><style>body{color:red}</style><script>void 0;</script>'
+SCENE = b'export function createLampScene() {}'
+BUNDLE_SPEC = importlib.util.spec_from_file_location("bundle_check", ROOT / "hosts/lights-host/farbspiel-bundle-check.py")
+bundle_check = importlib.util.module_from_spec(BUNDLE_SPEC)
+BUNDLE_SPEC.loader.exec_module(bundle_check)
+
+
+class BundleTests(unittest.TestCase):
+    def check(self, body=SCENE, **output):
+        metadata = {"outputs": {"scene.js": dict(bytes=len(body), imports=[], exports=["createLampScene"])}}
+        metadata["outputs"]["scene.js"].update(output)
+        bundle_check.check_bundle(body, metadata)
+
+    def test_self_contained_module_and_namespace(self):
+        self.check()
+        self.check(SCENE + b';document.createElementNS("http://www.w3.org/1999/xhtml","canvas");')
+
+    def test_import_statements_dynamic_imports_and_require_fail(self):
+        for kind, body in (("import-statement", b'import {x} from "three";'),
+                           ("dynamic-import", b'import("three");'),
+                           ("require-call", b'require("three");')):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.check(body + SCENE, imports=[dict(path="three", kind=kind, external=True)])
+
+    def test_codegen_and_network_urls_fail(self):
+        for statement in (b'eval("x")', b'eval ("x")', b'new Function("x")',
+                          b'new Function ("x")', b'fetch("https://example.invalid/a")',
+                          b'fetch("http://example.invalid/a")', b'new WebSocket("ws://example.invalid/a")',
+                          b'new WebSocket("wss://example.invalid/a")',
+                          b'fetch("http://www.w3.org/1999/xhtml")',
+                          b'fetch("http://www.w3.org/1999/xhtml/extra")'):
+            with self.subTest(statement=statement), self.assertRaises(ValueError):
+                self.check(SCENE + b';' + statement)
+
+    def test_size_boundaries_and_empty_bundle(self):
+        self.check(SCENE.ljust(1536 * 1024, b' '))
+        for body in (b'', SCENE.ljust(1536 * 1024 + 1, b' ')):
+            with self.subTest(size=len(body)), self.assertRaises(ValueError):
+                self.check(body)
+
+    def test_missing_export_stale_metadata_and_multiple_outputs_fail(self):
+        for output in (dict(exports=[]), dict(bytes=0)):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                self.check(**output)
+        for outputs in ({}, {"a": {}, "b": {}}):
+            with self.subTest(outputs=outputs), self.assertRaises(ValueError):
+                bundle_check.check_bundle(SCENE, dict(outputs=outputs))
 
 
 class Clock:
@@ -1284,8 +1330,10 @@ class HTTPTests(unittest.TestCase):
         self.client = Client(self.clock)
         self.controller = f.Controller(self.client, self.root, self.clock)
         self.server.controller = self.controller
+        self.server.scene = SCENE
+        self.server.scene_etag = '"' + hashlib.sha256(SCENE).hexdigest() + '"'
 
-    def request(self, method="GET", path="/api/status", body=b"", headers=None):
+    def request(self, method="GET", path="/api/status", body=b"", headers=None, peer="127.0.0.1"):
         if headers is None:
             headers = [("Host", "localhost:8766")]
             if method == "POST":
@@ -1296,7 +1344,8 @@ class HTTPTests(unittest.TestCase):
         request = SimpleNamespace(settimeout=lambda seconds: None,
                                   makefile=lambda mode, *args: io.BytesIO(raw),
                                   sendall=output.write)
-        f.Handler(request, ("127.0.0.1", 12345), self.server)
+        f.Handler(request, (peer, 12345), self.server)
+        self.wire_response = output.getvalue()
         response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda *args: io.BytesIO(output.getvalue())))
         response.begin()
         return response.status, dict(response.getheaders()), response.read()
@@ -1427,7 +1476,9 @@ class HTTPTests(unittest.TestCase):
         code, headers, body = self.request(path="/")
         self.assertEqual((code, body), (200, FIXTURE))
         digest = base64.b64encode(hashlib.sha256(b"void 0;").digest()).decode()
-        self.assertIn("script-src 'sha256-" + digest + "'", headers["Content-Security-Policy"])
+        expected = ("default-src 'none'; script-src 'sha256-" + digest + "' 'self'; style-src 'unsafe-inline'; "
+                    "img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.assertEqual(headers["Content-Security-Policy"], expected)
         self.assertEqual(headers["X-Frame-Options"], "DENY")
         code, headers, body = self.request()
         self.assertEqual(code, 200)
@@ -1438,6 +1489,101 @@ class HTTPTests(unittest.TestCase):
             raw, csp = f.load_page(page)
             script = re.findall(rb"<script\b[^>]*>(.*?)</script\b[^>]*>", raw, re.S | re.I)[0]
             self.assertIn(base64.b64encode(hashlib.sha256(script).digest()).decode(), csp)
+            self.assertIn("' 'self'; style-src", csp)
+
+    def test_scene_bytes_headers_and_exact_conditional_get(self):
+        etag = '"' + hashlib.sha256(SCENE).hexdigest() + '"'
+        code, headers, body = self.request(path="/scene.js")
+        self.assertEqual((code, body), (200, SCENE))
+        expected = {"Content-Type": "text/javascript; charset=utf-8", "Content-Length": str(len(SCENE)),
+                    "Cache-Control": "no-cache", "ETag": etag, "X-Content-Type-Options": "nosniff",
+                    "Cross-Origin-Resource-Policy": "same-origin"}
+        for name, value in expected.items():
+            self.assertEqual(headers[name], value, name)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+        conditional = [("Host", "localhost:8766"), ("If-None-Match", etag)]
+        code, headers, body = self.request(path="/scene.js", headers=conditional)
+        self.assertEqual((code, body), (304, b""))
+        self.assertEqual(self.wire_response.partition(b"\r\n\r\n")[2], b"")
+        self.assertNotIn("Content-Length", headers)
+        for name, value in expected.items():
+            if name != "Content-Length":
+                self.assertEqual(headers[name], value, name)
+        for matches in ((etag, etag), ('W/' + etag,), ('*',), ('"other"',), (etag + ', "other"',)):
+            with self.subTest(matches=matches):
+                headers = [("Host", "localhost:8766")] + [("If-None-Match", match) for match in matches]
+                self.assertEqual(self.request(path="/scene.js", headers=headers)[::2], (200, SCENE))
+
+    def test_scene_missing_is_404_even_with_conditional_get(self):
+        self.server.scene, self.server.scene_etag = None, None
+        for headers in (None, [("Host", "localhost:8766"), ("If-None-Match", '*')]):
+            self.assertEqual(self.request(path="/scene.js", headers=headers)[0], 404)
+        self.assertEqual(self.request(path="/")[0], 200)
+        self.assertEqual(self.request()[0], 200)
+        self.controller.connection(True)
+        self.assertEqual(self.post("/api/start", {})[0], 200)
+
+    def test_scene_path_security_guards_and_methods(self):
+        for peer in ("127.0.0.1", "192.0.2.99", "100.64.50.3"):
+            self.assertEqual(self.request(path="/scene.js", peer=peer)[0], 200)
+        for peer in ("8.8.8.8", "203.0.113.1", "::ffff:192.0.2.2"):
+            self.assertEqual(self.request(path="/scene.js", peer=peer)[0], 403)
+        invalid = [[], [("Host", "evil.invalid")], [("Host", "localhost:80")],
+                   [("Host", "localhost:8766"), ("Host", "localhost:8766")]]
+        for name, value in (("Origin", "null"), ("Origin", "http://evil.invalid"),
+                            ("Origin", "http://127.0.0.1:8766"), ("Sec-Fetch-Site", "same-site"),
+                            ("Sec-Fetch-Site", "cross-site")):
+            invalid.append([("Host", "localhost:8766"), (name, value)])
+        for name, value in (("Origin", "http://localhost:8766"), ("Sec-Fetch-Site", "same-origin")):
+            invalid.append([("Host", "localhost:8766"), (name, value), (name, value)])
+        for headers in invalid:
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request(path="/scene.js", headers=headers)[0], 403)
+        for host in f.ALLOWED_HOSTS:
+            headers = [("Host", host), ("Origin", "http://" + host), ("Sec-Fetch-Site", "same-origin")]
+            self.assertEqual(self.request(path="/scene.js", headers=headers)[0], 200)
+        for path in ("/scene.js?", "/scene.js?x=1", "/scene.js#fragment"):
+            self.assertEqual(self.request(path=path)[0], 400)
+        for path in ("/scene.js/", "/scene%2ejs", "/Scene.js"):
+            self.assertEqual(self.request(path=path)[0], 404)
+        for method in ("POST", "OPTIONS", "HEAD", "PUT"):
+            self.assertEqual(self.request(method, "/scene.js", b"{}")[0],
+                             self.request(method, "/unknown", b"{}")[0])
+        self.assertEqual(self.request("HEAD", "/scene.js")[0], 501)
+
+    def test_scene_file_limits_unreadable_and_missing_fixed_log(self):
+        path = self.root / "scene.js"
+        for body in (SCENE, SCENE.ljust(4 * 1024 * 1024, b' ')):
+            path.write_bytes(body)
+            with contextlib.redirect_stderr(io.StringIO()) as logs:
+                self.assertEqual(f.load_scene(path), (body, '"' + hashlib.sha256(body).hexdigest() + '"'))
+            self.assertEqual(logs.getvalue(), "")
+        for body in (b'', SCENE.ljust(4 * 1024 * 1024 + 1, b' ')):
+            path.write_bytes(body)
+            with contextlib.redirect_stderr(io.StringIO()) as logs:
+                self.assertEqual(f.load_scene(path), (None, None))
+            self.assertEqual(logs.getvalue(), "farbspiel: scene unavailable; /scene.js returns 404\n")
+        for error in (FileNotFoundError("sensitive-fixture"), PermissionError("sensitive-fixture")):
+            with mock.patch.object(Path, "open", side_effect=error), contextlib.redirect_stderr(io.StringIO()) as logs:
+                self.assertEqual(f.load_scene(path), (None, None))
+            self.assertEqual(logs.getvalue(), "farbspiel: scene unavailable; /scene.js returns 404\n")
+
+    def test_scene_path_validation_before_any_read(self):
+        name = "a" * 32 + "-farbspiel-scene.js"
+        for path in ("", "/tmp/" + name, "/nix/store/../" + name, "/nix/store/x/../" + name,
+                     "/nix/store/x/" + name, "/nix/store//" + name, "/nix/store/a-farbspiel-scene.js",
+                     "/nix/store/" + "a" * 32 + "-farbspiel-page.html", "/nix/store/" + name + "/"):
+            with self.subTest(path=path), mock.patch.dict(os.environ, FARBSPIEL_SCENE_FILE=path), \
+                    mock.patch.object(Path, "open") as read:
+                with self.assertRaises(ValueError):
+                    f.load_scene()
+                read.assert_not_called()
+        configured = "/nix/store/" + name
+        with mock.patch.dict(os.environ, FARBSPIEL_SCENE_FILE=configured), \
+                mock.patch.object(Path, "open", autospec=True,
+                                  return_value=contextlib.nullcontext(io.BytesIO(SCENE))) as read:
+            self.assertEqual(f.load_scene()[0], SCENE)
+        read.assert_called_once_with(Path(configured), "rb")
 
     def test_allowed_and_refused_peers(self):
         for peer in ("127.0.0.1", "::1", "192.0.2.99", "100.64.50.3"):
@@ -1525,7 +1671,7 @@ class HTTPTests(unittest.TestCase):
         for ending in (b"</script\t\n bar>", b"</SCRIPT ignored>"):
             page = b"<script>" + script + ending
             with mock.patch.object(Path, "read_bytes", return_value=page):
-                self.assertIn("script-src 'sha256-" + digest + "'", f.load_page(self.root / "fixture")[1])
+                self.assertIn("script-src 'sha256-" + digest + "' 'self';", f.load_page(self.root / "fixture")[1])
         configured = "/nix/store/" + "a" * 32 + "-farbspiel-page.html"
         with mock.patch.dict(os.environ, FARBSPIEL_PAGE_FILE=configured), \
                 mock.patch.object(Path, "read_bytes", autospec=True, return_value=FIXTURE) as read:
@@ -1560,7 +1706,7 @@ class HTTPTests(unittest.TestCase):
                 self.assertEqual(f.main(), 1)
         self.assertEqual(logs.getvalue(), "farbspiel: startup failed; check service configuration\n")
 
-    def test_sigterm_routes_to_shutdown_and_closes_all_listeners(self):
+    def serve_fixture(self, scene):
         callbacks = {}
         stop, client, controller = mock.Mock(), mock.Mock(), mock.Mock()
         stop.wait.side_effect = lambda: callbacks[f.signal.SIGTERM](f.signal.SIGTERM, None)
@@ -1571,6 +1717,7 @@ class HTTPTests(unittest.TestCase):
                              FARBSPIEL_LISTEN_ADDRESSES=",".join(f.ADDRESSES))
         with mock.patch.dict(os.environ, configuration), \
                 mock.patch.object(f, "load_page", return_value=(FIXTURE, "fixture-csp")), \
+                mock.patch.object(f, "load_scene", return_value=scene) as load_scene, \
                 mock.patch.object(Path, "read_text", autospec=True,
                                   return_value="MQTT_USER=fixture\nMQTT_PASS=fixture") as read, \
                 mock.patch.object(f, "MQTT", return_value=SimpleNamespace(client=client, controller=controller)), \
@@ -1581,6 +1728,7 @@ class HTTPTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as logs:
             f.serve()
         read.assert_called_once_with(Path("/run/credentials/farbspiel.service/mqtt"))
+        load_scene.assert_called_once_with()
         self.assertIn(f.signal.SIGTERM, callbacks)
         stop.set.assert_called_once()
         self.assertEqual(constructor.call_args_list, [mock.call((address, 8766), f.Handler) for address in f.ADDRESSES])
@@ -1592,7 +1740,14 @@ class HTTPTests(unittest.TestCase):
         client.loop_stop.assert_called_once()
         for server in servers:
             server.shutdown.assert_called_once()
+            self.assertEqual((server.scene, server.scene_etag), scene)
         self.assertEqual(logs.getvalue(), "farbspiel: UI/API listening\n")
+
+    def test_sigterm_routes_to_shutdown_and_closes_all_listeners(self):
+        self.serve_fixture((None, None))
+
+    def test_scene_loaded_once_and_shared_by_all_listeners(self):
+        self.serve_fixture((SCENE, '"' + hashlib.sha256(SCENE).hexdigest() + '"'))
 
     def test_real_loopback_http_when_permitted(self):
         try:
@@ -1602,6 +1757,7 @@ class HTTPTests(unittest.TestCase):
                 raise
             self.skipTest("loopback bind refused by sandbox; in-memory HTTP checks still run")
         server.page, server.csp, server.controller = self.page, self.csp, self.controller
+        server.scene, server.scene_etag = self.server.scene, self.server.scene_etag
         thread = threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=.01), daemon=True)
         thread.start()
         try:
