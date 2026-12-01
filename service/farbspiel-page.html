@@ -259,7 +259,6 @@
         margin: 0 0 8px;
         font-weight: 600;
       }
-      .lab output,
       .lab .val {
         font-weight: 400;
         color: var(--ink-2);
@@ -294,7 +293,7 @@
         text-align: center;
         font-weight: 500;
         color: var(--ink-2);
-        box-shadow: inset 0 0 0 1px var(--line-2);
+        box-shadow: inset 0 0 0 1px var(--edge);
       }
       .opt input:checked + span {
         color: var(--ink);
@@ -410,6 +409,8 @@
         text-align: right;
       }
       .facts i {
+        position: relative;
+        top: 1px;
         width: 9px;
         height: 9px;
         border-radius: 50%;
@@ -424,6 +425,18 @@
       }
       .facts .bad dd {
         color: var(--ink);
+      }
+      @media (max-width: 359px) {
+        .progs {
+          grid-template-columns: 1fr;
+        }
+        .tile {
+          font-size: 14px;
+        }
+        .row3 .opt > span {
+          padding: 6px 4px;
+          font-size: 13px;
+        }
       }
       @media (min-width: 900px) {
         .wrap {
@@ -499,20 +512,22 @@
               <defs>
                 <radialGradient id="g-up" cx="0.5" cy="1" r="1" gradientTransform="translate(0.5 1) scale(0.5 1) translate(-0.5 -1)">
                   <stop offset="0" style="stop-color: var(--up)" stop-opacity="0.95" />
-                  <stop offset="0.45" style="stop-color: var(--up)" stop-opacity="0.42" />
+                  <stop offset="0.45" style="stop-color: var(--up)" stop-opacity="0.36" />
+                  <stop offset="0.76" style="stop-color: var(--up)" stop-opacity="0.08" />
                   <stop offset="1" style="stop-color: var(--up)" stop-opacity="0" />
                 </radialGradient>
                 <radialGradient id="g-down" cx="0.5" cy="0" r="1" gradientTransform="translate(0.5 0) scale(0.5 1) translate(-0.5 0)">
                   <stop offset="0" style="stop-color: var(--down)" stop-opacity="0.95" />
-                  <stop offset="0.5" style="stop-color: var(--down)" stop-opacity="0.45" />
+                  <stop offset="0.45" style="stop-color: var(--down)" stop-opacity="0.38" />
+                  <stop offset="0.76" style="stop-color: var(--down)" stop-opacity="0.08" />
                   <stop offset="1" style="stop-color: var(--down)" stop-opacity="0" />
                 </radialGradient>
               </defs>
               <g stroke="#e4ede9" stroke-opacity="0.35" stroke-width="1.5">
                 <path d="M130 0v104M270 0v104" fill="none" />
               </g>
-              <rect class="glow" x="0" y="0" width="400" height="105" fill="url(#g-up)" />
-              <rect class="glow" x="0" y="117" width="400" height="133" fill="url(#g-down)" />
+              <rect class="glow" x="10" y="1" width="380" height="110" fill="url(#g-up)" />
+              <rect class="glow" x="10" y="111" width="380" height="138" fill="url(#g-down)" />
               <rect x="60" y="104" width="280" height="14" rx="7" fill="#2b3a3d" />
               <rect class="glow" x="66" y="104" width="268" height="3" rx="1.5" style="fill: var(--up)" />
               <rect class="glow" x="66" y="115" width="268" height="3" rx="1.5" style="fill: var(--down)" />
@@ -545,12 +560,12 @@
             <div class="progs" id="progs"></div>
           </fieldset>
           <div>
-            <label class="lab" for="r-round">Tempo <output id="o-round"></output></label>
+            <label class="lab" for="r-round">Tempo <span class="val" id="o-round" aria-hidden="true"></span></label>
             <input class="range" id="r-round" type="range" min="0" max="100" step="1" />
             <div class="ends"><span>ruhig</span><span>schnell</span></div>
           </div>
           <div>
-            <label class="lab" for="r-bri">Helligkeit <output id="o-bri"></output></label>
+            <label class="lab" for="r-bri">Helligkeit <span class="val" id="o-bri" aria-hidden="true"></span></label>
             <input class="range" id="r-bri" type="range" min="5" max="100" step="1" />
           </div>
           <fieldset>
@@ -580,23 +595,34 @@
           party: "Party",
         };
         const REASON = {
-          user: "auf dieser Seite beendet",
+          user: "manuell beendet",
           timer: "nach der eingestellten Zeit beendet",
-          foreign: "durch Schalter oder Automation beendet",
-          shutdown: "durch einen Neustart des Dienstes beendet",
+          foreign: "durch einen anderen Lichtbefehl beendet",
+          shutdown: "beim Beenden des Dienstes gestoppt",
         };
         const LOOK = { warm: "Warmweiß", off: "Aus" };
         const ROUND_MIN = 8;
         const ROUND_MAX = 300;
 
+        const FRESH_MS = 7000; // older than this, the last status is no longer shown as live
+        const LIMIT_MS = 4000;
+        const PARTY_SHIFT = { 0: 0, 90: 1, 180: 3 };
+
         let status = null; // last status from the service
-        let skew = 0; // server clock minus local clock, seconds
-        let dirty = {}; // settings changed here and not confirmed yet
-        let busy = 0; // requests in flight
+        let anchor = 0; // performance.now() that belongs to status.server_time
+        let seenAt = -Infinity; // performance.now() of the last good reply
+        let seenWall = 0; // Date.now() of the last good reply; moves on while the computer sleeps
+        let resumed = performance.now(); // when this tab was shown last
+        let seenClock = 0; // server time of the last good reply
         let seq = 0; // newest request number
-        let applied = 0; // newest request whose reply was used
-        let failed = false;
-        let failCode = "";
+        let settled = 0; // newest request whose reply or failure was used
+        let fault = ""; // "", "down" or "mqtt"
+        const dirty = new Map(); // key -> {value, version}: chosen here, not confirmed yet
+        let version = 0;
+        let wanted = null; // the newest start or stop that is still to be sent
+        let saving = false;
+        let switching = false;
+        let polling = false;
         let dragging = null;
         let sendTimer = 0;
 
@@ -609,8 +635,14 @@
           if (program.kind === "swing") return (h[0] + (h[1] - h[0]) * tri(u)) % 360;
           return h[Math.min(h.length - 1, Math.floor(u * h.length))];
         }
-        const css = (program, u) =>
-          "hsl(" + hueAt(program, u).toFixed(1) + " " + program.saturation + "% 55%)";
+        function hueBelow(program, phase, offset) {
+          if (program.kind !== "steps") return hueAt(program, frac(phase + offset / 360));
+          const n = program.hues.length;
+          return program.hues[(Math.floor(phase * n) + PARTY_SHIFT[offset]) % n];
+        }
+        const paintOf = (program, hue) =>
+          "hsl(" + hue.toFixed(1) + " " + program.saturation + "% 55%)";
+        const css = (program, u) => paintOf(program, hueAt(program, u));
         function strip(program) {
           const steps = program.kind === "steps" ? program.hues.length : 24;
           const parts = [];
@@ -641,13 +673,23 @@
           });
         function when(epoch) {
           const d = new Date(epoch * 1000);
-          const today = new Date(Date.now() + skew * 1000).toDateString() === d.toDateString();
+          const today = new Date(status.server_time * 1000).toDateString() === d.toDateString();
           const day = today
             ? "Heute"
             : d.toLocaleDateString("de-AT", { weekday: "short", day: "numeric", month: "numeric" });
           return day + " um " + clock(epoch);
         }
-        const setting = (key) => (key in dirty ? dirty[key] : status.settings[key]);
+        const setting = (key) => (dirty.has(key) ? dirty.get(key).value : status.settings[key]);
+        const fresh = () =>
+          performance.now() - seenAt < FRESH_MS && Math.abs(Date.now() - seenWall) < FRESH_MS;
+        // Unchanged text stays untouched, so screen readers hear changes only.
+        function say(id, text) {
+          const el = typeof id === "string" ? $(id) : id;
+          if (el.textContent !== text) el.textContent = text;
+        }
+        function attr(el, name, value) {
+          if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+        }
 
         function options(box, name, list, cls) {
           box.textContent = "";
@@ -691,33 +733,53 @@
 
         function change(key, value, now) {
           if (!status) return;
-          dirty[key] = value;
+          dirty.set(key, { value: value, version: ++version });
           render();
           clearTimeout(sendTimer);
-          sendTimer = setTimeout(flush, now ? 0 : 350);
+          sendTimer = setTimeout(save, now ? 0 : 350);
         }
-        async function flush() {
+        // One settings request at a time; later choices go out together afterwards.
+        async function save() {
           clearTimeout(sendTimer);
-          const body = Object.assign({}, dirty);
-          if (!Object.keys(body).length) return;
+          if (saving || !dirty.size) return;
+          saving = true;
+          const sent = new Map(dirty);
+          const body = {};
+          for (const [key, item] of sent) body[key] = item.value;
           const ok = await call("/api/settings", body);
-          // Keep a value only while it differs from what was just sent.
-          for (const key of Object.keys(body))
-            if (dirty[key] === body[key] && dragging !== key) delete dirty[key];
-          if (!ok) dirty = {};
+          for (const [key, item] of sent)
+            if (dirty.has(key) && dirty.get(key).version === item.version) dirty.delete(key);
+          saving = false;
+          if (!ok && wanted && wanted.path === "/api/start") wanted = null;
           render();
+          if (dirty.size && dragging === null) save();
+          else act();
+          poll();
         }
-        async function act(path, body) {
-          await flush();
-          await call(path, body);
+        // Start and stop never overlap: the newest press is sent when the one before is done.
+        // A stop does not wait for settings, a start does.
+        async function act(next) {
+          if (next) wanted = next;
+          if (!wanted || switching) return;
+          if (wanted.path === "/api/start" && (saving || dirty.size)) {
+            save();
+            return;
+          }
+          const now = wanted;
+          wanted = null;
+          switching = true;
+          await call(now.path, now.body);
+          switching = false;
+          render();
+          if (wanted) act();
+          poll();
         }
 
         async function call(path, body) {
           const mine = ++seq;
-          const sent = Date.now();
-          busy++;
+          const sent = performance.now();
           const abort = new AbortController();
-          const limit = setTimeout(() => abort.abort(), 8000);
+          const limit = setTimeout(() => abort.abort(), LIMIT_MS);
           let ok = false;
           try {
             const reply = await fetch(path, {
@@ -733,18 +795,22 @@
             const data = await reply.json();
             if (!reply.ok) throw new Error(data && data.error ? String(data.error) : "internal");
             ok = true;
-            failed = false;
-            if (mine > applied) {
-              applied = mine;
+            if (mine > settled) {
+              settled = mine;
+              fault = "";
               status = data;
-              skew = data.server_time - (sent + Date.now()) / 2000;
+              seenAt = performance.now();
+              seenWall = Date.now();
+              anchor = (sent + seenAt) / 2;
+              seenClock = data.server_time;
             }
           } catch (error) {
-            failed = true;
-            failCode = error && error.message === "mqtt_disconnected" ? "mqtt" : "";
+            if (mine > settled) {
+              settled = mine;
+              fault = error && error.message === "mqtt_disconnected" ? "mqtt" : "down";
+            }
           } finally {
             clearTimeout(limit);
-            busy--;
           }
           render();
           return ok;
@@ -756,7 +822,7 @@
         }
         function slider(id, value) {
           const el = $(id);
-          if (dragging !== el.dataset.key) el.value = String(value);
+          if (dragging !== el.dataset.key && el.value !== String(value)) el.value = String(value);
           const min = Number(el.min);
           const part = (Number(el.value) - min) / (Number(el.max) - min);
           // The thumb is 28 px wide, so the fill follows its centre.
@@ -765,41 +831,58 @@
         function lamp(id, value) {
           const row = $(id);
           row.className = value === "online" ? "ok" : value === "offline" ? "bad" : "";
-          row.lastElementChild.textContent =
-            value === "online" ? "erreichbar" : value === "offline" ? "nicht erreichbar" : "unbekannt";
+          say(
+            row.lastElementChild,
+            value === "online"
+              ? "erreichbar"
+              : value === "offline"
+                ? "nicht erreichbar"
+                : "unbekannt",
+          );
         }
 
         function render() {
-          const ready = status && status.mqtt === "connected";
-          $("note").classList.toggle("show", failed || (status !== null && !ready));
-          $("note-t").textContent =
-            status !== null && !ready
-              ? "Keine Verbindung zum MQTT-Broker. Die Lampen lassen sich gerade nicht steuern."
-              : failed && failCode === "mqtt"
-                ? "Der MQTT-Broker war kurz nicht verbunden. Bitte noch einmal drücken."
-                : failed
-                  ? "Der Dienst antwortet nicht. Die Seite versucht es weiter."
+          const live = status !== null && fresh();
+          const broker = status !== null && status.mqtt === "connected";
+          const late = status !== null && !live && performance.now() - resumed > LIMIT_MS;
+          const note =
+            fault === "down" || late
+              ? "Der Dienst antwortet nicht. Die Seite versucht es weiter."
+              : status !== null && !broker
+                ? "Keine Verbindung zum MQTT-Broker. Die Lampen lassen sich gerade nicht steuern."
+                : fault === "mqtt"
+                  ? "Der MQTT-Broker war kurz nicht verbunden. Bitte noch einmal drücken."
                   : "";
-          for (const id of ["b-start", "b-warm", "b-off"]) $(id).disabled = !ready;
+          $("note").classList.toggle("show", note !== "");
+          say("note-t", note);
+          for (const id of ["b-start", "b-warm", "b-off"]) $(id).disabled = !broker;
           if (!status) {
-            $("st1").textContent = failed ? "Nicht verbunden" : "Wird geladen";
+            say("st1", fault ? "Nicht verbunden" : "Wird geladen");
             return;
           }
-          const running = status.running;
-          $("b-start").setAttribute("aria-pressed", String(running));
-          $("stage").classList.toggle("on", running);
+          const running = live && status.running;
+          attr($("b-start"), "aria-pressed", String(running));
+          $("stage").classList.toggle("on", running && broker);
           $("stage").style.setProperty("--glow", String(0.45 + 0.0055 * setting("brightness")));
-          if (running) {
-            $("st1").textContent = LABEL[setting("program")] + " läuft";
-            $("st2").textContent = status.ends_at
-              ? "Endet um " + clock(status.ends_at) + " mit " + LOOK[setting("end")]
-              : "Seit " + clock(status.started_at) + ", ohne Ende";
+          if (!live) {
+            say("st1", fault || late ? "Stand unbekannt" : "Wird aktualisiert");
+            say("st2", "Letzte Antwort um " + clock(seenClock));
+          } else if (running) {
+            const name = LABEL[setting("program")];
+            say("st1", broker ? name + " läuft" : name + " wartet auf den Broker");
+            say(
+              "st2",
+              status.ends_at
+                ? "Endet um " + clock(status.ends_at) + " mit " + LOOK[setting("end")]
+                : "Seit " + clock(status.started_at) + ", ohne Ende",
+            );
           } else {
-            $("st1").textContent = "Kein Farbspiel";
+            say("st1", "Kein Farbspiel");
             const last = status.last_end;
-            $("st2").textContent = last
-              ? when(last.at) + " " + (REASON[last.reason] || "beendet")
-              : "Noch nicht gestartet";
+            say(
+              "st2",
+              last ? when(last.at) + " " + (REASON[last.reason] || "beendet") : "Noch nicht gestartet",
+            );
           }
           if (!$("progs").childElementCount)
             options(
@@ -816,32 +899,38 @@
           check("offset", setting("offset"));
           check("duration", setting("duration"));
           check("end", setting("end"));
-          slider("r-round", toSlider(setting("round")));
-          slider("r-bri", setting("brightness"));
-          $("o-round").textContent = "eine Runde in " + span(setting("round"));
-          $("o-bri").textContent = setting("brightness") + " %";
-          $("r-round").setAttribute("aria-valuetext", "eine Runde in " + span(setting("round")));
-          $("r-bri").setAttribute("aria-valuetext", setting("brightness") + " Prozent");
-          lamp("f-up", status.lamps.up);
-          lamp("f-down", status.lamps.down);
+          const round = setting("round");
+          const bri = setting("brightness");
+          slider("r-round", toSlider(round));
+          slider("r-bri", bri);
+          say("o-round", "eine Runde in " + span(round));
+          say("o-bri", bri + " %");
+          attr($("r-round"), "aria-valuetext", "eine Runde in " + span(round));
+          attr($("r-bri"), "aria-valuetext", bri + " Prozent");
+          lamp("f-up", live ? status.lamps.up : "unknown");
+          lamp("f-down", live ? status.lamps.down : "unknown");
           paint();
         }
 
-        // Preview: computed from the service's phase, repainted about 12 times a second.
+        // Preview: the service's phase, carried on by a clock that wall-time changes cannot move.
         function paint() {
           if (!status) return;
           const program =
             status.programs.find((p) => p.id === setting("program")) || status.programs[0];
-          const now = Date.now() / 1000 + skew;
-          const run = status.running ? (now - status.server_time) / status.settings.round : 0;
+          const run = status.running
+            ? (performance.now() - anchor) / 1000 / status.settings.round
+            : 0;
           const phase = frac(status.now.phase + run);
           const stage = $("stage");
           stage.style.setProperty("--up", css(program, phase));
-          stage.style.setProperty("--down", css(program, frac(phase + setting("offset") / 360)));
+          stage.style.setProperty(
+            "--down",
+            paintOf(program, hueBelow(program, phase, setting("offset"))),
+          );
         }
         const slow = window.matchMedia("(prefers-reduced-motion: reduce)");
         (function loop() {
-          if (!document.hidden && status && status.running) paint();
+          if (!document.hidden && status && status.running && fresh()) paint();
           setTimeout(loop, slow.matches ? 1500 : 80);
         })();
 
@@ -861,10 +950,14 @@
         bind("r-bri", "brightness", (v) => v);
 
         $("b-start").addEventListener("click", () => {
-          if (status && !status.running) act("/api/start", {});
+          // Running already and nothing else pressed: the timer keeps its end.
+          if (status.running && fresh() && !switching && !wanted) return;
+          act({ path: "/api/start", body: {} });
         });
-        $("b-warm").addEventListener("click", () => act("/api/stop", { look: "warm" }));
-        $("b-off").addEventListener("click", () => act("/api/stop", { look: "off" }));
+        for (const look of ["warm", "off"])
+          $("b-" + look).addEventListener("click", () =>
+            act({ path: "/api/stop", body: { look: look } }),
+          );
 
         function theme(value) {
           document.documentElement.dataset.theme = value;
@@ -893,11 +986,20 @@
         });
 
         async function poll() {
-          if (!document.hidden && !busy) await call("/api/status");
-          setTimeout(poll, 2000);
+          if (polling || document.hidden || saving || switching) return;
+          polling = true;
+          await call("/api/status");
+          polling = false;
         }
+        setInterval(() => {
+          render();
+          poll();
+        }, 2000);
         document.addEventListener("visibilitychange", () => {
-          if (!document.hidden && !busy) call("/api/status");
+          if (document.hidden) return;
+          resumed = performance.now();
+          render();
+          poll();
         });
         poll();
       })();
