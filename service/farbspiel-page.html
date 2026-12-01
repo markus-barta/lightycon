@@ -87,6 +87,9 @@
       button:disabled {
         cursor: default;
       }
+      [hidden] {
+        display: none !important;
+      }
       :focus-visible {
         outline: 2px solid var(--focus);
         outline-offset: 2px;
@@ -148,15 +151,39 @@
       }
       .stage {
         position: relative;
+        aspect-ratio: 4 / 3;
         border-radius: 20px;
         overflow: hidden;
         background: #0a1214;
         box-shadow: inset 0 0 0 1px rgba(237, 244, 240, 0.1);
       }
-      .stage svg {
+      .stage > svg {
         display: block;
         width: 100%;
-        height: auto;
+        height: 100%;
+      }
+      .stage.solid > svg {
+        display: none;
+      }
+      .chip,
+      .pause {
+        position: absolute;
+        z-index: 1;
+        bottom: 12px;
+        color: #e4ede9;
+        background: rgba(5, 9, 11, 0.72);
+      }
+      .chip {
+        left: 12px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 13px;
+        line-height: 18px;
+        pointer-events: none;
+      }
+      .pause {
+        right: 12px;
+        box-shadow: inset 0 0 0 1px rgba(237, 244, 240, 0.28);
       }
       .glow {
         opacity: 0;
@@ -462,6 +489,12 @@
   <body>
     <svg width="0" height="0" style="position: absolute" aria-hidden="true">
       <defs>
+        <symbol id="i-run" viewBox="0 0 24 24">
+          <path d="M8 5.2v13.6l11-6.8z" />
+        </symbol>
+        <symbol id="i-pause" viewBox="0 0 24 24">
+          <path d="M9 5.5v13M15 5.5v13" />
+        </symbol>
         <symbol id="i-play" viewBox="0 0 24 24">
           <path
             d="M12 3.5a8.5 8.5 0 0 0 0 17c1.1 0 1.8-.7 1.8-1.6 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.6 1.7-1.6h2a4 4 0 0 0 4-4c0-4.1-3.8-7.4-8.5-7.4z"
@@ -507,7 +540,7 @@
       <div class="cols">
         <section aria-label="Lampe">
           <div class="stage" id="stage">
-            <svg viewBox="0 0 400 250" role="img" aria-labelledby="stage-t">
+            <svg viewBox="0 0 400 250" preserveAspectRatio="xMidYMid slice" role="img" aria-labelledby="stage-t">
               <title id="stage-t">Vorschau der Lampe</title>
               <defs>
                 <radialGradient id="g-up" cx="0.5" cy="1" r="1" gradientTransform="translate(0.5 1) scale(0.5 1) translate(-0.5 -1)">
@@ -532,6 +565,10 @@
               <rect class="glow" x="66" y="104" width="268" height="3" rx="1.5" style="fill: var(--up)" />
               <rect class="glow" x="66" y="115" width="268" height="3" rx="1.5" style="fill: var(--down)" />
             </svg>
+            <span class="chip" id="chip" hidden></span>
+            <button class="ib pause" id="b-pause" type="button" hidden>
+              <svg class="ic" aria-hidden="true"><use href="#i-pause" /></svg>
+            </button>
           </div>
           <p class="state" aria-live="polite"><b id="st1">Wird geladen</b><span id="st2"></span></p>
           <div class="modes" role="group" aria-label="Licht">
@@ -634,6 +671,15 @@
         let polling = false;
         let dragging = null;
         let sendTimer = 0;
+        let mode = ""; // "live", "preview" (no play runs) or "" (not known)
+        let lit = false; // the stage shows colours
+        let resting = false; // the preview is paused
+        let walked = 0; // rounds the preview has gone through
+        let walkedAt = null; // performance.now() of the last moving paint of the preview
+        let again = 0; // timer of the one early poll after a change made here
+        let colours = { up: [0, 0, 0], down: [0, 0, 0] }; // shown now
+        let scene = null; // the 3D preview, once it runs
+        let tried = false;
 
         // Colours: the same functions as the service (contract in farbspiel.py).
         const tri = (u) => 1 - Math.abs(2 * u - 1);
@@ -644,9 +690,17 @@
           if (program.kind === "swing") return (h[0] + (h[1] - h[0]) * tri(u)) % 360;
           return h[Math.min(h.length - 1, Math.floor(u * h.length))];
         }
-        const paintOf = (program, hue) =>
-          "hsl(" + hue.toFixed(1) + " " + program.saturation + "% 55%)";
-        const css = (program, u) => paintOf(program, hueAt(program, u));
+        // sRGB, 0..1 per channel: one value for the page and for the 3D preview.
+        function paintOf(program, hue) {
+          const chroma = (0.9 * program.saturation) / 100; // 1 - |2 * 0.55 - 1|
+          const channel = (n) => {
+            const k = (n + hue / 30) % 12;
+            return 0.55 - (chroma / 2) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          };
+          return [channel(0), channel(8), channel(4)];
+        }
+        const toCss = (rgb) => "rgb(" + rgb.map((x) => (255 * x).toFixed(1)).join(" ") + ")";
+        const css = (program, u) => toCss(paintOf(program, hueAt(program, u)));
         function strip(program) {
           const steps = program.kind === "steps" ? program.hues.length : 24;
           const parts = [];
@@ -789,6 +843,7 @@
           const abort = new AbortController();
           const limit = setTimeout(() => abort.abort(), LIMIT_MS);
           let ok = false;
+          let data = null;
           try {
             const reply = await fetch(path, {
               method: body === undefined ? "GET" : "POST",
@@ -804,7 +859,7 @@
               cache: "no-store",
               signal: abort.signal,
             });
-            const data = await reply.json();
+            data = await reply.json();
             if (!reply.ok) throw new Error(data && data.error ? String(data.error) : "internal");
             ok = true;
             if (mine > settled) {
@@ -830,6 +885,11 @@
             }
           } finally {
             clearTimeout(limit);
+          }
+          // The service sends a change with its next step, at the earliest a second after the last.
+          if (ok && body !== undefined && data.running) {
+            clearTimeout(again);
+            again = setTimeout(poll, 1200);
           }
           render();
           return ok;
@@ -860,8 +920,16 @@
           );
         }
 
+        const isLive = () => status !== null && fresh() && fault !== "down";
+        const isOver = () =>
+          isLive() && status.running && status.ends_at !== null && serverNow() >= status.ends_at;
+        function modeNow() {
+          if (!isLive()) return "";
+          if (!status.running) return "preview";
+          return status.mqtt === "connected" && !isOver() ? "live" : "";
+        }
         function render() {
-          const live = status !== null && fresh() && fault !== "down";
+          const live = isLive();
           const broker = status !== null && status.mqtt === "connected";
           const late = status !== null && !live && performance.now() - resumed > LIMIT_MS;
           const note =
@@ -879,13 +947,21 @@
             say("st1", fault ? "Nicht verbunden" : "Wird geladen");
             return;
           }
-          const over = live && status.running && status.ends_at !== null && serverNow() >= status.ends_at;
+          const over = isOver();
           const running = live && status.running && !over;
           attr($("b-start"), "aria-pressed", String(running));
-          $("stage").classList.toggle("on", running && broker);
+          attr($("b-pause"), "aria-label", resting ? "Vorschau abspielen" : "Vorschau anhalten");
+          attr($("b-pause").querySelector("use"), "href", resting ? "#i-run" : "#i-pause");
+          mode = modeNow();
+          $("b-pause").hidden = mode !== "preview";
+          $("chip").hidden = mode === "";
+          say("chip", mode === "live" ? "Live" : "Vorschau");
+          lit = mode === "preview" || (mode === "live" && status.now.sent !== null);
+          $("stage").classList.toggle("on", lit);
+          load3d();
           $("stage").style.setProperty(
             "--glow",
-            String(0.45 + 0.0055 * status.settings.brightness),
+            String(0.45 + 0.0055 * shownSettings().brightness),
           );
           if (!live) {
             say("st1", fault || late ? "Stand unbekannt" : "Wird aktualisiert");
@@ -941,42 +1017,115 @@
         // Preview: the service's phase, carried on by a clock that wall-time changes cannot move.
         // Party shows the colours the service has sent, then the slots that follow them.
         const FADE_S = 0.3;
+        // A play shows the settings of the last step that was sent, not those still waiting for
+        // the next one. Without a play the preview runs through what is chosen here.
+        function shownSettings() {
+          if (status.running) return status.now.sent || status.settings;
+          const set = {};
+          for (const key of Object.keys(status.settings)) set[key] = setting(key);
+          return set;
+        }
         function paint() {
-          if (!status || !status.running) return;
-          const set = status.settings;
+          const now = performance.now();
+          const walking = mode === "preview" && !resting && !document.hidden;
+          const passed = walking && walkedAt !== null ? now - walkedAt : 0;
+          walkedAt = walking ? now : null;
+          if (!status || document.hidden) return;
+          // Not known: the last colours stay, unlit.
+          if (mode === "") return show();
+          const set = shownSettings();
           const program = status.programs.find((p) => p.id === set.program) || status.programs[0];
-          const first = status.now.phase;
-          const run = (performance.now() - anchor) / 1000 / set.round;
+          walked += Math.min(passed, 2000) / 1000 / set.round;
+          if (mode === "live") {
+            const sent = status.now.sent;
+            // Nothing sent yet: no colour to show.
+            if (!sent) return show();
+            // The service's phase already runs at a tempo that was not sent yet: the last
+            // colours that were sent stay until the next step.
+            if (sent.round !== status.settings.round) {
+              tint(paintOf(program, sent.up), paintOf(program, sent.down));
+              return show();
+            }
+          }
+          const first = status.running ? status.now.phase : 0;
+          const run = status.running ? (now - anchor) / 1000 / set.round : walked;
           const phase = frac(first + run);
-          let up = css(program, phase);
-          let down = css(program, frac(phase + set.offset / 360));
+          let up = paintOf(program, hueAt(program, phase));
+          let down = paintOf(program, hueAt(program, frac(phase + set.offset / 360)));
           if (program.kind === "steps") {
             const n = program.hues.length;
             const slot = Math.floor((first + run) * n);
             const start = Math.floor(first * n);
-            const sent = status.now.sent;
+            const sent = status.running ? status.now.sent : null;
             const at = (k) => {
               if (k === start && sent) return [sent.up, sent.down];
               const i = ((k % n) + n) % n;
               return [program.hues[i], program.hues[(i + PARTY_SHIFT[set.offset]) % n]];
             };
             const mix = (i) => {
-              const now = paintOf(program, at(slot)[i]);
+              const own = paintOf(program, at(slot)[i]);
               const part = (((first + run) * n - slot) * set.round) / n / FADE_S;
-              if (slot === start || part >= 1) return now;
+              if (slot === start || part >= 1) return own;
               const before = paintOf(program, at(slot - 1)[i]);
-              return "color-mix(in srgb, " + now + " " + (100 * part).toFixed(0) + "%, " + before + ")";
+              return own.map((value, channel) => before[channel] + (value - before[channel]) * part);
             };
             up = mix(0);
             down = mix(1);
           }
-          $("stage").style.setProperty("--up", up);
-          $("stage").style.setProperty("--down", down);
+          tint(up, down);
+          show();
+        }
+        function tint(up, down) {
+          colours = { up, down };
+          $("stage").style.setProperty("--up", toCss(up));
+          $("stage").style.setProperty("--down", toCss(down));
+        }
+
+        // 3D preview. The drawing above stays whenever the module, WebGL or the graphics
+        // context is missing.
+        function show() {
+          if (!scene || !status) return;
+          const level = lit ? 0.35 + 0.0065 * shownSettings().brightness : 0;
+          scene.set({
+            up: { rgb: colours.up, level: level },
+            down: { rgb: colours.down, level: level },
+          });
+        }
+        async function load3d() {
+          if (tried) return;
+          tried = true;
+          try {
+            const { createLampScene } = await import("/scene.js");
+            scene = createLampScene($("stage"), {
+              label: "Vorschau der Lampe",
+              reducedMotion: slow.matches,
+              onLost: () => {
+                scene = null;
+                $("stage").classList.remove("solid");
+              },
+            });
+            $("stage").classList.add("solid");
+            paint();
+          } catch (error) {
+            scene = null;
+            $("stage").classList.remove("solid");
+          }
         }
         const slow = window.matchMedia("(prefers-reduced-motion: reduce)");
+        // The state is checked every time, so an end or an outage shows at once; with
+        // prefers-reduced-motion the colours move in slow steps.
+        let drawn = -Infinity;
         (function loop() {
-          if (!document.hidden && status && status.running && fresh()) paint();
-          setTimeout(loop, slow.matches ? 1500 : 80);
+          if (!document.hidden && status) {
+            if (mode !== modeNow()) render();
+            else if (mode === "live" || (mode === "preview" && !resting)) {
+              if (performance.now() - drawn >= (slow.matches ? 1500 : 0)) {
+                drawn = performance.now();
+                paint();
+              }
+            }
+          }
+          setTimeout(loop, 80);
         })();
 
         function bind(id, key, read) {
@@ -996,7 +1145,8 @@
 
         $("b-start").addEventListener("click", () => {
           // Running already and nothing else pressed: the timer keeps its end.
-          if (status.running && fresh() && !switching && !wanted) return;
+          const over = status.ends_at !== null && serverNow() >= status.ends_at;
+          if (status.running && !over && fresh() && !switching && !wanted) return;
           act({ path: "/api/start", body: {} });
         });
         for (const look of ["warm", "off"])
@@ -1007,12 +1157,21 @@
         function theme(value) {
           document.documentElement.dataset.theme = value;
         }
-        let saved = null;
-        try {
-          saved = localStorage.getItem("farbspiel-theme");
-        } catch (error) {
-          saved = null;
+        function read(key) {
+          try {
+            return localStorage.getItem(key);
+          } catch (error) {
+            return null;
+          }
         }
+        function keep(key, value) {
+          try {
+            localStorage.setItem(key, value);
+          } catch (error) {
+            // Private windows may refuse storage; the choice then lasts until reload.
+          }
+        }
+        const saved = read("farbspiel-theme");
         theme(
           saved === "light" || saved === "dark"
             ? saved
@@ -1023,11 +1182,14 @@
         $("theme").addEventListener("click", () => {
           const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
           theme(next);
-          try {
-            localStorage.setItem("farbspiel-theme", next);
-          } catch (error) {
-            // Private windows may refuse storage; the choice then lasts until reload.
-          }
+          keep("farbspiel-theme", next);
+        });
+        const rest = read("farbspiel-preview-paused");
+        resting = rest === null ? slow.matches : rest === "1";
+        $("b-pause").addEventListener("click", () => {
+          resting = !resting;
+          keep("farbspiel-preview-paused", resting ? "1" : "0");
+          render();
         });
 
         async function poll() {
@@ -1041,6 +1203,7 @@
           poll();
         }, 2000);
         document.addEventListener("visibilitychange", () => {
+          walkedAt = null;
           if (document.hidden) return;
           resumed = performance.now();
           render();

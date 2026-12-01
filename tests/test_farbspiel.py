@@ -11,6 +11,9 @@ import os
 from pathlib import Path
 import queue
 import socket
+import struct
+import subprocess
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -22,6 +25,85 @@ SPEC = importlib.util.spec_from_file_location("farbspiel", ROOT / "hosts/lights-
 f = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(f)
 FIXTURE = b'<!doctype html><title>Farbspiel</title><style>body{color:red}</style><script>void 0;</script>'
+SCENE = b'export function createLampScene() {}'
+BUNDLE_SPEC = importlib.util.spec_from_file_location("bundle_check", ROOT / "hosts/lights-host/farbspiel-bundle-check.py")
+bundle_check = importlib.util.module_from_spec(BUNDLE_SPEC)
+BUNDLE_SPEC.loader.exec_module(bundle_check)
+
+# Each form is also appended to the real pinned bundle during the fix gate.
+FORBIDDEN_BUNDLE_FORMS = (
+    b'import(name)', b'import ("./" + name)',
+    b'eval("x")', b'eval ("x")', b'(0,eval)(code)', b'(0, eval) (code)',
+    b'new Function("x")', b'new Function ("x")', b'Function("x")', b'Function ("x")',
+    b'fetch("//example.invalid/a")', b'fetch("https:example.invalid/a")',
+    b'fetch("/" + name)', b'fetch (target)',
+    b'new XMLHttpRequest()', b'new WebSocket(target)', b'new EventSource(target)',
+    b'new Worker(target)', b'new SharedWorker(target)', b'importScripts(target)',
+    b'navigator.sendBeacon(target, data)', b'new RTCPeerConnection()',
+    b'const url="//example.invalid/a"', b"const url='//example.invalid/a'",
+    b'const url=`//example.invalid/a`', b'const url="https:example.invalid/a"',
+    b'const url="http:example.invalid/a"', b'const url="HTTPS:example.invalid/a"',
+    b'const url="https://example.invalid/a"', b'const url="http://example.invalid/a"',
+    b'const url="ws://example.invalid/a"', b'const url="wss://example.invalid/a"',
+    b'new WebSocket("ws://example.invalid/a")', b'new WebSocket("wss://example.invalid/a")',
+    b'fetch("http://www.w3.org/1999/xhtml")', b'fetch("http://www.w3.org/1999/xhtml/extra")',
+    b'const url="http://www.w3.org/1999/xhtml"',
+    b'document.createElementNS("http://www.w3.org/1999/xhtml/extra","canvas")',
+    b'other.createElementNS("http://www.w3.org/1999/xhtml","canvas")',
+)
+
+
+class BundleTests(unittest.TestCase):
+    def check(self, body=SCENE, **output):
+        metadata = {"outputs": {"scene.js": dict(bytes=len(body), imports=[], exports=["createLampScene"])}}
+        metadata["outputs"]["scene.js"].update(output)
+        bundle_check.check_bundle(body, metadata)
+
+    def test_self_contained_module_and_namespace(self):
+        self.check()
+        self.check(SCENE + b';document.createElementNS("http://www.w3.org/1999/xhtml","canvas");')
+        self.check(SCENE + b";document.createElementNS('http://www.w3.org/1999/xhtml','canvas');")
+
+    def test_minified_ws_case_labels_are_not_urls(self):
+        self.check(SCENE + b';switch(e){case ws:case Ws:break}')
+
+    def test_command_checks_fixed_build_directory_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for body, accepted in ((SCENE, True), (SCENE + b';fetch(target)', False)):
+                (root / "bundle.js").write_bytes(body)
+                (root / "meta.json").write_text(json.dumps({
+                    "outputs": {"bundle.js": dict(bytes=len(body), imports=[], exports=["createLampScene"])},
+                }))
+                result = subprocess.run([sys.executable, str(ROOT / "hosts/lights-host/farbspiel-bundle-check.py")],
+                                        cwd=root, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+    def test_import_statements_dynamic_imports_and_require_fail(self):
+        for kind, body in (("import-statement", b'import {x} from "three";'),
+                           ("dynamic-import", b'import("three");'),
+                           ("require-call", b'require("three");')):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.check(body + SCENE, imports=[dict(path="three", kind=kind, external=True)])
+
+    def test_computed_import_codegen_network_primitives_and_urls_without_metadata_edges_fail(self):
+        for statement in FORBIDDEN_BUNDLE_FORMS:
+            with self.subTest(statement=statement), self.assertRaises(ValueError):
+                self.check(SCENE + b';' + statement)
+
+    def test_size_boundaries_and_empty_bundle(self):
+        self.check(SCENE.ljust(1536 * 1024, b' '))
+        for body in (b'', SCENE.ljust(1536 * 1024 + 1, b' ')):
+            with self.subTest(size=len(body)), self.assertRaises(ValueError):
+                self.check(body)
+
+    def test_missing_export_stale_metadata_and_multiple_outputs_fail(self):
+        for output in (dict(exports=[]), dict(bytes=0)):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                self.check(**output)
+        for outputs in ({}, {"a": {}, "b": {}}):
+            with self.subTest(outputs=outputs), self.assertRaises(ValueError):
+                bundle_check.check_bundle(SCENE, dict(outputs=outputs))
 
 
 class Clock:
@@ -1089,25 +1171,193 @@ class ControllerTests(unittest.TestCase):
         self.c.tick()
         expected = {lamp: payload["color"]["hue"] for lamp, payload in
                     zip(f.TOPICS, self.payloads()[-2:])}
+        expected.update(program="rainbow", round=48, brightness=80, offset=0)
         self.assertEqual(self.c.status()["now"]["sent"], expected)
         self.clock.advance(.5)
-        status = self.c.configure(dict(offset=180, program="sea"))
+        changes = dict(program="sea", round=24, brightness=37, offset=180)
+        status = self.c.configure(changes)
         self.assertEqual(status["now"]["sent"], expected)
         self.c.tick()
         self.assertEqual(self.c.status()["now"]["sent"], expected)
         self.advance(.5)
+        self.assertEqual(status["now"]["sent"], expected)
         expected = {lamp: payload["color"]["hue"] for lamp, payload in
                     zip(f.TOPICS, self.payloads()[-2:])}
+        expected.update(changes)
         self.assertNotEqual(expected["up"], expected["down"])
         status = self.c.status()
         self.assertEqual(status["now"]["sent"], expected)
-        status["now"]["sent"]["up"] = -1
-        self.assertEqual(self.c.status()["now"]["sent"], expected)
+        for key in ("round", "brightness", "offset"):
+            self.assertIs(type(status["now"]["sent"][key]), int)
+        for result in (status, self.c.configure({})):
+            self.assertIsNot(result["now"]["sent"], self.c.sent)
+            result["now"]["sent"].update(up=-1, down=-2, program="party", round=8, brightness=5, offset=90)
+            result["settings"].update(program="sunset", round=300, brightness=100, offset=0)
+            self.assertEqual(self.c.status()["now"]["sent"], expected)
+            self.assertEqual({key: self.c.settings[key] for key in changes}, changes)
         self.assertIsNone(self.c.start()["now"]["sent"])
         self.advance(1)
         self.assertIsNotNone(self.c.status()["now"]["sent"])
         self.assertIsNone(self.c.stop("off")["now"]["sent"])
         self.c.tick()
+        self.assertIsNone(self.c.status()["now"]["sent"])
+
+    def test_sent_settings_are_captured_before_computation_lock_is_released(self):
+        self.play()
+        previous = self.c.status()["now"]["sent"]
+        self.clock.advance(2)
+        changes = dict(program="sea", round=24, brightness=37, offset=180)
+        lock, compute = self.c.lock, f.step_payloads
+        computed = False
+        observed = []
+
+        def payloads(settings, phase):
+            nonlocal computed
+            self.assertTrue(lock.locked())
+            result = compute(settings, phase)
+            computed = True
+            return result
+
+        def unlock(*args):
+            nonlocal computed
+            result = lock.__exit__(*args)
+            if computed:
+                computed = False
+                observed.append(self.c.configure(changes)["now"]["sent"])
+            return result
+
+        gate = mock.MagicMock(wraps=lock)
+        gate.__enter__.side_effect = lock.__enter__
+        gate.__exit__.side_effect = unlock
+        with mock.patch.object(self.c, "lock", gate), mock.patch.object(f, "step_payloads", side_effect=payloads):
+            self.c.tick()
+        self.assertEqual(observed, [previous])
+        self.assertEqual(self.c.status()["settings"], dict(f.DEFAULTS, **changes))
+        self.assertEqual([p["color"]["hue"] for p in self.payloads()], [30.0, 30.0])
+        self.assertEqual([p["brightness"] for p in self.payloads()], [203, 203])
+        self.assertEqual(self.c.status()["now"]["sent"],
+                         dict(up=30.0, down=30.0, program="rainbow", round=48, brightness=80, offset=0))
+        self.advance(1)
+        self.assertEqual({key: self.c.status()["now"]["sent"][key] for key in changes}, changes)
+
+    def test_sent_settings_change_between_handoffs_applies_to_the_next_step(self):
+        self.play()
+        previous = self.c.status()["now"]["sent"]
+        self.clock.advance(2)
+        changes = dict(program="party", round=24, brightness=37, offset=180)
+        observed = []
+
+        def configure():
+            observed.append(self.c.status()["now"]["sent"])
+            if len(observed) == 1:
+                self.c.configure(changes)
+
+        self.client.hook = configure
+        self.c.tick()
+        self.client.hook = None
+        self.assertEqual(observed, [previous, previous])
+        self.assertEqual([p["color"]["hue"] for p in self.payloads()], [30.0, 30.0])
+        self.assertEqual([p["brightness"] for p in self.payloads()], [203, 203])
+        self.assertEqual(self.c.status()["now"]["sent"],
+                         dict(up=30.0, down=30.0, program="rainbow", round=48, brightness=80, offset=0))
+        self.advance(1)
+        self.assertEqual(self.c.status()["now"]["sent"], dict(up=0, down=190, **changes))
+        self.assertEqual([p["color"]["hue"] for p in self.payloads()[-2:]], [0, 190])
+        self.assertEqual([p["brightness"] for p in self.payloads()[-2:]], [94, 94])
+
+    def test_failed_step_handoffs_preserve_the_previous_sent_snapshot(self):
+        for prior in (False, True):
+            for fail_at in (1, 2):
+                for failure in ("rc", "exception"):
+                    with self.subTest(prior=prior, fail_at=fail_at, failure=failure):
+                        self.clock.advance(4)
+                        self.c.configure(f.DEFAULTS.copy())
+                        self.c.start()
+                        if prior:
+                            self.c.tick()
+                            self.clock.advance(2)
+                        previous = self.c.status()["now"]["sent"]
+                        self.c.configure(dict(program="sea", round=24, brightness=37, offset=180))
+                        publish = self.client.publish
+                        calls = 0
+
+                        def failing_publish(*args, **kwargs):
+                            nonlocal calls
+                            calls += 1
+                            receipt = publish(*args, **kwargs)
+                            if calls == fail_at:
+                                if failure == "exception":
+                                    raise RuntimeError("fixture failure")
+                                return SimpleNamespace(rc=4)
+                            return receipt
+
+                        with mock.patch.object(self.client, "publish", side_effect=failing_publish), \
+                                contextlib.redirect_stderr(io.StringIO()):
+                            self.c.tick()
+                        self.assertEqual(calls, fail_at)
+                        self.assertEqual(self.c.status()["now"]["sent"], previous)
+
+    def test_superseded_step_handoffs_cannot_record_a_sent_snapshot(self):
+        for supersede in ("start", "stop", "foreign", "reconnect"):
+            for at in (1, 2):
+                with self.subTest(supersede=supersede, at=at):
+                    self.clock.advance(4)
+                    self.c.configure(f.DEFAULTS.copy())
+                    self.play()
+                    previous = self.c.status()["now"]["sent"]
+                    self.clock.advance(2)
+                    self.c.configure(dict(program="sea", round=24, brightness=37, offset=180))
+                    calls = 0
+
+                    def invalidate():
+                        nonlocal calls
+                        calls += 1
+                        if calls != at:
+                            return
+                        self.client.hook = None
+                        if supersede == "start":
+                            self.c.start()
+                        elif supersede == "stop":
+                            self.c.stop("off")
+                        elif supersede == "foreign":
+                            self.command(b"OFF")
+                        else:
+                            self.c.connection(False)
+                            self.c.connection(True)
+
+                    self.client.hook = invalidate
+                    self.c.tick()
+                    self.assertEqual(calls, at)
+                    self.assertEqual(self.c.status()["now"]["sent"], previous if supersede == "reconnect" else None)
+
+    def test_sent_snapshot_rechecks_generation_after_both_handoffs(self):
+        self.play()
+        self.clock.advance(2)
+        lock = self.c.lock
+        restart = False
+        restarted = []
+
+        def publish():
+            nonlocal restart
+            restart = len(self.client.sent) == 2
+
+        def unlock(*args):
+            nonlocal restart
+            result = lock.__exit__(*args)
+            if restart:
+                restart = False
+                self.client.hook = None
+                restarted.append(self.c.start()["now"]["sent"])
+            return result
+
+        gate = mock.MagicMock(wraps=lock)
+        gate.__enter__.side_effect = lock.__enter__
+        gate.__exit__.side_effect = unlock
+        self.client.hook = publish
+        with mock.patch.object(self.c, "lock", gate):
+            self.c.tick()
+        self.assertEqual(restarted, [None])
+        self.assertEqual(len(self.client.sent), 2)
         self.assertIsNone(self.c.status()["now"]["sent"])
 
     def test_commanded_colours_clear_for_timer_foreign_and_shutdown(self):
@@ -1155,7 +1405,8 @@ class ControllerTests(unittest.TestCase):
                                  [hues[slot % 6], hues[(slot + 3) % 6]])
                 self.assertEqual(self.client.sent[-1][0], boundary)
                 self.assertEqual(self.c.status()["now"]["sent"],
-                                 dict(up=hues[slot % 6], down=hues[(slot + 3) % 6]))
+                                 dict(up=hues[slot % 6], down=hues[(slot + 3) % 6],
+                                      program="party", round=8, brightness=5 + 99 % 96, offset=180))
 
 
 class CredentialTests(unittest.TestCase):
@@ -1284,8 +1535,11 @@ class HTTPTests(unittest.TestCase):
         self.client = Client(self.clock)
         self.controller = f.Controller(self.client, self.root, self.clock)
         self.server.controller = self.controller
+        self.server.scene = SCENE
+        self.server.scene_etag = '"' + hashlib.sha256(SCENE).hexdigest() + '"'
 
-    def request(self, method="GET", path="/api/status", body=b"", headers=None):
+    def request(self, method="GET", path="/api/status", body=b"", headers=None, peer="127.0.0.1",
+                send=None, settimeout=None):
         if headers is None:
             headers = [("Host", "localhost:8766")]
             if method == "POST":
@@ -1293,10 +1547,11 @@ class HTTPTests(unittest.TestCase):
         raw = (method + " " + path + " HTTP/1.1\r\n" + "".join(
             key + ": " + value + "\r\n" for key, value in headers) + "\r\n").encode() + body
         output = io.BytesIO()
-        request = SimpleNamespace(settimeout=lambda seconds: None,
+        request = SimpleNamespace(settimeout=settimeout or (lambda seconds: None),
                                   makefile=lambda mode, *args: io.BytesIO(raw),
-                                  sendall=output.write)
-        f.Handler(request, ("127.0.0.1", 12345), self.server)
+                                  sendall=(lambda data: send(data, output)) if send else output.write)
+        f.Handler(request, (peer, 12345), self.server)
+        self.wire_response = output.getvalue()
         response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda *args: io.BytesIO(output.getvalue())))
         response.begin()
         return response.status, dict(response.getheaders()), response.read()
@@ -1427,7 +1682,9 @@ class HTTPTests(unittest.TestCase):
         code, headers, body = self.request(path="/")
         self.assertEqual((code, body), (200, FIXTURE))
         digest = base64.b64encode(hashlib.sha256(b"void 0;").digest()).decode()
-        self.assertIn("script-src 'sha256-" + digest + "'", headers["Content-Security-Policy"])
+        expected = ("default-src 'none'; script-src 'sha256-" + digest + "' 'self'; style-src 'unsafe-inline'; "
+                    "img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.assertEqual(headers["Content-Security-Policy"], expected)
         self.assertEqual(headers["X-Frame-Options"], "DENY")
         code, headers, body = self.request()
         self.assertEqual(code, 200)
@@ -1438,6 +1695,200 @@ class HTTPTests(unittest.TestCase):
             raw, csp = f.load_page(page)
             script = re.findall(rb"<script\b[^>]*>(.*?)</script\b[^>]*>", raw, re.S | re.I)[0]
             self.assertIn(base64.b64encode(hashlib.sha256(script).digest()).decode(), csp)
+            self.assertIn("' 'self'; style-src", csp)
+
+    def test_scene_bytes_headers_and_exact_conditional_get(self):
+        etag = '"' + hashlib.sha256(SCENE).hexdigest() + '"'
+        code, headers, body = self.request(path="/scene.js")
+        self.assertEqual((code, body), (200, SCENE))
+        expected = {"Content-Type": "text/javascript; charset=utf-8", "Content-Length": str(len(SCENE)),
+                    "Cache-Control": "no-cache", "ETag": etag, "X-Content-Type-Options": "nosniff",
+                    "Cross-Origin-Resource-Policy": "same-origin",
+                    "Content-Security-Policy": "default-src 'none'"}
+        for name, value in expected.items():
+            self.assertEqual(headers[name], value, name)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+        conditional = [("Host", "localhost:8766"), ("If-None-Match", etag)]
+        code, headers, body = self.request(path="/scene.js", headers=conditional)
+        self.assertEqual((code, body), (304, b""))
+        self.assertEqual(self.wire_response.partition(b"\r\n\r\n")[2], b"")
+        self.assertNotIn("Content-Length", headers)
+        for name, value in expected.items():
+            if name != "Content-Length":
+                self.assertEqual(headers[name], value, name)
+        for matches in ((etag, etag), ('W/' + etag,), ('*',), ('"other"',), (etag + ', "other"',)):
+            with self.subTest(matches=matches):
+                headers = [("Host", "localhost:8766")] + [("If-None-Match", match) for match in matches]
+                self.assertEqual(self.request(path="/scene.js", headers=headers)[::2], (200, SCENE))
+
+    def test_response_write_failures_never_send_a_second_response_or_log_exception(self):
+        self.controller.connection(True)
+        for method, path, conditional in (("GET", "/scene.js", False), ("GET", "/scene.js", True),
+                                          ("GET", "/", False), ("GET", "/api/status", False),
+                                          ("GET", "/missing", False), ("POST", "/api/start", False)):
+            for error in (TimeoutError, BrokenPipeError, ConnectionResetError, OSError):
+                for fail_headers in (False, True):
+                    if conditional and not fail_headers:
+                        continue  # A 304 has no body write.
+                    with self.subTest(method=method, path=path, cached=conditional, error=error, headers=fail_headers):
+                        headers = [("Host", "localhost:8766")]
+                        if conditional:
+                            headers.append(("If-None-Match", self.server.scene_etag))
+                        if method == "POST":
+                            self.controller.stop("off")
+                            self.assertFalse(self.controller.running)
+                            headers += [("X-Farbspiel", "1"), ("Content-Type", "application/json"),
+                                        ("Content-Length", "2")]
+                        writes = []
+                        def send(data, output):
+                            writes.append(data)
+                            if fail_headers or len(writes) == 2:
+                                output.write(data[:max(1, len(data) // 2)])
+                                raise error("sensitive-fixture")
+                            output.write(data)
+                        # The intentionally truncated wire body cannot be parsed
+                        # by HTTPResponse; inspect the actual writes instead.
+                        with contextlib.redirect_stderr(io.StringIO()) as logs:
+                            try:
+                                self.request(method, path, b"{}" if method == "POST" else b"", headers, send=send)
+                            except (http.client.HTTPException, ValueError):
+                                pass
+                        self.assertEqual(len(writes), 1 if fail_headers else 2)
+                        self.assertEqual(b"".join(writes).count(b"HTTP/1.0 "), 1)
+                        if method == "POST":
+                            self.assertTrue(self.controller.running)
+                            self.assertTrue(writes[0].startswith(b"HTTP/1.0 200 "))
+                        self.assertNotIn(b"sensitive-fixture", b"".join(writes))
+                        self.assertEqual(logs.getvalue(), "")
+
+    def test_scene_chunks_share_one_deadline_including_headers(self):
+        self.server.scene = b"x" * (8 * 64 * 1024 + 17)
+        timeouts, writes = [], []
+        def send(data, output):
+            writes.append(data)
+            output.write(data)
+            self.clock.advance(6)  # Simulate progress that would reset an idle timeout.
+        with mock.patch.object(f.time, "monotonic", self.clock.monotonic):
+            with self.assertRaises(http.client.IncompleteRead):
+                self.request(path="/scene.js", send=send, settimeout=timeouts.append)
+        self.assertEqual(timeouts, [5, 30, 24, 18, 12, 6])
+        self.assertEqual(self.clock.now, 30)
+        self.assertEqual([len(data) for data in writes[1:]], [64 * 1024] * 4)
+        self.assertEqual(b"".join(writes).count(b"HTTP/1.0 "), 1)
+
+    def test_large_scene_is_complete_when_within_deadline(self):
+        body = self.server.scene = b"x" * (8 * 64 * 1024 + 17)
+        writes = []
+        def send(data, output):
+            writes.append(data)
+            output.write(data)
+        self.assertEqual(self.request(path="/scene.js", send=send)[::2], (200, body))
+        self.assertEqual([len(data) for data in writes[1:]], [64 * 1024] * 8 + [17])
+
+    def test_scene_deadline_stops_writer_while_peer_keeps_reading_single_bytes(self):
+        # Local IPC exercises the real socket sendall without a loopback bind.
+        client, writer = socket.socketpair()
+        self.server.scene = b"x" * (1024 * 1024)
+        writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        client.settimeout(1)
+        thread = threading.Thread(target=f.Handler, args=(writer, ("127.0.0.1", 12345), self.server),
+                                  daemon=True)
+        received = bytearray()
+        try:
+            client.sendall(b"GET /scene.js HTTP/1.1\r\nHost: localhost:8766\r\n\r\n")
+            with mock.patch.object(f.Handler, "scene_write_timeout", .15), \
+                    contextlib.redirect_stderr(io.StringIO()) as logs:
+                thread.start()
+                for _ in range(100):
+                    received.extend(client.recv(1))
+                    if not thread.is_alive():
+                        break
+                    threading.Event().wait(.005)
+                thread.join(timeout=.5)
+                self.assertFalse(thread.is_alive(), "trickling peer left a writer thread behind")
+                # The handler doesn't own socket close when called directly.
+                writer.shutdown(socket.SHUT_WR)
+                while data := client.recv(64 * 1024):
+                    received.extend(data)
+            self.assertEqual(logs.getvalue(), "")
+            self.assertEqual(received.count(b"HTTP/1.0 "), 1)
+            self.assertIn(b"HTTP/1.0 200", received)
+            self.assertLess(len(received), len(self.server.scene))
+        finally:
+            client.close()
+            writer.close()
+            thread.join(timeout=1)
+
+    def test_scene_missing_is_404_even_with_conditional_get(self):
+        self.server.scene, self.server.scene_etag = None, None
+        for headers in (None, [("Host", "localhost:8766"), ("If-None-Match", '*')]):
+            self.assertEqual(self.request(path="/scene.js", headers=headers)[0], 404)
+        self.assertEqual(self.request(path="/")[0], 200)
+        self.assertEqual(self.request()[0], 200)
+        self.controller.connection(True)
+        self.assertEqual(self.post("/api/start", {})[0], 200)
+
+    def test_scene_path_security_guards_and_methods(self):
+        for peer in ("127.0.0.1", "192.0.2.99", "100.64.50.3"):
+            self.assertEqual(self.request(path="/scene.js", peer=peer)[0], 200)
+        for peer in ("8.8.8.8", "203.0.113.1", "::ffff:192.0.2.2"):
+            self.assertEqual(self.request(path="/scene.js", peer=peer)[0], 403)
+        invalid = [[], [("Host", "evil.invalid")], [("Host", "localhost:80")],
+                   [("Host", "localhost:8766"), ("Host", "localhost:8766")]]
+        for name, value in (("Origin", "null"), ("Origin", "http://evil.invalid"),
+                            ("Origin", "http://127.0.0.1:8766"), ("Sec-Fetch-Site", "same-site"),
+                            ("Sec-Fetch-Site", "cross-site")):
+            invalid.append([("Host", "localhost:8766"), (name, value)])
+        for name, value in (("Origin", "http://localhost:8766"), ("Sec-Fetch-Site", "same-origin")):
+            invalid.append([("Host", "localhost:8766"), (name, value), (name, value)])
+        for headers in invalid:
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request(path="/scene.js", headers=headers)[0], 403)
+        for host in f.ALLOWED_HOSTS:
+            headers = [("Host", host), ("Origin", "http://" + host), ("Sec-Fetch-Site", "same-origin")]
+            self.assertEqual(self.request(path="/scene.js", headers=headers)[0], 200)
+        for path in ("/scene.js?", "/scene.js?x=1", "/scene.js#fragment"):
+            self.assertEqual(self.request(path=path)[0], 400)
+        for path in ("/scene.js/", "/scene%2ejs", "/Scene.js"):
+            self.assertEqual(self.request(path=path)[0], 404)
+        for method in ("POST", "OPTIONS", "HEAD", "PUT"):
+            self.assertEqual(self.request(method, "/scene.js", b"{}")[0],
+                             self.request(method, "/unknown", b"{}")[0])
+        self.assertEqual(self.request("HEAD", "/scene.js")[0], 501)
+
+    def test_scene_file_limits_unreadable_and_missing_fixed_log(self):
+        path = self.root / "scene.js"
+        for body in (SCENE, SCENE.ljust(4 * 1024 * 1024, b' ')):
+            path.write_bytes(body)
+            with contextlib.redirect_stderr(io.StringIO()) as logs:
+                self.assertEqual(f.load_scene(path), (body, '"' + hashlib.sha256(body).hexdigest() + '"'))
+            self.assertEqual(logs.getvalue(), "")
+        for body in (b'', SCENE.ljust(4 * 1024 * 1024 + 1, b' ')):
+            path.write_bytes(body)
+            with contextlib.redirect_stderr(io.StringIO()) as logs:
+                self.assertEqual(f.load_scene(path), (None, None))
+            self.assertEqual(logs.getvalue(), "farbspiel: scene unavailable; /scene.js returns 404\n")
+        for error in (FileNotFoundError("sensitive-fixture"), PermissionError("sensitive-fixture")):
+            with mock.patch.object(Path, "open", side_effect=error), contextlib.redirect_stderr(io.StringIO()) as logs:
+                self.assertEqual(f.load_scene(path), (None, None))
+            self.assertEqual(logs.getvalue(), "farbspiel: scene unavailable; /scene.js returns 404\n")
+
+    def test_scene_path_validation_before_any_read(self):
+        name = "a" * 32 + "-farbspiel-scene.js"
+        for path in ("", "/tmp/" + name, "/nix/store/../" + name, "/nix/store/x/../" + name,
+                     "/nix/store/x/" + name, "/nix/store//" + name, "/nix/store/a-farbspiel-scene.js",
+                     "/nix/store/" + "a" * 32 + "-farbspiel-page.html", "/nix/store/" + name + "/"):
+            with self.subTest(path=path), mock.patch.dict(os.environ, FARBSPIEL_SCENE_FILE=path), \
+                    mock.patch.object(Path, "open") as read:
+                with self.assertRaises(ValueError):
+                    f.load_scene()
+                read.assert_not_called()
+        configured = "/nix/store/" + name
+        with mock.patch.dict(os.environ, FARBSPIEL_SCENE_FILE=configured), \
+                mock.patch.object(Path, "open", autospec=True,
+                                  return_value=contextlib.nullcontext(io.BytesIO(SCENE))) as read:
+            self.assertEqual(f.load_scene()[0], SCENE)
+        read.assert_called_once_with(Path(configured), "rb")
 
     def test_allowed_and_refused_peers(self):
         for peer in ("127.0.0.1", "::1", "192.0.2.99", "100.64.50.3"):
@@ -1525,7 +1976,7 @@ class HTTPTests(unittest.TestCase):
         for ending in (b"</script\t\n bar>", b"</SCRIPT ignored>"):
             page = b"<script>" + script + ending
             with mock.patch.object(Path, "read_bytes", return_value=page):
-                self.assertIn("script-src 'sha256-" + digest + "'", f.load_page(self.root / "fixture")[1])
+                self.assertIn("script-src 'sha256-" + digest + "' 'self';", f.load_page(self.root / "fixture")[1])
         configured = "/nix/store/" + "a" * 32 + "-farbspiel-page.html"
         with mock.patch.dict(os.environ, FARBSPIEL_PAGE_FILE=configured), \
                 mock.patch.object(Path, "read_bytes", autospec=True, return_value=FIXTURE) as read:
@@ -1560,7 +2011,7 @@ class HTTPTests(unittest.TestCase):
                 self.assertEqual(f.main(), 1)
         self.assertEqual(logs.getvalue(), "farbspiel: startup failed; check service configuration\n")
 
-    def test_sigterm_routes_to_shutdown_and_closes_all_listeners(self):
+    def serve_fixture(self, scene):
         callbacks = {}
         stop, client, controller = mock.Mock(), mock.Mock(), mock.Mock()
         stop.wait.side_effect = lambda: callbacks[f.signal.SIGTERM](f.signal.SIGTERM, None)
@@ -1571,6 +2022,7 @@ class HTTPTests(unittest.TestCase):
                              FARBSPIEL_LISTEN_ADDRESSES=",".join(f.ADDRESSES))
         with mock.patch.dict(os.environ, configuration), \
                 mock.patch.object(f, "load_page", return_value=(FIXTURE, "fixture-csp")), \
+                mock.patch.object(f, "load_scene", return_value=scene) as load_scene, \
                 mock.patch.object(Path, "read_text", autospec=True,
                                   return_value="MQTT_USER=fixture\nMQTT_PASS=fixture") as read, \
                 mock.patch.object(f, "MQTT", return_value=SimpleNamespace(client=client, controller=controller)), \
@@ -1581,6 +2033,7 @@ class HTTPTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as logs:
             f.serve()
         read.assert_called_once_with(Path("/run/credentials/farbspiel.service/mqtt"))
+        load_scene.assert_called_once_with()
         self.assertIn(f.signal.SIGTERM, callbacks)
         stop.set.assert_called_once()
         self.assertEqual(constructor.call_args_list, [mock.call((address, 8766), f.Handler) for address in f.ADDRESSES])
@@ -1592,7 +2045,14 @@ class HTTPTests(unittest.TestCase):
         client.loop_stop.assert_called_once()
         for server in servers:
             server.shutdown.assert_called_once()
+            self.assertEqual((server.scene, server.scene_etag), scene)
         self.assertEqual(logs.getvalue(), "farbspiel: UI/API listening\n")
+
+    def test_sigterm_routes_to_shutdown_and_closes_all_listeners(self):
+        self.serve_fixture((None, None))
+
+    def test_scene_loaded_once_and_shared_by_all_listeners(self):
+        self.serve_fixture((SCENE, '"' + hashlib.sha256(SCENE).hexdigest() + '"'))
 
     def test_real_loopback_http_when_permitted(self):
         try:
@@ -1602,9 +2062,37 @@ class HTTPTests(unittest.TestCase):
                 raise
             self.skipTest("loopback bind refused by sandbox; in-memory HTTP checks still run")
         server.page, server.csp, server.controller = self.page, self.csp, self.controller
+        server.scene = SCENE + b" " * (1024 * 1024)
+        server.scene_etag = '"' + hashlib.sha256(server.scene).hexdigest() + '"'
         thread = threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=.01), daemon=True)
         thread.start()
         try:
+            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+            conn.request("GET", "/api/status", headers={"Host": "localhost:8766"})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read())["mqtt"], "disconnected")
+            conn.close()
+            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+            conn.request("GET", "/scene.js", headers={"Host": "localhost:8766"})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Content-Security-Policy"), "default-src 'none'")
+            self.assertEqual(response.getheader("ETag"), server.scene_etag)
+            self.assertEqual(response.read(), server.scene)
+            conn.close()
+            conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+            conn.request("GET", "/scene.js", headers={"Host": "localhost:8766",
+                                                      "If-None-Match": server.scene_etag})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 304)
+            self.assertEqual(response.getheader("ETag"), server.scene_etag)
+            self.assertEqual(response.read(), b"")
+            conn.close()
+            with socket.create_connection(server.server_address, timeout=3) as aborted:
+                aborted.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                aborted.sendall(b"GET /scene.js HTTP/1.1\r\nHost: localhost:8766\r\n\r\n")
+                self.assertIn(b"HTTP/1.0 200", aborted.recv(512))
             conn = http.client.HTTPConnection(*server.server_address, timeout=3)
             conn.request("GET", "/api/status", headers={"Host": "localhost:8766"})
             response = conn.getresponse()
