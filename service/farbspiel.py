@@ -28,7 +28,8 @@ PROGRAMS = [
     dict(id="party", kind="steps", hues=[0, 35, 120, 190, 280, 320], saturation=100),
 ]
 TOPICS = {lamp: "z2m/ez/light/ensis-" + lamp for lamp in ("up", "down")}
-COLOUR_KEYS = frozenset(("color", "color_temp", "color_xy", "hue", "saturation", "effect"))
+COLOUR_KEYS = frozenset(("color", "color_temp", "color_xy", "hue", "saturation", "effect",
+                         "scene_recall", "color_temp_step", "color_temp_move", "hue_step", "hue_move"))
 LOOKS = {"warm": dict(state="ON", brightness=200, color_temp=427, transition=2),
          "off": dict(state="OFF", transition=2)}
 ADDRESSES = ("127.0.0.1", "192.0.2.10", "100.64.0.77")
@@ -75,19 +76,54 @@ def colour(program, phase):
     if program == "rainbow":
         return 360 * u
     if program == "party":
-        return PROGRAMS[3]["hues"][min(5, math.floor(u * 6))]
+        return PROGRAMS[3]["hues"][math.floor(round(u * 6, 10)) % 6]
     low, high = (330, 405) if program == "sunset" else (160, 265)
     return (low + (high - low) * (1 - abs(2 * u - 1))) % 360
 
 
 def step_payloads(settings, phase):
     delay = interval(settings)
-    target = phase if settings["program"] == "party" else phase + delay / settings["round"]
+    party = settings["program"] == "party"
+    target = phase + delay / settings["round"]
+    slot = math.floor(round((phase % 1) * 6, 10)) % 6
+    def hue(lamp):
+        if party:
+            shift = {0: 0, 90: 1, 180: 3}[settings["offset"]] if lamp == "down" else 0
+            return PROGRAMS[3]["hues"][(slot + shift) % 6]
+        return round(colour(settings["program"], target + (
+            settings["offset"] / 360 if lamp == "down" else 0)), 1)
     return {lamp: dict(state="ON", brightness=max(1, round(settings["brightness"] * 254 / 100)),
-                       color=dict(hue=colour(settings["program"], target + (
-                           settings["offset"] / 360 if lamp == "down" else 0)), saturation=100),
-                       transition=0.3 if settings["program"] == "party" else delay)
+                       color=dict(hue=hue(lamp), saturation=100),
+                       transition=0.3 if party else delay)
             for lamp in TOPICS}
+
+
+def credential_value(value):
+    # The assignment has started a word. Only unquoted, unescaped whitespace
+    # can introduce a comment; even a leading # in its value is literal.
+    quote, escaped, boundary = None, False, False
+    for index, char in enumerate(value):
+        if escaped:
+            escaped = False
+            boundary = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+            boundary = False
+        elif char == quote:
+            quote = None
+        elif quote is None:
+            if char in ("'", '"'):
+                quote = char
+                boundary = False
+            elif char == "#" and boundary:
+                value = value[:index]
+                break
+            else:
+                boundary = char.isspace()
+    parts = shlex.split(value, comments=False, posix=True)
+    if len(parts) != 1:
+        raise ValueError()
+    return parts[0]
 
 
 def credentials(text):
@@ -103,10 +139,7 @@ def credentials(text):
             key = key.strip()
             if not sep or key not in ("MQTT_HOST", "MQTT_USER", "MQTT_PASS"):
                 continue
-            parts = shlex.split(value, comments=True, posix=True)
-            if len(parts) != 1:
-                raise ValueError()
-            values[key] = parts[0]
+            values[key] = credential_value(value)
         host = values.get("MQTT_HOST", "127.0.0.1")
         if host != "localhost":
             address = ipaddress.ip_address(host)
@@ -127,17 +160,22 @@ def foreign_summary(topic_suffix, payload):
         if len(payload) > 4096:
             raise ValueError()
         text = payload.decode("utf-8").strip()
-        if text.upper() in ("ON", "OFF"):
-            state = text.upper()
+        if text.upper() in ("ON", "OFF", "TOGGLE"):
+            state = "ON" if text.upper() == "ON" else "OFF"
         else:
             value = json.loads(text)
-            if isinstance(value, str) and value.upper() in ("ON", "OFF"):
-                state = value.upper()
+            if isinstance(value, str) and value.upper() in ("ON", "OFF", "TOGGLE"):
+                state = "ON" if value.upper() == "ON" else "OFF"
             elif isinstance(value, dict):
                 has_colour |= bool(value.keys() & COLOUR_KEYS)
-                if isinstance(value.get("state"), str) and value["state"].upper() in ("ON", "OFF"):
-                    state = value["state"].upper()
-            elif topic_suffix != "brightness" or type(value) not in (int, float):
+                if isinstance(value.get("state"), str) and value["state"].upper() in ("ON", "OFF", "TOGGLE"):
+                    state = "ON" if value["state"].upper() == "ON" else "OFF"
+                if type(value.get("brightness")) in (int, float) and value["brightness"] == 0:
+                    state = "OFF"
+            elif topic_suffix == "brightness" and type(value) in (int, float):
+                if value == 0:
+                    state = "OFF"
+            else:
                 raise ValueError()
     except Exception:
         # An opaque command must stop play without a speculative warm overwrite.
@@ -149,6 +187,9 @@ class Controller:
     def __init__(self, client, state_dir, clock=time, sleep=None):
         self.client, self.state_dir, self.clock = client, Path(state_dir), clock
         self.lock = threading.Lock()
+        # Serialize foreign processing with each handoff, outside the state
+        # lock. RLock also permits synchronous callbacks in injected clients.
+        self.handoff = threading.RLock()
         self.wake = threading.Event()
         self.sleep = sleep or self.wake.wait
         self.settings = DEFAULTS.copy()
@@ -156,12 +197,14 @@ class Controller:
         self.running = self.connected = self.closing = False
         self.started_at = self.started_mono = self.end_mono = None
         self.phase, self.phase_at = 0.0, clock.monotonic()
-        self.last_step, self.next_step = -math.inf, 0.0
+        self.last_step, self.last_look, self.next_step = -math.inf, -math.inf, 0.0
         self.generation = 0
         self.pending = self.foreign = None
         self.receipts = []  # At most one pair in flight; no disconnected backlog.
         self.lamps = dict.fromkeys(TOPICS, "unknown")
         self.thread = None
+        self.dirty = False
+        self.busy = False
         self._load()
 
     def _load(self):
@@ -190,6 +233,13 @@ class Controller:
             log("farbspiel: saved state invalid; using defaults")
 
     def _save(self):
+        # Only the worker writes. Changes made during fsync stay dirty for its
+        # next pass; HTTP and MQTT never wait for disk while holding a lock.
+        with self.lock:
+            if not self.dirty:
+                return
+            data = dict(settings=self.settings.copy(), last_end=self.last_end)
+            self.dirty = False
         temporary = None
         try:
             destination = self.state_dir / "settings.json"
@@ -197,7 +247,7 @@ class Controller:
                 raise ValueError()
             fd, temporary = tempfile.mkstemp(prefix=".settings-", dir=self.state_dir)
             with os.fdopen(fd, "w") as stream:
-                json.dump(dict(settings=self.settings, last_end=self.last_end), stream, allow_nan=False)
+                json.dump(data, stream, allow_nan=False)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, destination)
@@ -228,16 +278,18 @@ class Controller:
         self.generation += 1
         self.foreign = None
         self.pending = None if look == "none" else dict(
-            look=look, due=now, expires=now + 600, first=True,
+            reason=reason, look=look, due=max(now, self.last_look + 1), expires=now + 600, first=True,
             repeat=self.connected and reason in ("user", "timer"))
-        self._save()
+        self.dirty = True
+        self.wake.set()
 
     def _timer(self, now):
         if self.running and self.end_mono is not None and now >= self.end_mono:
             deadline = self.end_mono
             self._end("timer", self.settings["end"], now)
             # Reconnection grace starts at the end time, not at a later tick.
-            self.pending["expires"] = deadline + 600
+            if not self.connected:
+                self.pending["expires"] = deadline + 600
 
     def _status(self):
         return dict(running=self.running, started_at=self.started_at,
@@ -265,9 +317,11 @@ class Controller:
             if self.running:
                 self.end_mono = (self.started_mono + self.settings["duration"] * 60
                                  if self.settings["duration"] else None)
+                if "duration" in changes and self.end_mono is not None:
+                    self.end_mono = max(now, self.end_mono)
                 self._timer(now)
             self.next_step = now
-            self._save()
+            self.dirty = True
             result = self._status()
         self.wake.set()
         return result
@@ -306,10 +360,21 @@ class Controller:
         with self.lock:
             now = self.clock.monotonic()
             self._advance(now)
+            if not connected:
+                self.connected = False
             self._timer(now)
             self.connected = connected
+            self.generation += 1
             if not connected:
                 self.lamps = dict.fromkeys(TOPICS, "unknown")
+                self.receipts = []
+                self.busy = False
+                self.foreign = None
+                if self.pending is not None:
+                    if self.pending["reason"] == "timer" and self.pending["first"]:
+                        self.pending["repeat"] = False
+                    else:
+                        self.pending = None
             else:
                 self.next_step = self.clock.monotonic()
         self.wake.set()
@@ -331,7 +396,8 @@ class Controller:
             root = base + "/set"
             if retained or not (topic == root or topic.startswith(root + "/")):
                 continue
-            with self.lock:
+            arrived = self.clock.monotonic()
+            with self.handoff, self.lock:
                 now = self.clock.monotonic()
                 self._advance(now)
                 # Even while idle, a foreign message invalidates a delayed look.
@@ -339,14 +405,14 @@ class Controller:
                 self.generation += 1
                 if self.running:
                     self._end("foreign", "none", now)
-                    self.foreign = dict(due=now + 0.7, lamps={})
+                    self.foreign = dict(due=arrived + 0.7, lamps={}, correct_off=arrived - self.last_step < 1.0)
                 if self.foreign is not None:
                     state, coloured = foreign_summary(topic[len(root):].lstrip("/"), payload)
                     summary = self.foreign["lamps"].setdefault(lamp, dict(state=None, colour=False))
                     if state is not None:
                         summary["state"] = state
                     summary["colour"] |= coloured
-                    self.foreign["due"] = now + 0.7
+                    self.foreign["due"] = arrived + 0.7
             self.wake.set()
             return
 
@@ -357,70 +423,117 @@ class Controller:
             now = self.clock.monotonic()
             self._advance(now)
             self.closing = True
-            self._end("shutdown", self.settings["end"], now)
+            if self.running:
+                self._end("shutdown", self.settings["end"], now)
+            else:
+                self.foreign = None
+                if self.pending is not None and self.pending["first"]:
+                    self.pending["repeat"] = False
+                else:
+                    self.pending = None
         self.wake.set()
 
     def tick(self):
         # Paho calls and receipt inspection are outside the controller lock.
         try:
-            busy = any(not receipt.is_published() for receipt in self.receipts)
+            self.busy = any(not receipt.is_published() for receipt in self.receipts)
         except Exception:
-            busy = False
+            self.busy = False
             self.receipts = []
             log("farbspiel: MQTT publish failed")
+        if not self.busy:
+            self.receipts = []
+        self._save()
         with self.lock:
             now = self.clock.monotonic()
             self._advance(now)
             self._timer(now)
-            if not self.connected or (busy and not self.closing):
+            if not self.connected or (self.busy and not self.closing):
                 return
             payloads = {}
-            retry_look = None
-            if self.pending is not None and now >= self.pending["due"]:
+            pending = None
+            step = False
+            if self.pending is not None and now >= max(self.pending["due"], self.last_look + 1):
                 pending = self.pending
                 if now <= pending["expires"]:
                     payloads = dict.fromkeys(TOPICS, LOOKS[pending["look"]])
-                    retry_look = pending.copy()
-                if pending["first"] and pending["repeat"]:
-                    pending.update(first=False, due=now + 1.0)
                 else:
                     self.pending = None
             elif self.foreign is not None and now >= self.foreign["due"]:
-                payloads = {lamp: dict(color_temp=427, transition=2)
-                            for lamp, summary in self.foreign["lamps"].items()
-                            if summary["state"] != "OFF" and not summary["colour"]}
+                for lamp, summary in self.foreign["lamps"].items():
+                    if summary["state"] == "OFF":
+                        if self.foreign["correct_off"]:
+                            payloads[lamp] = dict(state="OFF")
+                    elif not summary["colour"]:
+                        payloads[lamp] = dict(color_temp=427, transition=2)
                 self.foreign = None
-            elif self.running and now >= max(self.next_step, self.last_step + 1.0):
+            elif self.running and now >= self.last_step + 1.0 and now + 1e-9 >= self.next_step:
                 payloads = step_payloads(self.settings, self.phase)
-                self.last_step, self.next_step = now, now + interval(self.settings)
+                step = True
+                delay = interval(self.settings)
+                if self.settings["program"] == "party":
+                    # Snap only numerical noise at a boundary, so an exact
+                    # slot neither repeats nor gets postponed by the floor.
+                    position = round(self.phase * 6, 10)
+                    delay = (math.floor(position) + 1 - position) * self.settings["round"] / 6
+                self.next_step = now + delay
             generation = self.generation
         if payloads:
             self.receipts = []
             failed = False
+            handed = False
             for lamp, payload in payloads.items():
-                with self.lock:
-                    if generation != self.generation or not self.connected:
-                        break
-                # A publish already handed to Paho cannot be recalled. Recheck
-                # the generation before each handoff; never send a stale pair.
-                try:
-                    receipt = self.client.publish(TOPICS[lamp] + "/set", json.dumps(payload), qos=0, retain=False)
-                    if receipt.rc == 0:
-                        self.receipts.append(receipt)
-                    else:
+                with self.handoff:
+                    with self.lock:
+                        if generation != self.generation or not self.connected:
+                            break
+                        if not handed:
+                            if step:
+                                self.last_step = self.clock.monotonic()
+                            elif pending is not None:
+                                self.last_look = self.clock.monotonic()
+                    handed = True
+                    try:
+                        receipt = self.client.publish(TOPICS[lamp] + "/set", json.dumps(payload), qos=0, retain=False)
+                        if receipt.rc == 0:
+                            with self.lock:
+                                if generation == self.generation and self.connected:
+                                    self.receipts.append(receipt)
+                        else:
+                            failed = True
+                    except Exception:
                         failed = True
-                        self.connection(False)
-                except Exception:
-                    failed = True
-                    self.connection(False)
-                    log("farbspiel: MQTT publish failed")
-            if failed and retry_look is not None:
+                        log("farbspiel: MQTT publish failed")
+                    if failed:
+                        break
+            if pending is not None:
                 with self.lock:
-                    if generation == self.generation and not self.closing:
-                        # A failed handoff must not consume an offline timer's
-                        # one pending look. Keep the original ten-minute expiry.
-                        retry_look.update(first=True, repeat=False, due=self.clock.monotonic())
-                        self.pending = retry_look
+                    if generation == self.generation and self.pending is pending:
+                        if failed and pending["first"] and pending["reason"] == "timer" and not self.closing:
+                            pending.update(repeat=False, due=self.last_look + 1)
+                        elif not failed and pending["first"] and pending["repeat"]:
+                            pending.update(first=False, due=self.last_look + 1)
+                        else:
+                            self.pending = None
+            self.busy = bool(self.receipts)
+
+    def _wait_timeout(self):
+        with self.lock:
+            now = self.clock.monotonic()
+            if self.dirty or self.closing:
+                return 0
+            due = [self.end_mono] if self.running and self.end_mono is not None else []
+            if self.connected:
+                if self.busy:
+                    due.append(now + 0.05)
+                else:
+                    if self.pending is not None:
+                        due.append(max(self.pending["due"], self.last_look + 1))
+                    if self.foreign is not None:
+                        due.append(self.foreign["due"])
+                    if self.running:
+                        due.append(max(self.next_step, self.last_step + 1))
+            return max(0, min(due) - now) if due else None
 
     def _work(self):
         while True:
@@ -437,6 +550,16 @@ class Controller:
                 except Exception:
                     log("farbspiel: shutdown publish incomplete")
                 deadline = self.clock.monotonic() + 2.0
+                # Respect the look floor, including an unsent idle user look.
+                while True:
+                    with self.lock:
+                        self.wake.clear()
+                        due = max(self.pending["due"], self.last_look + 1) if self.connected and self.pending is not None else None
+                    if due is None or not self.clock.monotonic() < due < deadline:
+                        break
+                    self.sleep(due - self.clock.monotonic())
+                    self.tick()
+                self._save()
                 for receipt in self.receipts:
                     try:
                         remaining = deadline - self.clock.monotonic()
@@ -445,7 +568,7 @@ class Controller:
                     except Exception:
                         log("farbspiel: shutdown publish incomplete")
                 return
-            self.sleep(0.05)
+            self.sleep(self._wait_timeout())
 
     def start_worker(self):
         self.thread = threading.Thread(target=self._work, name="farbspiel", daemon=True)
@@ -464,7 +587,7 @@ class MQTT:
         self.client.disable_logger()
         self.client.max_queued_messages_set(2)
         self.client.username_pw_set(auth[1], auth[2])
-        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
+        self.client.reconnect_delay_set(min_delay=1, max_delay=2)
         self.controller = controller_factory(self.client)
         self.sub_mid = None
         self.options = mqtt.SubscribeOptions(qos=0, noLocal=True)
@@ -646,7 +769,7 @@ def serve():
         servers = [stack.enter_context(Server((address, 8766), Handler)) for address in addresses]
         for server in servers:
             server.controller, server.page, server.csp = mqtt.controller, page, csp
-            threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.1), daemon=True).start()
+            threading.Thread(target=server.serve_forever, daemon=True).start()
         mqtt.client.loop_start()
         mqtt.controller.start_worker()
         log("farbspiel: UI/API listening")
