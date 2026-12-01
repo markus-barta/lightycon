@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""LAN colour controller. No device discovery, automatic start, or shell parsing."""
+
+import base64
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import re
+import shlex
+import signal
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import time
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+DEFAULTS = dict(program="rainbow", round=48, brightness=80, offset=0, duration=120, end="warm")
+PROGRAMS = [
+    dict(id="rainbow", kind="ring", hues=[0, 360], saturation=100),
+    dict(id="sunset", kind="swing", hues=[330, 405], saturation=100),
+    dict(id="sea", kind="swing", hues=[160, 265], saturation=100),
+    dict(id="party", kind="steps", hues=[0, 35, 120, 190, 280, 320], saturation=100),
+]
+TOPICS = {lamp: "z2m/ez/light/ensis-" + lamp for lamp in ("up", "down")}
+COLOUR_KEYS = frozenset(("color", "color_temp", "color_xy", "hue", "saturation", "effect"))
+LOOKS = {"warm": dict(state="ON", brightness=200, color_temp=427, transition=2),
+         "off": dict(state="OFF", transition=2)}
+ADDRESSES = ("127.0.0.1", "192.0.2.10", "100.64.0.77")
+ALLOWED_HOSTS = frozenset(host + suffix
+                          for host in (*ADDRESSES, "localhost", "lights-host", "lights.home.arpa")
+                          for suffix in ("", ":8766"))
+NETWORKS = tuple(map(ipaddress.ip_network,
+                     ("127.0.0.0/8", "::1/128", "192.0.2.0/24", "100.64.0.0/10")))
+
+
+def log(message):
+    # Call sites use literals only; never interpolate payloads or exceptions.
+    print(message, file=sys.stderr, flush=True)
+
+
+def valid_settings(value):
+    if not isinstance(value, dict) or value.keys() - DEFAULTS.keys():
+        return False
+    for key, item in value.items():
+        if key in ("round", "brightness", "offset", "duration"):
+            if type(item) is not int:
+                return False
+            if key == "round" and not 8 <= item <= 300:
+                return False
+            if key == "brightness" and not 5 <= item <= 100:
+                return False
+            if key == "offset" and item not in (0, 90, 180):
+                return False
+            if key == "duration" and item not in (0, 15, 30, 60, 120, 180):
+                return False
+        elif type(item) is not str or item not in (
+                ("rainbow", "sunset", "sea", "party") if key == "program" else LOOKS):
+            return False
+    return True
+
+
+def interval(settings):
+    seconds = settings["round"] / (6 if settings["program"] == "party" else 24)
+    return max(1.0, seconds) if settings["program"] == "party" else min(4.0, max(1.0, seconds))
+
+
+def colour(program, phase):
+    u = phase % 1
+    if program == "rainbow":
+        return 360 * u
+    if program == "party":
+        return PROGRAMS[3]["hues"][min(5, math.floor(u * 6))]
+    low, high = (330, 405) if program == "sunset" else (160, 265)
+    return (low + (high - low) * (1 - abs(2 * u - 1))) % 360
+
+
+def step_payloads(settings, phase):
+    delay = interval(settings)
+    target = phase if settings["program"] == "party" else phase + delay / settings["round"]
+    return {lamp: dict(state="ON", brightness=max(1, round(settings["brightness"] * 254 / 100)),
+                       color=dict(hue=colour(settings["program"], target + (
+                           settings["offset"] / 360 if lamp == "down" else 0)), saturation=100),
+                       transition=0.3 if settings["program"] == "party" else delay)
+            for lamp in TOPICS}
+
+
+def credentials(text):
+    values = {}
+    try:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            key, sep, value = line.partition("=")
+            key = key.strip()
+            if not sep or key not in ("MQTT_HOST", "MQTT_USER", "MQTT_PASS"):
+                continue
+            parts = shlex.split(value, comments=True, posix=True)
+            if len(parts) != 1:
+                raise ValueError()
+            values[key] = parts[0]
+        host = values.get("MQTT_HOST", "127.0.0.1")
+        if host != "localhost":
+            address = ipaddress.ip_address(host)
+            if not (address.is_loopback or address == ipaddress.ip_address("192.0.2.10")):
+                raise ValueError()
+        if not values.get("MQTT_USER") or not values.get("MQTT_PASS"):
+            raise ValueError()
+        return host, values["MQTT_USER"], values["MQTT_PASS"]
+    except Exception:
+        raise ValueError("farbspiel: credential configuration invalid") from None
+
+
+def foreign_summary(topic_suffix, payload):
+    """Keep only two bounded summaries, never payloads or an unbounded queue."""
+    has_colour = topic_suffix.split("/", 1)[0] in COLOUR_KEYS
+    state = None
+    try:
+        if len(payload) > 4096:
+            raise ValueError()
+        text = payload.decode("utf-8").strip()
+        if text.upper() in ("ON", "OFF"):
+            state = text.upper()
+        else:
+            value = json.loads(text)
+            if isinstance(value, str) and value.upper() in ("ON", "OFF"):
+                state = value.upper()
+            elif isinstance(value, dict):
+                has_colour |= bool(value.keys() & COLOUR_KEYS)
+                if isinstance(value.get("state"), str) and value["state"].upper() in ("ON", "OFF"):
+                    state = value["state"].upper()
+            elif topic_suffix != "brightness" or type(value) not in (int, float):
+                raise ValueError()
+    except Exception:
+        # An opaque command must stop play without a speculative warm overwrite.
+        has_colour = True
+    return state, has_colour
+
+
+class Controller:
+    def __init__(self, client, state_dir, clock=time, sleep=None):
+        self.client, self.state_dir, self.clock = client, Path(state_dir), clock
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.sleep = sleep or self.wake.wait
+        self.settings = DEFAULTS.copy()
+        self.last_end = None
+        self.running = self.connected = self.closing = False
+        self.started_at = self.started_mono = self.end_mono = None
+        self.phase, self.phase_at = 0.0, clock.monotonic()
+        self.last_step, self.next_step = -math.inf, 0.0
+        self.generation = 0
+        self.pending = self.foreign = None
+        self.receipts = []  # At most one pair in flight; no disconnected backlog.
+        self.lamps = dict.fromkeys(TOPICS, "unknown")
+        self.thread = None
+        self._load()
+
+    def _load(self):
+        try:
+            fd = os.open(self.state_dir / "settings.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd) as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError()
+                text = stream.read(8193)
+            if len(text) > 8192:
+                raise ValueError()
+            data = json.loads(text)
+            settings, last = data["settings"], data["last_end"]
+            if not valid_settings(settings) or settings.keys() != DEFAULTS.keys():
+                raise ValueError()
+            if last is not None and not (
+                    isinstance(last, dict) and last.keys() == {"at", "reason", "look"}
+                    and type(last["at"]) in (int, float) and math.isfinite(last["at"])
+                    and last["reason"] in ("user", "timer", "foreign", "shutdown")
+                    and last["look"] in ("warm", "off", "none")):
+                raise ValueError()
+            self.settings, self.last_end = settings, last
+        except FileNotFoundError:
+            pass
+        except Exception:
+            log("farbspiel: saved state invalid; using defaults")
+
+    def _save(self):
+        temporary = None
+        try:
+            destination = self.state_dir / "settings.json"
+            if destination.is_symlink():
+                raise ValueError()
+            fd, temporary = tempfile.mkstemp(prefix=".settings-", dir=self.state_dir)
+            with os.fdopen(fd, "w") as stream:
+                json.dump(dict(settings=self.settings, last_end=self.last_end), stream, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, destination)
+            directory = os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except Exception:
+            log("farbspiel: state persistence failed")
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+
+    def _advance(self, now):
+        if self.running:
+            until = min(now, self.end_mono) if self.end_mono is not None else now
+            self.phase = (self.phase + max(0, until - self.phase_at) / self.settings["round"]) % 1
+        self.phase_at = now
+
+    def _end(self, reason, look, now):
+        self.running = False
+        self.started_at = self.started_mono = self.end_mono = None
+        self.last_end = dict(at=self.clock.time(), reason=reason, look=look)
+        self.generation += 1
+        self.foreign = None
+        self.pending = None if look == "none" else dict(
+            look=look, due=now, expires=now + 600, first=True,
+            repeat=self.connected and reason in ("user", "timer"))
+        self._save()
+
+    def _timer(self, now):
+        if self.running and self.end_mono is not None and now >= self.end_mono:
+            deadline = self.end_mono
+            self._end("timer", self.settings["end"], now)
+            # Reconnection grace starts at the end time, not at a later tick.
+            self.pending["expires"] = deadline + 600
+
+    def _status(self):
+        return dict(running=self.running, started_at=self.started_at,
+                    ends_at=(self.started_at + self.settings["duration"] * 60
+                             if self.running and self.settings["duration"] else None),
+                    server_time=self.clock.time(), last_end=self.last_end,
+                    settings=self.settings.copy(), now=dict(phase=self.phase, interval=interval(self.settings)),
+                    lamps=self.lamps.copy(), mqtt="connected" if self.connected else "disconnected",
+                    programs=PROGRAMS)
+
+    def status(self):
+        with self.lock:
+            now = self.clock.monotonic()
+            self._advance(now)
+            self._timer(now)
+            return self._status()
+
+    def configure(self, changes):
+        if not valid_settings(changes):
+            raise ValueError()
+        with self.lock:
+            now = self.clock.monotonic()
+            self._advance(now)
+            self.settings.update(changes)
+            if self.running:
+                self.end_mono = (self.started_mono + self.settings["duration"] * 60
+                                 if self.settings["duration"] else None)
+                self._timer(now)
+            self.next_step = now
+            self._save()
+            result = self._status()
+        self.wake.set()
+        return result
+
+    def start(self):
+        with self.lock:
+            if not self.connected or self.closing:
+                raise ConnectionError()
+            now = self.clock.monotonic()
+            self._advance(now)
+            self._timer(now)
+            self.running = True
+            self.started_at, self.started_mono = self.clock.time(), now
+            self.end_mono = now + self.settings["duration"] * 60 if self.settings["duration"] else None
+            self.pending = self.foreign = None
+            self.generation += 1
+            self.next_step = now
+            result = self._status()
+        self.wake.set()
+        return result
+
+    def stop(self, look):
+        if type(look) is not str or look not in LOOKS:
+            raise ValueError()
+        with self.lock:
+            if not self.connected or self.closing:
+                raise ConnectionError()
+            now = self.clock.monotonic()
+            self._advance(now)
+            self._end("user", look, now)
+            result = self._status()
+        self.wake.set()
+        return result
+
+    def connection(self, connected):
+        with self.lock:
+            now = self.clock.monotonic()
+            self._advance(now)
+            self._timer(now)
+            self.connected = connected
+            if not connected:
+                self.lamps = dict.fromkeys(TOPICS, "unknown")
+            else:
+                self.next_step = self.clock.monotonic()
+        self.wake.set()
+
+    def message(self, topic, payload, retained=False):
+        for lamp, base in TOPICS.items():
+            if topic == base + "/availability":
+                try:
+                    if len(payload) > 4096:
+                        return
+                    text = payload.decode().strip()
+                    value = text if text in ("online", "offline") else json.loads(text).get("state")
+                    if value in ("online", "offline"):
+                        with self.lock:
+                            self.lamps[lamp] = value
+                except Exception:
+                    pass
+                return
+            root = base + "/set"
+            if retained or not (topic == root or topic.startswith(root + "/")):
+                continue
+            with self.lock:
+                now = self.clock.monotonic()
+                self._advance(now)
+                # Even while idle, a foreign message invalidates a delayed look.
+                self.pending = None
+                self.generation += 1
+                if self.running:
+                    self._end("foreign", "none", now)
+                    self.foreign = dict(due=now + 0.7, lamps={})
+                if self.foreign is not None:
+                    state, coloured = foreign_summary(topic[len(root):].lstrip("/"), payload)
+                    summary = self.foreign["lamps"].setdefault(lamp, dict(state=None, colour=False))
+                    if state is not None:
+                        summary["state"] = state
+                    summary["colour"] |= coloured
+                    self.foreign["due"] = now + 0.7
+            self.wake.set()
+            return
+
+    def shutdown(self):
+        with self.lock:
+            if self.closing:
+                return
+            now = self.clock.monotonic()
+            self._advance(now)
+            self.closing = True
+            self._end("shutdown", self.settings["end"], now)
+        self.wake.set()
+
+    def tick(self):
+        # Paho calls and receipt inspection are outside the controller lock.
+        try:
+            busy = any(not receipt.is_published() for receipt in self.receipts)
+        except Exception:
+            busy = False
+            self.receipts = []
+            log("farbspiel: MQTT publish failed")
+        with self.lock:
+            now = self.clock.monotonic()
+            self._advance(now)
+            self._timer(now)
+            if not self.connected or (busy and not self.closing):
+                return
+            payloads = {}
+            retry_look = None
+            if self.pending is not None and now >= self.pending["due"]:
+                pending = self.pending
+                if now <= pending["expires"]:
+                    payloads = dict.fromkeys(TOPICS, LOOKS[pending["look"]])
+                    retry_look = pending.copy()
+                if pending["first"] and pending["repeat"]:
+                    pending.update(first=False, due=now + 1.0)
+                else:
+                    self.pending = None
+            elif self.foreign is not None and now >= self.foreign["due"]:
+                payloads = {lamp: dict(color_temp=427, transition=2)
+                            for lamp, summary in self.foreign["lamps"].items()
+                            if summary["state"] != "OFF" and not summary["colour"]}
+                self.foreign = None
+            elif self.running and now >= max(self.next_step, self.last_step + 1.0):
+                payloads = step_payloads(self.settings, self.phase)
+                self.last_step, self.next_step = now, now + interval(self.settings)
+            generation = self.generation
+        if payloads:
+            self.receipts = []
+            failed = False
+            for lamp, payload in payloads.items():
+                with self.lock:
+                    if generation != self.generation or not self.connected:
+                        break
+                # A publish already handed to Paho cannot be recalled. Recheck
+                # the generation before each handoff; never send a stale pair.
+                try:
+                    receipt = self.client.publish(TOPICS[lamp] + "/set", json.dumps(payload), qos=0, retain=False)
+                    if receipt.rc == 0:
+                        self.receipts.append(receipt)
+                    else:
+                        failed = True
+                        self.connection(False)
+                except Exception:
+                    failed = True
+                    self.connection(False)
+                    log("farbspiel: MQTT publish failed")
+            if failed and retry_look is not None:
+                with self.lock:
+                    if generation == self.generation and not self.closing:
+                        # A failed handoff must not consume an offline timer's
+                        # one pending look. Keep the original ten-minute expiry.
+                        retry_look.update(first=True, repeat=False, due=self.clock.monotonic())
+                        self.pending = retry_look
+
+    def _work(self):
+        while True:
+            self.wake.clear()
+            try:
+                self.tick()
+            except Exception:
+                log("farbspiel: worker tick failed")
+            if self.closing:
+                # SIGTERM can arrive during the preceding tick, after it chose
+                # a step. Drain the new shutdown intent before leaving the worker.
+                try:
+                    self.tick()
+                except Exception:
+                    log("farbspiel: shutdown publish incomplete")
+                deadline = self.clock.monotonic() + 2.0
+                for receipt in self.receipts:
+                    try:
+                        remaining = deadline - self.clock.monotonic()
+                        if remaining > 0:
+                            receipt.wait_for_publish(timeout=remaining)
+                    except Exception:
+                        log("farbspiel: shutdown publish incomplete")
+                return
+            self.sleep(0.05)
+
+    def start_worker(self):
+        self.thread = threading.Thread(target=self._work, name="farbspiel", daemon=True)
+        self.thread.start()
+
+
+class MQTT:
+    """MQTT v5 and accepted noLocal subscriptions are prerequisites for play."""
+    def __init__(self, auth, controller_factory, mqtt_module=None):
+        if mqtt_module is None:
+            import paho.mqtt.client as mqtt_module
+        mqtt = mqtt_module
+        self.client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+                                  protocol=mqtt.MQTTv5, reconnect_on_failure=True)
+        self.client.suppress_exceptions = True
+        self.client.disable_logger()
+        self.client.max_queued_messages_set(2)
+        self.client.username_pw_set(auth[1], auth[2])
+        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
+        self.controller = controller_factory(self.client)
+        self.sub_mid = None
+        self.options = mqtt.SubscribeOptions(qos=0, noLocal=True)
+        self.client.on_connect = self.on_connect
+        self.client.on_subscribe = self.on_subscribe
+        self.client.on_disconnect = lambda *args: self.controller.connection(False)
+        self.client.on_message = lambda client, userdata, msg: self.controller.message(msg.topic, msg.payload, msg.retain)
+        self.client.connect_async(auth[0], port=1883, keepalive=30, clean_start=True)
+
+    def on_connect(self, client, userdata, flags, reason, properties):
+        self.controller.connection(False)
+        self.sub_mid = None
+        if getattr(reason, "value", reason) != 0 or getattr(properties, "WildcardSubscriptionAvailable", 1) == 0:
+            return
+        try:
+            subscriptions = [(base + suffix, self.options) for base in TOPICS.values()
+                             for suffix in ("/set/#", "/availability")]
+            result, mid = client.subscribe(subscriptions)
+            if result == 0:
+                self.sub_mid = mid
+        except Exception:
+            log("farbspiel: MQTT subscription failed")
+
+    def on_subscribe(self, client, userdata, mid, reasons, properties):
+        if mid != self.sub_mid:
+            return
+        self.sub_mid = None
+        # V5 has no separate noLocal capability bit. A successful SUBACK for
+        # these non-shared subscriptions confirms acceptance by a compliant broker.
+        self.controller.connection(len(reasons) == 4 and all(getattr(r, "value", r) == 0 for r in reasons))
+
+
+def load_page(path=None):
+    if path is None:
+        configured = os.environ.get("FARBSPIEL_PAGE_FILE", "")
+        if re.fullmatch(r"/nix/store/[0-9a-z]{32}-farbspiel-page\.html", configured) is None:
+            raise ValueError()
+        path = Path(configured)
+    page = Path(path).read_bytes()
+    scripts = re.findall(rb"<script\b[^>]*>(.*?)</script\s*>", page, re.S | re.I)
+    if len(scripts) != 1 or re.search(rb"<script\b[^>]*\bsrc\s*=", page, re.I):
+        raise ValueError()
+    digest = base64.b64encode(hashlib.sha256(scripts[0]).digest()).decode()
+    return page, ("default-src 'none'; script-src 'sha256-" + digest + "'; style-src 'unsafe-inline'; "
+                  "img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def allowed_peer(address):
+    try:
+        peer = ipaddress.ip_address(address)
+        return any(peer in network for network in NETWORKS)
+    except ValueError:
+        return False
+
+
+def allowed_request(headers):
+    hosts = headers.get_all("Host", [])
+    return (len(hosts) == 1 and hosts[0].lower() in ALLOWED_HOSTS
+            and headers.get_all("Sec-Fetch-Site", []) in ([], ["same-origin"], ["none"])
+            and headers.get_all("Origin", []) in ([], ["http://" + hosts[0].lower()]))
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Farbspiel"
+    sys_version = ""
+
+    def setup(self):
+        self.request.settimeout(5)
+        super().setup()
+
+    def log_message(self, *args):
+        pass
+
+    def send_error(self, code, message=None, explain=None):
+        self.reply(dict(error="bad_request"), code)
+
+    def reply(self, value, code=200, html=False):
+        body = value if html else json.dumps(value, allow_nan=False).encode()
+        self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if html:
+            self.send_header("Content-Security-Policy", self.server.csp)
+            self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_error(403)
+
+    def do_GET(self):
+        self.handle_api()
+
+    def do_POST(self):
+        self.handle_api()
+
+    def handle_api(self):
+        try:
+            if not allowed_peer(self.client_address[0]) or not allowed_request(self.headers):
+                self.send_error(403)
+                return
+            if "?" in self.path or "#" in self.path:
+                self.send_error(400)
+                return
+            controller = self.server.controller
+            if self.command == "GET":
+                if self.path == "/":
+                    self.reply(self.server.page, html=True)
+                elif self.path == "/api/status":
+                    self.reply(controller.status())
+                else:
+                    self.send_error(404)
+                return
+            if self.headers.get_all("X-Farbspiel", []) != ["1"]:
+                self.send_error(403)
+                return
+            lengths = self.headers.get_all("Content-Length", [])
+            if (self.headers.get_all("Content-Type", []) != ["application/json"]
+                    or self.headers.get_all("Transfer-Encoding", [])
+                    or len(lengths) != 1 or re.fullmatch(r"[0-9]{1,4}", lengths[0]) is None
+                    or int(lengths[0]) > 1024):
+                raise ValueError()
+            body = self.rfile.read(int(lengths[0]))
+            if len(body) != int(lengths[0]):
+                raise ValueError()
+            if not body and self.path != "/api/start":
+                raise ValueError()
+            value = json.loads(body) if body else {}
+            if not isinstance(value, dict):
+                raise ValueError()
+            if self.path == "/api/settings":
+                self.reply(controller.configure(value))
+            elif self.path == "/api/start":
+                if value:
+                    raise ValueError()
+                self.reply(controller.start())
+            elif self.path == "/api/stop":
+                if value.keys() != {"look"}:
+                    raise ValueError()
+                self.reply(controller.stop(value["look"]))
+            else:
+                self.send_error(404)
+        except (ValueError, TypeError, UnicodeError):
+            self.send_error(400)
+        except ConnectionError:
+            self.reply(dict(error="mqtt_disconnected"), 503)
+        except Exception:
+            log("farbspiel: HTTP request failed")
+            self.reply(dict(error="internal"), 500)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        if sys.platform == "linux":
+            self.socket.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_FREEBIND", 15), 1)
+        super().server_bind()
+
+    def handle_error(self, request, client_address):
+        log("farbspiel: HTTP request failed")
+
+
+def serve():
+    page, csp = load_page()
+    auth = credentials((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "mqtt").read_text())
+    addresses = os.environ.get("FARBSPIEL_LISTEN_ADDRESSES", ",".join(ADDRESSES)).split(",")
+    if tuple(addresses) != ADDRESSES or os.environ.get("FARBSPIEL_PORT", "8766") != "8766":
+        raise ValueError()
+    state_dir = Path("/var/lib/farbspiel")
+    mqtt = MQTT(auth, lambda client: Controller(client, state_dir))
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *args: stop.set())
+    with ExitStack() as stack:
+        servers = [stack.enter_context(Server((address, 8766), Handler)) for address in addresses]
+        for server in servers:
+            server.controller, server.page, server.csp = mqtt.controller, page, csp
+            threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.1), daemon=True).start()
+        mqtt.client.loop_start()
+        mqtt.controller.start_worker()
+        log("farbspiel: UI/API listening")
+        try:
+            stop.wait()
+        finally:
+            mqtt.controller.shutdown()
+            mqtt.controller.thread.join(timeout=3)
+            for server in servers:
+                server.shutdown()
+            mqtt.client.disconnect()
+            mqtt.client.loop_stop()
+
+
+def main():
+    try:
+        serve()
+        return 0
+    except Exception:
+        log("farbspiel: startup failed; check service configuration")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
