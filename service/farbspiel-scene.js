@@ -6,6 +6,9 @@
 //   scene.set({ up: { rgb: [r, g, b], level }, down: { rgb: [r, g, b], level } });
 //   scene.dispose();
 //
+// options.reducedMotion: true or false fixes it; left out, the scene follows the viewer's
+// prefers-reduced-motion setting, also when it changes later.
+//
 // rgb is sRGB, 0..1 per channel; level is 0 (off) to 1. Nothing is drawn unless
 // something changed, so an idle scene costs no CPU and no GPU time.
 import * as THREE from "three";
@@ -74,7 +77,7 @@ function haloMaterial() {
         vec2 d = vec2(max(abs(at.x) - reach, 0.0), at.y);
         float r = length(d);
         float glow = 0.6 * exp(-r * 24.0) + 0.15 * exp(-r * 6.5);
-        float edge = smoothstep(0.5, 0.05, r);
+        float edge = 1.0 - smoothstep(0.05, 0.5, r);
         float seam = 0.015 + 0.8 * r;
         vec3 colour = mix(down, up, smoothstep(-seam, seam, at.y));
         gl_FragColor = vec4(colour * glow * edge, 1.0);
@@ -283,7 +286,7 @@ export function createLampScene(container, options = {}) {
 
 function start(container, options, undo, dispose) {
   const {
-    reducedMotion = false,
+    reducedMotion,
     allowSoftware = false,
     label = "",
     onLost = null,
@@ -405,16 +408,21 @@ function start(container, options, undo, dispose) {
       -0.045 * Math.cos(tilt),
     );
   }
+  // The level is a function of time, so a fade keeps its pace while no frames are drawn
+  // (hidden tab) and a new target starts from where the fade really is.
+  function progress(lamp, now) {
+    return still() ? 1 : Math.min(1, Math.max(0, (now - lamp.at) / FADE_MS));
+  }
+  function levelAt(lamp, now) {
+    const part = progress(lamp, now);
+    return lamp.from + (lamp.target - lamp.from) * (1 - Math.pow(1 - part, 3));
+  }
   function apply(now) {
     let moving = false;
     for (const name of ["up", "down"]) {
       const lamp = state[name];
-      const part = reducedMotion
-        ? 1
-        : Math.min(1, Math.max(0, (now - lamp.at) / FADE_MS));
-      lamp.level =
-        lamp.from + (lamp.target - lamp.from) * (1 - Math.pow(1 - part, 3));
-      if (part < 1) moving = true;
+      lamp.level = levelAt(lamp, now);
+      if (progress(lamp, now) < 1) moving = true;
       const strong = name === "up" ? 3.6 : 6.4;
       for (const light of lamps[name]) {
         light.color.copy(lamp.colour);
@@ -470,9 +478,10 @@ function start(container, options, undo, dispose) {
       }
       const level = unit(wanted.level);
       if (level !== lamp.target) {
-        lamp.from = lamp.level;
+        const now = performance.now();
+        lamp.from = levelAt(lamp, now);
         lamp.target = level;
-        lamp.at = performance.now();
+        lamp.at = now;
         changed = true;
       }
     }
@@ -548,6 +557,18 @@ function start(container, options, undo, dispose) {
   }
   undo.push(() => density?.removeEventListener("change", moved));
   watch();
+
+  const motion =
+    typeof reducedMotion === "boolean"
+      ? null
+      : window.matchMedia("(prefers-reduced-motion: reduce)");
+  const still = () => (motion ? motion.matches : reducedMotion);
+  // A changed setting takes effect with the next frame; a running fade then ends at once.
+  const motionChanged = () => ask();
+  if (motion) {
+    motion.addEventListener("change", motionChanged);
+    undo.push(() => motion.removeEventListener("change", motionChanged));
+  }
 
   place();
   undo.push(() => canvas.remove());

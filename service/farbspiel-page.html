@@ -1098,7 +1098,6 @@
             const { createLampScene } = await import("/scene.js");
             scene = createLampScene($("stage"), {
               label: "Vorschau der Lampe",
-              reducedMotion: slow.matches,
               onLost: () => {
                 scene = null;
                 $("stage").classList.remove("solid");
