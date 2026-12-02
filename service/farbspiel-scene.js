@@ -410,10 +410,16 @@ function start(container, options, undo, dispose) {
   }
   // The level is a function of time, so a fade keeps its pace while no frames are drawn
   // (hidden tab) and a new target starts from where the fade really is.
+  // With reduced motion a fade is over at once, and stays over when the setting changes.
+  function settle(lamp, now) {
+    lamp.from = lamp.target;
+    lamp.at = now - FADE_MS;
+  }
   function progress(lamp, now) {
-    return still() ? 1 : Math.min(1, Math.max(0, (now - lamp.at) / FADE_MS));
+    return Math.min(1, Math.max(0, (now - lamp.at) / FADE_MS));
   }
   function levelAt(lamp, now) {
+    if (still()) settle(lamp, now);
     const part = progress(lamp, now);
     return lamp.from + (lamp.target - lamp.from) * (1 - Math.pow(1 - part, 3));
   }
@@ -482,6 +488,7 @@ function start(container, options, undo, dispose) {
         lamp.from = levelAt(lamp, now);
         lamp.target = level;
         lamp.at = now;
+        if (still()) settle(lamp, now);
         changed = true;
       }
     }
@@ -564,7 +571,11 @@ function start(container, options, undo, dispose) {
       : window.matchMedia("(prefers-reduced-motion: reduce)");
   const still = () => (motion ? motion.matches : reducedMotion);
   // A changed setting takes effect with the next frame; a running fade then ends at once.
-  const motionChanged = () => ask();
+  const motionChanged = () => {
+    if (still())
+      for (const lamp of Object.values(state)) settle(lamp, performance.now());
+    ask();
+  };
   if (motion) {
     motion.addEventListener("change", motionChanged);
     undo.push(() => motion.removeEventListener("change", motionChanged));
