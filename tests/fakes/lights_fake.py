@@ -704,7 +704,14 @@ def main(argv=None):
                     fake.exits.put("EOF")
             watcher = threading.Thread(target=stdin_eof, daemon=True)
             watcher.start()
-            fake.exits.get()
+            # A process signal can land on a worker while the main thread is
+            # blocked in get(). Bound the wait so pending Python handlers run.
+            while True:
+                try:
+                    fake.exits.get(timeout=.1)
+                    break
+                except queue.Empty:
+                    pass
         finally:
             fake.close()
             if watcher is not None:

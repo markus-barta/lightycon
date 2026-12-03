@@ -177,37 +177,42 @@ def header_accesses(handler, guard):
 
 def check_cli_lifecycle(case, command, *, check_ports):
     for shutdown in ("SIGTERM", "SIGINT", "EOF"):
-        process = subprocess.Popen(command, env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(process.stdout, selectors.EVENT_READ)
-                case.assertTrue(selector.select(timeout=5), "missing startup JSON")
-            line = process.stdout.readline()
-            if not line:
-                case.fail("fake exited before startup JSON: " + process.stderr.read().decode())
-            ports = json.loads(line)
-            case.assertEqual(set(ports), {"farbspiel", "nachtlicht", "control"})
-            case.assertEqual(len(set(ports.values())), 3)
-            case.assertIsNone(process.poll())
-            if shutdown == "SIGTERM":
-                process.terminate()
-            elif shutdown == "SIGINT":
-                process.send_signal(signal.SIGINT)
-            else:
-                process.stdin.close()
-            case.assertEqual(process.wait(timeout=5), 0)
-            case.assertEqual(process.stdout.read(), b"")
-            case.assertEqual(process.stderr.read(), b"")
-            if check_ports:
-                for port in ports.values():
-                    with case.assertRaises(ConnectionRefusedError):
-                        socket.create_connection(("127.0.0.1", port), timeout=1)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=5)
-            for stream in (process.stdin, process.stdout, process.stderr):
-                stream.close()
+        with case.subTest(shutdown=shutdown):
+            process = subprocess.Popen(command, env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    case.assertTrue(selector.select(timeout=5), f"{shutdown}: missing startup JSON")
+                line = process.stdout.readline()
+                if not line:
+                    case.fail(f"{shutdown}: fake exited before startup JSON: " + process.stderr.read().decode())
+                ports = json.loads(line)
+                case.assertEqual(set(ports), {"farbspiel", "nachtlicht", "control"})
+                case.assertEqual(len(set(ports.values())), 3)
+                case.assertIsNone(process.poll())
+                if shutdown == "SIGTERM":
+                    process.terminate()
+                elif shutdown == "SIGINT":
+                    process.send_signal(signal.SIGINT)
+                else:
+                    process.stdin.close()
+                try:
+                    returncode = process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    case.fail(f"{shutdown}: fake did not exit within 5 seconds")
+                case.assertEqual(returncode, 0)
+                case.assertEqual(process.stdout.read(), b"")
+                case.assertEqual(process.stderr.read(), b"")
+                if check_ports:
+                    for port in ports.values():
+                        with case.assertRaises(ConnectionRefusedError):
+                            socket.create_connection(("127.0.0.1", port), timeout=1)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close()
 
 
 class Requests:
@@ -762,6 +767,51 @@ raise SystemExit(module.main([]))
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertEqual(set(json.loads(result.stdout)), {"farbspiel", "nachtlicht", "control"})
         self.assertEqual(result.stderr, b"")
+
+    def test_cli_handles_signal_delivered_to_worker_thread(self):
+        source = """
+import importlib.util, queue, signal, sys, threading
+spec = importlib.util.spec_from_file_location('lights', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+entered = threading.Event()
+class WorkerSignalQueue(queue.SimpleQueue):
+    def get(self, *args, **kwargs):
+        entered.set()
+        return super().get(*args, **kwargs)
+def relay():
+    entered.wait()
+    signal.pthread_kill(threading.get_ident(), int(sys.argv[2]))
+class NoListeners:
+    def __init__(self, **kwargs):
+        self.stop = threading.Event()
+        self.exits = WorkerSignalQueue()
+        self.failure = None
+    def start(self):
+        threading.Thread(target=relay, daemon=True).start()
+        return {'farbspiel': 1, 'nachtlicht': 2, 'control': 3}
+    def close(self):
+        self.stop.set()
+module.LightsFake = NoListeners
+# Keep Python bytecode together between entered.set() and the native get().
+# The relay can run once get() releases the GIL to wait for an empty queue.
+sys.setswitchinterval(60)
+raise SystemExit(module.main([]))
+"""
+        for shutdown in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(shutdown=shutdown.name):
+                process = subprocess.Popen([sys.executable, "-S", "-B", "-c", source, str(SCRIPT), str(shutdown.value)],
+                                           env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    self.assertEqual(process.wait(timeout=5), 0)
+                    self.assertEqual(set(json.loads(process.stdout.read())), {"farbspiel", "nachtlicht", "control"})
+                    self.assertEqual(process.stderr.read(), b"")
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        stream.close()
 
     def test_loopback_gate_never_skips_required_or_unexpected_failures(self):
         for error, environment, expected in (
