@@ -1,0 +1,1193 @@
+"""Private, explicitly bound HA transport and v3 adapter.
+
+Construction is inert. Commands use only REST light services; WebSocket is an
+optional filtered observation channel. No raw reply, endpoint, binding or token
+belongs in a projection, exception, log or capture. The controller still owns
+inventory/physical-output review, arbitration, the shared curve and scheduling.
+"""
+
+from __future__ import annotations
+
+import base64
+import colorsys
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import socket
+import ssl
+import stat
+import struct
+import threading
+import time
+from typing import Protocol, runtime_checkable
+from urllib.parse import urlsplit
+
+from .base import (
+    AdapterConfig, AdapterError, ColourFrame, EffectCurrent, EffectRef, Effects,
+    EffectsCache, Layout, Moment, PairingReply, PlaySettings, RouteObservation,
+    Support, capabilities, connection_truth, fresh, require_fits, revision,
+    MAX_RESPONSE_BYTES, MAX_RAW_BYTES, MAX_FRAME_SAMPLES, GUARD_VALID_SECONDS, REQUEST_SECONDS,
+)
+
+
+def _clock():
+    return Moment(time.time(), time.monotonic())
+
+
+def _number(value, low, high):
+    return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+
+
+def _integer(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+def _json(raw):
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            if key in value:
+                raise ValueError()
+            value[key] = item
+        return value
+    try:
+        if len(raw) > MAX_RAW_BYTES:
+            raise AdapterError("size-limit")
+        value = json.loads(raw, object_pairs_hook=pairs,
+                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+        # Also rejects lone surrogates, including those escaped in JSON.
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return value
+    except AdapterError:
+        raise
+    except Exception:
+        raise AdapterError("device-unreachable") from None
+
+
+@dataclass(frozen=True, repr=False)
+class HABinding:
+    """Private reviewed configuration, never enrollment input.
+
+    reviewed attests explicit physical ownership/membership review, including
+    aliases/aggregates. protected is an extra deny list; registry ownership
+    validation must also include every underlying direct and HA destination.
+    guard_verified attests sensor membership, ordering and freshness semantics.
+    """
+    entities: tuple[str, ...] = ()
+    reviewed: bool = False
+    guard: str | None = None
+    guard_verified: bool = False
+    protected: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if (type(self.entities) is not tuple or len(self.entities) > 4
+                or any(not isinstance(e, str) or not re.fullmatch(r"light\.[a-z0-9_]{1,128}", e)
+                       for e in self.entities)
+                or len(set(self.entities)) != len(self.entities)
+                or type(self.reviewed) is not bool or type(self.guard_verified) is not bool
+                or self.guard is not None and (not isinstance(self.guard, str)
+                    or not re.fullmatch(r"binary_sensor\.[a-z0-9_]{1,128}", self.guard))
+                or type(self.protected) is not tuple
+                or any(not isinstance(e, str) for e in self.protected)):
+            raise AdapterError("bad-request")
+
+    @property
+    def bound(self):
+        return bool(self.reviewed and self.entities and not set(self.entities).intersection(self.protected))
+
+    @property
+    def observed_entities(self):
+        return self.entities + ((self.guard,) if self.guard and self.guard_verified else ())
+
+
+@dataclass(frozen=True, repr=False)
+class HTTPReply:
+    status: int
+    value: object = None
+    retry_after: float | None = None
+
+
+class HAIO(Protocol):
+    """Injected private I/O. Implementations suppress all protocol logging.
+
+    http must enforce timeout, bound replies, never follow redirects, and never
+    put auth/header/path/reply contents into errors. websocket authenticates
+    internally from the configured token file; it never returns the token.
+    """
+    def http(self, method, path, body, timeout) -> HTTPReply: ...
+    def websocket(self, timeout): ...
+
+
+class _Idle(Exception):
+    pass
+
+
+class _WebSocket:
+    """Bounded RFC6455 text transport, no compression or protocol debug logs."""
+
+    def __init__(self, sock):
+        self._sock = sock
+
+    def _read(self, size, deadline, *, idle=False):
+        chunks = bytearray()
+        while len(chunks) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdapterError("deadline-exceeded")
+            self._sock.settimeout(remaining)
+            try:
+                block = self._sock.recv(size - len(chunks))
+            except TimeoutError:
+                if idle and not chunks:
+                    raise _Idle() from None
+                raise AdapterError("device-unreachable") from None
+            if not block:
+                raise AdapterError("device-unreachable")
+            chunks.extend(block)
+        return bytes(chunks)
+
+    def _send(self, opcode, raw):
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise AdapterError("size-limit")
+        mask = os.urandom(4)
+        n = len(raw)
+        header = bytes((0x80 | opcode, 0x80 | (n if n < 126 else 126 if n < 65536 else 127)))
+        if n >= 126:
+            header += struct.pack("!H" if n < 65536 else "!Q", n)
+        self._sock.sendall(header + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(raw)))
+
+    def send(self, value):
+        try:
+            self._send(1, json.dumps(value, separators=(",", ":"), ensure_ascii=False,
+                                     allow_nan=False).encode("utf-8"))
+        except AdapterError:
+            raise
+        except Exception:
+            raise AdapterError("device-unreachable") from None
+
+    def receive(self, timeout):
+        deadline = time.monotonic() + timeout
+        payload = bytearray()
+        started = False
+        try:
+            for _ in range(64):  # also bounds control/fragment storms
+                head = self._read(2, deadline, idle=not started)
+                final, opcode, masked, n = bool(head[0] & 128), head[0] & 15, head[1] & 128, head[1] & 127
+                if head[0] & 112 or masked:
+                    raise AdapterError("device-unreachable")
+                if n >= 126:
+                    n = struct.unpack("!H" if n == 126 else "!Q", self._read(2 if n == 126 else 8, deadline))[0]
+                if n > MAX_RAW_BYTES or len(payload) + n > MAX_RAW_BYTES:
+                    raise AdapterError("size-limit")
+                if opcode >= 8 and (not final or n > 125):
+                    raise AdapterError("device-unreachable")
+                raw = self._read(n, deadline)
+                if opcode == 8:
+                    raise AdapterError("device-unreachable")
+                if opcode in (9, 10):
+                    if opcode == 9:
+                        self._send(10, raw)
+                    continue
+                if opcode not in (0, 1) or opcode == 0 and not started or opcode == 1 and started:
+                    raise AdapterError("device-unreachable")
+                started = True
+                payload.extend(raw)
+                if final:
+                    return _json(bytes(payload).decode("utf-8"))
+            raise AdapterError("device-unreachable")
+        except _Idle:
+            return None  # quiet is not stream loss; no observations are renewed
+        except AdapterError:
+            raise
+        except Exception:
+            raise AdapterError("device-unreachable") from None
+
+    def close(self):
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+class HAHTTPTransport:
+    """Standard-library transport. Only this object reads credential bytes.
+
+    Use a reviewed HTTPS origin outside loopback. Paths and credentials are
+    configured privately; redirects/proxies/userinfo/query strings are refused.
+    Real token files are never read by agent workers; tests use synthetic files.
+    """
+
+    def __init__(self, *, token_file, endpoint="http://127.0.0.1:8123"):
+        try:
+            parsed = urlsplit(endpoint)
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None
+                    or parsed.query or parsed.fragment or parsed.path not in ("", "/")
+                    or parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "::1", "localhost")):
+                raise ValueError()
+            self._host, self._port = parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+            self._tls, self._token_file = parsed.scheme == "https", os.fspath(token_file)
+        except Exception:
+            raise AdapterError("bad-request") from None
+
+    def _token(self):
+        try:
+            fd = os.open(self._token_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600 or not 1 <= info.st_size <= 16384):
+                    raise ValueError()
+                raw = stream.read(16385)
+            token = raw.decode("ascii").rstrip("\r\n")
+            if not token or len(raw) > 16384 or any(ord(c) <= 32 or ord(c) >= 127 for c in token):
+                raise ValueError()
+            return token
+        except Exception:
+            raise AdapterError("needs-secret") from None
+
+    def http(self, method, path, body, timeout):
+        connection = None
+        timer = None
+        try:
+            token = self._token()
+            connection = (http.client.HTTPSConnection if self._tls else http.client.HTTPConnection)(
+                self._host, self._port, timeout=timeout)
+            connection.set_debuglevel(0)  # never inherit global auth-header tracing
+            # A socket timeout alone is per recv; cap the entire exchange too,
+            # including a peer dripping headers/body below that timeout.
+            def abort():
+                sock = connection.sock
+                if sock:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+            timer = threading.Timer(timeout, abort)
+            timer.daemon = True
+            timer.start()
+            headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+            raw = None if body is None else json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+            connection.request(method, path, body=raw, headers=headers)
+            reply = connection.getresponse()
+            retry = reply.getheader("Retry-After")
+            retry = float(retry) if retry and re.fullmatch(r"\d+(?:\.\d+)?", retry) else None
+            data = reply.read(MAX_RAW_BYTES + 1)
+            return HTTPReply(reply.status, _json(data) if reply.status == 200 else None, retry)
+        except AdapterError:
+            raise
+        except Exception:
+            raise AdapterError("device-unreachable") from None
+        finally:
+            if timer:
+                timer.cancel()
+            if connection:
+                connection.close()
+
+    def websocket(self, timeout):
+        wire = None
+        try:
+            token = self._token()
+            deadline = time.monotonic() + timeout
+            sock = socket.create_connection((self._host, self._port), timeout=timeout)
+            wire = _WebSocket(sock)
+            if self._tls:
+                wire._sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self._host)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            host = f"[{self._host}]" if ":" in self._host else self._host
+            request = (f"GET /api/websocket HTTP/1.1\r\nHost: {host}:{self._port}\r\n"
+                       f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                       "Sec-WebSocket-Version: 13\r\n\r\n")
+            wire._sock.sendall(request.encode("ascii"))
+            header = bytearray()
+            while not header.endswith(b"\r\n\r\n") and len(header) < 8192:
+                header.extend(wire._read(1, deadline))
+            lines = header.decode("ascii").split("\r\n")
+            fields = {line.split(":", 1)[0].lower(): line.split(":", 1)[1].strip()
+                      for line in lines[1:] if ":" in line}
+            expected = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            if (lines[0] != "HTTP/1.1 101 Switching Protocols" or fields.get("upgrade", "").lower() != "websocket"
+                    or fields.get("connection", "").lower() != "upgrade"
+                    or fields.get("sec-websocket-accept") != expected):
+                raise AdapterError("device-unreachable")
+            def receive():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AdapterError("deadline-exceeded")
+                return wire.receive(remaining)
+            if receive().get("type") != "auth_required":
+                raise AdapterError("device-unreachable")
+            wire.send({"type": "auth", "access_token": token})
+            reply = receive()
+            if reply.get("type") == "auth_invalid":
+                raise AdapterError("needs-secret")
+            if reply.get("type") != "auth_ok":
+                raise AdapterError("device-unreachable")
+            return wire
+        except AdapterError:
+            if wire:
+                wire.close()
+            raise
+        except Exception:
+            if wire:
+                wire.close()
+            raise AdapterError("device-unreachable") from None
+
+
+class HABudget:
+    """Share ONE instance across HA clients and their underlying controllers.
+
+    No burst, no retry queue. Underlying spacing is supplied from reviewed
+    controller policy. wait is injected for deterministic tests; it must advance
+    the monotonic clock. Admission rechecks deadline/generation after waiting.
+    """
+
+    def __init__(self, *, clock=_clock, wait=time.sleep):
+        self.clock, self.wait = clock, wait
+        self._lock = threading.RLock()
+        self._next_global = 0
+        self._lights, self._entities, self._controllers = {}, {}, {}
+
+    def perform(self, operation, *, light, controller, spacing, entity=None,
+                write=False, deadline, is_current):
+        remaining = deadline - self.clock().mono
+        if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+            raise AdapterError("deadline-exceeded")
+        try:
+            now = self.clock().mono
+            due = max(now, self._next_global, self._controllers.get(controller, 0),
+                      self._lights.get(light, 0) if write else 0,
+                      self._entities.get((controller, entity), 0) if entity else 0)
+            if not is_current():
+                raise AdapterError("deadline-exceeded")
+            if due >= deadline:
+                raise AdapterError("deadline-exceeded")
+            if due > now:
+                self.wait(due - now)
+            now = self.clock().mono
+            if now < due or now >= deadline or not is_current():
+                raise AdapterError("deadline-exceeded")
+            self._next_global = now + .5
+            self._controllers[controller] = now + spacing
+            if write:
+                self._lights[light] = now + 1
+            if entity:
+                self._entities[(controller, entity)] = now + 5
+            return operation(deadline - now)
+        finally:
+            self._lock.release()
+
+
+_SHARED_BUDGET = HABudget()  # lock/state only; importing performs no I/O
+
+
+@runtime_checkable
+class HAClient(Protocol):
+    """Private protocol for route adapters; never return it in public status.
+
+    A client is scoped to one logical binding. Share HABudget across instances.
+    The coordinator selects this route before construction/dispatch. No method
+    arbitrates fallback or retries a write. poll_events is scheduler work.
+    """
+    binding: HABinding
+    authorized: bool
+    @property
+    def stream_healthy(self) -> bool: ...
+    def validate_call(self, method, path, body): ...
+    def request(self, method, path, body=None, *, deadline=None, is_current=lambda: True): ...
+    def states(self, *, deadline, is_current=lambda: True): ...
+    def subscribe(self, *, deadline=None): ...
+    def poll_events(self, *, timeout=1): ...
+    def close(self): ...
+
+
+class HomeAssistantClient:
+    """Closed HA client. All I/O is behind the allowlist and shared budget."""
+
+    def __init__(self, binding: HABinding, io: HAIO, *, light="reference", clock=_clock,
+                 budget=None, controller="reference", controller_spacing=.5):
+        if not isinstance(binding, HABinding) or not _number(controller_spacing, .5, 60):
+            raise AdapterError("bad-request")
+        self.binding, self._io, self._clock = binding, io, clock
+        self._budget = budget if budget is not None else _SHARED_BUDGET
+        self._light, self._controller, self._spacing = light, controller, controller_spacing
+        self.authorized = False
+        self._states = {}
+        self._wire = self._subscription = None
+        self._next_id, self._next_connect, self._failures = 1, 0, 0
+        self._filtered_supported = True
+        self._blocked_until, self._http_failures = 0, 0
+        self._epoch = 0
+        self._closed = False
+        self._service_fields = {}
+
+    @property
+    def stream_healthy(self):
+        return self._wire is not None
+
+    def validate_call(self, method, path, body):
+        if not self.binding.bound:
+            raise AdapterError("ha-unbound")
+        if method == "GET" and body is None and path in (
+                "/api/", "/api/services", *("/api/states/" + e for e in self.binding.observed_entities)):
+            return False, path[12:] if path.startswith("/api/states/") else None
+        if method != "POST" or path not in ("/api/services/light/turn_on", "/api/services/light/turn_off"):
+            raise AdapterError("unsupported")
+        if not isinstance(body, dict):
+            raise AdapterError("bad-request")
+        entities = body.get("entity_id")
+        if (not isinstance(entities, list) or not entities or any(not isinstance(e, str) for e in entities)
+                or len(set(entities)) != len(entities) or any(e not in self.binding.entities for e in entities)):
+            raise AdapterError("bad-request")
+        colours = {"hs_color", "rgb_color", "color_temp_kelvin", "effect"}
+        allowed = {"entity_id", "transition"}
+        if path.endswith("turn_on"):
+            allowed |= colours | {"brightness_pct"}
+        if body.keys() - allowed or len(body.keys() & colours) > 1:
+            raise AdapterError("bad-request")
+        if "brightness_pct" in body and not _number(body["brightness_pct"], 0, 100):
+            raise AdapterError("bad-request")
+        if "transition" in body and not _number(body["transition"], 0, 3600):
+            raise AdapterError("bad-request")
+        for key, limits in (("hs_color", (359.999999, 100)), ("rgb_color", (255, 255, 255))):
+            if key in body and (not isinstance(body[key], list) or len(body[key]) != len(limits)
+                    or any(not _number(v, 0, m) or key == "rgb_color" and type(v) is not int
+                           for v, m in zip(body[key], limits))):
+                raise AdapterError("bad-request")
+        if "color_temp_kelvin" in body and not _integer(body["color_temp_kelvin"], 2000, 6536):
+            raise AdapterError("bad-request")
+        if "effect" in body:
+            if not isinstance(body["effect"], str):
+                raise AdapterError("bad-request")
+            EffectRef("ha:" + revision(["ha", body["effect"]]), body["effect"])
+        require_fits(body)
+        service = path.rsplit("/", 1)[-1]
+        if service not in self._service_fields or body.keys() - {"entity_id"} - self._service_fields[service]:
+            raise AdapterError("unsupported")
+        for entity in entities:
+            cached = self._states.get(entity)
+            if not cached or not fresh(cached[1].mono, self._clock().mono, 30) or cached[0]["state"] not in ("on", "off"):
+                raise AdapterError("device-unreachable")
+            attrs = cached[0]["attributes"]
+            modes, features = _entity_support(attrs)
+            if ("hs_color" in body and "hs" not in modes
+                    or "rgb_color" in body and not modes.intersection({"rgb", "rgbw", "rgbww", "xy"})
+                    or "color_temp_kelvin" in body and "color_temp" not in modes
+                    or "brightness_pct" in body and not modes - {"onoff"}
+                    or "transition" in body and not features & 32):
+                raise AdapterError("unsupported")
+            if "effect" in body and (not features & 4 or body["effect"] not in attrs.get("effect_list", ())):
+                raise AdapterError("bad-request")
+            if "color_temp_kelvin" in body:
+                low, high = _kelvin_bounds(attrs)
+                if not low <= body["color_temp_kelvin"] <= high:
+                    raise AdapterError("unsupported")
+        return True, None
+
+    def request(self, method, path, body=None, *, deadline=None, is_current=lambda: True):
+        if self._closed:
+            raise AdapterError("device-unreachable")
+        write, entity = self.validate_call(method, path, body)
+        deadline = self._clock().mono + REQUEST_SECONDS if deadline is None else deadline
+        if self._clock().mono < self._blocked_until:
+            raise AdapterError("device-unreachable")
+        epoch = self._epoch
+        current = lambda: self._epoch == epoch and is_current()
+        attempted = False
+        def operation(timeout):
+            nonlocal attempted
+            self.validate_call(method, path, body)
+            attempted = True
+            return self._io.http(method, path, deepcopy(body), timeout)
+        try:
+            reply = self._budget.perform(operation, light=self._light, controller=self._controller,
+                spacing=self._spacing, entity=entity, write=write, deadline=deadline, is_current=current)
+        except AdapterError as exc:
+            if exc.word == "needs-secret":
+                self._revoke()
+                raise AdapterError("needs-secret") from None
+            raise AdapterError("ambiguous-command" if write and attempted else exc.word) from None
+        except Exception:
+            raise AdapterError("ambiguous-command" if write and attempted else "device-unreachable") from None
+        if reply.status in (401, 403):
+            self._revoke()
+            raise AdapterError("needs-secret")
+        if reply.status == 429:
+            self._http_failures += 1
+            retry = reply.retry_after
+            self._blocked_until = self._clock().mono + (retry if _number(retry, 0, 60)
+                else (1, 2, 4, 8, 16, 30)[min(self._http_failures - 1, 5)])
+            raise AdapterError("device-unreachable")
+        if reply.status != 200:
+            raise AdapterError("ambiguous-command" if write and reply.status >= 500 else "device-unreachable")
+        if self._clock().mono >= deadline or not current():
+            raise AdapterError("ambiguous-command" if write else "deadline-exceeded")
+        self.authorized = True
+        self._http_failures = 0
+        if write:
+            if not isinstance(reply.value, list):
+                raise AdapterError("ambiguous-command")
+            return []  # acceptance only; discard changed-state payloads
+        if entity:
+            state = _state(reply.value, entity)
+            self._states[entity] = (state, self._clock())
+            return deepcopy(state)
+        if path == "/api/services":
+            self._service_fields = _services(reply.value)
+            return deepcopy(self._service_fields)
+        return {"ok": True}
+
+    def states(self, *, deadline, is_current=lambda: True):
+        result = {}
+        for entity in self.binding.entities:
+            cached = self._states.get(entity)
+            if cached is None or not fresh(cached[1].mono, self._clock().mono, 4.999999):
+                self.request("GET", "/api/states/" + entity, deadline=deadline, is_current=is_current)
+            result[entity] = deepcopy(self._states[entity])
+        return result
+
+    def subscribe(self, *, deadline=None):
+        if self._closed:
+            return False
+        if not self.binding.bound:
+            raise AdapterError("ha-unbound")
+        if self._wire is not None:
+            return True
+        if not self._filtered_supported or self._clock().mono < self._next_connect:
+            return False
+        deadline = self._clock().mono + REQUEST_SECONDS if deadline is None else deadline
+        wire = None
+        epoch = self._epoch
+        try:
+            remaining = deadline - self._clock().mono
+            if remaining <= 0:
+                raise AdapterError("deadline-exceeded")
+            wire = self._io.websocket(remaining)
+            self.authorized = True
+            sid = self._next_id
+            self._next_id += 1
+            wire.send(dict(id=sid, type="subscribe_trigger", trigger=dict(
+                platform="state", entity_id=list(self.binding.observed_entities))))
+            reply = wire.receive(max(.001, deadline - self._clock().mono))
+            if (not isinstance(reply, dict) or reply.get("type") != "result" or reply.get("id") != sid
+                    or type(reply.get("success")) is not bool):
+                raise AdapterError("device-unreachable")
+            if not reply["success"]:
+                self._filtered_supported = False
+                wire.close()
+                return False  # REST only; never broaden a rejected subscription
+            # The positive result acknowledges the precise filter we sent. HA
+            # has no filter echo; any incompatible echo is refused defensively.
+            echoed = reply.get("result")
+            if isinstance(echoed, dict) and "trigger" in echoed and echoed["trigger"] != dict(
+                    platform="state", entity_id=list(self.binding.observed_entities)):
+                raise AdapterError("device-unreachable")
+            if self._clock().mono >= deadline or self._closed or self._epoch != epoch:
+                raise AdapterError("deadline-exceeded")
+            self._wire, self._subscription = wire, sid
+            self._failures = 0
+            return True
+        except Exception as exc:
+            if wire:
+                wire.close()
+            if isinstance(exc, AdapterError) and exc.word == "needs-secret":
+                self._revoke()
+            self._failures += 1
+            self._next_connect = self._clock().mono + (1, 2, 4, 8, 16, 30)[min(self._failures - 1, 5)]
+            return False
+
+    def poll_events(self, *, timeout=1):
+        """One scheduler-driven receive; callers fence callbacks by generation.
+
+        Returns minimized private states keyed by configured ID, with actual
+        observation moments. Unrelated subscription/entity/membership is dropped.
+        A stream loss invalidates guard observations immediately.
+        """
+        if self._wire is None:
+            return {}
+        try:
+            message = self._wire.receive(timeout)
+            if (not isinstance(message, dict) or message.get("type") != "event"
+                    or message.get("id") != self._subscription):
+                return {}
+            event = message.get("event", {})
+            trigger = event.get("variables", {}).get("trigger", {}) if isinstance(event, dict) else {}
+            if not isinstance(trigger, dict):
+                return {}
+            entity = trigger.get("entity_id")
+            if not isinstance(entity, str) or entity not in self.binding.observed_entities:
+                return {}
+            raw = trigger.get("to_state")
+            if raw is None:
+                raw = dict(entity_id=entity, state="unavailable", attributes={})
+            if not isinstance(raw, dict) or raw.get("entity_id") != entity:
+                return {}
+            state = _state(raw, entity)
+            observation = (state, self._clock())
+            self._states[entity] = observation
+            return {entity: deepcopy(observation)}
+        except Exception:
+            self.disconnect()
+            self._failures += 1
+            self._next_connect = self._clock().mono + (1, 2, 4, 8, 16, 30)[min(self._failures - 1, 5)]
+            return {}
+
+    def disconnect(self):
+        if self._wire:
+            self._wire.close()
+        self._wire = self._subscription = None
+        if self.binding.guard:
+            self._states.pop(self.binding.guard, None)
+
+    def _revoke(self):
+        self.authorized = False
+        self._states.clear()
+        self.disconnect()
+
+    def ping(self, *, timeout=1):
+        if self._wire is None:
+            return False
+        try:
+            sid = self._next_id
+            self._next_id += 1
+            self._wire.send(dict(id=sid, type="ping"))
+            # Do not consume/drop ordered events waiting for a pong. The
+            # scheduler receives the pong via poll_events like other messages.
+            return True
+        except Exception:
+            self.disconnect()
+            return False
+
+    def close(self):
+        self._epoch += 1
+        self._closed = True
+        if self._wire and self._subscription:
+            try:
+                sid = self._next_id
+                self._next_id += 1
+                self._wire.send(dict(id=sid, type="unsubscribe_events", subscription=self._subscription))
+            except Exception:
+                pass
+        self.disconnect()
+
+
+def _state(raw, entity):
+    if not isinstance(raw, dict) or raw.get("entity_id") != entity:
+        raise AdapterError("device-unreachable")
+    attrs = raw.get("attributes")
+    if not isinstance(attrs, dict) or raw.get("state") not in ("on", "off", "unknown", "unavailable"):
+        raise AdapterError("device-unreachable")
+    fields = ("supported_color_modes", "supported_features", "min_color_temp_kelvin",
+              "max_color_temp_kelvin", "effect_list", "effect")
+    # Identity, friendly names, context, URLs and arbitrary attributes are gone.
+    return dict(state=raw["state"], attributes={k: deepcopy(attrs[k]) for k in fields if k in attrs})
+
+
+def _services(raw):
+    if not isinstance(raw, list):
+        raise AdapterError("device-unreachable")
+    domains = [item for item in raw if isinstance(item, dict) and item.get("domain") == "light"]
+    if len(domains) != 1 or not isinstance(domains[0].get("services"), dict):
+        return {}
+    result = {}
+    for service in ("turn_on", "turn_off"):
+        detail = domains[0]["services"].get(service)
+        if isinstance(detail, dict) and isinstance(detail.get("fields"), dict):
+            result[service] = frozenset(detail["fields"]) & {
+                "brightness_pct", "transition", "hs_color", "rgb_color", "color_temp_kelvin", "effect"}
+    return result
+
+
+def _entity_support(attrs):
+    modes, features = attrs.get("supported_color_modes"), attrs.get("supported_features", 0)
+    allowed = {"onoff", "brightness", "color_temp", "hs", "rgb", "rgbw", "rgbww", "xy", "white"}
+    if (not isinstance(modes, list) or not modes or len(modes) > len(allowed)
+            or any(not isinstance(m, str) or m not in allowed for m in modes)
+            or len(set(modes)) != len(modes) or not _integer(features, 0, 65535)):
+        return frozenset(), 0
+    return frozenset(modes), features
+
+
+def _kelvin_bounds(attrs):
+    low, high = attrs.get("min_color_temp_kelvin"), attrs.get("max_color_temp_kelvin")
+    if not _integer(low, 1, 100000) or not _integer(high, low, 100000):
+        raise AdapterError("unsupported")
+    return max(2000, low), min(6536, high)
+
+
+def _valid_colour(colour):
+    return (isinstance(colour, dict) and (colour.keys() == {"ct"} and _integer(colour["ct"], 153, 500)
+        or colour.keys() == {"hue", "sat"} and _number(colour["hue"], 0, 359.999999)
+        and _number(colour["sat"], 0, 100) and round(colour["hue"], 1) == colour["hue"]
+        and round(colour["sat"], 4) == colour["sat"]))
+
+
+def _settings(settings):
+    if (not isinstance(settings, PlaySettings) or not isinstance(settings.program, str)
+            or not re.fullmatch(r"[a-z0-9-]{1,24}", settings.program)
+            or not _integer(settings.brightness, 1, 100) or not _integer(settings.round, 2, 3600)
+            or not _integer(settings.offset, 0, 359) or not _integer(settings.transition, 0, 100)
+            or settings.plays not in ("loop", "pingpong") or settings.direction not in ("forward", "reverse")):
+        raise AdapterError("bad-request")
+
+
+def _rgb(colour):
+    """Inherited xy-srgb-d65-v1 CT approximation; no alternate scene evaluator."""
+    if "hue" in colour:
+        channels = colorsys.hsv_to_rgb(colour["hue"] / 360, colour["sat"] / 100, 1)
+    else:
+        t = 1000000 / colour["ct"]
+        x = (-.2661239e9 / t**3 - .2343580e6 / t**2 + .8776956e3 / t + .179910 if t <= 4000
+             else -3.0258469e9 / t**3 + 2.1070379e6 / t**2 + .2226347e3 / t + .240390)
+        y = (-1.1063814*x**3 - 1.34811020*x*x + 2.18555832*x - .20219683 if t <= 2222
+             else -.9549476*x**3 - 1.37418593*x*x + 2.09137015*x - .16748867 if t <= 4000
+             else 3.0817580*x**3 - 5.87338670*x*x + 3.75112997*x - .37001483)
+        xyz = (x/y, 1, (1-x-y)/y)
+        # Numerical inverse of the exact matrix pinned in contract v2 §4.
+        inverse = ((3.2404548360214087, -1.5371388501025751, -.498531546868481),
+                   (-.9692663898756538, 1.876010928842491, .041556082346673545),
+                   (.05564341960421366, -.20402585426769815, 1.0572251624579287))
+        linear = [max(0, sum(a*b for a, b in zip(row, xyz))) for row in inverse]
+        peak = max(1, *linear)
+        channels = [12.92*(c/peak) if c/peak <= .0031308 else 1.055*(c/peak)**(1/2.4)-.055 for c in linear]
+    return [round(255*c) for c in channels]
+
+
+class HomeAssistantAdapter:
+    """One logical light on an explicitly selected HA route.
+
+    selected_fallback is a coordinator decision made BEFORE any command. The
+    adapter never selects/fails back/fails over itself. Pass a generation/lease
+    fence and on_foreign callback for controller integration. Neither callback
+    receives raw HA data. Ambiguous writes require explicit reconciliation.
+    """
+
+    def __init__(self, config: AdapterConfig, client: HAClient, *, clock=_clock,
+                 selected_fallback=False, direct_paired=False, is_current=lambda: True,
+                 on_foreign=lambda: None):
+        if (config.mode != "home-assistant" and not (config.fallback and selected_fallback)
+                or not isinstance(client, HAClient)):
+            raise AdapterError("unsupported")
+        self.config, self.client, self.clock = config, client, clock
+        binding = client.binding
+        bound = binding.bound and (config.adapter != "pendant" or len(binding.entities) == 2)
+        self._obs = RouteObservation(selected="home-assistant", direct_paired=direct_paired,
+            ha_bound=bound, guard_known=config.adapter != "hue")
+        self._parent_current, self._on_foreign = is_current, on_foreign
+        self._generation = 0
+        self._states, self._services = {}, {}
+        self._services_at = None
+        self._support = Support(False, False, False, False)
+        self._effects, self._frame = None, None
+        self._selectors = {}
+        self._effects_invalid = False
+        self._guard = None
+        self._lock = threading.RLock()
+
+    def observe(self):
+        now = self.clock()
+        guard_known, external = self._obs.guard_known, self._obs.external_sync
+        if self.config.adapter == "hue":
+            guard = self._guard
+            guard_known = bool(self.client.binding.guard_verified and guard
+                               and fresh(guard[1].mono, now.mono, GUARD_VALID_SECONDS))
+            external = bool(guard_known and guard[0] == "on")
+        return replace(self._obs, ha_authorized=self.client.authorized,
+                       guard_known=guard_known, external_sync=external)
+
+    def truth(self, *, at=None):
+        # Use the caller's single captured snapshot time for guard age too.
+        now = at or self.clock()
+        obs = self.observe()
+        if self.config.adapter == "hue":
+            known = bool(self.client.binding.guard_verified and self._guard
+                         and fresh(self._guard[1].mono, now.mono, GUARD_VALID_SECONDS))
+            obs = replace(obs, guard_known=known, external_sync=bool(known and self._guard[0] == "on"))
+        return connection_truth(self.config, obs, now)
+
+    def capabilities(self, *, at=None):
+        now = at or self.clock()
+        truth = self.truth(at=now)
+        supported = self._support if self._obs.ha_bound and self.client.authorized else Support(False, False, False, False)
+        return capabilities(self.config, truth, supported, False,
+            bool(self._effects and not self._effects_invalid and self._effects.list_valid(now)))
+
+    def read_layout(self, *, at=None):
+        return Layout("unsupported", reason="home-assistant")
+
+    def read_effects(self, *, at=None):
+        now = at or self.clock()
+        if self._effects_invalid:
+            return Effects("unavailable", reason="size-limit")
+        if not self._support.effects:
+            return Effects("unsupported", reason="not-supported")
+        if not self.client.authorized:
+            return Effects("unavailable", reason="not-paired")
+        result = self._effects.read(now) if self._effects else Effects("unavailable", reason="device-unreachable")
+        try:
+            require_fits(result.envelope(self.config.light))
+        except AdapterError:
+            return Effects("unavailable", reason="size-limit")
+        return deepcopy(result)
+
+    def read_frame(self):
+        if self.config.adapter == "pendant":
+            raise AdapterError("unsupported")
+        return dict(contract_version=3, light=self.config.light, frame=deepcopy(self._frame))
+
+    def _fence(self):
+        generation = self._generation
+        return lambda: (self._generation == generation and not self._obs.closing and self._parent_current())
+
+    def cancel(self):
+        """Invalidate old callbacks/frames without a light command."""
+        with self._lock:
+            self._generation += 1
+            self._frame = None
+
+    def close(self):
+        self.cancel()
+        self._obs = replace(self._obs, closing=True, ha_usable=False)
+        self.client.close()
+
+    def _derive_support(self):
+        attrs = [self._states[e][0]["attributes"] for e in self.client.binding.entities if e in self._states]
+        complete = len(attrs) == len(self.client.binding.entities) and bool(attrs)
+        modes = [_entity_support(a)[0] for a in attrs]
+        on_off = complete and all(modes) and {"turn_on", "turn_off"} <= self._services.keys()
+        fields = self._services.get("turn_on", frozenset())
+        colour = on_off and all(("hs" in m and "hs_color" in fields)
+            or m.intersection({"rgb", "rgbw", "rgbww", "xy"}) and "rgb_color" in fields for m in modes)
+        effects = on_off and "effect" in fields and all(_entity_support(a)[1] & 4
+            and isinstance(a.get("effect_list"), list) for a in attrs)
+        self._support = Support(bool(on_off), bool(colour), bool(effects), False)
+
+    def _guard_read(self, deadline, current):
+        binding = self.client.binding
+        if self.config.adapter != "hue":
+            return
+        if not binding.guard or not binding.guard_verified:
+            self._guard = None
+            raise AdapterError("sync-unknown")
+        start = self.clock().mono
+        try:
+            state = self.client.request("GET", "/api/states/" + binding.guard,
+                deadline=min(deadline, start + 2), is_current=current)
+            if not current() or state["state"] not in ("on", "off"):
+                raise AdapterError("sync-unknown")
+            self._guard = (state["state"], self.clock())
+        except AdapterError:
+            self._guard = None
+            raise AdapterError("sync-unknown") from None
+        if state["state"] == "on":
+            self.cancel()
+            raise AdapterError("syncing")
+
+    def refresh(self, surface):
+        if surface not in ("health", "layout", "effect-list", "current"):
+            raise AdapterError("bad-request")
+        if surface == "layout" or self._obs.closing or not self._obs.ha_bound:
+            return
+        deadline, current = self.clock().mono + REQUEST_SECONDS, self._fence()
+        if surface == "health":
+            self._obs = replace(self._obs, checked_at=self.clock().wall)
+        try:
+            if surface == "health":
+                self.client.request("GET", "/api/", deadline=deadline, is_current=current)
+            if self._services_at is None or not fresh(self._services_at, self.clock().mono, 300):
+                self._services = self.client.request("GET", "/api/services", deadline=deadline, is_current=current)
+                self._services_at = self.clock().mono
+            states = self.client.states(deadline=deadline, is_current=current)
+            if not current():
+                return
+            self._states = states
+            self._derive_support()
+            usable = self._support.on_off and all(s[0]["state"] in ("on", "off") for s in states.values())
+            if surface == "health":
+                self._obs = replace(self._obs, ha_health=self.clock().mono if usable else None,
+                                    ha_usable=bool(usable), supported=self._support.on_off)
+                if self.config.adapter == "hue":
+                    self._guard_read(deadline, current)
+            if surface == "effect-list":
+                self._cache_effects(states, include_list=True)
+            elif surface == "current":
+                self._cache_effects(states, include_list=False)
+            if not usable:
+                self._obs = replace(self._obs, ha_health=None, ha_usable=False)
+                self.cancel()
+        except AdapterError as exc:
+            if not current():
+                return  # an obsolete refresh cannot clear a newer generation
+            if exc.word not in ("syncing", "sync-unknown"):
+                self._obs = replace(self._obs, ha_health=None, ha_usable=False)
+                self.cancel()
+            if self._effects:
+                self._effects = replace(self._effects, failed=True)
+
+    def _cache_effects(self, states, *, include_list):
+        if not self._support.effects:
+            self._effects, self._selectors = None, {}
+            self._effects_invalid = False
+            return
+        try:
+            attrs = [states[e][0]["attributes"] for e in self.client.binding.entities]
+            observed = min((states[e][1] for e in self.client.binding.entities), key=lambda m: m.mono)
+            if any(states[e][0]["state"] not in ("on", "off") for e in self.client.binding.entities):
+                raise AdapterError("device-unreachable")
+            selectors = self._selectors
+            if include_list:
+                lists = [a["effect_list"] for a in attrs]
+                if any(len(values) > 512 for values in lists):
+                    raise AdapterError("size-limit")
+                # Validate every observed selector, even one outside intersection.
+                for values in lists:
+                    for value in values:
+                        if not isinstance(value, str):
+                            raise AdapterError("size-limit")
+                        if any(e in value for e in self.client.binding.observed_entities):
+                            raise AdapterError("size-limit")
+                        EffectRef("ha:" + revision(["ha", value]), value)
+                    if len(set(values)) != len(values):
+                        raise AdapterError("size-limit")
+                common = set(lists[0]).intersection(*map(set, lists[1:]))
+                selectors = {}
+                for value in common:
+                    key = "ha:" + revision(["ha", value])
+                    if key in selectors and selectors[key] != value:
+                        raise AdapterError("size-limit")
+                    selectors[key] = value
+                items = tuple(EffectRef(key, selectors[key]) for key in sorted(selectors))
+            elif self._effects:
+                items = self._effects.items
+            else:
+                return
+            sentinel = object()
+            currents = [a.get("effect", sentinel) for a in attrs]
+            known = all(c == currents[0] for c in currents) and currents[0] is not sentinel
+            selected = currents[0] if known else None
+            if known and selected is not None:
+                if not isinstance(selected, str):
+                    known = False
+                else:
+                    if any(e in selected for e in self.client.binding.observed_entities):
+                        raise AdapterError("size-limit")
+                    selected = EffectRef("ha:" + revision(["ha", selected]), selected)
+            current = (EffectCurrent("all", selected),) if known else ()
+            candidate = EffectsCache(items, current,
+                observed if include_list else self._effects.listed, observed, unknown_current=not known)
+            require_fits(candidate.read(self.clock()).envelope(self.config.light))
+        except AdapterError as exc:
+            if exc.word == "size-limit":
+                self._effects_invalid, self._effects, self._selectors = True, None, {}
+            elif self._effects:
+                self._effects = replace(self._effects, failed=True)
+            return
+        self._effects_invalid, self._effects, self._selectors = False, candidate, selectors
+
+    def poll_events(self, *, timeout=1):
+        """Scheduler hook. Ordered events invalidate ownership, never repaint.
+
+        Until echo correlation is supplied by the controller, any light event
+        while a frame is owned conservatively ends it without a look.
+        """
+        current = self._fence()
+        was_healthy = self.client.stream_healthy
+        changes = self.client.poll_events(timeout=timeout)
+        if not current():
+            return
+        if was_healthy and not self.client.stream_healthy:
+            self._guard = None
+            if self._frame is not None:
+                self.cancel()
+                self._on_foreign()
+        guard = self.client.binding.guard
+        for entity, observation in changes.items():
+            state, at = observation
+            if entity == guard:
+                self._guard = (state["state"], at) if state["state"] in ("on", "off") else None
+                if state["state"] != "off":
+                    self.cancel()
+                    self._on_foreign()
+            elif entity in self.client.binding.entities:
+                self._states[entity] = observation
+                if self._frame is not None:
+                    self.cancel()
+                    self._on_foreign()
+                if state["state"] not in ("on", "off"):
+                    self._obs = replace(self._obs, ha_health=None, ha_usable=False)
+        if not changes and guard:
+            # A receive failure removes the client's guard; don't retain ours.
+            if not self.client.stream_healthy:
+                self._guard = None
+        if changes and self._states:
+            self._derive_support()
+            self._cache_effects(self._states, include_list=False)
+
+    def _allow(self):
+        truth = self.truth()
+        if truth.state != "ready":
+            raise AdapterError(truth.connection["blocked"] or "device-unreachable")
+        if not self._parent_current():
+            raise AdapterError("deadline-exceeded")
+
+    def _fields(self, entity, *, colour=None, brightness=None, transition=None):
+        attrs = self._states[entity][0]["attributes"]
+        modes, features = _entity_support(attrs)
+        supported = self._services.get("turn_on", frozenset())
+        fields = {}
+        if brightness is not None and modes - {"onoff"} and "brightness_pct" in supported:
+            fields["brightness_pct"] = brightness
+        if transition is not None and features & 32 and "transition" in supported:
+            fields["transition"] = transition
+        if colour is not None:
+            if "ct" in colour and "color_temp" in modes and "color_temp_kelvin" in supported:
+                low, high = _kelvin_bounds(attrs)
+                kelvin = round(1000000 / colour["ct"])
+                if not low <= kelvin <= high:
+                    raise AdapterError("unsupported")
+                fields["color_temp_kelvin"] = kelvin
+            elif "hue" in colour and "hs" in modes and "hs_color" in supported:
+                fields["hs_color"] = [colour["hue"], colour["sat"]]
+            elif modes.intersection({"rgb", "rgbw", "rgbww", "xy"}) and "rgb_color" in supported:
+                fields["rgb_color"] = _rgb(colour)
+            else:
+                raise AdapterError("unsupported")
+        return fields
+
+    def _publish(self, samples, settings, effect=None):
+        sent = dict(at=round(self.clock().wall, 4), route="home-assistant", **asdict(settings),
+                    effect=asdict(effect) if effect else None, confirmation="response")
+        if effect:
+            sent["program"] = None
+        public = [asdict(s) for s in samples]
+        result = dict(sent=dict(sent, frame=revision(dict(sent=sent, samples=public))), samples=public)
+        require_fits(dict(contract_version=3, light=self.config.light, frame=result))
+        return result
+
+    def _dispatch(self, commands):
+        """Prevalidate WHOLE batch, then fence and guard every REST handoff."""
+        deadline, current = self.clock().mono + REQUEST_SECONDS, self._fence()
+        # Protect all membership/fields before even a guard read or first write.
+        for service, body in commands:
+            self.client.validate_call("POST", "/api/services/light/" + service, body)
+        attempted = False
+        try:
+            for service, body in commands:
+                if not current():
+                    raise AdapterError("deadline-exceeded")
+                self._allow()
+                self._guard_read(deadline, current)
+                # Recheck ownership after rate-admission wait, immediately before
+                # the transport starts. No permission is reserved across a wait.
+                def fenced():
+                    return current() and self.truth().state == "ready"
+                self.client.request("POST", "/api/services/light/" + service, body,
+                                    deadline=deadline, is_current=fenced)
+                attempted = True
+                if not current():
+                    raise AdapterError("ambiguous-command")
+            return current
+        except AdapterError as exc:
+            if attempted or exc.word == "ambiguous-command":
+                self.cancel()
+                self._obs = replace(self._obs, ambiguous=True)
+                raise AdapterError("ambiguous-command") from None
+            if exc.word == "needs-secret":
+                self.cancel()
+            raise
+
+    def _complete(self, candidate, current):
+        with self._lock:
+            if not current() or self.truth().state != "ready":
+                self.cancel()
+                self._obs = replace(self._obs, ambiguous=True)
+                raise AdapterError("ambiguous-command")
+            self._frame = deepcopy(candidate)
+            return deepcopy(candidate)
+
+    @staticmethod
+    def _group(entities, fields, service="turn_on"):
+        groups = []
+        for entity, values in zip(entities, fields):
+            existing = next((body for _, body in groups if {k: v for k, v in body.items() if k != "entity_id"} == values), None)
+            if existing is not None:
+                existing["entity_id"].append(entity)
+            else:
+                groups.append((service, dict(entity_id=[entity], **values)))
+        return groups
+
+    def apply_colours(self, frame: ColourFrame):
+        self._allow()
+        if not self.capabilities().colour:
+            raise AdapterError("unsupported")
+        if not isinstance(frame, ColourFrame):
+            raise AdapterError("bad-request")
+        _settings(frame.settings)
+        entities = self.client.binding.entities
+        if (not _number(frame.phase, 0, 1) or frame.phase == 1 or not isinstance(frame.samples, tuple)
+                or not 1 <= len(frame.samples) <= MAX_FRAME_SAMPLES
+                or any(not hasattr(s, "point") or not hasattr(s, "colour") or not _valid_colour(s.colour) for s in frame.samples)
+                or [s.point for s in frame.samples] != [f"entity:{i}" for i in range(len(entities))]
+                or self.config.adapter != "pendant" and any(s.colour != frame.samples[0].colour for s in frame.samples)):
+            raise AdapterError("bad-request")
+        candidate = self._publish(frame.samples, frame.settings)
+        # The controller supplies samples and timing; don't invent a native
+        # fade from the scene's softness percentage.
+        fields = [self._fields(e, colour=s.colour, brightness=frame.settings.brightness)
+                  for e, s in zip(entities, frame.samples)]
+        current = self._dispatch(self._group(entities, fields))
+        return self._complete(candidate, current)
+
+    def play_effect(self, effect, settings: PlaySettings):
+        self._allow()
+        _settings(settings)
+        if not self._support.effects or self._effects_invalid:
+            raise AdapterError("unsupported")
+        if not self._effects or not self._effects.list_valid(self.clock()):
+            raise AdapterError("cache-stale")
+        ref = next((item for item in self._effects.items if item.id == effect), None)
+        if ref is None:
+            raise AdapterError("bad-request")
+        candidate = self._publish((), settings, ref)
+        entities = self.client.binding.entities
+        fields = [dict(self._fields(e, brightness=settings.brightness), effect=self._selectors[effect]) for e in entities]
+        current = self._dispatch(self._group(entities, fields))
+        return self._complete(candidate, current)
+
+    def set_power(self, on, *, colour=None, brightness=200, transition=2):
+        self._allow()
+        if not self.capabilities().on_off:
+            raise AdapterError("unsupported")
+        if (type(on) is not bool or not _integer(brightness, 1, 254) or not _number(transition, 0, 3600)
+                or colour is not None and not _valid_colour(colour)):
+            raise AdapterError("bad-request")
+        entities = self.client.binding.entities
+        if on:
+            fields = [self._fields(e, colour=colour, brightness=brightness/254*100, transition=transition) for e in entities]
+        else:
+            fields = []
+            for entity in entities:
+                _, features = _entity_support(self._states[entity][0]["attributes"])
+                fields.append(dict(transition=transition) if features & 32
+                    and "transition" in self._services.get("turn_off", ()) else {})
+        current = self._dispatch(self._group(entities, fields, "turn_on" if on else "turn_off"))
+        self._complete(None, current)
+
+    def pairing_start(self):
+        if self.config.listed_only:
+            raise AdapterError("listed-only")
+        if not self._obs.ha_bound:
+            raise AdapterError("ha-unbound")
+        if not self.client.authorized:
+            raise AdapterError("needs-secret")
+        if not self.truth().reachable:
+            raise AdapterError("device-unreachable")
+        return PairingReply(200, True)
+
+    def pairing_status(self):
+        return bool(self._obs.ha_bound and self.client.authorized)

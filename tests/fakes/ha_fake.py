@@ -1,0 +1,414 @@
+"""Loopback HA REST/WebSocket fake; no real authorities or device access.
+
+The protocol server independently enforces the closed call table. Only typed
+ordinal calls are recorded; authentication messages and raw headers are not.
+FakeHA is also an injected HAIO for deterministic clock/failure/race tests.
+"""
+
+import base64
+from copy import deepcopy
+from dataclasses import dataclass
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import struct
+import tempfile
+import threading
+
+from service.adapters.base import AdapterError, MAX_RESPONSE_BYTES
+from service.adapters.home_assistant import HAHTTPTransport, HTTPReply
+
+
+@dataclass(frozen=True)
+class Call:
+    service: str
+    points: tuple[str, ...]
+    fields: dict
+
+
+class ImmediateBudget:
+    """Zero-latency injected transport for the reusable boundary mixin only.
+
+    Separate tests exercise real HABudget admission with virtual waiting.
+    """
+    def perform(self, operation, *, deadline, is_current, **kwargs):
+        if not is_current():
+            raise AdapterError("deadline-exceeded")
+        return operation(3)
+
+
+class FakeHA:
+    def __init__(self, entities=("light.reference_0",), guard=None):
+        self._entities, self._guard = tuple(entities), guard
+        self._states = {entity: dict(entity_id=entity, state="on", attributes=dict(
+            supported_color_modes=["hs", "rgb", "color_temp"], supported_features=36,
+            min_color_temp_kelvin=2000, max_color_temp_kelvin=6536,
+            effect_list=["Reference"], effect=None)) for entity in entities}
+        if guard:
+            self._states[guard] = dict(entity_id=guard, state="off", attributes={})
+        fields = {key: {} for key in ("brightness_pct", "transition", "hs_color", "rgb_color", "color_temp_kelvin", "effect")}
+        self.services = [dict(domain="light", services=dict(turn_on=dict(fields=fields),
+                            turn_off=dict(fields={"transition": {}}))),
+                         dict(domain="script", services=dict(turn_on=dict(fields={})))]
+        self.calls, self.reads, self.ws_commands = [], [], []
+        self.auth_attempts = self.violations = 0
+        self.offline = self.unauthorized = False
+        self.status = 200
+        self.retry_after = None
+        self.before = self.after = None
+        self.events = []
+        self.filtered_supported = True
+        self.bad_filter = False
+        self._subscription = None
+        self._wire = None
+
+    def state(self, index, **attributes):
+        """Private test configuration, no control request or call capture."""
+        self._states[self._entities[index]]["attributes"].update(deepcopy(attributes))
+
+    def availability(self, index, state):
+        self._states[self._entities[index]]["state"] = state
+
+    def _error(self, status=400):
+        self.violations += 1
+        return HTTPReply(status)
+
+    def http(self, method, path, body, timeout):
+        if self.before:
+            self.before(method, path, body)
+        if self.offline:
+            raise AdapterError("device-unreachable")
+        if self.unauthorized:
+            return HTTPReply(401)
+        if self.status != 200:
+            return HTTPReply(self.status, retry_after=self.retry_after)
+        if method == "GET" and body is None:
+            if path == "/api/":
+                self.reads.append(("health",))
+                return HTTPReply(200, {"message": "API running."})
+            if path == "/api/services":
+                self.reads.append(("services",))
+                return HTTPReply(200, deepcopy(self.services))
+            for index, entity in enumerate((*self._entities, *((self._guard,) if self._guard else ()))):
+                if path == "/api/states/" + entity:
+                    self.reads.append(("state", f"entity:{index}" if entity != self._guard else "guard"))
+                    return HTTPReply(200, deepcopy(self._states[entity]))
+            return self._error(404)
+        if method != "POST" or path not in ("/api/services/light/turn_on", "/api/services/light/turn_off"):
+            return self._error(404)
+        service = path.rsplit("/", 1)[1]
+        if not isinstance(body, dict):
+            return self._error()
+        selected = body.get("entity_id")
+        if (not isinstance(selected, list) or not selected or any(not isinstance(e, str) for e in selected)
+                or len(set(selected)) != len(selected) or any(e not in self._entities for e in selected)):
+            return self._error()
+        allowed = {"entity_id", "transition"}
+        colours = {"hs_color", "rgb_color", "color_temp_kelvin", "effect"}
+        if service == "turn_on":
+            allowed |= colours | {"brightness_pct"}
+        if body.keys() - allowed or len(body.keys() & colours) > 1:
+            return self._error()
+        for key, maximum in (("brightness_pct", 100), ("transition", 3600)):
+            if key in body and (type(body[key]) not in (int, float) or not math.isfinite(body[key]) or not 0 <= body[key] <= maximum):
+                return self._error()
+        for key, limits in (("hs_color", (359.999999, 100)), ("rgb_color", (255, 255, 255))):
+            values = body.get(key)
+            if key in body and (not isinstance(values, list) or len(values) != len(limits)
+                    or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= m
+                           for v, m in zip(values, limits))):
+                return self._error()
+        if "effect" in body and any(body["effect"] not in self._states[e]["attributes"].get("effect_list", ()) for e in selected):
+            return self._error()
+        if "color_temp_kelvin" in body and (type(body["color_temp_kelvin"]) is not int or not 2000 <= body["color_temp_kelvin"] <= 6536):
+            return self._error()
+        fields = {key: deepcopy(value) for key, value in body.items() if key != "entity_id"}
+        self.calls.append(Call(service, tuple(f"entity:{self._entities.index(e)}" for e in selected), fields))
+        if self.after:
+            self.after(method, path, body)
+        # Never synthesize readback, even after an HTTP200.
+        return HTTPReply(200, [])
+
+    def websocket(self, timeout):
+        self.auth_attempts += 1
+        if self.offline or self.unauthorized:
+            raise AdapterError("needs-secret" if self.unauthorized else "device-unreachable")
+        self._wire = _MemoryWire(self)
+        return self._wire
+
+    def _ws_command(self, command):
+        kind, sid = command.get("type"), command.get("id")
+        if type(sid) is not int or sid < 1:
+            self.violations += 1
+            return dict(id=sid, type="result", success=False, error={"code": "invalid_format"})
+        if kind == "subscribe_trigger" and set(command) == {"id", "type", "trigger"}:
+            trigger = command["trigger"]
+            selected = trigger.get("entity_id") if isinstance(trigger, dict) else None
+            allowed = self._entities + ((self._guard,) if self._guard else ())
+            good = (isinstance(trigger, dict) and set(trigger) == {"platform", "entity_id"}
+                    and trigger["platform"] == "state" and isinstance(selected, list) and bool(selected)
+                    and all(isinstance(e, str) and e in allowed for e in selected)
+                    and len(set(selected)) == len(selected))
+            if good:
+                points = tuple(f"entity:{self._entities.index(e)}" if e in self._entities else "guard" for e in selected)
+                self.ws_commands.append(("subscribe_trigger", points))
+                if self.filtered_supported:
+                    self._subscription = (sid, tuple(selected))
+                    result = {"trigger": dict(platform="state", entity_id=["*"])} if self.bad_filter else None
+                    return dict(id=sid, type="result", success=True, result=result)
+                return dict(id=sid, type="result", success=False, error={"code": "unauthorized"})
+        elif kind == "unsubscribe_events" and set(command) == {"id", "type", "subscription"}:
+            if self._subscription and command["subscription"] == self._subscription[0]:
+                self.ws_commands.append(("unsubscribe_events",))
+                self._subscription = None
+                return dict(id=sid, type="result", success=True, result=None)
+        elif kind == "ping" and set(command) == {"id", "type"}:
+            self.ws_commands.append(("ping",))
+            return dict(id=sid, type="pong")
+        self.violations += 1
+        return dict(id=sid, type="result", success=False, error={"code": "invalid_format"})
+
+    def emit(self, index=0, *, state=None, entity=None, subscription=None, unsafe=False):
+        entity = entity or self._entities[index]
+        if state is None:
+            state = deepcopy(self._states.get(entity, dict(entity_id=entity, state="off", attributes={})))
+        if not self._subscription:
+            return
+        sid, selected = self._subscription
+        if not unsafe and entity not in selected:
+            return
+        message = dict(id=sid if subscription is None else subscription, type="event",
+                       event=dict(variables=dict(trigger=dict(entity_id=entity, to_state=state))))
+        if self._wire:
+            self._wire.push(message)
+
+
+class _MemoryWire:
+    def __init__(self, core):
+        self.core, self.closed, self.messages = core, False, []
+
+    def send(self, command):
+        self.messages.append(self.core._ws_command(command))
+
+    def receive(self, timeout):
+        if self.closed:
+            raise AdapterError("device-unreachable")
+        return self.messages.pop(0) if self.messages else None
+
+    def push(self, message):
+        self.messages.append(deepcopy(message))
+
+    def close(self):
+        self.closed = True
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # Test failures must never print protocol payloads or auth headers.
+        self.core.violations += 1
+
+
+class FakeHAServer:
+    """Context-managed RFC6455/HTTP server; binds literal loopback only."""
+    def __init__(self, core=None, *, socketpairs=False):
+        self.core = core or FakeHA()
+        self._server = self._thread = self._directory = None
+        self._socketpairs, self._peers = socketpairs, []
+
+    def __enter__(self):
+        self._directory = tempfile.TemporaryDirectory(prefix="ha-fake-")
+        self._authority = base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+        token_file = Path(self._directory.name) / "authority.token"
+        fd = os.open(token_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            stream.write(self._authority)
+        self.token_file = token_file
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, status, value=None, retry=None):
+                raw = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                if retry is not None:
+                    self.send_header("Retry-After", str(retry))
+                self.end_headers()
+                self.wfile.write(raw)
+                self.close_connection = True
+
+            def _http(self, method):
+                try:
+                    if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + outer._authority):
+                        self._reply(401)
+                        return
+                    raw = None
+                    if method == "POST":
+                        size = int(self.headers.get("Content-Length", "0"))
+                        if not 0 < size <= MAX_RESPONSE_BYTES:
+                            self._reply(413)
+                            return
+                        raw = json.loads(self.rfile.read(size))
+                    reply = outer.core.http(method, self.path, raw, 3)
+                    self._reply(reply.status, reply.value, reply.retry_after)
+                except Exception:
+                    self._reply(503)
+
+            def do_POST(self):
+                self._http("POST")
+
+            def do_GET(self):
+                if self.path != "/api/websocket":
+                    self._http("GET")
+                    return
+                if self.headers.get("Upgrade", "").lower() != "websocket":
+                    self._reply(400)
+                    return
+                key = self.headers.get("Sec-WebSocket-Key", "")
+                accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                self.send_response(101, "Switching Protocols")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Sec-WebSocket-Accept", accept)
+                self.end_headers()
+                wire = _ServerWire(self.connection, self.rfile)
+                try:
+                    wire.push(dict(type="auth_required", ha_version="2026.1.0"))
+                    auth = wire.read()
+                    outer.core.auth_attempts += 1
+                    valid = (isinstance(auth, dict) and set(auth) == {"type", "access_token"}
+                             and auth["type"] == "auth" and isinstance(auth["access_token"], str)
+                             and hmac.compare_digest(auth["access_token"], outer._authority)
+                             and not outer.core.unauthorized)
+                    del auth
+                    wire.push(dict(type="auth_ok" if valid else "auth_invalid"))
+                    if not valid:
+                        return
+                    outer.core._wire = wire
+                    while True:
+                        command = wire.read()
+                        wire.push(outer.core._ws_command(command))
+                except (OSError, EOFError, ValueError):
+                    pass
+                finally:
+                    wire.close()
+                    self.close_connection = True
+
+        self._handler = Handler
+        if self._socketpairs:
+            self.endpoint = "http://127.0.0.1:8123"
+            return self
+        try:
+            self._server = _Server(("127.0.0.1", 0), Handler)
+        except OSError:
+            self._directory.cleanup()
+            raise
+        self._server.core = self.core
+        self.endpoint = f"http://127.0.0.1:{self._server.server_port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs=dict(poll_interval=.01), daemon=True)
+        self._thread.start()
+        return self
+
+    def transport(self):
+        return HAHTTPTransport(endpoint=self.endpoint, token_file=self.token_file)
+
+    def connect(self, address, timeout=None, source_address=None, **kwargs):
+        """Test-only socketpair connector: never opens a network destination."""
+        if not self._socketpairs or address != ("127.0.0.1", 8123):
+            raise ValueError("unexpected fake destination")
+        client, server = socket.socketpair()
+        client.settimeout(timeout)
+        def handle():
+            try:
+                self._handler(server, ("127.0.0.1", 0), None)
+            except (OSError, ValueError):
+                pass
+            finally:
+                server.close()
+        thread = threading.Thread(target=handle, daemon=True)
+        self._peers.append((server, thread))
+        thread.start()
+        return _SocketPair(client)
+
+    def __exit__(self, *args):
+        if self.core._wire:
+            self.core._wire.close()
+        if self._server:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread:
+            self._thread.join(timeout=3)
+        for server, thread in self._peers:
+            try:
+                server.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            thread.join(timeout=3)
+        if self._directory:
+            self._directory.cleanup()
+
+
+class _ServerWire:
+    def __init__(self, connection, reader):
+        self._connection, self._reader = connection, reader
+        self._lock = threading.Lock()
+        connection.settimeout(3)
+
+    def _exact(self, size):
+        raw = self._reader.read(size)
+        if len(raw) != size:
+            raise EOFError()
+        return raw
+
+    def read(self):
+        head = self._exact(2)
+        if head[0] != 0x81 or not head[1] & 128:
+            raise ValueError()
+        size = head[1] & 127
+        if size in (126, 127):
+            size = int.from_bytes(self._exact(2 if size == 126 else 8), "big")
+        if size > MAX_RESPONSE_BYTES:
+            raise ValueError()
+        mask, raw = self._exact(4), self._exact(size)
+        return json.loads(bytes(v ^ mask[i % 4] for i, v in enumerate(raw)))
+
+    def push(self, value):
+        raw = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+        size = len(raw)
+        head = bytes((0x81, size if size < 126 else 126 if size < 65536 else 127))
+        if size >= 126:
+            head += struct.pack("!H" if size < 65536 else "!Q", size)
+        with self._lock:
+            self._connection.sendall(head + raw)
+
+    def close(self):
+        try:
+            self._connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+class _SocketPair:
+    """AF_UNIX peer with the one TCP socket option http.client expects."""
+    def __init__(self, sock):
+        self._sock = sock
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+    def setsockopt(self, level, option, value):
+        if (level, option) != (socket.IPPROTO_TCP, socket.TCP_NODELAY):
+            self._sock.setsockopt(level, option, value)
