@@ -191,6 +191,30 @@ class AdapterConformance(ErrorAssertions):
         self.assertEqual(self.adapter.events, before)
         self.assertIsNone(self.adapter.snapshot().quarantine)
 
+    def test_local_cancel_and_frame_clear_have_no_transport_effect(self):
+        before = list(self.adapter.events)
+        generation = self.adapter.snapshot().generation
+        self.assertEqual(self.adapter.clear_frame().outcome, "accepted")
+        result = self.adapter.cancel()
+        self.assertEqual((result.outcome, result.cancelled), ("accepted", True))
+        self.assertGreater(self.adapter.snapshot().generation, generation)
+        self.assertEqual(self.adapter.events, before)
+
+    def test_effect_list_valid_is_independent_and_pure(self):
+        _call(self.adapter, 'refresh', "effect-list")
+        supported = self.adapter.read_effects().status != "unsupported"
+        before = list(self.adapter.events)
+        self.assertEqual(self.adapter.effect_list_valid(at=self.clock()), supported)
+        self.clock.advance(900)
+        self.assertEqual(self.adapter.effect_list_valid(at=self.clock()), supported)
+        self.clock.advance(.0001)
+        self.assertFalse(self.adapter.effect_list_valid(at=self.clock()))
+        self.assertEqual(self.adapter.events, before)
+
+
+class MemoryConformance(AdapterConformance):
+    """Synthetic outcome injection and ordering proof belong to memory only."""
+
     def test_dispatch_classes_and_complete_batch_publication(self):
         self.assertEqual(_call(self.adapter, 'set_power', False).outcome, "accepted")
         for outcome, components in (("not-sent", ()), ("definitely-rejected", ("definitely-rejected",)),
@@ -238,29 +262,9 @@ class AdapterConformance(ErrorAssertions):
         if self.adapter.config.adapter != "pendant":
             self.assertIsNone(self.adapter.read_frame()["frame"])
 
-    def test_local_cancel_and_frame_clear_have_no_transport_effect(self):
-        before = list(self.adapter.events)
-        generation = self.adapter.snapshot().generation
-        self.assertEqual(self.adapter.clear_frame().outcome, "accepted")
-        result = self.adapter.cancel()
-        self.assertEqual((result.outcome, result.cancelled), ("accepted", True))
-        self.assertGreater(self.adapter.snapshot().generation, generation)
-        self.assertEqual(self.adapter.events, before)
-
-    def test_effect_list_valid_is_independent_and_pure(self):
-        _call(self.adapter, 'refresh', "effect-list")
-        supported = self.adapter.read_effects().status != "unsupported"
-        before = list(self.adapter.events)
-        self.assertEqual(self.adapter.effect_list_valid(at=self.clock()), supported)
-        self.clock.advance(900)
-        self.assertEqual(self.adapter.effect_list_valid(at=self.clock()), supported)
-        self.clock.advance(.0001)
-        self.assertFalse(self.adapter.effect_list_valid(at=self.clock()))
-        self.assertEqual(self.adapter.events, before)
-
 
 def _suite(adapter, mode):
-    class Case(AdapterConformance, unittest.TestCase):
+    class Case(MemoryConformance, unittest.TestCase):
         @staticmethod
         def make_adapter(clock, listed_only):
             return make_memory_adapter(adapter, mode=mode, clock=clock, listed_only=listed_only,
