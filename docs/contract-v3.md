@@ -517,7 +517,7 @@ The composed fake serves all six GET and all21 POST routes above, including targ
 | WLED | Two controllers, active-map gaps/serpentine, grouping/spacing/mirror/reverse sample counts, distinct per-segment currents; reject every preset/config/playlist/geometry/live-override write. Listed-only controller zero controls. Commissioning counts remain unclaimed. |
 | HA | Closed calls only, explicit entity allowlists, filtered WS triggers plus local input filtering, capability/effect intersections, unavailable/bad-token/membership/guard failures, accepted HTTP without state confirmation, ambiguous timeout/late callback. No entity IDs in public outputs. |
 
-Fake-only POST /__fake/control accepts exactly {action:advance,seconds:0..86400}, {action:fault,light:LightId,kind:Fault}, {action:button,light:LightId}, or {action:reset}; replies200 {ok:true}. Fault enum is none/offline/unauthorized/throttle/external-sync/claim-race/timeout-before-write/timeout-after-write/disk-before-replace/disk-after-replace/disk-directory-fsync/layout-change/unknown-current. Production routes are absent404. GET /__fake/capture returns exactly {events:[{light:LightId,operation:read|colour|effect|off|claim|release,at:nonnegative monotonic seconds,points:[PointId,...]}]}. No raw headers/URLs/payloads/credentials/session capture; payload assertions use typed nonsecret in-process command models. Reset clears only fake-owned temporary state.
+Fake-only POST /__fake/control accepts exactly {action:advance,seconds:0..86400}, {action:fault,light:LightId,kind:Fault}, {action:button,light:LightId}, or {action:reset}; replies200 {ok:true}. Fault enum is none/offline/unauthorized/throttle/external-sync/claim-race/timeout-before-write/timeout-after-write/disk-before-replace/disk-after-replace/disk-directory-fsync/layout-change/unknown-current, plus the additional QA-only kinds of §11 A5. Production routes are absent404. GET /__fake/capture returns exactly {events:[{light:LightId,operation:read|colour|effect|off|claim|release,at:nonnegative monotonic seconds,points:[PointId,...]}]}. No raw headers/URLs/payloads/credentials/session capture; payload assertions use typed nonsecret in-process command models. Reset clears only fake-owned temporary state.
 
 ## 10. Required evidence and handoff limits
 
@@ -555,4 +555,17 @@ The key is required because the shapes are closed. No v3 producer existed when i
 - **Readers** show that the layout appears after pairing and confirmation.
 
 **A3. Size bound.** `side_source` adds at most 28 encoded bytes per panel or tile object: `,"side_source":"placeholder"`. That is at most 7,168 bytes for 256 panels in a layout answer. Status is unaffected, because geometry is not part of status. The complete-answer bound of 128 KiB and the required serialization check before spatial play (§3, true point/byte ceilings) stay unchanged. The added bytes can only lower the effective point limit, never exceed the bound.
+
+**A4. Invalid layout refusals (§3, §6).** A layout with reason `invalid-layout` (status `unavailable`, null time, revision, geometry and path) refuses spatial work exactly like `orientation-unconfirmed`:
+- the light's capability `spatial` is false;
+- a spatial Start is `(400, unsupported)` from set C;
+- a house member is `refused` with reason `unsupported`;
+- on/off, colour and effects keep their ordinary rules.
+The reason value itself stays `invalid-layout`, so readers can tell it apart from `orientation-unconfirmed`. `cache-stale` remains reserved for missing or expired caches, which an invalid layout is not: it needs a reviewed repair.
+
+**A5. Additional QA-only fake fault kinds (§9).** The fake's `/__fake/control` may accept fault kinds beyond the 13 listed in §9, under these conditions:
+- **Listing.** They are listed exhaustively in the repository's fake documentation (`docs/fake-v3.md`), with every reader-facing state and error word each kind produces.
+- **Reach.** They are reachable only through the fake's `/__fake/control`. They are never part of the production service's routes, answers or configuration.
+- **Unchanged originals.** The 13 kinds of §9 keep their meaning.
+- **No new wire shapes.** Each additional kind only drives the fake into states and refusals this contract already defines.
 
