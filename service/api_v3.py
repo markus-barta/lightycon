@@ -6,18 +6,22 @@ bytes). No function opens a socket, reads a credential, or refreshes an adapter.
 The host supplies bounded, cached adapters and a library implementation. The
 included MemoryLibrary is explicitly a stand-in, never a durable service store.
 Scene starts accept intent; the shared engine must dispatch subsequent frames.
+Durable libraries restore idle runtime at construction and enable a background
+settings/end maintenance thread. Hosts call close() before releasing their
+adapters/state directory; maintain() is also available for deterministic ticks.
 """
 
 from collections import OrderedDict
 from contextlib import contextmanager, ExitStack
-from copy import deepcopy
+from copy import copy, deepcopy
+from dataclasses import replace
 from decimal import Decimal
 import ipaddress
 import json
 import math
 import re
 import secrets
-from threading import Condition, Lock, RLock
+from threading import Condition, Event, Lock, RLock, Thread
 from time import monotonic
 from typing import Callable, Protocol
 
@@ -25,7 +29,7 @@ from .adapters.base import (AdapterError, DispatchContext, DispatchResult, Effec
                             MAX_RESPONSE_BYTES, public_times, valid_text)
 from .lights import LightRegistry
 from .house import DispatchDecision, House, Intent, LibraryView
-from .layout_overlay import ControllerLayouts
+from .layout_overlay import ControllerLayouts, stage_layout_write
 
 MAX_REVISION = 9007199254740991
 TIME_MAX = 253402300799.9999
@@ -219,15 +223,20 @@ class OperationLedger:
 
 
 class Library(Protocol):
-    """Adapt OPS-866 view/request/capture/status/apply callbacks here at merge.
+    """One writer; transaction callbacks run under the bound controller lock.
 
-    commit must enforce the deadline fence and publish once after durability.
-    MemoryLibrary makes no filesystem/durability claim. A production integration
-    must release the runtime lock for I/O and rebase independent runtime changes.
+    transact is called WITHOUT that lock. It recaptures/revalidates a private
+    controller plan after I/O and publishes its effects with the committed view.
     """
     def view(self) -> dict: ...
+    def bind(self, *, lock, capture, saved) -> None: ...
+    def runtime(self) -> dict: ...
+    def transact(self, candidate: dict, *, expect: int | None, deadline: float,
+                 clock: Callable[[], Moment], transaction) -> None: ...
     def commit(self, candidate: dict, *, expect: int | None, deadline: float,
                clock: Callable[[], Moment]) -> None: ...
+    def save_background(self, *, blocking=False): ...
+    def repair(self, *, blocking=False): ...
 
 
 class ControllerPlayback:
@@ -295,9 +304,74 @@ class MemoryLibrary:
                           layout_overlays={}, light_states={}, builtin_overrides={})
         self._factory = deepcopy(programs)
         self.fail = False
+        self.lock, self.serial = RLock(), Lock()
+        self.maintenance_enabled = False
+        self._runtime = {}
+
+    def bind(self, *, lock, capture, saved):
+        self.lock, self.capture, self.saved = lock, capture, saved
+
+    def runtime(self):
+        with self.lock:
+            return {lid: dict(deepcopy(self.state["light_states"].get(lid, {})), **deepcopy(value))
+                    for lid, value in self._runtime.items()}
 
     def view(self):
-        return deepcopy(self.state)
+        with self.lock:
+            return deepcopy(self.state)
+
+    def transact(self, candidate, *, expect, deadline, clock, transaction):
+        # Keep legacy fake commit overrides working on a detached publication.
+        # Their fsync simulation cannot expose its candidate before apply.
+        if not self.serial.acquire(timeout=max(0, deadline - clock().mono)):
+            raise AdapterError("persistence-failed")
+        try:
+            with self.lock:
+                transaction.validate()
+                if candidate["library_revision"] != self.state["library_revision"]:
+                    raise AdapterError("stale")
+                staged = copy(self)
+                staged.state = deepcopy(self.state)
+                proposed = deepcopy(candidate)
+                proposed["library_revision"] += 1
+                proposed["library_pending"] = False
+                transaction.prepare(proposed)
+                self.state["library_pending"] = True
+            try:
+                staged.commit(candidate, expect=expect, deadline=deadline, clock=clock)
+                with self.lock:
+                    transaction.validate()
+                    plan = transaction.prepare(staged.view())
+                    transaction.validate()
+                    self.state = staged.state
+                    transaction.apply(plan)
+                    self._runtime = {lid: {key: deepcopy(p[key]) for key in ("settings", "last_end")}
+                                     for lid, p in transaction.runtime(plan).items()}
+            except Exception:
+                if hasattr(staged, "repair_pending"):
+                    self.repair_pending = staged.repair_pending
+                raise
+            finally:
+                with self.lock:
+                    self.state["library_pending"] = False
+        finally:
+            self.serial.release()
+
+    def save_background(self, *, blocking=False):
+        if not self.serial.acquire(blocking=blocking):
+            return False, None
+        try:
+            with self.lock:
+                captured = self.capture()
+                self._runtime = {lid: {key: deepcopy(p[key]) for key in ("settings", "last_end")}
+                                 for lid, p in captured.items()}
+                self.saved(captured)
+                return True, captured
+        finally:
+            self.serial.release()
+
+    def repair(self, *, blocking=False):
+        return self.save_background(blocking=blocking)[0]
 
     def commit(self, candidate, *, expect, deadline, clock):
         if expect is not None and expect != self.state["library_revision"]:
@@ -312,6 +386,122 @@ class MemoryLibrary:
         self.state = value
 
 
+class _PlanAdapter:
+    """Closed passive facade: record only bounded local publication effects.
+
+    No transport, pairing, frame publication or refresh method is available to
+    a private plan. Config objects and adapter implementations remain shared
+    read-only; only configure_connection replaces the facade's config value.
+    """
+    _reads = frozenset(("truth", "capabilities", "read_layout", "read_effects",
+                        "effect_list_valid", "connection_refusal"))
+
+    def __init__(self, adapter, actions):
+        self._adapter, self._actions, self.config = adapter, actions, adapter.config
+
+    def __getattr__(self, name):
+        if name in self._reads:
+            return getattr(self._adapter, name)
+        raise AttributeError(name)
+
+    def _record(self, method, **value):
+        self._actions.append((self.config.light, method, value))
+        return DispatchResult("accepted")
+
+    def cancel(self):
+        return self._record("cancel")
+
+    def clear_frame(self):
+        return self._record("clear_frame")
+
+    def configure_connection(self, *, mode, fallback):
+        self.config = replace(self.config, mode=mode, fallback=fallback)
+        return self._record("configure_connection", mode=mode, fallback=fallback)
+
+
+class _LibraryTransaction:
+    """Rebasable controller plan. Never installed until durable acknowledgement."""
+    _tables = ("playbacks", "phase_at", "generations", "intents")
+    _house_fields = ("run", "program", "started_at", "run_revision", "members", "intents")
+
+    def __init__(self, api, path, value, before, candidate, at, deadline, created, repaired, overlay, participation):
+        self.api, self.path, self.value = api, path, deepcopy(value)
+        self.before, self.candidate = before, candidate
+        self.at, self.deadline, self.created, self.repaired = at, deadline, created, repaired
+        self.overlay, self.participation = overlay, participation
+        self.response = None
+
+    def validate(self):
+        api, value = self.api, self.value
+        if self.overlay is not None:
+            current = api._view()
+            if current["library_revision"] != self.overlay.base_revision:
+                raise AdapterError("stale")
+            adapter = api.registry.require_control(self.overlay.light).adapter
+            edit = stage_layout_write(value, config=adapter.config,
+                library_revision=current["library_revision"], device=adapter.read_layout(at=api.clock()),
+                overlay=current["layout_overlays"].get(self.overlay.light))
+            if edit != self.overlay:
+                # Observation time may change while geometry stays identical.
+                # Effective revision and membership/placements fence the edit.
+                if (edit.overlay != self.overlay.overlay or edit.layout.revision != self.overlay.layout.revision
+                        or edit.base_layout_revision != self.overlay.base_layout_revision):
+                    raise AdapterError("stale")
+        if self.path == "/api/lights/connection":
+            adapter = api.registry.require_control(value["light"]).adapter
+            prefs = self.candidate["light_states"][value["light"]]
+            refusal = adapter.connection_refusal(mode=prefs["mode"], fallback=prefs["fallback"])
+            if refusal:
+                raise AdapterError(refusal)
+
+    def prepare(self, view):
+        api = self.api
+        shadow = copy(api)
+        for field in self._tables:
+            setattr(shadow, field, deepcopy(getattr(api, field)))
+        actions = []
+        shadow.registry = copy(api.registry)
+        shadow.registry._lights = {lid: replace(entry, adapter=_PlanAdapter(entry.adapter, actions))
+                                   for lid, entry in api.registry._lights.items()}
+        shadow.library = MemoryLibrary(api.factory)
+        shadow.library.state = deepcopy(view)
+        shadow.house = copy(api.house)
+        for field in self._house_fields:
+            setattr(shadow.house, field, deepcopy(getattr(api.house, field)))
+        shadow.house.registry = shadow.registry
+        shadow.house.playbacks = {lid: ControllerPlayback(shadow, lid) for lid in shadow.playbacks}
+        shadow.house.read_library = shadow.house_library
+        shadow.house.read_layout = lambda light, *, at: shadow._layout(light, at)
+        shadow._library_effects(self.path, self.value, self.before, view, api.clock(), self.deadline,
+                               self.repaired, self.participation)
+        # Stable transaction-owned end timestamps avoid another disk write just
+        # because a guard capture happened later. Independent ends stay intact.
+        for lid, playback in shadow.playbacks.items():
+            if playback["last_end"] != api.playbacks[lid]["last_end"] and playback["last_end"] is not None:
+                playback["last_end"]["at"] = self.at.wall
+        projected = shadow.status(at=api.clock())
+        encode_response(dict(id=self.created, status=projected) if self.created else projected)
+        return shadow, actions
+
+    @staticmethod
+    def runtime(plan):
+        return plan[0]._runtime_capture()
+
+    def apply(self, plan):
+        api, (shadow, actions) = self.api, plan
+        for field in self._tables:
+            setattr(api, field, getattr(shadow, field))
+        for field in self._house_fields:
+            setattr(api.house, field, getattr(shadow.house, field))
+        for lid, method, value in actions:
+            api.local_result(getattr(api.registry.get(lid).adapter, method)(**value))
+        api._runtime_saved(api._runtime_capture())
+        view = api._view()
+        view["library_pending"] = False
+        status = api.status(at=api.clock(), view=view)
+        self.response = (201, dict(id=self.created, status=status)) if self.created else (200, status)
+
+
 class APIv3:
     def __init__(self, registry: LightRegistry, library: Library, *, clock, read_guard=None,
                  layouts: Layouts | None = None, allowed_hosts=("127.0.0.1", "localhost"), id_factory=None):
@@ -321,6 +511,7 @@ class APIv3:
         self.allowed_hosts = frozenset(allowed_hosts)
         self.id_factory = id_factory or (lambda: "mine-" + secrets.token_hex(8))
         self.lock, self.operations = RLock(), OperationLedger()
+        self.library_permit = Lock()
         self.operation_lock = Lock()
         self.house_permit = Lock()
         self.controller_permits = {entry.config.adapter.credential_owner: Lock() for entry in registry}
@@ -332,6 +523,7 @@ class APIv3:
         self.playbacks, self.phase_at = {}, {}
         self.generations = {}
         self.intents = {}
+        self.library.bind(lock=self.lock, capture=self._runtime_capture, saved=self._runtime_saved)
         view = library.view()
         self._validate_catalogue(view)
         for light in registry:
@@ -348,6 +540,15 @@ class APIv3:
                 self.playbacks[lid]["playing"] = None
             self.phase_at[lid] = clock().mono
             self.generations[lid] = 0
+        for lid, value in library.runtime().items():
+            if lid not in self.playbacks:
+                continue
+            self.playbacks[lid].update({key: deepcopy(value[key]) for key in
+                ("settings", "last_end", "favourites", "chosen") if key in value})
+            adapter = registry.get(lid).adapter
+            if not adapter.config.listed_only and (adapter.config.mode != value.get("mode", adapter.config.mode)
+                    or adapter.config.fallback != value.get("fallback", adapter.config.fallback)):
+                self.local_result(adapter.configure_connection(mode=value["mode"], fallback=value["fallback"]))
         self.house = House(registry, {lid: ControllerPlayback(self, lid) for lid in self.playbacks},
             self.house_library, clock=clock, lock=self.lock, read_guard=read_guard,
             read_layout=lambda light, *, at: self._layout(light, at))
@@ -356,6 +557,52 @@ class APIv3:
         if self.reserved_status_bytes > MAX_RESPONSE_BYTES:
             raise AdapterError("size-limit")
         encode_response(self.status())
+        self._runtime_saved(self._runtime_capture())
+        self._maintenance_stop = Event()
+        self._maintenance_thread = None
+        if getattr(library, "maintenance_enabled", False):
+            self._maintenance_thread = Thread(target=self._maintain, daemon=True)
+            self._maintenance_thread.start()
+
+    def _runtime_capture(self):
+        """Called under lock; never store running/sent, phase or house state."""
+        return {lid: dict(settings=deepcopy(p["settings"]), last_end=deepcopy(p["last_end"]),
+                          running=p["running"], sent=deepcopy(p["now"]["sent"]))
+                for lid, p in self.playbacks.items()}
+
+    @staticmethod
+    def _persisted_runtime(runtime):
+        return {lid: {key: deepcopy(p[key]) for key in ("settings", "last_end")}
+                for lid, p in runtime.items()}
+
+    def _runtime_saved(self, captured):
+        self._saved_runtime = self._persisted_runtime(captured)
+
+    def maintain(self):
+        """One nonblocking maintenance pass, with I/O outside the state lock.
+
+        A saver clears dirty only for its captured settings/end image. Changes
+        arriving during its write remain dirty for the next pass. Repair uses
+        that same writer and can never replay a rejected library transaction.
+        """
+        with self.lock:
+            dirty = self._persisted_runtime(self._runtime_capture()) != self._saved_runtime
+            repair = getattr(self.library, "repair_pending", False)
+        if repair:
+            return self.library.repair(blocking=False)
+        if dirty:
+            return self.library.save_background(blocking=False)[0]
+        return True
+
+    def _maintain(self):
+        while not self._maintenance_stop.wait(.1):
+            self.maintain()
+
+    def close(self):
+        """Stop maintenance; native blocked storage cannot delay shutdown."""
+        self._maintenance_stop.set()
+        if self._maintenance_thread is not None:
+            self._maintenance_thread.join(.2)
 
     def _view(self):
         return self.library.view()
@@ -1043,6 +1290,15 @@ class APIv3:
                 light = value.get("light", "pendant")
                 self.registry.require_control(light)
                 self.clear(light, self.clock(), "user", "default" if value["look"] == "warm" else value["look"])
+        if path in LIBRARY_ROUTES:
+            # Serialize staging without retaining the runtime lock across the
+            # writer queue, fsync, replace, rebase or deadline wait.
+            with self._permit(self.library_permit, deadline, library=True):
+                with self._permit(self.lock, deadline, library=True):
+                    transaction = self._execute_post(path, value, self.clock(), deadline)
+                self.library.transact(transaction.candidate, expect=value.get("expect"),
+                    deadline=deadline, clock=self.clock, transaction=transaction)
+                return transaction.response
         # Never wait for controller/transport admission with the state lock held.
         with self._actions(path, value, deadline):
             return self._execute_post(path, value, at, deadline)
@@ -1200,9 +1456,8 @@ class APIv3:
     def _library(self, path, value, at, deadline):
         candidate = self._view()
         before = deepcopy(candidate)
-        runtime = deepcopy(self.playbacks)
-        affected = set()
         action, created, repaired = path.rsplit("/", 1)[1], None, None
+        overlay = participation = None
         if path.startswith("/api/scenes/") and action in ROOT_ACTIONS:
             required = {"scene"} if action == "create" else {"id", "scene"} if action in ("update", "override") else {"id"}
             self._keys(value, required, required, expect=True)
@@ -1308,6 +1563,11 @@ class APIv3:
                 if not self.layouts:
                     raise AdapterError("unsupported")
                 self.layouts.stage(self, value, candidate, at)
+                overlay = stage_layout_write(value, config=light.adapter.config,
+                    library_revision=before["library_revision"], device=light.adapter.read_layout(at=at),
+                    overlay=before["layout_overlays"].get(lid))
+                if candidate["layout_overlays"].get(lid) != overlay.overlay:
+                    raise AdapterError("stale")
             elif path == "/api/lights/connection":
                 self._keys(value, {"light", "mode", "fallback"}, {"light", "mode"}, expect=True)
                 if value["mode"] not in ("direct", "home-assistant") or "fallback" in value and type(value["fallback"]) is not bool:
@@ -1323,6 +1583,21 @@ class APIv3:
                     raise AdapterError("bad-request")
                 prefs["house_enabled"] = value["enabled"]
         self._validate_catalogue(candidate)
+        if path == "/api/lights/participation":
+            participation = self.house.stage_participation(value, deadline=deadline)
+        transaction = _LibraryTransaction(self, path, value, before, candidate, at, deadline,
+                                          created, repaired, overlay, participation)
+        transaction.validate()
+        proposed = deepcopy(candidate)
+        proposed["library_revision"] += 1
+        proposed["library_pending"] = False
+        transaction.prepare(proposed)  # full response reservation before staging
+        return transaction
+
+    def _library_effects(self, path, value, before, candidate, at, deadline, repaired, participation):
+        """Apply to a PRIVATE controller only; adapter effects are recorded."""
+        runtime = self.playbacks
+        affected = set()
         # Stage no-look selection repairs without touching runtime before commit.
         if repaired:
             replacement = next((p for p in candidate["programs"] if p["id"] == "rainbow"),
@@ -1342,22 +1617,9 @@ class APIv3:
                 elif p["now"]["sent"] and p["now"]["sent"]["program"] == repaired:
                     affected.add(lid)
                     p["now"]["sent"] = None
-        candidate["library_revision"] += 1
-        projected = self.status(at=at, view=candidate, playbacks=runtime)
-        encode_response(dict(id=created, status=projected) if created else projected)
-        candidate["library_revision"] -= 1
-        def commit():
-            self._check_deadline(deadline, library=True)
-            self.library.commit(candidate, expect=value.get("expect"), deadline=deadline, clock=self.clock)
-        if path == "/api/lights/participation" and self.house:
-            edit = self.house.stage_participation(value, deadline=deadline)
-            if not self.house.participation_current(edit):
-                raise AdapterError("stale")
-            commit()
-            prepared = self.house.prepare_participation(edit, deadline=deadline)
+        if participation is not None:
+            prepared = self.house.prepare_participation(participation, deadline=deadline)
             self.house.publish_participation(prepared, library=self.house_library())
-        else:
-            commit()
         if repaired:
             for lid in affected:
                 self.playbacks[lid] = runtime[lid]
@@ -1415,8 +1677,6 @@ class APIv3:
                 self.generations[lid] += 1
                 self.local_result(self.registry.get(lid).adapter.cancel())
                 self._queue_scene(lid, at)
-        status = self.status(at=at)
-        return (201, dict(id=created, status=status)) if created else (200, status)
 
 def handle_request(api: APIv3, request: dict):
     return api.handle(request)

@@ -22,6 +22,8 @@ class IntegrationTests(fixture.Base):
         self.restart()
 
     def close(self):
+        if hasattr(self, "api"):
+            self.api.close()
         fixture.settle(self.library)
         if self.fake:
             self.fake.close()
@@ -39,15 +41,6 @@ class IntegrationTests(fixture.Base):
         self.api = APIv3(self.fake.registry, self.library, clock=self.fake.clock,
             layouts=lib.Layouts(), id_factory=lambda: "mine-" + format(next(identifiers), "016x"),
             read_guard=lambda light, *, at: getattr(self.fake.registry.get(light).adapter, "guard_observation", None))
-        # Explicit startup host boundary: install detached persisted state idle.
-        # APIv3 currently does not call this itself. No running/sent/job is stored.
-        for lid, value in self.library.runtime().items():
-            self.api.playbacks[lid].update({k: deepcopy(value[k]) for k in ("settings", "last_end", "favourites", "chosen")})
-            adapter = self.api.registry.get(lid).adapter
-            if adapter.config.listed_only:
-                continue
-            reply = adapter.configure_connection(mode=value["mode"], fallback=value["fallback"])
-            self.assertIsNone(reply.error)
 
     def get(self, path="/api/status"):
         return handle_request(self.api, boundary.request(path))

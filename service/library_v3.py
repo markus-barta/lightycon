@@ -13,9 +13,9 @@ Callbacks must never do I/O. One writer covers every replacement, including
 repair. Runtime changes are recaptured before publication and cannot be revived.
 The host processes due timers under that lock before returning a capture.
 
-APIv3's current Library protocol can store catalogue/targets/overlays directly;
-its controller-held commit and post-commit effects still need the host integration
-described above. This module does not monkeypatch that controller or start output.
+APIv3 binds these callbacks at construction and passes its complete private
+runtime/effect plan to transact(). Background maintenance uses the same writer.
+No running flags, frames, house runs or adapter recovery journals are persisted.
 """
 
 from copy import deepcopy
@@ -250,6 +250,8 @@ class Library:
         self.clock, self.log = clock, log
         self.lock = lock if lock is not None else threading.RLock()
         self.capture, self.project, self.apply = capture, project, apply
+        self.saved = None
+        self.maintenance_enabled = True
         self.configs = {config.light: config for config in configs}
         self.serial = threading.Lock()
         self.pending, self.repair_pending, self.invalid = False, False, False
@@ -262,6 +264,23 @@ class Library:
         self.factory_ids = tuple(p["id"] for p in self._factory)
         self.state = self._defaults()
         self._load()
+
+    def bind(self, *, lock, capture, saved):
+        """Install the idle controller boundary before serving any requests."""
+        self.lock, self.capture, self.saved = lock, capture, saved
+
+    def transact(self, candidate, *, expect, deadline, clock, transaction):
+        return self.commit(candidate, expect=expect, deadline=deadline, clock=clock, transaction=transaction)
+
+    def _prepare(self, staged, transaction, *, at=None):
+        if transaction is None:
+            snapshot, effects = self._rebase(staged, self._capture(), at=at)
+            return snapshot, effects
+        proposed = self._view(staged)
+        proposed["library_pending"] = False
+        plan = transaction.prepare(proposed)
+        snapshot, _ = self._rebase(staged, transaction.runtime(plan), at=at)
+        return snapshot, plan
 
     def _default_light(self, lid):
         config = self.configs.get(lid)
@@ -574,7 +593,7 @@ class Library:
             if expect != self.state["library_revision"]:
                 raise AdapterError("stale")
 
-    def commit(self, candidate, *, expect, deadline, clock):
+    def commit(self, candidate, *, expect, deadline, clock, transaction=None):
         fence = _Fence(deadline, clock)
         if not self.serial.acquire(timeout=fence.remaining()):
             raise AdapterError("persistence-failed")
@@ -588,13 +607,15 @@ class Library:
                 fence.check()
                 try:
                     staged = self._from_view(candidate)
-                    self._rebase(staged, self._capture())  # validation/size before any I/O
+                    if transaction is not None:
+                        transaction.validate()
+                    self._prepare(staged, transaction)  # validation/size before any I/O
                 except AdapterError:
                     raise
                 except (ValueError, KeyError, TypeError, UnicodeError, RecursionError, OverflowError):
                     raise AdapterError("bad-request") from None
                 self.pending = True
-            worker = threading.Thread(target=self._commit_worker, args=(staged, expect, fence), daemon=True)
+            worker = threading.Thread(target=self._commit_worker, args=(staged, expect, fence, transaction), daemon=True)
             try:
                 worker.start()
             except Exception:
@@ -613,9 +634,18 @@ class Library:
         finally:
             self.serial.release()
 
-    def _commit_worker(self, staged, expect, fence):
+    def _commit_worker(self, staged, expect, fence, transaction=None):
         acquired, published, wrote_candidate = False, False, False
+        refusal = None
         at = self.clock()
+        def revalidate():
+            nonlocal refusal
+            if transaction is not None:
+                try:
+                    transaction.validate()
+                except AdapterError as error:
+                    refusal = error.word
+                    raise
         try:
             acquired = self.store.writer.acquire(timeout=fence.remaining())
             if not acquired:
@@ -624,26 +654,32 @@ class Library:
                 fence.check()
                 with self.lock:
                     self._expect(expect)
-                    snapshot, effects = self._rebase(staged, self._capture(), at=at)
+                    revalidate()
+                    snapshot, effects = self._prepare(staged, transaction, at=at)
                 self.store.write(snapshot, fence=fence.check)
                 wrote_candidate = True
                 # guard and state lock serialize timeout rejection with publish.
                 with fence.guard, self.lock:
                     fence.check()
                     self._expect(expect)
-                    current, effects = self._rebase(staged, self._capture(), at=at)
+                    revalidate()
+                    current, effects = self._prepare(staged, transaction, at=at)
                     if current != snapshot:
                         continue
+                    revalidate()
+                    fence.check()
                     self.state = snapshot
                     published = True
-                    if self.apply:
+                    if transaction is not None:
+                        transaction.apply(effects)
+                    elif self.apply:
                         self.apply(deepcopy(effects))
                     self.pending = False
                     fence.done.set()
                     return
             raise AdapterError("persistence-failed")
         except Exception as error:
-            word = ("internal" if published else "stale" if isinstance(error, AdapterError)
+            word = ("internal" if published else refusal if refusal is not None else "stale" if isinstance(error, AdapterError)
                     and error.word == "stale" else "persistence-failed")
             needs_repair = wrote_candidate or isinstance(error, SnapshotFailure) and error.replaced
             with fence.guard, self.lock:
@@ -670,6 +706,8 @@ class Library:
             with self.lock:
                 self.state = snapshot
                 self.repair_pending = False
+                if self.saved:
+                    self.saved(captured)
             return True, captured
         except Exception:
             self.log(PERSISTENCE_FAILURE)

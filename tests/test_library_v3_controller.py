@@ -1,0 +1,438 @@
+"""Controller/durable-writer races, using only guarded in-memory devices."""
+
+from copy import deepcopy
+from dataclasses import replace
+from itertools import count
+import threading
+import unittest
+
+from service.api_v3 import APIv3, MemoryLibrary
+from service import library_v3 as lib
+import test_api_v3 as boundary
+import test_library_v3 as fixture
+
+
+class ControllerTests(fixture.Base):
+    def setUp(self):
+        super().setUp()
+        self.fake = None
+        self.counter = 0
+        self.addCleanup(self.close)
+        self.restart()
+
+    def close(self):
+        if self.fake is not None:
+            if hasattr(self.api, "close"):
+                self.api.close()
+            fixture.settle(self.library)
+            self.fake.close()
+            self.fake = None
+
+    def restart(self, *, background=False):
+        self.close()
+        self.fake = boundary.fake.Runtime()
+        self.startup_capture = self.fake.capture()
+        self.store = lib.SnapshotStore(self.directory)
+        self.library = lib.Library(self.store, boundary.fake.factory_catalogue,
+            configs=[entry.config.adapter for entry in self.fake.registry],
+            clock=lambda: self.fake.clock().wall)
+        self.library.maintenance_enabled = background
+        identifiers = count(1)
+        self.api = APIv3(self.fake.registry, self.library, clock=self.fake.clock,
+            layouts=lib.Layouts(), id_factory=lambda: "mine-" + format(next(identifiers), "016x"),
+            read_guard=lambda light, *, at: getattr(self.fake.registry.get(light).adapter, "guard_observation", None))
+
+    def get(self, path="/api/status"):
+        return self.api.handle(boundary.request(path))
+
+    def post(self, path, **value):
+        self.counter += 1
+        if path not in ("/api/settings", "/api/start", "/api/stop", "/api/house/stop"):
+            value.setdefault("expect", self.library.view()["library_revision"])
+        return self.api.handle(boundary.request(path, dict(contract_version=3, **value), counter=self.counter))
+
+    def start(self, callback):
+        result, done = [], threading.Event()
+        def run():
+            try:
+                result.append(callback())
+            except BaseException as error:
+                result.append(error)
+            finally:
+                done.set()
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.addCleanup(lambda: thread.join(4))
+        return result, done, thread
+
+    def hold(self, stage="after-file-fsync"):
+        entered, release = threading.Event(), threading.Event()
+        used = []
+        def checkpoint(point):
+            if point == stage and not used:
+                used.append(True)
+                entered.set()
+                if not release.wait(4):
+                    raise OSError("test barrier expired")
+        self.store.checkpoint = checkpoint
+        self.addCleanup(release.set)
+        return entered, release
+
+    def state(self):
+        with self.api.lock:
+            return deepcopy((self.api.playbacks, self.api.phase_at, self.api.generations,
+                self.api.intents, self.api.house.run, self.api.house.program, self.api.house.members,
+                self.api.house.intents, self.fake.capture(),
+                {entry.config.adapter.light: entry.adapter.config for entry in self.api.registry}))
+
+    def test_committed_status_targets_and_house_reads_complete_during_disk_io(self):
+        entered, release = self.hold("before-directory-fsync")
+        result, done, writer = self.start(lambda: self.post("/api/scenes/hide", id="rainbow"))
+        self.assertTrue(entered.wait(2))
+        reads, read_done, reader = self.start(lambda: [self.get(path) for path in
+            ("/api/status", "/api/scenes/rainbow/targets", "/api/house/status")])
+        try:
+            self.assertTrue(read_done.wait(.5), "controller reads blocked behind library disk I/O")
+            status, targets, house = reads[0]
+            self.assertEqual([status[0], targets[0], house[0]], [200, 200, 200])
+            for response in (status[1], targets[1], house[1]):
+                self.assertEqual(response["library_revision"], 0)
+                self.assertTrue(response["library_pending"])
+            self.assertTrue(any(p["id"] == "rainbow" for p in status[1]["programs"]))
+            self.assertEqual(status[1]["settings"]["program"], "rainbow")
+            self.assertFalse(done.is_set())
+        finally:
+            release.set()
+            writer.join(4)
+            reader.join(4)
+        self.assertEqual(result[0][0], 200)
+        self.assertFalse(result[0][1]["library_pending"])
+        self.assertNotEqual(self.disk()["settings"]["program"], "rainbow")
+
+    def test_settings_and_foreign_end_rebase_during_hide_without_reviving(self):
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        entered, release = self.hold()
+        result, _, writer = self.start(lambda: self.post("/api/scenes/hide", id="rainbow"))
+        self.assertTrue(entered.wait(2))
+        settings, done, slider = self.start(lambda: self.post("/api/settings", light="strip", brightness=23, round=97))
+        try:
+            self.assertTrue(done.wait(.5), "settings blocked behind disk I/O")
+            self.assertEqual(settings[0][0], 200)
+            with self.api.lock:
+                self.api.clear("strip", self.fake.clock(), "foreign")
+            end = deepcopy(self.api.playbacks["strip"]["last_end"])
+        finally:
+            release.set()
+            writer.join(4)
+            slider.join(4)
+        self.assertEqual(result[0][0], 200)
+        playback = self.api.playbacks["strip"]
+        self.assertFalse(playback["running"])
+        self.assertEqual(playback["last_end"], end)
+        self.assertEqual(playback["settings"]["brightness"], 23)
+        self.assertEqual(playback["settings"]["round"], 97)
+        self.assertEqual(self.disk()["light_states"]["strip"]["settings"], playback["settings"])
+        self.assertEqual(self.disk()["light_states"]["strip"]["last_end"], end)
+
+    def test_new_independent_selection_and_timer_survive_disk_rebase(self):
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        entered, release = self.hold()
+        result, _, writer = self.start(lambda: self.post("/api/scenes/hide", id="rainbow"))
+        self.assertTrue(entered.wait(2))
+        try:
+            other = next(p["id"] for p in self.library.view()["programs"] if p["id"] != "rainbow")
+            self.assertEqual(self.post("/api/settings", light="strip", program=other)[0], 200)
+            with self.api.lock:
+                self.api.clear("strip", self.fake.clock(), "timer", "off")
+        finally:
+            release.set()
+            writer.join(4)
+        self.assertEqual(result[0][0], 200)
+        saved = self.disk()["light_states"]["strip"]
+        self.assertEqual(saved["settings"]["program"], other)
+        self.assertEqual(saved["last_end"]["reason"], "timer")
+        self.assertEqual(saved["last_end"]["look"], "off")
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+
+    def test_persistence_failure_applies_no_runtime_house_connection_or_frame_effect(self):
+        self.assertEqual(self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})[0], 200)
+        self.assertEqual(self.post("/api/house/start", program="rainbow")[0], 200)
+        cases = [
+            ("/api/scenes/hide", dict(id="rainbow")),
+            ("/api/lights/connection", dict(light="strip", mode="home-assistant")),
+            ("/api/lights/participation", dict(light="strip", enabled=False)),
+            ("/api/scenes/target", dict(id="rainbow", light="strip", target=None)),
+        ]
+        for path, value in cases:
+            for point in ("before-file-fsync", "after-replace", "before-directory-fsync"):
+                with self.subTest(path=path, point=point):
+                    before, view = self.state(), self.library.view()
+                    failed = []
+                    def fail(stage):
+                        if stage == point and not failed:
+                            failed.append(True)
+                            raise OSError()
+                    self.store.checkpoint = fail
+                    self.assertEqual(self.post(path, **value), (500, {"error": "persistence-failed"}))
+                    fixture.settle(self.library)
+                    self.assertEqual(self.state(), before)
+                    self.assertEqual(self.library.view(), view)
+                    replay = boundary.request(path, dict(contract_version=3, expect=view["library_revision"], **value),
+                                              counter=self.counter)
+                    self.assertEqual(self.api.handle(replay), (409, {"error": "stale"}))
+        self.store.checkpoint = lambda _: None
+
+    def test_connection_and_opt_out_end_are_in_the_acknowledged_snapshot(self):
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        self.assertEqual(self.post("/api/lights/connection", light="strip", mode="home-assistant")[0], 200)
+        saved = self.disk()["light_states"]["strip"]
+        self.assertEqual(saved["mode"], "home-assistant")
+        self.assertEqual(saved["last_end"], self.api.playbacks["strip"]["last_end"])
+        self.assertIsNotNone(saved["last_end"])
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+        self.assertEqual(self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})[0], 200)
+        self.assertEqual(self.post("/api/house/start", program="rainbow")[0], 200)
+        self.assertEqual(self.post("/api/lights/participation", light="strip", enabled=False)[0], 200)
+        saved = self.disk()["light_states"]["strip"]
+        self.assertFalse(saved["house_enabled"])
+        self.assertEqual(saved["last_end"], self.api.playbacks["strip"]["last_end"])
+        self.assertEqual(self.api.house.members["strip"][1], "opt-out")
+
+    def test_participation_join_persists_loaded_recipe_settings(self):
+        self.assertEqual(self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})[0], 200)
+        self.assertEqual(self.post("/api/lights/participation", light="strip", enabled=False)[0], 200)
+        self.assertEqual(self.post("/api/settings", light="strip", brightness=17, round=79)[0], 200)
+        self.assertEqual(self.post("/api/house/start", program="rainbow")[0], 200)
+        self.assertEqual(self.post("/api/lights/participation", light="strip", enabled=True)[0], 200)
+        self.assertTrue(self.api.playbacks["strip"]["running"])
+        settings = self.api.playbacks["strip"]["settings"]
+        self.assertNotEqual(settings["brightness"], 17)
+        self.assertEqual(self.disk()["light_states"]["strip"]["settings"], settings)
+
+    def test_house_stop_during_join_save_cannot_be_revived_at_publication(self):
+        self.assertEqual(self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})[0], 200)
+        self.assertEqual(self.post("/api/lights/participation", light="strip", enabled=False)[0], 200)
+        self.assertEqual(self.post("/api/house/start", program="rainbow")[0], 200)
+        entered, release = self.hold()
+        result, _, writer = self.start(lambda: self.post("/api/lights/participation", light="strip", enabled=True))
+        self.assertTrue(entered.wait(2))
+        stopped, stop_done, stopper = self.start(lambda: self.post("/api/house/stop", look="off"))
+        try:
+            self.assertTrue(stop_done.wait(.5), "house stop blocked behind library disk I/O")
+            self.assertEqual(stopped[0][0], 200)
+        finally:
+            release.set()
+            writer.join(4)
+            stopper.join(4)
+        self.assertEqual(result[0][0], 200)
+        self.assertTrue(self.disk()["light_states"]["strip"]["house_enabled"])
+        self.assertTrue(all(not p["running"] for p in self.api.playbacks.values()))
+        self.assertFalse(any(intent.operation == "start" and intent.light == "strip"
+                             for intent in self.api.house.intents))
+
+    def test_restart_restores_settings_end_and_preferences_without_runtime_activity(self):
+        self.assertEqual(self.post("/api/settings", light="strip", brightness=29, round=103, end="off")[0], 200)
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        with self.api.lock:
+            self.api.clear("strip", self.fake.clock(), "timer", "off")
+        self.assertEqual(self.post("/api/settings", brightness=42, offset=123)[0], 200)
+        self.assertEqual(self.post("/api/chosen", light="strip", chosen="6")[0], 200)
+        self.assertEqual(self.post("/api/lights/participation", light="area", enabled=False)[0], 200)
+        self.assertEqual(self.post("/api/lights/connection", light="strip", mode="home-assistant", fallback=True)[0], 200)
+        self.assertEqual(self.post("/api/start", light="pendant")[0], 200)
+        # A plain library acknowledgement captures the independent latest run's
+        # settings/end, while none of its active runtime is serialized.
+        self.assertEqual(self.post("/api/chosen", chosen="5")[0], 200)
+        disk = self.disk()
+        before_bytes = (self.directory / "settings.json").read_bytes()
+        self.restart()
+        self.assertEqual((self.directory / "settings.json").read_bytes(), before_bytes)
+        status = self.get()[1]
+        self.assertEqual(status["settings"], disk["settings"])
+        strip = next(e for e in status["lights"] if e["id"] == "strip")
+        for key in ("settings", "last_end", "favourites", "chosen"):
+            self.assertEqual(strip["playback"][key], disk["light_states"]["strip"][key])
+        self.assertEqual(strip["mode"], "home-assistant")
+        self.assertTrue(strip["connection"]["fallback"])
+        self.assertFalse(next(e for e in status["lights"] if e["id"] == "area")["house_enabled"])
+        self.assertEqual(status["chosen"], "5")
+        self.assertTrue(all(not e["playback"]["running"] and e["playback"]["now"]["sent"] is None
+                            for e in status["lights"]))
+        self.assertIsNone(self.get("/api/house/status")[1]["run"])
+        self.assertEqual(self.fake.capture(), self.startup_capture)
+
+    def test_automatic_background_save_persists_settings_and_end_without_revision_change(self):
+        self.restart(background=True)
+        saved = threading.Event()
+        self.store.checkpoint = lambda stage: saved.set() if stage == "after-directory-fsync" else None
+        self.assertEqual(self.post("/api/settings", brightness=24)[0], 200)
+        with self.api.lock:
+            self.api.clear("strip", self.fake.clock(), "foreign")
+        self.assertTrue(saved.wait(2), "no automatic settings/end save")
+        self.api.close()
+        fixture.settle(self.library)
+        disk = self.disk()
+        self.assertEqual(disk["library_revision"], 0)
+        self.assertEqual(disk["settings"]["brightness"], 24)
+        self.assertEqual(disk["light_states"]["strip"]["last_end"]["reason"], "foreign")
+
+    def test_background_save_keeps_newer_settings_dirty(self):
+        self.assertEqual(self.post("/api/settings", brightness=21)[0], 200)
+        entered, release = self.hold()
+        result, _, saver = self.start(self.api.maintain)
+        self.assertTrue(entered.wait(2))
+        try:
+            self.assertEqual(self.post("/api/settings", brightness=22)[0], 200)
+        finally:
+            release.set()
+            saver.join(4)
+        self.assertEqual(result, [True])
+        self.assertEqual(self.disk()["settings"]["brightness"], 21)
+        self.assertNotEqual(self.api._saved_runtime, self.api._persisted_runtime(self.api._runtime_capture()))
+        self.assertTrue(self.api.maintain())
+        self.assertEqual(self.disk()["settings"]["brightness"], 22)
+        self.assertEqual(self.disk()["library_revision"], 0)
+
+    def test_maintenance_repairs_committed_revision_and_independent_settings(self):
+        self.store.checkpoint = lambda stage: (_ for _ in ()).throw(OSError()) if stage == "after-replace" else None
+        self.assertEqual(self.post("/api/scenes/hide", id="rainbow"), (500, {"error": "persistence-failed"}))
+        fixture.settle(self.library)
+        self.assertTrue(self.library.repair_pending)
+        self.assertEqual(self.post("/api/settings", brightness=32)[0], 200)
+        self.assertEqual(self.post("/api/chosen", chosen="6"), (500, {"error": "persistence-failed"}))
+        self.store.checkpoint = lambda _: None
+        self.assertTrue(self.api.maintain())
+        self.assertFalse(self.library.repair_pending)
+        disk = self.disk()
+        self.assertEqual(disk["library_revision"], 0)
+        self.assertNotIn("rainbow", disk["hidden_builtins"])
+        self.assertEqual(disk["settings"]["brightness"], 32)
+        self.assertEqual(disk["chosen"], "4")
+
+    def test_overlay_revalidates_current_geometry_after_disk_io(self):
+        for change in ("coordinates", "membership", "unsupported"):
+            with self.subTest(change=change):
+                layout = self.get("/api/lights/area/layout")[1]["layout"]
+                adapter = self.api.registry.get("area").adapter
+                original = adapter.read_layout
+                device = original(at=self.fake.clock())
+                entered, release = self.hold("after-directory-fsync")
+                result, _, writer = self.start(lambda: self.post("/api/lights/layout", light="area",
+                    base_revision=layout["revision"], points=[dict(point=layout["path"]["points"][0]["id"], x=.2, y=.3)]))
+                self.assertTrue(entered.wait(2))
+                try:
+                    if change == "unsupported":
+                        from service.adapters.base import Layout
+                        changed = Layout("unavailable", reason="invalid-layout")
+                    elif change == "membership":
+                        geometry = deepcopy(device.geometry)
+                        geometry["channels"][0]["members"][0]["index"] = 10
+                        changed = replace(device, geometry=geometry)
+                    else:
+                        path = deepcopy(device.path)
+                        path["points"][0]["x"] = .2345
+                        changed = replace(device, path=path)
+                    adapter.read_layout = lambda *, at=None: changed
+                finally:
+                    release.set()
+                    writer.join(4)
+                try:
+                    self.assertEqual(result, [(400 if change == "unsupported" else 409,
+                                              {"error": "unsupported" if change == "unsupported" else "stale"})])
+                    fixture.settle(self.library)
+                    self.assertEqual(self.library.view()["library_revision"], 0)
+                    self.assertNotIn("area", self.library.view()["layout_overlays"])
+                    self.assertNotIn("area", self.disk()["layout_overlays"])
+                finally:
+                    adapter.read_layout = original
+
+    def test_stale_overlay_base_and_expect_consume_the_library_counter(self):
+        layout = self.get("/api/lights/area/layout")[1]["layout"]
+        point = layout["path"]["points"][0]["id"]
+        self.assertEqual(self.post("/api/lights/layout", light="area", base_revision=layout["revision"],
+                                  points=[dict(point=point, x=.2, y=.3)])[0], 200)
+        self.assertEqual(self.post("/api/lights/layout", light="area", base_revision=layout["revision"], reset=True),
+                         (409, {"error": "stale"}))
+        self.assertEqual(self.post("/api/lights/layout", light="area", base_revision=layout["revision"], reset=True, expect=0),
+                         (409, {"error": "stale"}))
+        self.assertEqual(self.library.view()["library_revision"], 1)
+
+    def test_overlay_change_during_final_plan_projection_is_rechecked_before_publish(self):
+        layout = self.get("/api/lights/area/layout")[1]["layout"]
+        adapter = self.api.registry.get("area").adapter
+        original = adapter.read_layout
+        device = original(at=self.fake.clock())
+        path = deepcopy(device.path)
+        path["points"][0]["x"] = .2345
+        changed = replace(device, path=path)
+        entered, release = self.hold("after-directory-fsync")
+        result, _, writer = self.start(lambda: self.post("/api/lights/layout", light="area",
+            base_revision=layout["revision"], points=[dict(point=layout["path"]["points"][0]["id"], x=.2, y=.3)]))
+        self.assertTrue(entered.wait(2))
+        reads = []
+        def drift(*, at=None):
+            reads.append(True)
+            return device if len(reads) == 1 else changed
+        try:
+            adapter.read_layout = drift
+        finally:
+            release.set()
+            writer.join(4)
+        try:
+            self.assertEqual(result, [(409, {"error": "stale"})])
+            fixture.settle(self.library)
+            self.assertEqual(self.disk()["library_revision"], 0)
+            self.assertNotIn("area", self.disk()["layout_overlays"])
+        finally:
+            adapter.read_layout = original
+
+    def test_same_expect_concurrent_clients_publish_one_transaction(self):
+        entered, release = self.hold()
+        first, _, writer = self.start(lambda: self.post("/api/chosen", chosen="5", expect=0))
+        self.assertTrue(entered.wait(2))
+        second, _, waiter = self.start(lambda: self.api.handle(boundary.request("/api/chosen",
+            dict(contract_version=3, expect=0, chosen="6"), client="aaaaaaaaaaaaaaaa")))
+        release.set()
+        writer.join(4)
+        waiter.join(4)
+        self.assertEqual(first[0][0], 200)
+        self.assertEqual(second, [(409, {"error": "stale"})])
+        self.assertEqual(self.disk()["chosen"], "5")
+        self.assertEqual(self.disk()["library_revision"], 1)
+
+    def test_deadline_fences_a_blocked_api_writer_and_never_applies_late_effects(self):
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        before = self.state()
+        entered, release = self.hold("after-replace")
+        request = boundary.request("/api/scenes/hide", dict(contract_version=3, expect=0, id="rainbow"))
+        request["received_at"] = self.fake.clock().mono - 2.8
+        result, done, writer = self.start(lambda: self.api.handle(request))
+        self.assertTrue(entered.wait(2))
+        try:
+            self.assertTrue(done.wait(1), "request waited for blocked native I/O past its fence")
+            self.assertEqual(result, [(500, {"error": "persistence-failed"})])
+            self.assertEqual(self.state(), before)
+            self.assertFalse(self.get()[1]["library_pending"])
+        finally:
+            release.set()
+            writer.join(4)
+        fixture.settle(self.library)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.disk()["library_revision"], 0)
+        self.assertNotIn("rainbow", self.disk()["hidden_builtins"])
+
+    def test_plain_memory_library_implements_the_controller_transaction_protocol(self):
+        library = MemoryLibrary(boundary.fake.factory_catalogue(self.fake.clock().wall))
+        api = APIv3(self.fake.registry, library, clock=self.fake.clock)
+        self.addCleanup(lambda: getattr(api, "close", lambda: None)())
+        self.assertEqual(api.handle(boundary.request("/api/chosen", dict(contract_version=3, chosen="6")))[0], 200)
+        self.assertEqual(library.view()["library_revision"], 1)
+        self.assertEqual(library.view()["light_states"]["pendant"]["chosen"], "6")
+        library.fail = True
+        self.assertEqual(api.handle(boundary.request("/api/scenes/hide", dict(contract_version=3, id="rainbow"), counter=2)),
+                         (500, {"error": "persistence-failed"}))
+        self.assertEqual(api.playbacks["pendant"]["settings"]["program"], "rainbow")
+
+
+if __name__ == "__main__":
+    unittest.main()
