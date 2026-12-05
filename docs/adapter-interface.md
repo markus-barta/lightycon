@@ -322,7 +322,7 @@ The **availability relaxation** in R2 needs the contract review group's agreemen
 
 ### R2. Availability relaxation (named; not an ordering proof)
 
-This controller drives lights. A late old write shows a wrong colour or power state, which the next observation reveals. On that basis the following bounded sequence is a deliberate **availability relaxation**: the delay values are explicit operational assumptions, not firmware timing guarantees.
+This controller drives lights. A late old write shows a wrong colour or power state, never a safety hazard. Detecting it depends on qualifying observable evidence (see the evidence matrix's unobservable fields) and on the change surviving until it is observed (see R4). On that basis the following bounded sequence is a deliberate **availability relaxation**: the delay values are explicit operational assumptions, not firmware timing guarantees.
 
 1. **Abortive close.** When D passes without a reply, the adapter aborts the connection:
    - `SO_LINGER` is enabled with a zero timeout when the socket is opened;
@@ -383,6 +383,19 @@ This controller drives lights. A late old write shows a wrong colour or power st
   - Well-formed reply entries for entities outside the reviewed binding (groups, templates) do not by themselves create uncertainty, though parsing, bounds and semantic validation still apply. Ignoring them never authorises commanding them.
 - **Guard freshness.** Ping/pong proves transport responsiveness only and never renews guard observation time. In HA mode the Hue sync guard uses approved direct Hue guard reads; without them, Start is `sync-unknown`.
 
+### R3a. Pending contract proposal A6: `subscribe_entities`
+
+Contract §8 and the HA paragraph above currently permit `subscribe_trigger`, which requires an admin user. Proposal A6 is pending agreement by the contract review group and is not in effect until recorded in contract v3 §11. Under A6, the WebSocket `subscribe_entities` replaces `subscribe_trigger` and is readable by a non-admin user:
+- It uses an explicit, non-empty list containing only reviewed bound lights and configured guards. An omitted or empty list would select every permitted entity, so it is refused.
+- The subscription acknowledgement and the complete initial snapshot are validated.
+- Compressed additions, changes and removals are merged correctly.
+- Every entity is filtered locally.
+- Missing required entities or permissions fail closed.
+- A reconnect requires a new acknowledged subscription and initial snapshot.
+- The contract §9 fake requirements follow the same text.
+
+The R3 correlation rules above apply to whichever filtered subscription is in effect.
+
 ### R4. Playback ownership
 
 - **No re-assertion.** During a run, power and brightness (global and segment) are asserted only for the initial accepted intent or an explicitly accepted change. An observed divergence is never a reason to restore our value.
@@ -412,4 +425,3 @@ This controller drives lights. A late old write shows a wrong colour or power st
   - Event-stream loss cancels frames and queued work immediately and never auto-resumes.
   - The warning allowlist covers every field the adapter sends.
   - The strip-end height check uses a stated tolerance of 0.01 of the area bounds.
-
