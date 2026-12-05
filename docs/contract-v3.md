@@ -76,7 +76,7 @@ LayoutSummary = {
  status:"ready"|"stale"|"unavailable"|"unsupported",
  observed_at:Time|null, revision:LowercaseSHA256|null,
  reason:null|"not-paired"|"device-unreachable"|"home-assistant"|"not-supported"
-            |"invalid-layout"|"size-limit"|"listed-only"
+            |"invalid-layout"|"size-limit"|"listed-only"|"orientation-unconfirmed"
 }
 EffectsSummary = {
  status:"ready"|"stale"|"unavailable"|"unsupported", observed_at:Time|null,
@@ -164,7 +164,7 @@ Layout = {
  status:"ready"|"stale"|"unavailable"|"unsupported", observed_at:Time|null,
  revision:LowercaseSHA256|null,
  reason:null|"not-paired"|"device-unreachable"|"home-assistant"|"not-supported"
-            |"invalid-layout"|"size-limit"|"listed-only",
+            |"invalid-layout"|"size-limit"|"listed-only"|"orientation-unconfirmed",
  geometry:Geometry|null, path:Path|null
 }
 Path = {
@@ -178,7 +178,7 @@ Path = {
 
 **Axes, aspect, rotation.** All public x/y drawing coordinates are a front view, as the owner faces the installation: +x right, +y down; origin top left. Nanoleaf geometry centers use these screen axes before global rotation; path centers and drawn panel corners apply global rotation exactly once, with local orientation added for shape drawing. Path x/y normalize each non-collapsed axis of the **device emitting-geometry bounding box**, including panel sizes after global rotation, to [0,1]; a collapsed axis is 0.5. aspect is the physical width/height of that **same box**, not a separate point-center or owner-overlay box. The device box and aspect remain fixed for a given validated device layout; moving owner points never recomputes either or renormalizes x/y. Preserve aspect when drawing: x scales by aspect relative to y. For a collapsed axis use aspect=1 and retain the collapsed coordinate; a strip is drawn as a line. Nonrepresentable/zero non-degenerate aspect refuses invalid-layout rather than silent clamping. Hue front view projects native x/z, with screen x=native x and screen y=-native z; native y is depth, retained only in geometry. Never use native Hue x/y as the screen plane. Adapter transforms convert other native axes to this screen convention before publishing geometry.
 
-Angles are degrees 0<=a<360, zero at the positive screen x direction; positive is clockwise in screen coordinates. Both global_orientation and panel orientation use that convention. A global rotation around bounding-box center uses x'=cx+dx*cos(a)-dy*sin(a), y'=cy+dx*sin(a)+dy*cos(a), then recomputes bounds. Panel orientation rotates its drawn shape around its own center, never its position again. The adapter converts manufacturer-specific zero/direction once. Per-panel side_length must be >0; a device-reported zero draws as a **panel with side length 1 device layout unit**, a known placeholder rather than a measured side length, retaining relative positions and recording the transform in the sanitized fixture. Negative/unknown sizes are invalid, not guessed. Four-place rounding applies to geometry, aspect and positions. Path position rounds nearest-even to four places modulo 1; readers use that published value verbatim, not recomputed angles/distances/ranks.
+Angles are degrees 0<=a<360, zero at the positive screen x direction; positive is clockwise in screen coordinates. Both global_orientation and panel orientation use that convention. A global rotation around bounding-box center uses x'=cx+dx*cos(a)-dy*sin(a), y'=cy+dx*sin(a)+dy*cos(a), then recomputes bounds. Panel orientation rotates its drawn shape around its own center, never its position again. The adapter converts manufacturer-specific zero/direction once. Per-panel side_length must be >0; a device-reported zero uses the **vendor nominal side length for that shape type** (side_source:"nominal"; see §11 A1); only a shape missing from the producer's nominal table draws as a **panel with side length 1 device layout unit** (side_source:"placeholder"), a known placeholder rather than a measured side length, retaining relative positions and recording the transform in the sanitized fixture. Negative/unknown sizes are invalid, not guessed. Four-place rounding applies to geometry, aspect and positions. Path position rounds nearest-even to four places modulo 1; readers use that published value verbatim, not recomputed angles/distances/ranks.
 
 **PointId closed grammar and ordering.** ASCII, at most 16 bytes, no leading zero except 0. Allowed forms: up/down (pendant); channel:<n> with n0..255 (Hue local channel index); panel:<n> with n0..65535 (Nanoleaf stable numeric panel ID); pixel:<x>:<y> with x/y0..4095 (Sky); seg:<s>:<k> with s0..255 and k0..1799 (WLED segment local index and canonical emitting-sample ordinal); entity:<n> with n0..3 (HA binding ordinal). No other prefix/characters, entity IDs or vendor resource UUIDs. IDs are unique per light. Path points sort by ascending published position, then prefix ASCII and numeric components (up before down for pendant); entity samples use numeric entity order. Frame samples follow path order, or entity order for HA. Geometry arrays use local numeric element/channel/panel/segment order; Sky pixels are row-major. The producer pins private-to-local Hue index mapping for the configuration lifetime and treats membership/index reassignment as a layout change; it never exposes resource UUIDs.
 
@@ -198,7 +198,7 @@ HueGeometry = {
 NanoleafGeometry = {
  type:"nanoleaf",global_orientation:0<=a<360,
  panels:[{id:integer0..65535,x:Number,y:Number,orientation:0<=a<360,
-          side_length:PositiveNumber,
+          side_length:PositiveNumber,side_source:"device"|"nominal"|"placeholder",
           shape:"square"|"triangle"|"mini-triangle"|"hexagon"|"line"|"point"|"accessory"|"unknown",
           renderable:boolean},...]
 }
@@ -206,7 +206,8 @@ SkyGeometry = {
  type:"lametric-sky",pixel:{width:integer1..4096,height:integer1..4096},
  triangle:null|{width:integer1..4096,height:integer1..4096},
  tiles:null|[{id:ResourceId,x:Number,y:Number,orientation:0<=a<360,
-              side_length:PositiveNumber,shape:"triangle"},...],
+              side_length:PositiveNumber,side_source:"device"|"nominal"|"placeholder",
+              shape:"triangle"},...],
  fidelity:"canvas"|"physical-tiles"
 }
 WledGeometry = {
@@ -233,6 +234,7 @@ Nanoleaf reads each controller's authenticated panel layout and global orientati
 | Layout no cache / missing auth, offline or invalid | unavailable / not-paired, device-unreachable or invalid-layout | both null | geometry/path null |
 | Layout too large | unavailable / size-limit | both null | geometry/path null; spatial=false |
 | Layout selected HA | unsupported / home-assistant | both null | geometry/path null |
+| Layout with a non-zero global rotation whose direction is not yet confirmed for that device (§11 A2) | unavailable / orientation-unconfirmed | both null | geometry/path null; spatial=false |
 | Layout unsupported function | unsupported / not-supported | both null | geometry/path null |
 | Effects list age<=900 s and known current age<=30 s | ready / null | both non-null | complete items/current |
 | Effects list age<=900 s, current observation age<=30 s but current unknown | ready / unknown-current | both non-null | complete items; current=[] |
@@ -534,3 +536,18 @@ The architect supplies document validation and a conservative size computation, 
 Live QA belongs to a separately authorized coordinator/builder activity. Use fake HA until approved authority is provisioned. Any permitted real-light test must review explicit physical outputs, leave every allowed light as found, and skip unknown/write-only restoration state. All test/restore commands originate in lightycon, obey guard/ownership and never overwrite a later human intent. Listed-only outputs are excluded completely until their owner changes private policy. No script/preset/config edits, encrypted-file access or production-host lab workloads. This drafting run performs none of those actions.
 
 Unresolved implementation evidence is explicitly bounded: Hue busy-claim behavior; installed Canvas temporary-display and WLED map/2D transform semantics; actual HA authority/bindings/filtered-observation support and restoration; optional direct Sky physical topology/on-off/widget classification. These are acceptance gates with safe refusals, not questions pending from this worker. No second opinion, hardware pass, pairing, implementation, push or deployment is claimed. The worker exits after local artifact validation.
+
+## 11. Amendments after agreement
+
+Recorded 2026-12-05 with the contract review group (reader side). The wire changes are listed here and applied inline above.
+
+**A1. Panel side length source (§3).** Every Nanoleaf panel and every Sky tile object carries the required key `side_source:"device"|"nominal"|"placeholder"`:
+- `device`: the device reported a side length above zero, and that value is published.
+- `nominal`: the device reported zero, so the producer publishes the vendor's documented nominal side length for that shape type, in the device's own layout units. Readers treat nominal geometry as real geometry. The nominal table lives in the producer source, with its vendor source cited, and a change to it changes the layout revision.
+- `placeholder`: the device reported zero for a shape missing from the nominal table, so the panel draws with side length 1 device layout unit. Readers label such panels as placeholders.
+The key is required because the shapes are closed. No v3 producer existed when it was added. Nanoleaf firmware 5.0.0 and later always reports zero, so `nominal` is the common case.
+
+**A2. Unconfirmed rotation (§2, §3).** A device whose converted global rotation is not 0 has `unavailable / orientation-unconfirmed`, with null time, revision, geometry and path, and `spatial=false`. This lasts until the rotation direction for that device has been confirmed against the real installation. Confirmation is a private configuration change, not a route, like adding a light. Spatial Start is refused exactly as for any other non-ready layout. A device at rotation 0 is unaffected. Readers show that the layout appears after pairing and confirmation.
+
+**A3. Size bound.** `side_source` adds at most 28 encoded bytes per panel or tile object: `,"side_source":"placeholder"`. That is at most 7,168 bytes for 256 panels in a layout answer. Status is unaffected, because geometry is not part of status. The complete-answer bound of 128 KiB and the required serialization check before spatial play (§3, true point/byte ceilings) stay unchanged. The added bytes can only lower the effective point limit, never exceed the bound.
+
