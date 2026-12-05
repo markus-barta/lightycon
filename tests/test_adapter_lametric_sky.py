@@ -2015,6 +2015,280 @@ class RoundSixTests(SkyFixture, unittest.TestCase):
         self.assertEqual(self.fake.commands[-1].operation, "write-stop")
 
 
+class RoundSevenTests(SkyFixture, unittest.TestCase):
+    def overlapping_looks(self, first, second_on, *, readback, stale_body=None):
+        adapter = self.ready()
+        if first == "start":
+            adapter.set_power(False)
+        else:
+            adapter.apply_colours(self.frame())
+        self.clock.advance(5)
+        adapter.refresh("current")
+        self.clock.advance(1)
+        original_display = 67
+        entered, release, stop_waiting = (threading.Event() for _ in range(3))
+        outcomes = {}
+        run, acquire = self.fake.run, adapter._operation.acquire
+
+        def held_reply(exchange, method, path, *args):
+            reply = run(exchange, method, path, *args)
+            if (path.endswith("/display") and method == ("GET" if readback else "PUT")
+                    and not entered.is_set()):
+                entered.set()
+                if not release.wait(4):
+                    raise AssertionError("display reply barrier timed out")
+                if exchange.aborted:
+                    raise OSError("synthetic aborted readback")
+                if stale_body is not None:
+                    reply = replace(reply, body=stale_body)
+            return reply
+
+        def queued(*args, **kwargs):
+            if kwargs.get("priority"):
+                stop_waiting.set()
+            return acquire(*args, **kwargs)
+
+        def invoke(name, action):
+            try:
+                action()
+                outcomes[name] = "ok"
+            except AdapterError as error:
+                outcomes[name] = error.word
+            except Exception as error:
+                outcomes[name] = type(error).__name__
+
+        first_action = adapter.start_stream if first == "start" else lambda: adapter.set_power(False)
+        leader = threading.Thread(target=lambda: invoke("first", first_action), daemon=True)
+        follower = threading.Thread(target=lambda: invoke("second", lambda: adapter.set_power(second_on)),
+                                    daemon=True)
+        with patch.object(self.fake, "run", side_effect=held_reply):
+            leader.start()
+            try:
+                self.assertTrue(entered.wait(2), "first sequence did not reach its display reply")
+                job = adapter._active["job"]
+                generation = adapter.capture_intent()
+                with patch.object(job, "abort", wraps=job.abort) as abort:
+                    with patch.object(adapter._operation, "acquire", side_effect=queued):
+                        follower.start()
+                        try:
+                            self.assertTrue(stop_waiting.wait(2), "Stop did not reach operation acquisition")
+                            self.assertNotEqual(adapter.capture_intent(), generation)
+                            self.assertIsNone(adapter.read_frame()["frame"])
+                            self.assertTrue(adapter.capabilities().on_off)
+                            abort.assert_not_called()
+                        finally:
+                            release.set()
+                            leader.join(4)
+                            follower.join(4)
+            finally:
+                release.set()
+                leader.join(4)
+                if follower.ident is not None:
+                    follower.join(4)
+        self.assertFalse(leader.is_alive())
+        self.assertFalse(follower.is_alive())
+        self.assertEqual(outcomes, {"first": "deadline-exceeded", "second": "ok"})
+        self.assertTrue(adapter.capabilities().on_off)
+        self.assertFalse(adapter.observe().ambiguous)
+        self.assertEqual(self.fake.display["brightness"], original_display if second_on else 1)
+        self.assertEqual(self.fake.stream["status"], "receiving" if second_on else "stopped")
+
+    def test_p26_stop_during_start_restore_or_off_readback(self):
+        for first, second_on in (("start", False), ("off", True)):
+            with self.subTest(first=first, second_on=second_on):
+                self.overlapping_looks(first, second_on, readback=True)
+
+    def test_p27_stop_during_prior_minimum_put_completion(self):
+        for second_on in (False, True):
+            with self.subTest(second_on=second_on):
+                self.overlapping_looks("off", second_on, readback=False)
+
+    def test_superseded_malformed_or_mismatching_readback_cannot_disable_the_new_look(self):
+        for body in ([], {"brightness": 45, "brightness_mode": "manual",
+                          "brightness_range": {"min": 1, "max": 100}}):
+            with self.subTest(body=body):
+                self.overlapping_looks("off", True, readback=True, stale_body=body)
+
+    def test_set_power_rechecks_display_after_operation_acquisition(self):
+        for on in (False, True):
+            with self.subTest(on=on):
+                adapter = self.ready()
+                acquire = adapter._operation.acquire
+                count = len(self.fake.commands)
+                def invalidated(*args, **kwargs):
+                    acquired = acquire(*args, **kwargs)
+                    with adapter._lock:
+                        adapter._display = None
+                    return acquired
+                with patch.object(adapter._operation, "acquire", side_effect=invalidated):
+                    self.assertRefused("unsupported", lambda: adapter.set_power(on))
+                self.assertEqual(len(self.fake.commands), count)
+                self.assertFalse(adapter._operation.locked())
+
+    def test_off_saves_the_display_observed_after_acquiring_the_operation(self):
+        adapter = self.ready()
+        acquire = adapter._operation.acquire
+        def changed(*args, **kwargs):
+            acquired = acquire(*args, **kwargs)
+            with adapter._lock:
+                adapter._display = dict(adapter._display, brightness=45, minimum=2)
+            return acquired
+        with patch.object(adapter._operation, "acquire", side_effect=changed):
+            adapter.set_power(False)
+        self.assertEqual(adapter._state.data["saved"], {"brightness": 45, "brightness_mode": "manual"})
+        self.assertEqual(self.fake.display["brightness"], 2)
+
+    def test_failed_display_readbacks_preserve_the_supported_display_cache(self):
+        for fault in ("before-send", "after-send", "throttle", "redirect"):
+            with self.subTest(fault=fault):
+                adapter = self.ready()
+                display = deepcopy(adapter._display)
+                self.fake.fault, self.fake.fault_operation = fault, "read-display"
+                self.assertRefused("device-unreachable", lambda: adapter.set_power(False))
+                self.assertEqual(adapter._display, display)
+                self.assertTrue(adapter.capabilities().on_off)
+                self.assertFalse(adapter.observe().ambiguous)
+
+    def test_malformed_display_readbacks_disable_approximate_off(self):
+        for body in ({"brightness": "unverifiable"}, [], None):
+            with self.subTest(body=body):
+                adapter = self.ready()
+                run = self.fake.run
+                def malformed(exchange, method, path, *args):
+                    reply = run(exchange, method, path, *args)
+                    return replace(reply, body=body) if method == "GET" and path.endswith("/display") else reply
+                with patch.object(self.fake, "run", side_effect=malformed):
+                    self.assertRefused("unsupported", lambda: adapter.set_power(False))
+                self.assertIsNone(adapter._display)
+                self.assertFalse(adapter.capabilities().on_off)
+
+    def test_cancelled_and_failed_transport_readbacks_cannot_invalidate_display_support(self):
+        for word in ("deadline-exceeded", "unsupported"):
+            with self.subTest(word=word):
+                adapter = self.ready()
+                display, run = deepcopy(adapter._display), self.fake.run
+                def failed(exchange, method, path, *args):
+                    if method == "GET" and path.endswith("/display"):
+                        raise AdapterError(word)
+                    return run(exchange, method, path, *args)
+                with patch.object(self.fake, "run", side_effect=failed):
+                    self.assertRefused(word, lambda: adapter.set_power(False))
+                self.assertEqual(adapter._display, display)
+                self.assertTrue(adapter.capabilities().on_off)
+
+    def test_mutators_map_unexpected_exceptions_to_contract_words(self):
+        for operation in ("start", "stop", "off", "default", "colours", "effect"):
+            with self.subTest(operation=operation):
+                adapter = self.ready()
+                action = {"start": adapter.start_stream, "stop": adapter.stop_stream,
+                          "off": lambda: adapter.set_power(False), "default": lambda: adapter.set_power(True),
+                          "colours": lambda: adapter.apply_colours(self.frame()),
+                          "effect": lambda: adapter.play_effect("unsupported", PlaySettings())}[operation]
+                with patch.object(adapter, "_allow", side_effect=TypeError("synthetic private detail")):
+                    self.assertRefused("internal", action)
+                self.assertEqual(adapter.last_outcome.error, "internal")
+
+    def test_raw_recovery_failure_also_stays_inside_the_control_contract(self):
+        adapter = self.ready()
+        with patch.object(adapter, "_allow", side_effect=AdapterError("persistence-failed")):
+            with patch.object(adapter, "_storage_recovery", side_effect=OSError("synthetic private detail")):
+                self.assertRefused("internal", lambda: adapter.set_power(False))
+        self.assertEqual(adapter.last_outcome.error, "internal")
+
+    def test_pending_stop_alone_blocks_ordinary_operation_admission(self):
+        adapter = self.ready()
+        operation = adapter._operation
+        # Pin operation priority independently of the GET fences: no request
+        # is involved, and neither a poll nor an ordinary writer may enter.
+        with operation.prioritise_stop():
+            for options in ({"blocking": False}, {"timeout": 0}):
+                acquired = operation.acquire(**options)
+                if acquired:
+                    operation.release()
+                self.assertFalse(acquired)
+            self.assertTrue(operation.acquire(blocking=False, priority=True))
+            operation.release()
+        self.assertTrue(operation.acquire(blocking=False))
+        operation.release()
+
+    def test_pending_stop_fences_a_read_inside_an_already_admitted_observation(self):
+        for recovery in (False, True):
+            with self.subTest(recovery=recovery):
+                adapter = self.ready()
+                active, count = adapter._active, len(self.fake.commands)
+                self.assertTrue(adapter._operation.acquire(blocking=False))
+                try:
+                    # The observation already owns the operation. Keep its
+                    # generation/epoch current to isolate the pending-Stop fence.
+                    with adapter._operation.prioritise_stop():
+                        self.assertRefused("deadline-exceeded", lambda: adapter._request(
+                            "GET", "/api/v2/device/stream", recovery=recovery, observation=True,
+                            generation=adapter._epoch if recovery else adapter._generation))
+                finally:
+                    adapter._operation.release()
+                self.assertIs(adapter._active, active)
+                self.assertEqual(len(self.fake.commands), count)
+
+    def test_stop_between_first_get_check_and_active_publication_refuses_dispatch(self):
+        adapter = self.ready()
+        entered, release, stop_waiting = (threading.Event() for _ in range(3))
+        active = adapter._active
+        failures = []
+        acquire = adapter._operation.acquire
+
+        class PausedPin(dict):
+            def __getitem__(self, key):
+                value = super().__getitem__(key)
+                if key == "pin":
+                    entered.set()
+                    if not release.wait(4):
+                        raise AssertionError("pre-publication barrier timed out")
+                return value
+
+        def queued(*args, **kwargs):
+            if kwargs.get("priority"):
+                stop_waiting.set()
+            return acquire(*args, **kwargs)
+
+        def observe():
+            try:
+                self.assertTrue(adapter._operation.acquire(blocking=False))
+                try:
+                    self.assertRefused("deadline-exceeded", lambda: adapter._request(
+                        "GET", "/api/v2/device/stream", observation=True))
+                finally:
+                    adapter._operation.release()
+            except Exception as error:
+                failures.append(error)
+
+        def stop():
+            try:
+                adapter.stop_stream()
+            except Exception as error:
+                failures.append(error)
+
+        reader, stopper = (threading.Thread(target=action, daemon=True) for action in (observe, stop))
+        with patch.object(adapter._pin, "data", PausedPin(adapter._pin.data)):
+            with patch.object(adapter._operation, "acquire", side_effect=queued):
+                with patch.object(self.fake, "run", wraps=self.fake.run) as dispatch:
+                    reader.start()
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        stopper.start()
+                        self.assertTrue(stop_waiting.wait(2))
+                        self.assertIs(adapter._active, active)  # Stop saw no in-flight GET to abort.
+                    finally:
+                        release.set()
+                        reader.join(4)
+                        if stopper.ident is not None:
+                            stopper.join(4)
+                    dispatch.assert_not_called()  # Even a zero-byte request worker must not be admitted.
+        self.assertFalse(reader.is_alive())
+        self.assertFalse(stopper.is_alive())
+        self.assertFalse(failures)
+        self.assertIs(adapter._active, active)
+
+
 class RoundFiveTests(ErrorAssertions, unittest.TestCase):
     def test_abort_cannot_win_between_final_check_and_socket_write(self):
         exchange = Exchange()

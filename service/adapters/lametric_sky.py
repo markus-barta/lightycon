@@ -884,9 +884,14 @@ def _control_errors(function):
         except AdapterError as error:
             if error.word != "persistence-failed":
                 raise
-            self._storage_recovery()
-            self.last_outcome = replace(self.last_outcome, error="internal")
-            raise AdapterError("internal") from None
+            try:
+                self._storage_recovery()
+            except Exception:
+                pass  # Recovery failures must also stay inside the contract.
+        except Exception:
+            pass  # Never expose a raw implementation/upstream exception.
+        self.last_outcome = replace(self.last_outcome, error="internal")
+        raise AdapterError("internal") from None
     return call
 
 
@@ -995,9 +1000,9 @@ def _stop_control(function):
             self._stop_local(end_run=True)  # generation/frame cancellation precedes all waits
             with self._lock:
                 context = self._active
-            if context and context["method"] == "GET" and not context["finished"]:
-                # Reads cannot mutate the device. Wake one instead of waiting
-                # behind its deadline (or a second GET in the same refresh).
+            if context and context["observation"] and not context["finished"]:
+                # Interrupt scheduler/recovery reads only. An own sequence's
+                # readback finishes; the new generation fences its next step.
                 context["job"].abort()
             return function(self, *args, **kwargs)
     return call
@@ -1257,7 +1262,8 @@ class LaMetricSkyAdapter:
         if reply.status in (401, 403):
             return "definitely rejected", "needs-secret"
         body = reply.body
-        if reply.status == 200 and isinstance(body, dict) and not body.get("errors"):
+        if reply.status == 200 and (isinstance(body, dict) and not body.get("errors")
+                                   or method == "GET" and path.endswith("/display")):
             try:
                 if method == "GET":
                     if path == "/api/v2/device":
@@ -1305,7 +1311,7 @@ class LaMetricSkyAdapter:
 
     @_control_errors
     def _request(self, method, path, body=None, *, target=None, deadline=None,
-                 generation=None, recovery=False, owned_stop=False):
+                 generation=None, recovery=False, owned_stop=False, observation=False):
         deadline = self.clock().mono + REQUEST_SECONDS if deadline is None else deadline
         generation = self._generation if generation is None else generation
         def recovery_current():
@@ -1332,6 +1338,7 @@ class LaMetricSkyAdapter:
             raise AdapterError("deadline-exceeded")
         job = Exchange()
         context = {"job": job, "method": method, "path": path, "target": target,
+                   "observation": method == "GET" and (observation or recovery),
                    "generation": generation, "current": current, "late": False,
                    "finished": False, "timer": None, "deadline": deadline,
                    "decided": threading.Event(), "epoch": self._epoch,
@@ -1545,7 +1552,7 @@ class LaMetricSkyAdapter:
         self._last_attempt[surface] = started.mono
         try:
             if surface == "health":
-                reply = self._request("GET", "/api/v2/device", generation=generation)
+                reply = self._request("GET", "/api/v2/device", generation=generation, observation=True)
                 # Commit TOFU only for an authenticated, validated SKY device.
                 if not self._current(generation):
                     return
@@ -1561,9 +1568,11 @@ class LaMetricSkyAdapter:
             else:
                 if not self.observe().direct_paired:
                     return
-                stream = _stream(self._request("GET", "/api/v2/device/stream", generation=generation).body)
+                stream = _stream(self._request("GET", "/api/v2/device/stream", generation=generation,
+                                               observation=True).body)
                 try:
-                    display = _display(self._request("GET", "/api/v2/device/display", generation=generation).body)
+                    display = _display(self._request("GET", "/api/v2/device/display", generation=generation,
+                                                     observation=True).body)
                 except AdapterError as error:
                     if error.word != "unsupported":
                         raise
@@ -1891,20 +1900,26 @@ class LaMetricSkyAdapter:
         try:
             display = _display(self._request("GET", "/api/v2/device/display", generation=generation,
                                              deadline=deadline).body)
-        except AdapterError:
-            with self._lock:
-                self._display = None
+        except AdapterError as error:
+            # Only a malformed application observation disproves support.
+            # Cancellation, abort and transport failure leave the cache intact.
+            if error.word == "unsupported":
+                with self._lock:
+                    if not self._current(generation):
+                        raise AdapterError("deadline-exceeded") from None
+                    if self.last_outcome.classification == "definitely rejected":
+                        self._display = None
             raise
-        if not _display_matches(display, target):
-            with self._lock:
-                self._display = None
-            raise AdapterError("unsupported")
         with self._lock:
-            if self._current(generation):
-                self._display = display
-                self._desired.update(target)
-                if self._session is not None:
-                    self._owned_display = deepcopy(display)
+            if not self._current(generation):
+                raise AdapterError("deadline-exceeded")
+            if not _display_matches(display, target):
+                self._display = None
+                raise AdapterError("unsupported")
+            self._display = display
+            self._desired.update(target)
+            if self._session is not None:
+                self._owned_display = deepcopy(display)
 
     @_control_errors
     def apply_colours(self, frame: ColourFrame, *, intent: SkyIntent | None = None):
@@ -2005,6 +2020,10 @@ class LaMetricSkyAdapter:
             raise AdapterError("deadline-exceeded")
         components = self._batch_components = []
         try:
+            with self._lock:
+                display = deepcopy(self._display)
+            if display is None:
+                raise AdapterError("unsupported")
             if not on:
                 if self._stream is None or not fresh(self._stream_observed, self.clock().mono, 30):
                     raise AdapterError("cache-stale")
@@ -2013,8 +2032,8 @@ class LaMetricSkyAdapter:
                 if self._state.data["saved"] is None:
                     # The API's brightness value is stored in auto mode too;
                     # changing it only takes effect when manual mode is set.
-                    self._state.update(saved={k: self._display[k] for k in ("brightness", "brightness_mode")})
-                self._write_display(self._display["minimum"], generation, None)
+                    self._state.update(saved={k: display[k] for k in ("brightness", "brightness_mode")})
+                self._write_display(display["minimum"], generation, None)
             else:
                 # Default look is uniform, independent of the public spatial cache.
                 self._start_stream(generation, None)

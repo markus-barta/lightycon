@@ -204,10 +204,17 @@ the recorded user end. Controller notifications (`cancel`, `end_foreign`,
 warnings and recovery logs) run in order after the operation guard is released;
 they may synchronously call controls on the same thread. The `is_current`
 predicate remains a synchronous, nonblocking check of controller intent.
+Notifications raised outside an operation may arrive on an internal request
+thread that still holds the HTTP permit, or during recovery. Control re-entry
+in those paths fails fast through the current safety guards.
 
 Stop invalidates the local generation and drops the frame before any wait. It
 interrupts an active scheduler read (at most 0.75 s waiting for abort completion)
 and reserves the next operation ahead of polls and ordinary waiting writers.
+Recovery observations are interruptible too; readbacks inside our own sequences
+finish without a Stop abort. Superseded sequences cannot send their next step,
+and the Stop's look then runs. Cancelled or failed readbacks retain the display
+cache; only a malformed or mismatching observation disables approximate off.
 Abort and operation acquisition share a 2.75 s wait allowance; a cancelled read
 stays due and cannot begin a second GET ahead of Stop. Physical requests still
 obey the shared one-per-second budget, Retry-After/backoff, freshness, ownership
