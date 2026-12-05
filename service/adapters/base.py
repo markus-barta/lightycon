@@ -5,11 +5,13 @@ transactions. Adapters own validated observations and guarded transport dispatch
 See docs/adapter-interface.md before implementing a production adapter.
 """
 
+from abc import abstractmethod
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import math
 import re
+from decimal import Decimal, ROUND_HALF_EVEN
 from typing import Callable, Literal, Mapping, Protocol, TypeAlias, runtime_checkable
 
 JSON: TypeAlias = None | bool | int | float | str | list["JSON"] | dict[str, "JSON"]
@@ -64,9 +66,175 @@ class Clock(Protocol):
     def __call__(self) -> Moment: ...
 
 
+@runtime_checkable
+class HAClient(Protocol):
+    """One private binding; identical to the HA worker's client boundary.
+
+    Transport/authority/context fences belong to the client. Acknowledgements
+    never synthesize device state. Never log raw replies or private identifiers.
+    """
+    binding: object
+    authorized: bool
+    @property
+    @abstractmethod
+    def stream_healthy(self) -> bool: ...
+    @abstractmethod
+    def validate_call(self, method, path, body): ...
+    @abstractmethod
+    def request(self, method: str, path: str, body: dict | None = None, *,
+                deadline=None, is_current=lambda: True) -> JSON: ...
+    @abstractmethod
+    def states(self, *, deadline, is_current=lambda: True): ...
+    @abstractmethod
+    def subscribe(self, *, deadline=None): ...
+    @abstractmethod
+    def poll_events(self, *, timeout=1): ...
+    @abstractmethod
+    def is_echo(self, entity, state): ...
+    @abstractmethod
+    def reconciliation(self, epoch, *, deadline, is_current): ...
+    @abstractmethod
+    def close(self): ...
+
+
+@dataclass(frozen=True)
+class DispatchContext:
+    """Absolute monotonic deadline plus generation/route/ownership fence.
+
+    For HTTP, deadline is receipt.mono + REQUEST_SECONDS, never call-time + 3.
+    Reuse it through queue/permit/lock waits, dispatch and response completion.
+    Background work supplies its own bounded absolute deadline. is_current is
+    pure and bounded; check before each write and before snapshot publication.
+    """
+    deadline: float
+    is_current: Callable[[], bool] = field(repr=False)
+
+    @classmethod
+    def from_receipt(cls, received: Moment, is_current: Callable[[], bool]):
+        return cls(received.mono + REQUEST_SECONDS, is_current)
+
+
+DispatchOutcome = Literal[
+    "not-sent", "accepted", "definitely-rejected", "known-partial", "uncertain",
+]
+ADAPTER_ERRORS = frozenset(ERROR_STATUS) - {"stale", "persistence-failed"}
+
+
+@dataclass(frozen=True)
+class DispatchResult:
+    """Internal result, NEVER a wire envelope or proof of physical delivery.
+
+    cancelled means owned playback generation and all unsent work were fenced;
+    sent accounting remains. components records every attempted batch component
+    in order, without payloads. A refused local call is not-sent, even when it
+    reports an existing quarantine epoch. accepted also covers local commits;
+    a late fenced acceptance has error=deadline-exceeded and no published frame.
+    """
+    outcome: DispatchOutcome
+    cancelled: bool = False
+    quarantine_epoch: int | None = None
+    error: ErrorWord | None = None
+    components: tuple[DispatchOutcome, ...] = ()
+    frame: dict | None = None
+    pairing: "PairingReply | None" = None
+
+    def __post_init__(self):
+        outcomes = ("not-sent", "accepted", "definitely-rejected", "known-partial", "uncertain")
+        if (self.outcome not in outcomes or any(c not in outcomes for c in self.components)
+                or type(self.cancelled) is not bool or not isinstance(self.components, tuple)
+                or self.quarantine_epoch is not None and (
+                    type(self.quarantine_epoch) is not int or self.quarantine_epoch < 1)
+                or self.error is not None and self.error not in ADAPTER_ERRORS
+                or self.outcome != "accepted" and self.error is None
+                or self.outcome == "accepted" and self.error not in (None, "deadline-exceeded", "internal")
+                or self.outcome == "uncertain" and (
+                    self.error != "ambiguous-command" or not self.cancelled or self.quarantine_epoch is None)
+                or "uncertain" in self.components and self.outcome != "uncertain"
+                or self.outcome == "not-sent" and any(c != "not-sent" for c in self.components)
+                or self.outcome == "definitely-rejected" and any(
+                    c not in ("not-sent", "definitely-rejected") for c in self.components)
+                or self.outcome == "accepted" and any(c != "accepted" for c in self.components)
+                or self.outcome == "known-partial" and not (
+                    "known-partial" in self.components or "accepted" in self.components
+                    and any(c in ("not-sent", "definitely-rejected") for c in self.components))
+                or self.frame is not None and (self.outcome != "accepted" or self.error is not None)
+                or self.pairing is not None and (self.outcome != "accepted" or self.error is not None)):
+            raise ValueError("invalid dispatch result")
+
+
+@dataclass(frozen=True)
+class QuarantineState:
+    """Private physical-output scope; binding is opaque and must not be logged."""
+    epoch: int
+    route: Mode
+    outputs: tuple[str, ...]
+    dispatches: tuple[int, ...]
+    binding: object = field(repr=False)
+
+
+@dataclass(frozen=True)
+class ReconciliationSnapshot:
+    epoch: int
+    observed: Moment
+    through: int  # ordered through this dispatch ordinal
+    state: dict  # detached, bounded normalized actual control/ownership state
+    ordered: bool
+    control_complete: bool
+    ownership_complete: bool
+    device_derived: bool  # an HA self-echo alone is False
+    cleared_by_relaxation: bool = False  # reserved; R2 remains disabled
+
+    def qualifies(self, quarantine: QuarantineState) -> bool:
+        return bool(quarantine.dispatches and type(self.epoch) is int and self.epoch == quarantine.epoch
+                    and type(self.through) is int and self.through >= max(quarantine.dispatches)
+                    and all(flag is True for flag in (self.ordered, self.control_complete,
+                                                      self.ownership_complete, self.device_derived)))
+
+
+@dataclass(frozen=True)
+class AdapterSnapshot:
+    observation: "RouteObservation"
+    generation: int
+    quarantine: QuarantineState | None
+    reconciliation: ReconciliationSnapshot | None
+    dispatches: tuple["DispatchRecord", ...] = ()
+
+
+@dataclass(frozen=True)
+class DispatchRecord:
+    """Bounded post-return accounting; a late reply never publishes a frame."""
+    ordinal: int
+    epoch: int
+    outcome: DispatchOutcome
+    draining: bool = False
+    late_reply: bool = False
+    cleared_by_relaxation: bool = False  # R2 is OFF
+
+
 def fresh(observed: float | None, now: float, window: float) -> bool:
     """Validity includes the exact right boundary; wall jumps never renew it."""
     return observed is not None and 0 <= now - observed <= window
+
+
+def public_times(value):
+    """One public Time projection, shared by wire encoding and frame hashing.
+
+    Never round animation clocks, phases or colour samples. Hashes must see the
+    same published timestamps as the reader, including adapter-sourced times.
+    """
+    times = {"server_time", "checked_at", "observed_at", "started_at", "ends_at", "at"}
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if key in times and item is not None:
+                if type(item) not in (int, float) or not math.isfinite(item) or item < 0:
+                    raise AdapterError("internal")
+                item = float(Decimal(str(item)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+            result[key] = public_times(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [public_times(item) for item in value]
+    return value
 
 
 def canonical_bytes(value: JSON) -> bytes:
@@ -81,7 +249,7 @@ def canonical_bytes(value: JSON) -> bytes:
         if isinstance(item, (list, tuple)):
             return [normalize(val) for val in item]
         return item
-    return json.dumps(normalize(value), sort_keys=True, ensure_ascii=False,
+    return json.dumps(normalize(public_times(value)), sort_keys=True, ensure_ascii=False,
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
@@ -380,22 +548,115 @@ class CredentialStore(Protocol):
 
 @runtime_checkable
 class Adapter(Protocol):
+    """Interface v2. Pure snapshots may run under a caller snapshot lock.
+
+    refresh/reconcile/output/pairing may perform bounded I/O: callers MUST drop
+    snapshot locks first. Transport permits are separate. Expected mutation
+    refusals RETURN DispatchResult(error=word); never throw away classification
+    in AdapterError. No raw transport exceptions escape. Invalid pure reads may
+    raise AdapterError(bad-request/unsupported/size-limit), as documented below.
+    No mutator has a success-shaped default implementation.
+    """
     config: AdapterConfig
 
-    def observe(self) -> RouteObservation: ...
-    def refresh(self, surface: Refresh) -> None:
-        """Scheduler-only bounded refresh; GET projections never refresh."""
+    @abstractmethod
+    def connection_refusal(self, *, mode: Mode, fallback: bool) -> ErrorWord | None:
+        """Pure pre-commit decision, serialized with configure_connection.
+
+        Publication must not introduce a refusal after this decision passed.
+        """
         ...
+    @property
+    @abstractmethod
+    def verified_direct(self) -> bool: ...
+    @abstractmethod
+    def observe(self) -> RouteObservation: ...
+    @abstractmethod
+    def snapshot(self) -> AdapterSnapshot:
+        """Atomic detached observation, generation, epoch and reconciliation; no I/O."""
+        ...
+    @abstractmethod
+    def configure_connection(self, *, mode: Mode, fallback: bool) -> DispatchResult:
+        """Local committed preferences only; never clear quarantine or do I/O.
+
+        Preserve route caches on no-op/fallback-only saves. Caller drains owned
+        playback before changing selected route. Check listed-only first.
+        """
+        ...
+    @abstractmethod
+    def clear_frame(self) -> DispatchResult:
+        """Local receipt invalidation only; no look, I/O or quarantine clearance."""
+        ...
+    @abstractmethod
+    def publish_frame(self, frame: dict, *, context: DispatchContext | None = None) -> DispatchResult:
+        """Local complete accepted frame remap; validate shape/hash and fence.
+
+        Must refer to the current accepted receipt, never manufacture one from
+        reconciliation/partial output. Only its scene program may be remapped.
+        """
+        ...
+    @abstractmethod
+    def effect_list_valid(self, *, at: Moment) -> bool:
+        """Pure separate list freshness, independent of current-state freshness."""
+        ...
+    @abstractmethod
+    def cancel(self) -> DispatchResult:
+        """Immediately fence owned unsent output; preserve sent accounting/epoch.
+
+        Local and I/O-free. Physical stream release needs separate guarded I/O.
+        Listed-only refuses before changing anything.
+        """
+        ...
+    @abstractmethod
+    def reconcile(self, *, epoch: int, context: DispatchContext | None = None) -> DispatchResult:
+        """Scheduler-only, even offline/stopped. Atomically clear matching epoch
+        on first qualifying command-matrix observation; retain observed state,
+        leave playback stopped and do not publish a sent receipt. Old callbacks
+        cannot clear new epochs. Ordinary failed reads never create uncertainty.
+        """
+        ...
+    @abstractmethod
+    def refresh(self, surface: Refresh, *, context: DispatchContext | None = None) -> DispatchResult:
+        """Scheduler-only bounded refresh; GET projections never refresh.
+
+        Local admission refusal is not-sent and does not age/fail caches.
+        Successful unrelated reads never clear quarantine. Passive refresh is
+        permitted on listed-only fixtures; it cannot start output/pairing work.
+        """
+        ...
+    @abstractmethod
     def truth(self, *, at: Moment | None = None) -> ConnectionTruth: ...
+    @abstractmethod
     def capabilities(self, *, at: Moment | None = None) -> Capabilities: ...
+    @abstractmethod
     def read_layout(self, *, at: Moment | None = None) -> Layout: ...
+    @abstractmethod
     def read_effects(self, *, at: Moment | None = None) -> Effects: ...
-    def read_frame(self) -> dict: ...
-    def apply_colours(self, frame: ColourFrame) -> dict:
+    @abstractmethod
+    def read_frame(self) -> dict:
+        """Pure detached frame envelope; pendant raises unsupported."""
+        ...
+    @abstractmethod
+    def apply_colours(self, frame: ColourFrame, *, context: DispatchContext | None = None) -> DispatchResult:
         """Guarded same-generation complete batch; response/handoff, not readback."""
         ...
-    def play_effect(self, effect: str, settings: PlaySettings) -> dict: ...
+    @abstractmethod
+    def play_effect(self, effect: str, settings: PlaySettings, *,
+                    context: DispatchContext | None = None) -> DispatchResult: ...
+    @abstractmethod
     def set_power(self, on: bool, *, colour: Mapping | None = None,
-                  brightness: int = 200, transition: float = 2) -> None: ...
-    def pairing_start(self) -> PairingReply: ...
+                  brightness: int = 200, transition: float = 2, stop: bool = False,
+                  context: DispatchContext | None = None) -> DispatchResult:
+        """stop=True cancels locally before look refusal, except listed-only.
+
+        Quarantine refuses ambiguous-command unless a reviewed adapter-specific
+        ordered off/release procedure applies. Its acknowledgement cannot clear
+        the epoch. Defaults and on-looks have no quarantine bypass.
+        """
+        ...
+    @abstractmethod
+    def pairing_start(self, *, context: DispatchContext | None = None) -> DispatchResult:
+        """Accepted result.pairing is PairingReply; job retains first-202 deadline."""
+        ...
+    @abstractmethod
     def pairing_status(self) -> bool: ...
