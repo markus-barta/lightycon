@@ -353,12 +353,13 @@ class PublicationResult:
 
 class House:
     def __init__(self, registry, playbacks, read_library: Callable[[], LibraryView], *,
-                 clock, read_guard=None, lock=None, run_id=None, read_layout=None):
+                 clock, read_guard=None, lock=None, run_id=None, read_layout=None, read_truth=None):
         self.registry, self.playbacks, self.read_library = registry, playbacks, read_library
         self.clock, self.read_guard = clock, read_guard
         if read_layout is None and any(entry.config.adapter.adapter == "hue" for entry in registry):
             raise AdapterError("bad-request")  # an overlay-aware reader is mandatory for Hue
         self.read_layout = read_layout or (lambda light, *, at: registry.get(light).adapter.read_layout(at=at))
+        self.read_truth = read_truth or (lambda light, *, at: registry.get(light).adapter.truth(at=at))
         self.lock, self.run_id = lock or RLock(), run_id or (lambda: uuid4().hex)
         self.ids = tuple(light.config.adapter.light for light in registry)
         if set(self.ids) != set(playbacks):
@@ -452,7 +453,7 @@ class House:
         self._deadline(deadline)
         entry = self.registry.require_control(light)
         adapter = entry.adapter
-        truth = adapter.truth(at=at)
+        truth = self.read_truth(light, at=at)
         if truth.state != "ready":
             raise AdapterError(truth.connection["blocked"] or "device-unreachable")
         caps = adapter.capabilities(at=at)
