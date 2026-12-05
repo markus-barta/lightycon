@@ -314,9 +314,9 @@ class HueTests(ErrorAssertions, unittest.TestCase):
 
     def test_generation_change_during_handoff_never_publishes_partial_frame(self):
         self.fake.before_send = lambda: setattr(self.adapter, "_generation", self.adapter._generation + 1)
-        self.assertRefused("ambiguous-command", self.start)
+        self.assertRefused("sync-unknown", self.start)
         self.assertIsNone(self.adapter.read_frame()["frame"])
-        self.assertEqual(self.adapter.truth().connection["blocked"], "ambiguous-command")
+        self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_caller_colour_mutation_cannot_change_validated_frame(self):
         frame = frame_for(self.adapter)
@@ -440,6 +440,7 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.assertRefused("ambiguous-command", self.start)
         self.assertEqual(len(self.fake.commands), 1)
         self.fake.timeout_after_write = False
+        self.adapter.reconcile()
         self.adapter.set_power(False)
         self.assertEqual(len(self.fake.commands), 4)
         self.assertFalse(self.adapter.observe().ambiguous)
@@ -545,7 +546,7 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(self.adapter.observed_state[0]["on"])
 
     def test_definitive_device_replies_and_connect_failure_never_quarantine(self):
-        for fault in (400, 404, 503, 429, "connect"):
+        for fault in (400, 404, 429, "connect"):
             with self.subTest(fault=fault):
                 adapter, fake, _ = make_hue()
                 adapter.refresh("health")
@@ -564,16 +565,18 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
                 self.assertEqual(len(fake.commands), 3)
 
     def test_success_with_warnings_is_applied_and_logs_only_fixed_name(self):
-        self.fake.write_reply = ClipReply(200, dict(errors=[dict(description="synthetic-private-warning")], data=[]))
+        self.fake.write_reply = lambda identity: ClipReply(200, dict(
+            errors=[dict(description="device (light) has communication issues, command (.on.on) may not have effect",
+                         resource="synthetic-private-warning")], data=[dict(rid=identity, rtype="light")]))
         with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
             self.adapter.set_power(True, colour=dict(ct=370))
         self.assertEqual(len(self.fake.commands), 3)
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(len(logs.output), 3)
-        self.assertTrue(all(line.endswith(":clip-warning") for line in logs.output))
+        self.assertTrue(all(line.endswith(":clip-delivery-warning") for line in logs.output))
         self.assertNotIn("synthetic-private", str(logs.output))
 
-    def test_off_and_explicit_stop_clear_quarantine_after_confirmation(self):
+    def test_off_and_explicit_stop_require_reconciliation_before_new_writes(self):
         for on, stop in ((False, False), (True, True)):
             with self.subTest(on=on, stop=stop):
                 adapter, fake, _ = make_hue()
@@ -582,11 +585,14 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
                 self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
                 fake.timeout_after_write = False
                 self.assertRefused("ambiguous-command", lambda: adapter.set_power(True))
-                adapter.set_power(on, stop=stop)
+                self.assertRefused("ambiguous-command", lambda: adapter.set_power(on, stop=stop))
+                self.assertTrue(adapter.observe().ambiguous)
+                adapter.reconcile()
                 self.assertFalse(adapter.observe().ambiguous)
+                adapter.set_power(on, stop=stop)
 
     def test_observation_started_before_ambiguous_command_cannot_clear_it(self):
-        self.adapter._ambiguous = True
+        self.bridge._cancel(self.adapter, ambiguous=True)
         def intervene(method, path):
             if path.endswith("/light"):
                 self.bridge._cancel(self.adapter, ambiguous=True)
@@ -597,17 +603,14 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.adapter.refresh("current")
         self.assertFalse(self.adapter.observe().ambiguous)
 
-    def test_failed_background_observation_requires_two_real_failures_and_never_cancels(self):
+    def test_health_failure_invalidates_its_surface_without_command_ambiguity(self):
         self.adapter.apply_colours(frame_for(self.adapter))
         generation, before = self.adapter._generation, self.adapter.read_frame()
         self.fake.offline = True
         self.adapter.refresh("health")
-        self.assertIsNotNone(self.bridge._health)
-        self.assertEqual(self.adapter._generation, generation)
-        self.assertEqual(self.adapter.read_frame(), before)
-        self.adapter.refresh("health")
         self.assertIsNone(self.bridge._health)
-        self.assertEqual(self.adapter._generation, generation)
+        self.assertGreater(self.adapter._generation, generation)
+        self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertFalse(self.adapter.observe().ambiguous)
         self.fake.offline = False
         self.adapter.refresh("health")

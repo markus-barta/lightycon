@@ -101,6 +101,7 @@ class HueBridgeFake:
         self.throttle = None
         self.timeout_after_write = self.timeout_before_write = False
         self.write_reply = None
+        self.ordering_proven = True
         self.latency = 0
         self.timeouts = []
         self.before_request = self.after_request = self.before_send = None
@@ -170,7 +171,7 @@ class HueBridgeFake:
                     raise AdapterError("ambiguous-command" if method == "PUT" else "device-unreachable")
             if self.throttle is not None:
                 delay, self.throttle = self.throttle, None
-                return ClipReply(429, None, delay)
+                return ClipReply(429, dict(errors=[dict(description="synthetic rate refusal")], data=[]), delay)
             if method == "POST":
                 if not self.button:
                     result = [dict(error=dict(type=101))]
@@ -178,7 +179,7 @@ class HueBridgeFake:
                     result = [dict(success=dict(username=self._synthetic_app, clientkey=self._synthetic_client))]
                 return ClipReply(200, result)
             if self.unauthorized or not (self.authorized or application_key == self._synthetic_app):
-                return ClipReply(401, None)
+                return ClipReply(401, dict(errors=[dict(description="synthetic authority refusal")], data=[]))
             if method == "GET":
                 result = ClipReply(200, dict(errors=[], data=deepcopy(self.resources[path.rsplit("/", 1)[1]])))
             else:
@@ -188,15 +189,16 @@ class HueBridgeFake:
                 allowed = {e.light: e.id for b in self.bindings for e in b.elements}
                 if identity not in allowed or body.keys() - {"on", "dimming", "dynamics", "color", "color_temperature"}:
                     raise AdapterError("unsupported")
-                if self.write_reply is not None and not 200 <= self.write_reply.status < 300:
-                    return self.write_reply
+                reply = self.write_reply(identity) if callable(self.write_reply) else self.write_reply
+                if reply is not None and not 200 <= reply.status < 300:
+                    return reply
                 self.commands.append(LightCommand(allowed[identity], deepcopy(body)))
                 light = next(item for item in self.resources["light"] if item["id"] == identity)
                 for key, fields in body.items():
                     light[key] = dict(light.get(key, {}), **deepcopy(fields))
                 if self.timeout_after_write:
                     raise TimeoutError("synthetic uncertain write")
-                result = self.write_reply or ClipReply(200, dict(errors=[], data=[]))
+                result = reply or ClipReply(200, dict(errors=[], data=[dict(rid=identity, rtype="light")]))
             if self.after_request:
                 self.after_request(method, path)
             return result
@@ -246,6 +248,12 @@ class HueBridgeFake:
     def cancel(self, area):
         # Local cancellation NEVER changes a bridge's active status/streamer.
         pass
+
+    def reconciliation_fence(self, binding, *, dispatches):
+        # This synchronous in-memory model applies every effective mutation
+        # before returning/raising. It has no remote late-write queue. This is
+        # ONLY fake evidence, never a firmware ordering attestation.
+        return self.ordering_proven and self.inflight == 0
 
 def make_hue(clock=None, listed_only=False, *, authorized=True, reviewed=True, store=None,
              is_current=lambda: True):

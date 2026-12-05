@@ -179,6 +179,131 @@ Local gates:
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_adapter_interface.py'
 ```
 
+## Hue bridge guard, TLS and reconciliation
+
+This adapter-specific evidence and integration guide is subordinate to the
+binding shared adapter rule below and to contract v3. It changes no wire shape.
+
+`HueBridge.direct_paired` is a read-only boolean for validated direct bridge
+credentials, independently of the selected output route. HA can project it
+without constructing a direct Hue adapter. `bridge.guard_for(binding, at=...)`
+returns `(known, external)` for an explicit reviewed `HueBinding`, including
+all overlapping entertainment configurations. These are committed snapshots:
+no I/O, pairing, registration or route selection. HA passes them to its
+`RouteObservation`; its own authority/binding still determines `paired`.
+The scheduler calls `bridge.refresh_guard()` at intervals no greater than one
+second even for HA-only bindings. It performs a passive, budgeted, bounded CLIP
+read; a scheduling refusal preserves observations, while an actual required
+guard failure invalidates authority and cancels dependent local output.
+Without direct guard observations an otherwise authorized HA Hue area remains
+`sync-unknown`; known foreign activity remains `syncing` after guard expiry.
+These hooks never authorize an HA command or lift listed-only policy.
+
+Construct the HTTPS transport with a private IP endpoint, lowercase 16-hex
+`bridge_id` and the matching configured bridge MAC (`bridge_mac`). The ID must
+be the MAC with `fffe` inserted between the first and last three octets. TCP
+connects to the IP; TLS authenticates the bridge ID as `server_hostname` with
+chain and hostname verification. `hue.py` embeds the legacy Philips and current
+Signify public root certificates from the [vendor HTTPS guidance](https://developers.meethue.com/develop/application-design-guidance/using-https/),
+using the [OpenHue public mirror](https://github.com/openhue/openhue-go/blob/main/certs.go).
+No system CA or verification-disabled fallback is used. A private injected
+context must retain `CERT_REQUIRED` and hostname checking; tests trust only a
+disposable generated CA. TLS failures refuse `device-unreachable` before any
+write. Construction with no identity remains inert and cannot connect. Share
+one `HueBridge` per physical bridge; duplicate live transport/bridge identities
+are refused so guard, credential custody and rate budgets cannot split.
+
+`apply_colours(..., deadline=...)` and `set_power(..., deadline=...)` accept an
+absolute monotonic deadline. The HTTP controller must pass complete request
+receipt plus three seconds, including its queue, locks and response completion.
+The adapter caps this at entry plus three seconds; omitting it is suitable only
+for internal callers without an earlier request queue. All authoritative guard
+calls in one operation share at most two seconds, inside that request budget.
+Expiry fences late acceptance, including frame serialization. The cache lock
+covers bounded snapshot/commit work, never network I/O, rate waits or controller
+callbacks. Each physical request uses a separate capacity-one permit, released
+between batch components; stream sends use that permit too. Non-preemptible
+mutations are bounded to one second. A skipped guard/current read reserves the
+next opportunity before dependent writes; it neither changes successful times
+nor ages a good layout. Health/current and layout failures affect their own
+surfaces; a missing bound member, revoked authority, takeover or guard failure
+cancels immediately. There is no two-failure offline threshold. Health still
+expires after thirty seconds without a successful observation.
+
+`HueDispatch` and `HueCommandError.dispatch` explicitly report `not-sent`,
+`accepted`, `definitely-rejected`, `known-partial-result` or `uncertain`, component
+counts, cancellation and a value-free epoch. `adapter.dispatch_outcome` retains
+the last operation result without changing public frame envelopes. The injected
+bounded `on_cancel(outcome)` callback lets the controller invalidate its own
+generation and discard unsent work; it runs outside the cache lock. The controller
+must consume cancellation and associate quarantine with its reviewed physical
+outputs across routes. `is_current` fences playback; the independent bounded
+`is_binding_current` fences route/binding/ownership during reconciliation after
+playback has been cancelled. Neither callback may perform network I/O.
+
+CLIP light PUT requires the matching resource acknowledgement in a validated
+`errors`/`data` envelope. HTTP status alone, malformed bodies, generic upstream
+errors, and bodyless 204 do not resolve a Hue write; bodyless success semantics
+of other adapters are independent. Validated CLIP client refusals and explicit
+pre-send failures do not quarantine. Accepted components and uncertain sends
+remain accounted for when a later batch component fails; partial work never
+publishes a complete frame. A closed mapping of the documented CLIP delivery
+warning strings logs `clip-delivery-warning` only. Unrecognised warnings map to
+`clip-warning-unknown`; an acknowledgement with an unrecognised error is treated
+as partial evidence. No raw description, identifier, resource, URL or value is
+logged. Bridge acceptance with a delivery warning never proves physical delivery.
+
+Uncertainty creates an immutable quarantine epoch for the binding and uncertain
+dispatch ordinals, invalidates playback and stops local stream transmission.
+Only a qualifying observation clears that exact epoch. The passive injected
+`reconciliation_fence(binding, dispatches=...)` must attest that all potentially
+effective old writes, including transitions, have finished **before** the
+configuration and light reads start. Stream work also needs that proof from the
+reviewed stream implementation. A fence is a bounded local evidence lookup,
+never an unbudgeted network request. `HueHTTPS` supplies no such proof for an
+unresolved timed-out request: unsupported ordering evidence stays quarantined.
+The synchronous in-memory fake supplies a fence solely for its own model.
+
+| Uncertain command | Required observations after completion proof | Unobservable / evidence limit |
+| --- | --- | --- |
+| CLIP light on/off/dimming/colour | Typed on and brightness for every allowed member, matching private owner, and each affected CT/xy field; matching epoch, binding and dispatch serial. | Acknowledgement is not delivery; state does not establish transition completion without the ordering proof. |
+| Claim or release | All member control state plus selected and overlapping configuration, current verified ownership, fresh guard and continuous ordered events. | A configuration read alone cannot establish completion or event continuity. |
+| Stream handoff | The same control/ownership evidence, stopped local transmission and reviewed stream completion proof. | CLIP state never confirms streamed pixels. No exact-pixel receipt is manufactured. |
+
+The scheduler calls `adapter.reconcile()` or a current/health refresh under the
+shared backoff/budgets even while stopped and offline. Reconciliation uses its
+epoch, not the cancelled playback generation. It records a detached, typed,
+local-indexed `adapter.observed_state`, including results different from intent;
+verified XY mode can explain a null CT after an uncertain CT intent. There is
+no sent-frame receipt and no automatic restart. A route change, restart, elapsed
+time, health-only success or unrelated geometry/catalogue success cannot clear
+an epoch. The first qualifying observation does. A stale completion cannot
+clear a newer epoch or overwrite a newer write's observation.
+
+Stop/default/off still require membership, authority, ownership and the Hue sync
+guard. Except for listed-only, Stop/off cancel local output before lane/deadline
+refusal of the requested look. This adapter does not implement a physical
+recovery write while quarantined: it refuses until the observation procedure
+above establishes reconciliation. An off/release acknowledgement never clears
+quarantine. Ordinary looks do not require unrelated layout/effect-list caches.
+CT and minimum brightness obey every observed member's capability bounds; an
+inventory that cannot fit even its minimum REST slots is refused before writing.
+
+Run `pump_events` on the dedicated scheduler event worker. The transport handles
+chunked SSE framing, bounded headers and a rolling sixty-second heartbeat idle
+timeout. Batches retain the iterator/socket; EOF or invalid ordering requests a
+fresh guard read without releasing a still-owned stream. Dispatch is suspended
+while guard authority is unknown. Sparse events/heartbeats never renew complete
+guard freshness. Actual foreign ownership cancels immediately. Ordinary
+colour/on/off/metadata events never invalidate layout geometry; topology changes
+require a complete refresh. The TV planner retains its reviewed vectors with a
+TODO to adopt `service/layout_overlay.py` after coordinator integration. Hue's
+closed x/z geometry has no non-zero global rotation or panel `side_source` field;
+contract v3 §11 adds neither to Hue. Complete-answer bounds still apply.
+Production spatial streaming stays disabled without the separate reviewed
+non-stealing claim and DTLS codec gates. Synthetic TLS, ordering and race fakes
+are not hardware acceptance evidence.
+
 ## Ambiguity, quarantine, cancellation and locks (shared adapter rule)
 
 This section is binding for every adapter and for the controller code that dispatches to them. It refines contract v3 §6–§7 ("quarantine, cancel, then reconcile from safe observations") without changing any wire shape. Where this section and the contract differ, the contract wins.
@@ -297,76 +422,3 @@ This section is binding for every adapter and for the controller code that dispa
 - Gradient count, topology, membership and sample completeness are structural constraints. Rebuild a complete valid frame through the shared evaluator, or refuse. Never truncate samples or invent destinations.
 - Capability validation reduces predictable rejections but cannot guarantee that a device never answers 400.
 - **Logging.** Log only bounded, predefined internal warning codes, obtained through an allowlisted mapping; an unrecognised warning maps to a fixed unknown code. Never log raw warning text, resource or entity names, identifiers, URLs or values. Record reconciliation through the existing bounded normalised models, without raw response capture.
-
-## Hue bridge guard, TLS and reconciliation
-
-`HueBridge.direct_paired` is a read-only boolean: validated direct bridge
-credentials, independently of the selected output route. A Hue light controlled
-through the HA adapter can project it without constructing a direct Hue adapter.
-`bridge.guard_for(binding, at=moment)` returns `(known, external)` for an explicit
-reviewed `HueBinding`, including overlapping entertainment configurations. Both
-calls read committed observations only: no I/O, pairing, registration or route
-selection. HA passes those values to `RouteObservation.direct_paired`,
-`guard_known` and `external_sync`; its own authority/binding determine `paired`.
-For an installation containing only HA-routed Hue areas, the scheduler calls
-`bridge.refresh_guard()` at intervals no greater than one second; it performs a
-passive, budgeted, two-second-bounded CLIP read and returns a success boolean.
-It requires no direct Hue adapter or pairing job. `pump_events` also applies
-ownership updates for these bindings. Readers call only the pure projections.
-Without direct guard observations, an otherwise authorized HA Hue area remains
-`sync-unknown`; known foreign activity remains `syncing`, including after guard
-expiry. These hooks do not authorize any HA command or lift listed-only policy.
-
-Construct the HTTPS transport with a private IP endpoint, lowercase 16-hex
-`bridge_id` and the matching configured bridge MAC (`bridge_mac`). The ID must
-be the MAC with `fffe` inserted between the first and last three octets. TCP
-connects to the IP; TLS authenticates the bridge ID as `server_hostname` with
-chain and hostname verification. `hue.py` embeds the legacy Philips and current
-Signify public root certificates from the [vendor HTTPS guidance](https://developers.meethue.com/develop/application-design-guidance/using-https/),
-using the [OpenHue public mirror](https://github.com/openhue/openhue-go/blob/main/certs.go).
-No system CA or verification-disabled fallback is used. A private injected
-context must retain `CERT_REQUIRED` and hostname checking; tests trust only a
-disposable generated CA. TLS failures refuse `device-unreachable` before any
-write. Construction with no identity remains inert and cannot connect. Share
-one `HueBridge` per physical bridge; duplicate live transport/bridge identities
-are refused so guard, credential custody and rate budgets cannot split.
-
-`apply_colours(..., deadline=...)` and `set_power(..., deadline=...)` accept an
-optional absolute monotonic request-receipt deadline. They also cap their own
-budget to three seconds measured before any lane acquisition. Local lane
-contention refuses promptly; it never ages a good cache, cancels playback or
-creates ambiguity. The cache lock never covers network I/O, rate waits or the
-controller generation fence. Individual physical operations share one I/O lane,
-released between commands so background polls can run between them. A poll
-that encounters an in-flight request returns unchanged and is rescheduled;
-there are never concurrent physical REST requests. Two consecutive real failed
-observations are required to clear reachability evidence. Cache and guard
-validity windows still expire normally.
-
-Only a send that may have reached the bridge without a definite response
-quarantines the addressed area as `ambiguous-command`. Definite HTTP refusals,
-pre-send connection/TLS failures and successful replies with warnings do not
-quarantine other areas. Accepted warnings log only the fixed `clip-warning`
-name. A successful fresh `light` observation started after cancellation clears
-the area's quarantine; `adapter.observed_state` exposes a detached local-indexed
-actual-state snapshot for internal reconciliation. No recovery restarts output.
-Off and controller-declared Stop (`set_power(..., stop=True)`) remain available
-through quarantine under the same authorization/ownership/guard checks and
-clear it after the complete idempotent look is confirmed. Other new looks and
-frames remain refused. CT and minimum brightness obey each observed member's
-capability bounds; an inventory that cannot fit even its minimum REST slots
-within the deadline is refused before its first member write.
-
-Run `pump_events` on the dedicated scheduler event worker. The transport handles
-chunked SSE framing, bounded headers and a rolling 60-second heartbeat idle
-timeout. Batches retain the iterator/socket; EOF or invalid ordering requests a
-fresh guard read without cancelling or releasing a still-owned stream. Dispatch
-is suspended while guard authority is unknown. Sparse events and heartbeats do
-not renew complete guard freshness. Actual foreign ownership still cancels
-local output immediately. Ordinary colour/on/off/metadata events never invalidate
-layout geometry; topology changes require a complete refresh. The TV planner
-retains its reviewed vectors here with a TODO to adopt `service/layout_overlay.py`
-after the coordinator integrates that shared implementation. Production spatial
-streaming remains disabled without the separate reviewed non-stealing claim and
-DTLS codec gates. Neither synthetic TLS nor busy-race fakes establish hardware
-acceptance.
