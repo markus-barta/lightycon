@@ -2,6 +2,7 @@
 """LAN colour controller. No device discovery, automatic start, or shell parsing."""
 
 import base64
+import colorsys
 import hashlib
 import ipaddress
 import json
@@ -23,7 +24,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-DEFAULTS = dict(program="rainbow", round=48, brightness=80, offset=0, duration=120, end="warm")
+DEFAULTS = dict(light="pendant", program="rainbow", round=48, brightness=80, offset=0,
+                duration=120, end="default", transition=100, plays="loop", direction="forward")
+LEGACY_FIELDS = frozenset(("program", "round", "brightness", "offset", "duration", "end"))
+SENT_FIELDS = ("program", "round", "brightness", "offset", "transition", "plays", "direction")
+STATUS_LIMIT = 128 * 1024
+FAVOURITES = [dict(id=str(i), name=name, colour=value) for i, (name, value) in enumerate((
+    ("Daylight", {"ct": 165}), ("Cool", {"ct": 220}), ("Neutral", {"ct": 270}),
+    ("Warm", {"ct": 370}), ("Candle", {"ct": 455}), ("Amber", {"hue": 30, "sat": 70})), 1)]
 
 
 def hs(hue, sat=100):
@@ -64,6 +72,20 @@ PROGRAMS = [
     dict(id="party", names=dict(en="Party", de="Party"), group="colour", kind="steps", colours=[hs(h) for h in (0, 35, 120, 190, 280, 320)], tempo=60, bri=100, season=None),
     dict(id="disco", names=dict(en="Disco", de="Disco"), group="colour", kind="steps", colours=[hs(h) for h in (0, 120, 240, 60, 180, 300)], tempo=9, bri=100, season=None),
 ]
+# Data migration only: every moving recipe runs through the same engine below.
+for _program in PROGRAMS:
+    _kind = _program["kind"]
+    _program.update(transition=0 if _kind in ("steps", "still") else 100,
+                    plays="pingpong" if _kind == "swing" else "loop",
+                    direction="forward", edited=False, targets={"pendant": {"source": "self"}})
+    if _kind != "still":
+        if _kind == "ring":
+            _program["colours"] = [hs(h) for h in (0, 90, 180, 270)]
+        _count = len(_program["colours"])
+        _program["colours"] = [dict(c, position=round(k / (_count - 1 if _kind == "swing" else _count), 4))
+                               for k, c in enumerate(_program["colours"])]
+        _program["kind"] = "moving"
+del _program, _kind, _count
 PROGRAM_BY_ID = {program["id"]: program for program in PROGRAMS}
 SEASONS = {
     "krampus": ((12, 5), (12, 5)), "nikolaus": ((12, 6), (12, 6)),
@@ -111,22 +133,33 @@ def catalogue(timestamp):
             for program in PROGRAMS]
 
 
+def valid_name(value, maximum=32):
+    return (isinstance(value, str) and 1 <= len(value) <= maximum
+            and not all(c.isspace() or c == "\u0085" for c in value)
+            and not any(ord(c) < 32 or 127 <= ord(c) <= 159 or 0xd800 <= ord(c) <= 0xdfff
+                        or c in "\u061c\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069" for c in value))
+
+
+def decimal_number(value, maximum):
+    return (type(value) in (int, float) and math.isfinite(value) and 0 <= value <= maximum
+            and value == round(value, 4) and "e" not in str(value).lower())
+
+
 def valid_colour(value):
     if not isinstance(value, dict):
         return False
     if value.keys() == {"ct"}:
         return type(value["ct"]) is int and 153 <= value["ct"] <= 500
     return (value.keys() == {"hue", "sat"}
-            and all(type(value[k]) in (int, float) and 0 <= value[k] <= limit
-                    and math.isfinite(value[k]) for k, limit in (("hue", 720), ("sat", 100))))
+            and all(decimal_number(value[k], limit) for k, limit in (("hue", 720), ("sat", 100))))
 
 
 def valid_programs(programs):
-    if not isinstance(programs, list) or not 1 <= len(programs) <= 64:
+    if not isinstance(programs, list) or len(programs) > 63:
         return False
     ids, previous = set(), -1
     for program in programs:
-        if not isinstance(program, dict) or program.keys() != {"id", "names", "group", "kind", "colours", "tempo", "bri", "season"}:
+        if not isinstance(program, dict) or program.keys() != {"id", "names", "group", "kind", "colours", "tempo", "bri", "season", "transition", "plays", "direction", "edited", "targets"}:
             return False
         pid, names, group, kind = (program[k] for k in ("id", "names", "group", "kind"))
         if not isinstance(pid, str) or not re.fullmatch(r"[a-z0-9-]{1,24}", pid) or pid in ids:
@@ -134,33 +167,44 @@ def valid_programs(programs):
         ids.add(pid)
         if not isinstance(names, dict) or names.keys() != {"en", "de"}:
             return False
-        if any(not isinstance(name, str) or not 1 <= len(name) <= 32
-               or re.search(r"[\x00-\x1f\x7f]", name) for name in names.values()):
+        if any(not valid_name(name) for name in names.values()):
             return False
-        if group not in ("season", "mood", "nature", "colour") or kind not in ("ring", "swing", "steps", "still"):
+        if group not in ("season", "mood", "nature", "colour", "mine") or kind not in ("moving", "still"):
             return False
-        order = ("season", "mood", "nature", "colour").index(group)
+        if (group == "mine") != bool(re.fullmatch(r"mine-[0-9a-f]{16}", pid)):
+            return False
+        if (type(program["edited"]) is not bool or (group == "mine" and program["edited"])
+                or program["targets"] != {"pendant": {"source": "self"}}):
+            return False
+        if (type(program["transition"]) is not int or not 0 <= program["transition"] <= 100
+                or program["plays"] not in ("loop", "pingpong")
+                or program["direction"] not in ("forward", "reverse")):
+            return False
+        order = ("season", "mood", "nature", "colour", "mine").index(group)
         if order < previous:
             return False
         previous = order
         colours = program["colours"]
-        if not isinstance(colours, list) or not all(valid_colour(c) for c in colours):
-            return False
-        if not (len(colours) == 2 if kind in ("ring", "still") else 2 <= len(colours) <= 8):
-            return False
-        if kind == "ring" and any("hue" not in c for c in colours):
-            return False
-        if kind == "swing" and any(c.keys() != colours[0].keys() for c in colours):
+        if not isinstance(colours, list) or not (len(colours) == 2 if kind == "still" else 2 <= len(colours) <= 8):
             return False
         if kind == "still":
-            if program["tempo"] is not None:
+            if (program["tempo"] is not None or not all(valid_colour(c) for c in colours)
+                    or (program["transition"], program["plays"], program["direction"]) != (0, "loop", "forward")):
                 return False
-        elif type(program["tempo"]) is not int or not 8 <= program["tempo"] <= 300:
-            return False
-        if type(program["bri"]) is not int or not 5 <= program["bri"] <= 100:
+        else:
+            if (type(program["tempo"]) is not int or not 2 <= program["tempo"] <= 3600
+                    or any(not isinstance(c, dict) or "position" not in c
+                           or not decimal_number(c["position"], 1)
+                           or not valid_colour({k: v for k, v in c.items() if k != "position"}) for c in colours)):
+                return False
+            if any(a["position"] >= b["position"] for a, b in zip(colours, colours[1:])):
+                return False
+            if program["plays"] == "loop" and colours[-1]["position"] - colours[0]["position"] >= 1:
+                return False
+        if type(program["bri"]) is not int or not 1 <= program["bri"] <= 100:
             return False
         season = program["season"]
-        if pid == "birthday" and season is not None:
+        if (pid == "birthday" or group == "mine") and season is not None:
             return False
         if season is not None:
             if not isinstance(season, dict) or season.keys() != {"from", "to"}:
@@ -173,7 +217,8 @@ def valid_programs(programs):
                     return False
             except ValueError:
                 return False
-    return True
+    return (sum(p["group"] == "mine" for p in programs) <= 32
+            and sum(p["group"] != "mine" for p in programs) <= 31)
 
 
 TOPICS = {lamp: "z2m/example/light/pendant-" + lamp for lamp in ("up", "down")}
@@ -181,6 +226,10 @@ COLOUR_KEYS = frozenset(("color", "color_temp", "color_xy", "hue", "saturation",
                          "scene_recall", "color_temp_step", "color_temp_move", "hue_step", "hue_move"))
 LOOKS = {"warm": dict(state="ON", brightness=200, color_temp=427, transition=2),
          "off": dict(state="OFF", transition=2)}
+# OPS-866 changes the default look to the chosen favourite. Until then its
+# existing physical command is retained, with the v2 canonical look label.
+LOOKS["default"] = LOOKS["warm"]
+DEVICES = [{"z2m": "example/light/pendant-" + lamp} for lamp in ("up", "down")]
 ADDRESSES = ("127.0.0.1",)
 ALLOWED_HOSTS = frozenset(host + suffix
                           for host in (*ADDRESSES, "localhost")
@@ -230,6 +279,16 @@ def runtime_options(environ=None):
             not topic or len(topic.encode()) > 512 or topic.endswith("/")
             or re.search(r"[\x00-\x1f\x7f+#]", topic) for topic in topics.values())):
         raise ValueError()
+    devices = []
+    for lamp in ("up", "down"):
+        raw = source.get("FARBSPIEL_DEVICE_" + lamp.upper())
+        # Explicit JSON typed union; otherwise topics are <base>/<friendly name>.
+        ref = json.loads(raw) if raw is not None else {"z2m": topics[lamp].split("/", 1)[-1]}
+        if not valid_device(ref):
+            raise ValueError()
+        devices.append(ref)
+    if devices[0] == devices[1]:
+        raise ValueError()
     broker = source.get("FARBSPIEL_MQTT_HOST")
     if broker is not None:
         valid_broker_host(broker)
@@ -239,7 +298,7 @@ def runtime_options(environ=None):
     if any(not path.is_absolute() for path in paths.values()):
         raise ValueError()
     return dict(addresses=addresses, port=http_port, hosts=frozenset(allowed_hosts),
-                networks=networks, topics=topics, mqtt_host=broker,
+                networks=networks, topics=topics, devices=devices, mqtt_host=broker,
                 mqtt_port=port("FARBSPIEL_MQTT_PORT", "1883"), **paths)
 
 
@@ -262,33 +321,106 @@ def log(message):
     print(message, file=sys.stderr, flush=True)
 
 
-def valid_settings(value):
-    if not isinstance(value, dict) or value.keys() - DEFAULTS.keys():
+def valid_device(ref):
+    if not isinstance(ref, dict) or len(ref) != 1:
+        return False
+    key, value = next(iter(ref.items()))
+    if not isinstance(value, str):
+        return False
+    if key == "ieee":
+        return re.fullmatch(r"0x[0-9a-f]{16}", value) is not None
+    if key == "mac":
+        return re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", value) is not None
+    return key == "z2m" and valid_name(value, 128)
+
+
+def versioned(value):
+    if not isinstance(value, dict):
+        raise ValueError()
+    if "contract_version" not in value:
+        return False
+    if type(value["contract_version"]) is not int or value["contract_version"] != 2:
+        raise ValueError()
+    return True
+
+
+def valid_settings(value, v2=False):
+    if not isinstance(value, dict):
+        return False
+    try:
+        v2 = versioned(value) or v2
+    except ValueError:
+        return False
+    if value.keys() - (DEFAULTS.keys() | {"contract_version"} if v2 else LEGACY_FIELDS):
         return False
     for key, item in value.items():
+        if key == "contract_version":
+            continue
         if key in ("round", "brightness", "offset", "duration"):
             if type(item) is not int:
                 return False
-            if key == "round" and not 8 <= item <= 300:
+            if key == "round" and not (2 <= item <= 3600 if v2 else 8 <= item <= 300):
                 return False
-            if key == "brightness" and not 5 <= item <= 100:
+            if key == "brightness" and not (1 <= item <= 100 if v2 else 5 <= item <= 100):
                 return False
-            if key == "offset" and item not in (0, 90, 180):
+            if key == "offset" and not (0 <= item <= 359 if v2 else item in (0, 90, 180)):
                 return False
-            if key == "duration" and item not in (0, 15, 30, 60, 120, 180):
+            if key == "duration" and not (0 <= item <= 1440 if v2 else item in (0, 15, 30, 60, 120, 180)):
+                return False
+        elif key == "transition":
+            if type(item) is not int or not 0 <= item <= 100:
                 return False
         elif type(item) is not str or item not in (
-                PROGRAM_BY_ID if key == "program" else LOOKS):
+                PROGRAM_BY_ID if key == "program" else LOOKS if key == "end" else
+                ("pendant",) if key == "light" else ("loop", "pingpong") if key == "plays" else ("forward", "reverse")):
             return False
     return True
+
+
+def selected_settings(program, **values):
+    scene = PROGRAM_BY_ID[program]
+    result = dict(DEFAULTS, program=program)
+    result.update({k: scene[k] for k in ("transition", "plays", "direction")})
+    result.update(values)
+    return result
+
+
+def boundary_phases(settings, hard=False):
+    scene = PROGRAM_BY_ID[settings["program"]]
+    if scene["kind"] == "still":
+        return []
+    positions = [c["position"] for c in scene["colours"]]
+    points = set(positions)
+    if not hard and settings["transition"]:
+        pairs = list(zip(positions, positions[1:]))
+        if settings["plays"] == "loop" and positions[-1] - positions[0] < 1:
+            pairs.append((positions[-1], positions[0] + 1))
+        points.update((a + (b - a) * (1 - settings["transition"] / 100)) % 1 for a, b in pairs)
+    if settings["plays"] == "pingpong":
+        phases = {v for p in points for v in (p / 2, 1 - p / 2)}
+        if not hard:
+            phases.update((0, .5))
+    else:
+        phases = points
+    direction = -1 if settings["direction"] == "reverse" else 1
+    return sorted({round((direction * p - shift) % 1, 10)
+                   for p in phases for shift in (0, settings["offset"] / 360)})
+
+
+def next_boundary(settings, phase, hard=False):
+    u = phase % 1
+    distances = [(p-u) % 1 for p in boundary_phases(settings, hard)]
+    return min(1 if min(d, 1-d) < 5e-11 else d for d in distances) * settings["round"]
 
 
 def interval(settings):
     program = PROGRAM_BY_ID[settings["program"]]
     if program["kind"] == "still":
         return None
-    if program["kind"] == "steps":
-        return max(1.0, settings["round"] / len(program["colours"]))
+    if not settings["transition"]:
+        phases = boundary_phases(settings, hard=True)
+        gaps = [b - a for a, b in zip(phases, phases[1:] + [phases[0] + 1])]
+        return max(1.0, settings["round"] * min(gaps))
     return min(4.0, max(1.0, settings["round"] / 24))
 
 
@@ -298,42 +430,131 @@ def normal_colour(value):
     return hs(round(value["hue"] % 360, 1) % 360, value["sat"])
 
 
-def colour(program, phase):
-    """Interpolate unwrapped stops; only normalize the final lamp colour."""
+def colour_xy(value):
+    """xy-srgb-d65-v1: a fixed virtual approximation, not a measured gamut."""
+    if "ct" in value:
+        t = 1000000 / value["ct"]
+        x = (-.2661239e9/t**3 - .2343580e6/t**2 + .8776956e3/t + .179910 if t <= 4000 else
+             -3.0258469e9/t**3 + 2.1070379e6/t**2 + .2226347e3/t + .240390)
+        y = (-1.1063814*x**3 - 1.34811020*x**2 + 2.18555832*x - .20219683 if t <= 2222 else
+             -.9549476*x**3 - 1.37418593*x**2 + 2.09137015*x - .16748867 if t <= 4000 else
+             3.0817580*x**3 - 5.87338670*x**2 + 3.75112997*x - .37001483)
+        return x, y
+    rgb = colorsys.hsv_to_rgb(value["hue"] % 360 / 360, value["sat"] / 100, 1)
+    rgb = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055)**2.4 for c in rgb]
+    xyz = [sum(a*b for a, b in zip(row, rgb)) for row in (
+        (.4124564, .3575761, .1804375), (.2126729, .7151522, .0721750), (.0193339, .1191920, .9503041))]
+    return xyz[0] / sum(xyz), xyz[1] / sum(xyz)
+
+
+def interpolate(a, b, weight):
+    # Boundary arithmetic must retain the source form, especially CT stops.
+    if weight <= 1e-9:
+        return {k: v for k, v in a.items() if k != "position"}
+    if weight >= 1 - 1e-9:
+        return {k: v for k, v in b.items() if k != "position"}
+    if "ct" in a and "ct" in b:
+        return dict(ct=round(a["ct"] + (b["ct"] - a["ct"]) * weight))
+    if "hue" in a and "hue" in b:
+        start = a["hue"] % 360
+        delta = round((b["hue"] % 360 - start) % 360, 4)
+        if delta > 180:
+            delta -= 360
+        return hs((start + delta * weight) % 360, a["sat"] + (b["sat"] - a["sat"]) * weight)
+    ax, ay = colour_xy(a)
+    bx, by = colour_xy(b)
+    x, y = ax + (bx - ax) * weight, ay + (by - ay) * weight
+    xyz = (x/y, 1, (1-x-y)/y)
+    # Numerical inverse of the exact matrix above (double precision).
+    rgb = [max(0, sum(a*b for a, b in zip(row, xyz))) for row in (
+        (3.2404548360214087, -1.5371388501025751, -.4985315468684809),
+        (-.9692663898756537, 1.876010928842491, .04155608234667354),
+        (.05564341960421366, -.20402585426769815, 1.0572251624579287))]
+    scale = max(1, *rgb)
+    rgb = [c / scale for c in rgb]
+    rgb = [12.92*c if c <= .0031308 else 1.055*c**(1/2.4)-.055 for c in rgb]
+    hue, sat, _ = colorsys.rgb_to_hsv(*rgb)
+    return hs(hue * 360, round(sat * 100, 6))
+
+
+def track(scene, phase, settings):
+    """Return the unrounded ideal colour and whether this track point blends."""
+    stops = scene["colours"]
+    pairs = list(zip(stops, stops[1:]))
+    if settings["plays"] == "loop":
+        pairs.append((stops[-1], dict(stops[0], position=stops[0]["position"] + 1)))
+    points = [c["position"] for c in stops]
+    points += [a["position"] + (b["position"]-a["position"])*(1-settings["transition"]/100) for a,b in pairs]
+    points += [b["position"] for _, b in pairs]
+    q = phase % 1
+    if min(q, 1-q) < 5e-11:
+        q = 0.0
+    if settings["direction"] == "reverse":
+        q = (-q) % 1
+    # Scheduler boundaries round phase to ten decimals (up to 5e-11 error).
+    # Snap in phase space with a small float margin before pingpong doubles it.
+    phases = points if settings["plays"] == "loop" else [v for p in points for v in (p/2, 1-p/2)]
+    q = next((p % 1 for p in phases if abs((q-p+.5) % 1-.5) < 1e-10), q)
+    x = q if settings["plays"] == "loop" else 1 - abs(2*q - 1)
+    # Snap boundary noise only; rounding every ideal coordinate biases hue
+    # half-ties (for example the agreed sea 168.75 -> 168.8 diagnostic).
+    if settings["plays"] == "loop":
+        if x < stops[0]["position"] and stops[0]["position"]-x >= 5e-11:
+            x += 1
+    x = next((p for p in points if abs(x-p) < 5e-11), x)
+    if settings["plays"] == "pingpong":
+        if x <= stops[0]["position"]:
+            return interpolate(stops[0], stops[0], 0), False
+        if x >= stops[-1]["position"]:
+            return interpolate(stops[-1], stops[-1], 0), False
+    for a, b in pairs:
+        start, end = a["position"], b["position"]
+        if start <= x < end:
+            s = settings["transition"] / 100
+            t = (x-start) / (end-start)
+            weight = 0 if not s else max(0, min(1, (t-(1-s))/s))
+            return interpolate(a, b, weight), bool(s and t >= 1-s)
+    # Only the zero-length 0/1 loop seam reaches here.
+    return interpolate(stops[0], stops[0], 0), False
+
+
+def colour(program, phase, settings=None):
     scene = PROGRAM_BY_ID[program]
-    stops, kind = scene["colours"], scene["kind"]
-    u = phase % 1
-    if kind == "steps":
-        return normal_colour(stops[math.floor(round(u * len(stops), 10)) % len(stops)])
-    if kind == "still":
-        return normal_colour(stops[0])
-    position = u if kind == "ring" else (1 - abs(2 * u - 1)) * (len(stops) - 1)
-    index = min(len(stops) - 2, math.floor(position))
-    start, end = stops[index:index + 2]
-    part = position - index
-    return normal_colour({key: value if value == end[key] else value + (end[key] - value) * part
-                          for key, value in start.items()})
+    if scene["kind"] == "still":
+        return normal_colour(scene["colours"][0])
+    return normal_colour(track(scene, phase, settings or selected_settings(program))[0])
+
+
+def step_delay(settings, phase):
+    if PROGRAM_BY_ID[settings["program"]]["kind"] == "still":
+        return None
+    boundary = next_boundary(settings, phase, hard=not settings["transition"])
+    return max(1.0, min(interval(settings), boundary)) if settings["transition"] else boundary
 
 
 def step_payloads(settings, phase):
     scene = PROGRAM_BY_ID[settings["program"]]
     kind, stops = scene["kind"], scene["colours"]
-    delay = interval(settings)
-    target = phase + (delay / settings["round"] if delay is not None else 0)
-    slot = math.floor(round((phase % 1) * len(stops), 10)) % len(stops)
+    horizon = (min(interval(settings), next_boundary(settings, phase)) if kind != "still" else 0)
     payloads = {}
     for lamp in TOPICS:
         offset = settings["offset"] / 360 if lamp == "down" else 0
         if kind == "still":
             value = normal_colour(stops[0 if lamp == "up" else 1])
-        elif kind == "steps":
-            value = normal_colour(stops[(slot + math.floor(offset * len(stops))) % len(stops)])
         else:
-            value = colour(scene["id"], target + offset)
+            # Classify the following open interval, including reverse holds.
+            _, blending = track(scene, phase + offset + min(horizon / settings["round"] / 2, 1e-8), settings)
+            value = colour(scene["id"], phase + offset + (horizon / settings["round"] if blending else 0), settings)
+            if (blending and settings["plays"] == "loop" and settings["direction"] == "forward"
+                    and stops[0]["position"] == 0 and stops[-1]["position"] == 1
+                    and round((phase + offset + horizon / settings["round"]) % 1, 10) in (0, 1)):
+                # Reach the last endpoint before the zero-length hard seam;
+                # the next eligible batch performs the cut to the first.
+                value = normal_colour(stops[-1])
         colour_payload = (dict(color_temp=value["ct"]) if "ct" in value else
                           dict(color=dict(hue=value["hue"], saturation=value["sat"])))
         payloads[lamp] = dict(state="ON", brightness=max(1, round(settings["brightness"] * 254 / 100)),
-                              **colour_payload, transition=0.3 if kind in ("steps", "still") else delay)
+                              **colour_payload, transition=horizon if kind != "still" and blending else 0.3)
     return payloads
 
 
@@ -433,7 +654,7 @@ class StaleOperation(Exception):
 
 
 class Controller:
-    def __init__(self, client, state_dir, clock=time, sleep=None):
+    def __init__(self, client, state_dir, clock=time, sleep=None, devices=None):
         self.client, self.state_dir, self.clock = client, Path(state_dir), clock
         self.lock = threading.Lock()
         # Serialize foreign processing with each handoff, outside the state
@@ -442,6 +663,12 @@ class Controller:
         self.wake = threading.Event()
         self.sleep = sleep or self.wake.wait
         self.settings = DEFAULTS.copy()
+        self.devices = deepcopy(DEVICES if devices is None else devices)
+        if (len(self.devices) != 2 or not all(valid_device(d) for d in self.devices)
+                or self.devices[0] == self.devices[1]):
+            raise ValueError()
+        self.library_revision = 0
+        self.legacy_backup = None
         self.last_end = None
         self.running = self.connected = self.closing = False
         self.started_at = self.started_mono = self.end_mono = None
@@ -463,26 +690,46 @@ class Controller:
     def _load(self):
         try:
             fd = os.open(self.state_dir / "settings.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd) as stream:
+            with os.fdopen(fd, "rb") as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError()
-                text = stream.read(8193)
-            if len(text) > 8192:
+                raw = stream.read(STATUS_LIMIT + 1)
+            if len(raw) > STATUS_LIMIT:
                 raise ValueError()
-            data = json.loads(text)
+            data = json.loads(raw.decode("utf-8"))
             settings, last = data["settings"], data["last_end"]
-            if not valid_settings(settings) or settings.keys() != DEFAULTS.keys():
-                raise ValueError()
+            if "storage_version" not in data:
+                if (data.keys() != {"settings", "last_end"} or not valid_settings(settings)
+                        or settings.keys() != LEGACY_FIELDS):
+                    raise ValueError()
+                settings = selected_settings(settings["program"], **{k: v for k, v in settings.items() if k != "program"})
+                self.legacy_backup = raw
+            else:
+                keys = {"storage_version", "library_revision", "settings", "last_end", "scenes",
+                        "builtin_overrides", "hidden_builtins", "favourites", "chosen"}
+                if (data.keys() != keys or type(data["storage_version"]) is not int or data["storage_version"] != 2
+                        or not valid_settings(settings, v2=True) or settings.keys() != DEFAULTS.keys()
+                        or settings["end"] not in ("default", "off")
+                        or type(data["library_revision"]) is not int or data["library_revision"] < 0
+                        or data["scenes"] != [] or data["builtin_overrides"] != {} or data["hidden_builtins"] != []
+                        or data["favourites"] != FAVOURITES or data["chosen"] != "4"
+                        or any(not valid_colour(v["colour"]) for v in data["favourites"])):
+                    raise ValueError()
             if last is not None and not (
                     isinstance(last, dict) and last.keys() == {"at", "reason", "look"}
                     and type(last["at"]) in (int, float) and math.isfinite(last["at"])
                     and last["reason"] in ("user", "timer", "foreign", "shutdown")
-                    and last["look"] in ("warm", "off", "none")):
+                    and last["look"] in (("warm", "default", "off", "none") if "storage_version" not in data else ("default", "off", "none"))):
                 raise ValueError()
+            settings["end"] = "default" if settings["end"] == "warm" else settings["end"]
+            if last is not None and last["look"] == "warm":
+                last = dict(last, look="default")
             self.settings, self.last_end = settings, last
+            self.library_revision = data.get("library_revision", 0)
         except FileNotFoundError:
             pass
         except Exception:
+            self.legacy_backup = None
             log("farbspiel: saved state invalid; using defaults")
 
     def _save(self):
@@ -491,13 +738,36 @@ class Controller:
         with self.lock:
             if not self.dirty:
                 return
-            data = dict(settings=self.settings.copy(), last_end=self.last_end)
+            data = dict(storage_version=2, library_revision=self.library_revision,
+                        settings=self.settings.copy(), last_end=deepcopy(self.last_end), scenes=[],
+                        builtin_overrides={}, hidden_builtins=[], favourites=deepcopy(FAVOURITES), chosen="4")
             self.dirty = False
         temporary = None
         try:
             destination = self.state_dir / "settings.json"
             if destination.is_symlink():
                 raise ValueError()
+            if self.legacy_backup is not None:
+                # Atomic, create-only backup of the valid pre-migration image.
+                fd, temporary = tempfile.mkstemp(prefix=".settings-", dir=self.state_dir)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(self.legacy_backup)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                try:
+                    os.link(temporary, self.state_dir / "settings-v1.json", follow_symlinks=False)
+                except FileExistsError:
+                    backup = self.state_dir / "settings-v1.json"
+                    if backup.is_symlink() or not backup.is_file():
+                        raise ValueError() from None
+                os.unlink(temporary)
+                temporary = None
+                directory = os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                self.legacy_backup = None
             fd, temporary = tempfile.mkstemp(prefix=".settings-", dir=self.state_dir)
             with os.fdopen(fd, "w") as stream:
                 json.dump(data, stream, allow_nan=False)
@@ -548,14 +818,22 @@ class Controller:
 
     def _status(self):
         timestamp = self.clock.time()
-        return dict(running=self.running, started_at=self.started_at,
+        playback = dict(running=self.running, started_at=self.started_at,
                     ends_at=(self.started_at + self.settings["duration"] * 60
                              if self.running and self.settings["duration"] else None),
-                    server_time=timestamp, last_end=self.last_end,
+                    last_end=deepcopy(self.last_end),
                     settings=self.settings.copy(), now=dict(phase=self.phase, interval=interval(self.settings),
                                                            sent=deepcopy(self.sent)),
                     lamps=self.lamps.copy(), mqtt="connected" if self.connected else "disconnected",
-                    programs=catalogue(timestamp))
+                    favourites=deepcopy(FAVOURITES), chosen="4")
+        result = dict(contract_version=2, library_revision=self.library_revision, library_pending=False,
+                      server_time=timestamp, **playback, programs=catalogue(timestamp), hidden_programs=[],
+                      lights=[dict(id="pendant", name="Pendant", kind="pendant",
+                                   state="ready" if self.connected and not self.closing else "offline",
+                                   devices=deepcopy(self.devices), playback=deepcopy(playback))])
+        if len(json.dumps(result, allow_nan=False).encode()) > STATUS_LIMIT:
+            raise ValueError()
+        return result
 
     def status(self):
         with self.lock:
@@ -581,14 +859,10 @@ class Controller:
         self.still_step = None
         self.next_step = now
         program = PROGRAM_BY_ID[self.settings["program"]]
-        if program["kind"] == "steps":
-            count = len(program["colours"])
+        if program["kind"] != "still" and not self.settings["transition"]:
             earliest = max(now, self.last_step + 1)
-            position = round(self.phase * count, 10)
-            slot = self.settings["round"] / count
-            boundary = now + (math.ceil(position) - position) * slot
-            if boundary + 1e-9 < earliest:
-                boundary += slot
+            future_phase = self.phase + (earliest-now) / self.settings["round"]
+            boundary = earliest + next_boundary(self.settings, future_phase, hard=True)
             # An extra settings step must leave the next slot its full floor.
             self.next_step = earliest if boundary - earliest + 1e-9 >= 1 else boundary
 
@@ -597,9 +871,17 @@ class Controller:
             self._operation(operation, "settings")
             if not valid_settings(changes):
                 raise ValueError()
+            changes = changes.copy()
+            changes.pop("contract_version", None)
+            changes.pop("light", None)
+            if "program" in changes:
+                scene = PROGRAM_BY_ID[changes["program"]]
+                changes = {**{k: scene[k] for k in ("transition", "plays", "direction")}, **changes}
+            if changes.get("end") == "warm":
+                changes["end"] = "default"
             now = self.clock.monotonic()
             self._advance(now)
-            changed = any(self.settings[key] != value for key, value in changes.items())
+            repaint = any(self.settings[k] != v for k, v in changes.items() if k in ("program", "brightness"))
             self.settings.update(changes)
             if self.running:
                 self.end_mono = (self.started_mono + self.settings["duration"] * 60
@@ -607,7 +889,7 @@ class Controller:
                 if "duration" in changes and self.end_mono is not None:
                     self.end_mono = max(now, self.end_mono)
                 self._timer(now)
-            if changed or PROGRAM_BY_ID[self.settings["program"]]["kind"] != "still":
+            if PROGRAM_BY_ID[self.settings["program"]]["kind"] != "still" or repaint:
                 self._request_step(now)
             self.dirty = True
             result = self._status()
@@ -617,7 +899,9 @@ class Controller:
     def start(self, operation=None, value=None):
         with self.lock:
             self._operation(operation, "play")
-            if value:
+            value = {} if value is None else value
+            v2 = versioned(value)
+            if value.keys() - ({"contract_version", "light"} if v2 else set()) or value.get("light", "pendant") != "pendant":
                 raise ValueError()
             if not self.connected or self.closing:
                 raise ConnectionError()
@@ -638,8 +922,16 @@ class Controller:
     def stop(self, look, operation=None):
         with self.lock:
             self._operation(operation, "play")
+            if isinstance(look, dict):
+                v2 = versioned(look)
+                if look.keys() - ({"contract_version", "light", "look"} if v2 else {"look"}) or look.get("light", "pendant") != "pendant":
+                    raise ValueError()
+                look = look.get("look")
+                if not v2 and look not in ("warm", "off"):
+                    raise ValueError()
             if type(look) is not str or look not in LOOKS:
                 raise ValueError()
+            look = "default" if look == "warm" else look
             if not self.connected or self.closing:
                 raise ConnectionError()
             now = self.clock.monotonic()
@@ -796,10 +1088,10 @@ class Controller:
                 self.foreign = None
             elif self.running and now >= self.last_step + 1.0 and now + 1e-9 >= self.next_step:
                 # Keep the payloads and their settings from the same locked step.
-                step_settings = {key: self.settings[key] for key in ("program", "round", "brightness", "offset")}
+                step_settings = {key: self.settings[key] for key in SENT_FIELDS}
                 payloads = step_payloads(step_settings, self.phase)
                 step = True
-                delay = interval(self.settings)
+                delay = step_delay(self.settings, self.phase)
                 program = PROGRAM_BY_ID[self.settings["program"]]
                 if program["kind"] == "still":
                     if self.still_step is None:
@@ -813,12 +1105,6 @@ class Controller:
                     still_step["receipts"] = {}
                     delay = (2, 5, 10, 30)[min(still_step["attempts"], 3)]
                     still_step["attempts"] += 1
-                elif program["kind"] == "steps":
-                    # Snap only numerical noise at a boundary, so an exact
-                    # slot neither repeats nor gets postponed by the floor.
-                    count = len(program["colours"])
-                    position = round(self.phase * count, 10)
-                    delay = (math.floor(position) + 1 - position) * self.settings["round"] / count
                 self.next_step = now + delay if delay is not None else math.inf
             generation = self.generation
         if payloads:
@@ -836,7 +1122,7 @@ class Controller:
                                 self.last_step = self.clock.monotonic()
                             elif pending is not None:
                                 self.last_look = self.clock.monotonic()
-                        if pending is not None and pending["look"] == "warm":
+                        if pending is not None and pending["look"] == "default":
                             self.last_warm = self.clock.monotonic()
                     handed = True
                     try:
@@ -1169,7 +1455,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/start":
                 self.reply(controller.start(operation, value))
             elif self.path == "/api/stop":
-                self.reply(controller.stop(value["look"] if value.keys() == {"look"} else None, operation))
+                self.reply(controller.stop(value, operation))
             else:
                 self.send_error(404)
         except StaleOperation:
@@ -1202,7 +1488,7 @@ def serve():
     page, csp = load_page()
     scene, scene_etag = load_scene()
     auth = credentials(options["credentials_file"].read_text(), options["mqtt_host"])
-    mqtt = MQTT(auth, lambda client: Controller(client, options["state_dir"]), port=options["mqtt_port"])
+    mqtt = MQTT(auth, lambda client: Controller(client, options["state_dir"], devices=options["devices"]), port=options["mqtt_port"])
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *args: stop.set())

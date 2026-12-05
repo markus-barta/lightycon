@@ -1,0 +1,1279 @@
+<!doctype html>
+<html lang="de" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <title>Farbspiel</title>
+    <style>
+      /* OPS-805: same colour tokens as the Nachtlicht page (OPS-496). */
+      [data-theme="dark"] {
+        color-scheme: dark;
+        --bg: #0c1b1e;
+        --surface: #132a2e;
+        --raised: #1a3337;
+        --well: #091619;
+        --line: rgba(237, 244, 240, 0.09);
+        --line-2: rgba(237, 244, 240, 0.18);
+        --edge: #728f8e;
+        --ink: #e4ede9;
+        --ink-2: #acc3c2;
+        --act-bg: #2e2720;
+        --act-line: #cf9460;
+        --track: rgba(237, 244, 240, 0.14);
+        --fill: #b9824f;
+        --thumb: #cdd8d4;
+        --thumb-sh:
+          0 0 0 1px rgba(0, 0, 0, 0.35), 0 2px 6px rgba(0, 0, 0, 0.45);
+        --ok: #7fd1a8;
+        --warn: #e2b45a;
+        --danger: #ef9d95;
+        --danger-bg: #2a2628;
+        --focus: #a4e5df;
+        --btn-sh: 0 1px 2px rgba(0, 0, 0, 0.3);
+      }
+      [data-theme="light"] {
+        color-scheme: light;
+        --bg: #f7f6f2;
+        --surface: #fffefa;
+        --raised: #ffffff;
+        --well: rgba(32, 60, 61, 0.045);
+        --line: rgba(32, 60, 61, 0.11);
+        --line-2: rgba(32, 60, 61, 0.2);
+        --edge: #7a8c8d;
+        --ink: #203c3d;
+        --ink-2: #4c6163;
+        --act-bg: #fcefe1;
+        --act-line: #b3672a;
+        --track: rgba(32, 60, 61, 0.16);
+        --fill: #b56a2e;
+        --thumb: #ffffff;
+        --thumb-sh: 0 0 0 1.5px #7a8c8d, 0 2px 5px rgba(32, 60, 61, 0.2);
+        --ok: #2f7a5a;
+        --warn: #8a5c0c;
+        --danger: #b24a44;
+        --danger-bg: #f8eeea;
+        --focus: #0e6f6c;
+        --btn-sh: 0 1px 2px rgba(32, 60, 61, 0.06);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+      }
+      body {
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: system-ui, sans-serif;
+        font-size: 15px;
+        line-height: 20px;
+        font-variant-numeric: tabular-nums;
+        -webkit-font-smoothing: antialiased;
+      }
+      button {
+        font: inherit;
+        color: inherit;
+        border: 0;
+        margin: 0;
+        padding: 0;
+        background: none;
+        cursor: pointer;
+      }
+      button:disabled {
+        cursor: default;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      :focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
+      }
+      .sr {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+      }
+      .ic {
+        width: 20px;
+        height: 20px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.75;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        flex: none;
+      }
+      .wrap {
+        max-width: 1080px;
+        margin: 0 auto;
+        padding: 16px max(16px, env(safe-area-inset-right))
+          max(28px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        min-height: 48px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 22px;
+        line-height: 28px;
+        font-weight: 650;
+        letter-spacing: -0.015em;
+      }
+      .place {
+        color: var(--ink-2);
+      }
+      .ib {
+        width: 48px;
+        height: 48px;
+        border-radius: 14px;
+        display: grid;
+        place-items: center;
+        color: var(--ink-2);
+        box-shadow: inset 0 0 0 1px var(--line-2);
+      }
+      .cols {
+        display: grid;
+        gap: 20px;
+        margin-top: 12px;
+      }
+      .stage {
+        position: relative;
+        aspect-ratio: 4 / 3;
+        border-radius: 20px;
+        overflow: hidden;
+        background: #0a1214;
+        box-shadow: inset 0 0 0 1px rgba(237, 244, 240, 0.1);
+      }
+      .stage > svg {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+      .stage.solid > svg {
+        display: none;
+      }
+      .chip,
+      .pause {
+        position: absolute;
+        z-index: 1;
+        bottom: 12px;
+        color: #e4ede9;
+        background: rgba(5, 9, 11, 0.72);
+      }
+      .chip {
+        left: 12px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 13px;
+        line-height: 18px;
+        pointer-events: none;
+      }
+      .pause {
+        right: 12px;
+        box-shadow: inset 0 0 0 1px rgba(237, 244, 240, 0.28);
+      }
+      .glow {
+        opacity: 0;
+        transition: opacity 0.8s;
+      }
+      .on .glow {
+        opacity: var(--glow, 0.9);
+      }
+      .state {
+        margin: 12px 2px 0;
+        min-height: 44px;
+      }
+      .state b {
+        display: block;
+        font-size: 17px;
+        line-height: 24px;
+        font-weight: 600;
+      }
+      .state span {
+        color: var(--ink-2);
+      }
+      .modes {
+        display: grid;
+        grid-template-columns: 1.3fr 1fr 1fr;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      .tile {
+        min-width: 0;
+        min-height: 72px;
+        padding: 10px 8px;
+        border-radius: 16px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        font-weight: 600;
+        background: var(--surface);
+        box-shadow:
+          0 0 0 1px var(--line-2),
+          var(--btn-sh);
+      }
+      .tile .ic {
+        color: var(--ink-2);
+      }
+      .tile[aria-pressed="true"] {
+        background: var(--act-bg);
+        box-shadow: 0 0 0 1.5px var(--act-line);
+      }
+      .tile[aria-pressed="true"] .ic {
+        color: var(--act-line);
+      }
+      .tile:disabled {
+        opacity: 0.5;
+      }
+      .tile[aria-pressed="true"]:disabled {
+        opacity: 1;
+      }
+      .note {
+        display: none;
+        gap: 10px;
+        align-items: flex-start;
+        margin-top: 12px;
+        padding: 12px 14px;
+        border-radius: 14px;
+        background: var(--danger-bg);
+        color: var(--ink);
+        box-shadow: inset 0 0 0 1px var(--danger);
+      }
+      .note.show {
+        display: flex;
+      }
+      .note .ic {
+        color: var(--danger);
+      }
+      fieldset {
+        border: 0;
+        margin: 0;
+        padding: 0;
+        min-width: 0;
+      }
+      .panel {
+        display: grid;
+        gap: 22px;
+        padding: 18px;
+        border-radius: 20px;
+        background: var(--surface);
+        box-shadow:
+          0 0 0 1px var(--line),
+          var(--btn-sh);
+      }
+      .lab {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 12px;
+        width: 100%;
+        padding: 0;
+        margin: 0 0 8px;
+        font-weight: 600;
+      }
+      .lab .val {
+        font-weight: 400;
+        color: var(--ink-2);
+        text-align: right;
+      }
+      .progs {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .prog-group {
+        grid-column: 1 / -1;
+        margin: 12px 0 0;
+      }
+      .opt {
+        position: relative;
+        display: block;
+        min-width: 0;
+      }
+      .opt input {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        opacity: 0;
+        cursor: pointer;
+      }
+      .opt > span {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 46px;
+        padding: 6px 8px;
+        border-radius: 13px;
+        text-align: center;
+        font-weight: 500;
+        color: var(--ink-2);
+        box-shadow: inset 0 0 0 1px var(--edge);
+      }
+      .opt input:checked + span {
+        color: var(--ink);
+        font-weight: 600;
+        background: var(--act-bg);
+        box-shadow: inset 0 0 0 1.5px var(--act-line);
+      }
+      .opt input:focus-visible + span {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
+      }
+      .opt input:disabled {
+        cursor: not-allowed;
+      }
+      .opt input:disabled + span,
+      .range:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      .prog > span {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 9px;
+        padding: 12px;
+        text-align: left;
+        color: var(--ink);
+      }
+      .strip {
+        height: 14px;
+        border-radius: 7px;
+        box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16);
+      }
+      .row3 {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .row2 {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .range {
+        --p: 50%;
+        appearance: none;
+        -webkit-appearance: none;
+        display: block;
+        width: 100%;
+        height: 44px;
+        margin: 0;
+        background: none;
+        cursor: pointer;
+        touch-action: pan-y;
+      }
+      .range::-webkit-slider-runnable-track {
+        height: 10px;
+        border-radius: 5px;
+        background: linear-gradient(
+          to right,
+          var(--fill) var(--p),
+          var(--track) var(--p)
+        );
+      }
+      .range::-moz-range-track {
+        height: 10px;
+        border-radius: 5px;
+        background: linear-gradient(
+          to right,
+          var(--fill) var(--p),
+          var(--track) var(--p)
+        );
+      }
+      .range::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        width: 28px;
+        height: 28px;
+        margin-top: -9px;
+        border-radius: 50%;
+        background: var(--thumb);
+        box-shadow: var(--thumb-sh);
+      }
+      .range::-moz-range-thumb {
+        width: 28px;
+        height: 28px;
+        border: 0;
+        border-radius: 50%;
+        background: var(--thumb);
+        box-shadow: var(--thumb-sh);
+      }
+      .range:focus-visible {
+        outline-offset: -4px;
+        border-radius: 12px;
+      }
+      .ends {
+        display: flex;
+        justify-content: space-between;
+        margin-top: -6px;
+        font-size: 13px;
+        line-height: 18px;
+        color: var(--ink-2);
+      }
+      .facts {
+        display: grid;
+        gap: 8px;
+        margin: 16px 2px 0;
+        color: var(--ink-2);
+      }
+      .facts div {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .facts dt {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+      }
+      .facts dd {
+        margin: 0;
+        text-align: right;
+      }
+      .facts i {
+        position: relative;
+        top: 1px;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--edge);
+        flex: none;
+      }
+      .facts .ok i {
+        background: var(--ok);
+      }
+      .facts .bad i {
+        background: var(--danger);
+      }
+      .facts .bad dd {
+        color: var(--ink);
+      }
+      @media (max-width: 359px) {
+        .progs {
+          grid-template-columns: 1fr;
+        }
+        .tile {
+          font-size: 14px;
+        }
+        .row3 .opt > span {
+          padding: 6px 4px;
+          font-size: 13px;
+        }
+      }
+      @media (min-width: 900px) {
+        .wrap {
+          padding-top: 28px;
+        }
+        .cols {
+          grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+          gap: 28px;
+          align-items: start;
+        }
+        .panel {
+          padding: 24px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <defs>
+        <symbol id="i-run" viewBox="0 0 24 24">
+          <path d="M8 5.2v13.6l11-6.8z" />
+        </symbol>
+        <symbol id="i-pause" viewBox="0 0 24 24">
+          <path d="M9 5.5v13M15 5.5v13" />
+        </symbol>
+        <symbol id="i-play" viewBox="0 0 24 24">
+          <path
+            d="M12 3.5a8.5 8.5 0 0 0 0 17c1.1 0 1.8-.7 1.8-1.6 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-.9.8-1.6 1.7-1.6h2a4 4 0 0 0 4-4c0-4.1-3.8-7.4-8.5-7.4z"
+          />
+          <circle cx="7.8" cy="11.5" r="1" />
+          <circle cx="10.2" cy="7.6" r="1" />
+          <circle cx="14.6" cy="7.6" r="1" />
+        </symbol>
+        <symbol id="i-sun" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="4" />
+          <path
+            d="M12 2.8v2M12 19.2v2M5.5 5.5l1.4 1.4M17.1 17.1l1.4 1.4M2.8 12h2M19.2 12h2M5.5 18.5l1.4-1.4M17.1 6.9l1.4-1.4"
+          />
+        </symbol>
+        <symbol id="i-power" viewBox="0 0 24 24">
+          <path d="M12 3.5V11" />
+          <path d="M7 6.4a7.5 7.5 0 1 0 10 0" />
+        </symbol>
+        <symbol id="i-contrast" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="8.5" />
+          <path d="M12 3.5v17a8.5 8.5 0 0 0 0-17z" fill="currentColor" stroke="none" />
+        </symbol>
+        <symbol id="i-warn" viewBox="0 0 24 24">
+          <path
+            d="M10.3 4.3 2.9 17.4a2 2 0 0 0 1.7 3h14.8a2 2 0 0 0 1.7-3L13.7 4.3a2 2 0 0 0-3.4 0z"
+          />
+          <path d="M12 9.5V14M12 17.1v.1" />
+        </symbol>
+      </defs>
+    </svg>
+
+    <main class="wrap">
+      <header class="head">
+        <div>
+          <h1>Farbspiel</h1>
+          <div class="place">Ensis im Esszimmer</div>
+        </div>
+        <button class="ib" id="theme" type="button" aria-label="Helle oder dunkle Ansicht">
+          <svg class="ic" aria-hidden="true"><use href="#i-contrast" /></svg>
+        </button>
+      </header>
+
+      <div class="cols">
+        <section aria-label="Lampe">
+          <div class="stage" id="stage">
+            <svg viewBox="0 0 400 250" preserveAspectRatio="xMidYMid slice" role="img" aria-labelledby="stage-t">
+              <title id="stage-t">Vorschau der Lampe</title>
+              <defs>
+                <radialGradient id="g-up" cx="0.5" cy="1" r="1" gradientTransform="translate(0.5 1) scale(0.5 1) translate(-0.5 -1)">
+                  <stop offset="0" style="stop-color: var(--up)" stop-opacity="0.95" />
+                  <stop offset="0.45" style="stop-color: var(--up)" stop-opacity="0.36" />
+                  <stop offset="0.76" style="stop-color: var(--up)" stop-opacity="0.08" />
+                  <stop offset="1" style="stop-color: var(--up)" stop-opacity="0" />
+                </radialGradient>
+                <radialGradient id="g-down" cx="0.5" cy="0" r="1" gradientTransform="translate(0.5 0) scale(0.5 1) translate(-0.5 0)">
+                  <stop offset="0" style="stop-color: var(--down)" stop-opacity="0.95" />
+                  <stop offset="0.45" style="stop-color: var(--down)" stop-opacity="0.38" />
+                  <stop offset="0.76" style="stop-color: var(--down)" stop-opacity="0.08" />
+                  <stop offset="1" style="stop-color: var(--down)" stop-opacity="0" />
+                </radialGradient>
+              </defs>
+              <g stroke="#e4ede9" stroke-opacity="0.35" stroke-width="1.5">
+                <path d="M130 0v104M270 0v104" fill="none" />
+              </g>
+              <rect class="glow" x="10" y="1" width="380" height="110" fill="url(#g-up)" />
+              <rect class="glow" x="10" y="111" width="380" height="138" fill="url(#g-down)" />
+              <rect x="60" y="104" width="280" height="14" rx="7" fill="#2b3a3d" />
+              <rect class="glow" x="66" y="104" width="268" height="3" rx="1.5" style="fill: var(--up)" />
+              <rect class="glow" x="66" y="115" width="268" height="3" rx="1.5" style="fill: var(--down)" />
+            </svg>
+            <span class="chip" id="chip" hidden></span>
+            <button class="ib pause" id="b-pause" type="button" hidden>
+              <svg class="ic" aria-hidden="true"><use href="#i-pause" /></svg>
+            </button>
+          </div>
+          <p class="state" aria-live="polite"><b id="st1">Wird geladen</b><span id="st2"></span></p>
+          <div class="modes" role="group" aria-label="Licht">
+            <button class="tile" id="b-start" type="button" aria-pressed="false" disabled>
+              <svg class="ic" aria-hidden="true"><use href="#i-play" /></svg><span>Farbspiel</span>
+            </button>
+            <button class="tile" id="b-warm" type="button" disabled>
+              <svg class="ic" aria-hidden="true"><use href="#i-sun" /></svg><span>Warmweiß</span>
+            </button>
+            <button class="tile" id="b-off" type="button" disabled>
+              <svg class="ic" aria-hidden="true"><use href="#i-power" /></svg><span>Aus</span>
+            </button>
+          </div>
+          <div class="note" id="note" role="alert">
+            <svg class="ic" aria-hidden="true"><use href="#i-warn" /></svg><span id="note-t"></span>
+          </div>
+          <dl class="facts" id="facts">
+            <div id="f-up"><dt><i></i>Lampe oben</dt><dd>unbekannt</dd></div>
+            <div id="f-down"><dt><i></i>Lampe unten</dt><dd>unbekannt</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel" aria-label="Einstellungen">
+          <fieldset>
+            <legend class="lab">Programm</legend>
+            <div class="progs" id="progs"></div>
+          </fieldset>
+          <div>
+            <label class="lab" for="r-round">Tempo <span class="val" id="o-round" aria-hidden="true"></span></label>
+            <input class="range" id="r-round" type="range" min="0" max="100" step="1" />
+            <div class="ends"><span>ruhig</span><span>schnell</span></div>
+          </div>
+          <div>
+            <label class="lab" for="r-bri">Helligkeit <span class="val" id="o-bri" aria-hidden="true"></span></label>
+            <input class="range" id="r-bri" type="range" min="5" max="100" step="1" />
+          </div>
+          <fieldset>
+            <legend class="lab">Farben oben und unten</legend>
+            <div class="row3" id="offs"></div>
+          </fieldset>
+          <p id="still-note" hidden>Dieses Programm steht still. Tempo und Farbversatz sind deaktiviert.</p>
+          <fieldset>
+            <legend class="lab">Endet nach</legend>
+            <div class="row3" id="durs"></div>
+          </fieldset>
+          <fieldset>
+            <legend class="lab">Danach</legend>
+            <div class="row2" id="endl"></div>
+          </fieldset>
+        </section>
+      </div>
+    </main>
+
+    <script>
+      "use strict";
+      (function () {
+        const $ = (id) => document.getElementById(id);
+        const GROUP = { season: "Saison", mood: "Stimmung", nature: "Natur", colour: "Farben" };
+        const REASON = {
+          user: "manuell beendet",
+          timer: "nach der eingestellten Zeit beendet",
+          foreign: "durch einen anderen Lichtbefehl beendet",
+          shutdown: "beim Beenden des Dienstes gestoppt",
+        };
+        const LOOK = { warm: "Warmweiß", off: "Aus" };
+        const ROUND_MIN = 8;
+        const ROUND_MAX = 300;
+
+        const FRESH_MS = 7000; // older than this, the last status is no longer shown as live
+        const LIMIT_MS = 4000;
+        const MISSED_MS = 6000;
+        let catalogueKey = "";
+
+        let status = null; // last status from the service
+        let anchor = 0; // performance.now() that belongs to status.server_time
+        let seenAt = -Infinity; // performance.now() of the last good reply
+        let seenWall = 0; // Date.now() of the last good reply; moves on while the computer sleeps
+        let resumed = performance.now(); // when this tab was shown last
+        let seenClock = 0; // server time of the last good reply
+        let seq = 0; // newest request number
+        let settled = 0; // newest request whose reply or failure was used
+        let fault = ""; // "", "down", "mqtt" or "stale"
+        let missed = -Infinity; // performance.now() of the last change that did not get through
+        // key -> {value, version, acked}: chosen here. acked is the request number after which a
+        // status is sure to contain the saved value; until then the choice stays on top.
+        const dirty = new Map();
+        const unsent = () => [...dirty.values()].some((item) => !item.acked);
+        const page = [...crypto.getRandomValues(new Uint8Array(8))]
+          .map((byte) => byte.toString(16).padStart(2, "0"))
+          .join("");
+        let op = 0; // order of the changes made here; the service refuses a late older one
+        let version = 0;
+        let wanted = null; // the newest start or stop that is still to be sent
+        let saving = false;
+        let switching = false;
+        let polling = false;
+        let dragging = null;
+        let sendTimer = 0;
+        let mode = ""; // "live", "preview" (no play runs) or "" (not known)
+        let lit = false; // the stage shows colours
+        let resting = false; // the preview is paused
+        let walked = 0; // rounds the preview has gone through
+        let walkedAt = null; // performance.now() of the last moving paint of the preview
+        let again = 0; // timer of the one early poll after a change made here
+        let colours = { up: [0, 0, 0], down: [0, 0, 0] }; // shown now
+        let scene = null; // the 3D preview, once it runs
+        let tried = false;
+
+        // Colours: the same functions as the service (contract in farbspiel.py).
+        const tri = (u) => 1 - Math.abs(2 * u - 1);
+        const frac = (x) => ((x % 1) + 1) % 1;
+        function colourAt(program, phase) {
+          const stops = program.colours;
+          const u = frac(phase);
+          if (program.kind === "still") return stops[0];
+          if (program.kind === "steps")
+            return stops[Math.floor(Number((u * stops.length).toFixed(10))) % stops.length];
+          const position = program.kind === "ring" ? u : tri(u) * (stops.length - 1);
+          const index = Math.min(stops.length - 2, Math.floor(position));
+          const part = position - index;
+          const start = stops[index], end = stops[index + 1];
+          if ("ct" in start) return { ct: Math.round(start.ct + (end.ct - start.ct) * part) };
+          return { hue: start.hue + (end.hue - start.hue) * part,
+                   sat: start.sat + (end.sat - start.sat) * part };
+        }
+        // sRGB, 0..1 per channel: one value for the page and for the 3D preview.
+        function paintOf(colour) {
+          if ("ct" in colour) {
+            // Approximate black-body colour from mired, for the preview only.
+            const t = 10000 / colour.ct;
+            const clamp = (v) => Math.max(0, Math.min(255, v)) / 255;
+            return [clamp(t <= 66 ? 255 : 329.698727446 * Math.pow(t - 60, -0.1332047592)),
+                    clamp(t <= 66 ? 99.4708025861 * Math.log(t) - 161.1195681661
+                                  : 288.1221695283 * Math.pow(t - 60, -0.0755148492)),
+                    clamp(t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307)];
+          }
+          const hue = frac(colour.hue / 360) * 360;
+          const chroma = (0.9 * colour.sat) / 100; // 1 - |2 * 0.55 - 1|
+          const channel = (n) => {
+            const k = (n + hue / 30) % 12;
+            return 0.55 - (chroma / 2) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          };
+          return [channel(0), channel(8), channel(4)];
+        }
+        const toCss = (rgb) => "rgb(" + rgb.map((x) => (255 * x).toFixed(1)).join(" ") + ")";
+        function strip(program) {
+          if (program.kind === "still")
+            return "linear-gradient(to right, " + program.colours.map((c) => toCss(paintOf(c))).join(", ") + ")";
+          const steps = program.kind === "steps" ? program.colours.length : 24;
+          const parts = [];
+          for (let i = 0; i < steps; i++) {
+            const colour = toCss(paintOf(colourAt(program, (i + 0.5) / steps)));
+            if (program.kind === "steps")
+              parts.push(colour + " " + (100 * i) / steps + "% " + (100 * (i + 1)) / steps + "%");
+            else parts.push(colour);
+          }
+          return "linear-gradient(to right, " + parts.join(", ") + ")";
+        }
+        function inSeason(program, today) {
+          return program.season !== null && program.season.from <= today && today <= program.season.to;
+        }
+        function programmeOptions() {
+          const parts = new Intl.DateTimeFormat("en", {
+            timeZone: "Europe/Vienna", year: "numeric", month: "2-digit", day: "2-digit",
+          }).formatToParts(new Date(serverNow() * 1000));
+          const part = (key) => parts.find((p) => p.type === key).value;
+          const today = [part("year"), part("month"), part("day")].join("-");
+          const key = today + JSON.stringify(status.programs);
+          if (catalogueKey === key) return;
+          catalogueKey = key;
+          const box = $("progs");
+          box.textContent = "";
+          for (const [group, title] of Object.entries(GROUP)) {
+            const heading = document.createElement("div");
+            heading.className = "lab prog-group";
+            heading.textContent = title;
+            box.append(heading);
+            const choices = status.programs.filter((p) => p.group === group)
+              .sort((a, b) => Number(inSeason(b, today)) - Number(inSeason(a, today)));
+            const holder = document.createElement("div");
+            options(holder, "program", choices.map((p) => ({
+              value: p.id, text: p.names.de + (inSeason(p, today) ? " · In Saison" : ""), strip: strip(p),
+            })), "prog");
+            box.append(...holder.children);
+          }
+        }
+
+        // Tempo slider: logarithmic, right is faster.
+        const toRound = (v) =>
+          Math.round(ROUND_MAX * Math.pow(ROUND_MIN / ROUND_MAX, v / 100));
+        const toSlider = (round) =>
+          Math.round((100 * Math.log(round / ROUND_MAX)) / Math.log(ROUND_MIN / ROUND_MAX));
+        function span(seconds) {
+          if (seconds < 60) return seconds + " s";
+          const m = Math.floor(seconds / 60);
+          const s = seconds % 60;
+          return m + " min" + (s ? " " + s + " s" : "");
+        }
+        const clock = (epoch) =>
+          new Date(epoch * 1000).toLocaleTimeString("de-AT", {
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+        function when(epoch) {
+          const d = new Date(epoch * 1000);
+          const today = new Date(status.server_time * 1000).toDateString() === d.toDateString();
+          const day = today
+            ? "Heute"
+            : d.toLocaleDateString("de-AT", { weekday: "short", day: "numeric", month: "numeric" });
+          return day + " um " + clock(epoch);
+        }
+        const setting = (key) => (dirty.has(key) ? dirty.get(key).value : status.settings[key]);
+        const fresh = () =>
+          performance.now() - seenAt < FRESH_MS && Math.abs(Date.now() - seenWall) < FRESH_MS;
+        const serverNow = () => status.server_time + (performance.now() - anchor) / 1000;
+        // Unchanged text stays untouched, so screen readers hear changes only.
+        function say(id, text) {
+          const el = typeof id === "string" ? $(id) : id;
+          if (el.textContent !== text) el.textContent = text;
+        }
+        function attr(el, name, value) {
+          if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+        }
+
+        function options(box, name, list, cls) {
+          box.textContent = "";
+          for (const item of list) {
+            const label = document.createElement("label");
+            label.className = "opt" + (cls ? " " + cls : "");
+            const input = document.createElement("input");
+            input.type = "radio";
+            input.name = name;
+            input.value = String(item.value);
+            input.addEventListener("change", () => change(name, item.value, true));
+            const face = document.createElement("span");
+            face.append(item.text);
+            if (item.strip) {
+              const bar = document.createElement("span");
+              bar.className = "strip";
+              bar.style.background = item.strip;
+              face.append(bar);
+            }
+            label.append(input, face);
+            box.append(label);
+          }
+        }
+        options($("offs"), "offset", [
+          { value: 0, text: "gleich" },
+          { value: 90, text: "versetzt" },
+          { value: 180, text: "gegenüber" },
+        ]);
+        options($("durs"), "duration", [
+          { value: 15, text: "15 min" },
+          { value: 30, text: "30 min" },
+          { value: 60, text: "1 h" },
+          { value: 120, text: "2 h" },
+          { value: 180, text: "3 h" },
+          { value: 0, text: "ohne Ende" },
+        ]);
+        options($("endl"), "end", [
+          { value: "warm", text: "Warmweiß" },
+          { value: "off", text: "Aus" },
+        ]);
+
+        function change(key, value, now) {
+          if (!status) return;
+          const changes = { [key]: value };
+          if (key === "program") {
+            const scene = status.programs.find((p) => p.id === value);
+            changes.brightness = scene.bri;
+            if (scene.tempo !== null) changes.round = scene.tempo;
+          }
+          for (const [field, next] of Object.entries(changes))
+            dirty.set(field, { value: next, version: ++version });
+          render();
+          clearTimeout(sendTimer);
+          sendTimer = setTimeout(save, now ? 0 : 350);
+        }
+        // One settings request at a time; later choices go out together afterwards.
+        async function save() {
+          clearTimeout(sendTimer);
+          if (saving || !unsent()) return;
+          saving = true;
+          const sent = new Map([...dirty].filter(([, item]) => !item.acked));
+          const body = {};
+          for (const [key, item] of sent) body[key] = item.value;
+          const ok = await call("/api/settings", body);
+          for (const [key, item] of sent) {
+            if (dirty.get(key) !== item) continue;
+            if (ok) item.acked = seq;
+            else dirty.delete(key);
+          }
+          saving = false;
+          if (!ok && wanted && wanted.path === "/api/start") wanted = null;
+          render();
+          if (unsent() && dragging === null) save();
+          else act();
+          poll();
+        }
+        // Start and stop never overlap: the newest press is sent when the one before is done.
+        // A stop does not wait for settings, a start does.
+        async function act(next) {
+          if (next) wanted = next;
+          if (!wanted || switching) return;
+          if (wanted.path === "/api/start" && (saving || unsent())) {
+            save();
+            return;
+          }
+          const now = wanted;
+          wanted = null;
+          switching = true;
+          await call(now.path, now.body);
+          switching = false;
+          render();
+          if (wanted) act();
+          poll();
+        }
+
+        async function call(path, body) {
+          const mine = ++seq;
+          const sent = performance.now();
+          const abort = new AbortController();
+          const limit = setTimeout(() => abort.abort(), LIMIT_MS);
+          let ok = false;
+          let data = null;
+          try {
+            const reply = await fetch(path, {
+              method: body === undefined ? "GET" : "POST",
+              headers:
+                body === undefined
+                  ? {}
+                  : {
+                      "Content-Type": "application/json",
+                      "X-Farbspiel": "1",
+                      "X-Farbspiel-Op": page + "." + ++op,
+                    },
+              body: body === undefined ? undefined : JSON.stringify(body),
+              cache: "no-store",
+              signal: abort.signal,
+            });
+            data = await reply.json();
+            if (!reply.ok) throw new Error(data && data.error ? String(data.error) : "internal");
+            ok = true;
+            if (mine > settled) {
+              settled = mine;
+              fault = "";
+              status = data;
+              seenAt = performance.now();
+              seenWall = Date.now();
+              anchor = (sent + seenAt) / 2;
+              seenClock = data.server_time;
+              for (const [key, item] of dirty)
+                if (item.acked && mine > item.acked) dirty.delete(key);
+            }
+          } catch (error) {
+            if (mine > settled) {
+              settled = mine;
+              const code = error ? error.message : "";
+              fault = code === "mqtt_disconnected" ? "mqtt" : code === "stale" ? "stale" : "down";
+              if (fault === "mqtt" && status) status.mqtt = "disconnected";
+            }
+            if (body !== undefined && error && error.message !== "mqtt_disconnected") {
+              missed = performance.now();
+            }
+          } finally {
+            clearTimeout(limit);
+          }
+          // The service sends a change with its next step, at the earliest a second after the last.
+          if (ok && body !== undefined && data.running) {
+            clearTimeout(again);
+            again = setTimeout(poll, 1200);
+          }
+          render();
+          return ok;
+        }
+
+        function check(name, value) {
+          for (const input of document.getElementsByName(name))
+            input.checked = input.value === String(value);
+        }
+        function slider(id, value) {
+          const el = $(id);
+          if (dragging !== el.dataset.key && el.value !== String(value)) el.value = String(value);
+          const min = Number(el.min);
+          const part = (Number(el.value) - min) / (Number(el.max) - min);
+          // The thumb is 28 px wide, so the fill follows its centre.
+          el.style.setProperty("--p", "calc(" + part + " * (100% - 28px) + 14px)");
+        }
+        function lamp(id, value) {
+          const row = $(id);
+          row.className = value === "online" ? "ok" : value === "offline" ? "bad" : "";
+          say(
+            row.lastElementChild,
+            value === "online"
+              ? "erreichbar"
+              : value === "offline"
+                ? "nicht erreichbar"
+                : "unbekannt",
+          );
+        }
+
+        const isLive = () => status !== null && fresh() && fault !== "down";
+        const isOver = () =>
+          isLive() && status.running && status.ends_at !== null && serverNow() >= status.ends_at;
+        function modeNow() {
+          if (!isLive()) return "";
+          if (!status.running) return "preview";
+          return status.mqtt === "connected" && !isOver() ? "live" : "";
+        }
+        function render() {
+          const live = isLive();
+          const broker = status !== null && status.mqtt === "connected";
+          const late = status !== null && !live && performance.now() - resumed > LIMIT_MS;
+          const note =
+            fault === "down" || late
+              ? "Der Dienst antwortet nicht. Die Seite versucht es weiter."
+              : status !== null && !broker
+                ? "Keine Verbindung zum MQTT-Broker. Die Lampen lassen sich gerade nicht steuern."
+                : performance.now() - missed < MISSED_MS
+                  ? "Die letzte Eingabe ist nicht angekommen. Bitte noch einmal versuchen."
+                  : "";
+          $("note").classList.toggle("show", note !== "");
+          say("note-t", note);
+          for (const id of ["b-start", "b-warm", "b-off"]) $(id).disabled = !broker;
+          if (!status) {
+            say("st1", fault ? "Nicht verbunden" : "Wird geladen");
+            return;
+          }
+          const over = isOver();
+          const running = live && status.running && !over;
+          attr($("b-start"), "aria-pressed", String(running));
+          attr($("b-pause"), "aria-label", resting ? "Vorschau abspielen" : "Vorschau anhalten");
+          attr($("b-pause").querySelector("use"), "href", resting ? "#i-run" : "#i-pause");
+          mode = modeNow();
+          $("b-pause").hidden = mode !== "preview";
+          $("chip").hidden = mode === "";
+          say("chip", mode === "live" ? "Live" : "Vorschau");
+          lit = mode === "preview" || (mode === "live" && status.now.sent !== null);
+          $("stage").classList.toggle("on", lit);
+          load3d();
+          $("stage").style.setProperty(
+            "--glow",
+            String(0.45 + 0.0055 * shownSettings().brightness),
+          );
+          if (!live) {
+            say("st1", fault || late ? "Stand unbekannt" : "Wird aktualisiert");
+            say("st2", "Letzte Antwort um " + clock(seenClock));
+          } else if (over) {
+            say("st1", "Endzeit erreicht");
+            say("st2", "Wird aktualisiert");
+          } else if (running) {
+            const name = status.programs.find((p) => p.id === status.settings.program).names.de;
+            say("st1", broker ? name + " läuft" : name + " wartet auf den Broker");
+            say(
+              "st2",
+              status.ends_at
+                ? "Endet um " + clock(status.ends_at) + " mit " + LOOK[status.settings.end]
+                : "Seit " + clock(status.started_at) + ", ohne Ende",
+            );
+          } else {
+            say("st1", "Kein Farbspiel");
+            const last = status.last_end;
+            say(
+              "st2",
+              last ? when(last.at) + " " + (REASON[last.reason] || "beendet") : "Noch nicht gestartet",
+            );
+          }
+          programmeOptions();
+          check("program", setting("program"));
+          check("offset", setting("offset"));
+          check("duration", setting("duration"));
+          check("end", setting("end"));
+          const still = status.programs.find((p) => p.id === setting("program")).kind === "still";
+          $("r-round").disabled = still;
+          for (const input of document.getElementsByName("offset")) input.disabled = still;
+          for (const el of [$("r-round"), $("offs").closest("fieldset")]) {
+            if (still) attr(el, "aria-describedby", "still-note");
+            else el.removeAttribute("aria-describedby");
+          }
+          $("still-note").hidden = !still;
+          const round = setting("round");
+          const bri = setting("brightness");
+          slider("r-round", toSlider(round));
+          slider("r-bri", bri);
+          say("o-round", "eine Runde in " + span(round));
+          say("o-bri", bri + " %");
+          attr($("r-round"), "aria-valuetext", "eine Runde in " + span(round));
+          attr($("r-bri"), "aria-valuetext", bri + " Prozent");
+          lamp("f-up", live ? status.lamps.up : "unknown");
+          lamp("f-down", live ? status.lamps.down : "unknown");
+          paint();
+        }
+
+        // Preview: the service's phase, carried on by a clock that wall-time changes cannot move.
+        // Party shows the colours the service has sent, then the slots that follow them.
+        const FADE_S = 0.3;
+        // A play shows the settings of the last step that was sent, not those still waiting for
+        // the next one. Without a play the preview runs through what is chosen here.
+        function shownSettings() {
+          if (status.running) return status.now.sent || status.settings;
+          const set = {};
+          for (const key of Object.keys(status.settings)) set[key] = setting(key);
+          return set;
+        }
+        function paint() {
+          const now = performance.now();
+          const walking = mode === "preview" && !resting && !document.hidden;
+          const passed = walking && walkedAt !== null ? now - walkedAt : 0;
+          walkedAt = walking ? now : null;
+          if (!status || document.hidden) return;
+          // Not known: the last colours stay, unlit.
+          if (mode === "") return show();
+          const set = shownSettings();
+          const program = status.programs.find((p) => p.id === set.program) || status.programs[0];
+          walked += Math.min(passed, 2000) / 1000 / set.round;
+          if (mode === "live") {
+            const sent = status.now.sent;
+            // Nothing sent yet: no colour to show.
+            if (!sent) return show();
+            // The service's phase already runs at a tempo that was not sent yet: the last
+            // colours that were sent stay until the next step.
+            if (program.kind === "still" || ["program", "round", "offset"].some((key) => sent[key] !== status.settings[key])) {
+              tint(paintOf(sent.up), paintOf(sent.down));
+              return show();
+            }
+          }
+          const first = status.running ? status.now.phase : 0;
+          const run = status.running ? (now - anchor) / 1000 / set.round : walked;
+          const phase = frac(first + run);
+          let up = paintOf(colourAt(program, phase));
+          let down = paintOf(colourAt(program, frac(phase + set.offset / 360)));
+          if (program.kind === "still") {
+            up = paintOf(program.colours[0]);
+            down = paintOf(program.colours[1]);
+          }
+          if (program.kind === "steps") {
+            const n = program.colours.length;
+            const slot = Math.floor((first + run) * n);
+            const start = Math.floor(first * n);
+            const sent = status.running ? status.now.sent : null;
+            const at = (k) => {
+              if (k === start && sent) return [sent.up, sent.down];
+              const i = ((k % n) + n) % n;
+              return [program.colours[i], program.colours[(i + Math.floor(set.offset / 360 * n)) % n]];
+            };
+            const mix = (i) => {
+              const own = paintOf(at(slot)[i]);
+              const part = (((first + run) * n - slot) * set.round) / n / FADE_S;
+              if (slot === start || part >= 1) return own;
+              const before = paintOf(at(slot - 1)[i]);
+              return own.map((value, channel) => before[channel] + (value - before[channel]) * part);
+            };
+            up = mix(0);
+            down = mix(1);
+          }
+          tint(up, down);
+          show();
+        }
+        function tint(up, down) {
+          colours = { up, down };
+          $("stage").style.setProperty("--up", toCss(up));
+          $("stage").style.setProperty("--down", toCss(down));
+        }
+
+        // 3D preview. The drawing above stays whenever the module, WebGL or the graphics
+        // context is missing.
+        function show() {
+          if (!scene || !status) return;
+          const level = lit ? 0.35 + 0.0065 * shownSettings().brightness : 0;
+          scene.set({
+            up: { rgb: colours.up, level: level },
+            down: { rgb: colours.down, level: level },
+          });
+        }
+        async function load3d() {
+          if (tried) return;
+          tried = true;
+          try {
+            const { createLampScene } = await import("/scene.js");
+            scene = createLampScene($("stage"), {
+              label: "Vorschau der Lampe",
+              onLost: () => {
+                scene = null;
+                $("stage").classList.remove("solid");
+              },
+            });
+            $("stage").classList.add("solid");
+            paint();
+          } catch (error) {
+            scene = null;
+            $("stage").classList.remove("solid");
+          }
+        }
+        const slow = window.matchMedia("(prefers-reduced-motion: reduce)");
+        // The state is checked every time, so an end or an outage shows at once; with
+        // prefers-reduced-motion the colours move in slow steps.
+        let drawn = -Infinity;
+        (function loop() {
+          if (!document.hidden && status) {
+            if (mode !== modeNow()) render();
+            else if (mode === "live" || (mode === "preview" && !resting)) {
+              if (performance.now() - drawn >= (slow.matches ? 1500 : 0)) {
+                drawn = performance.now();
+                paint();
+              }
+            }
+          }
+          setTimeout(loop, 80);
+        })();
+
+        function bind(id, key, read) {
+          const el = $(id);
+          el.dataset.key = key;
+          el.addEventListener("input", () => {
+            dragging = key;
+            change(key, read(Number(el.value)), false);
+          });
+          el.addEventListener("change", () => {
+            dragging = null;
+            change(key, read(Number(el.value)), true);
+          });
+        }
+        bind("r-round", "round", toRound);
+        bind("r-bri", "brightness", (v) => v);
+
+        $("b-start").addEventListener("click", () => {
+          // Running already and nothing else pressed: the timer keeps its end.
+          const over = status.ends_at !== null && serverNow() >= status.ends_at;
+          if (status.running && !over && fresh() && !switching && !wanted) return;
+          act({ path: "/api/start", body: {} });
+        });
+        for (const look of ["warm", "off"])
+          $("b-" + look).addEventListener("click", () =>
+            act({ path: "/api/stop", body: { look: look } }),
+          );
+
+        function theme(value) {
+          document.documentElement.dataset.theme = value;
+        }
+        function read(key) {
+          try {
+            return localStorage.getItem(key);
+          } catch (error) {
+            return null;
+          }
+        }
+        function keep(key, value) {
+          try {
+            localStorage.setItem(key, value);
+          } catch (error) {
+            // Private windows may refuse storage; the choice then lasts until reload.
+          }
+        }
+        const saved = read("farbspiel-theme");
+        theme(
+          saved === "light" || saved === "dark"
+            ? saved
+            : window.matchMedia("(prefers-color-scheme: light)").matches
+              ? "light"
+              : "dark",
+        );
+        $("theme").addEventListener("click", () => {
+          const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+          theme(next);
+          keep("farbspiel-theme", next);
+        });
+        const rest = read("farbspiel-preview-paused");
+        resting = rest === null ? slow.matches : rest === "1";
+        $("b-pause").addEventListener("click", () => {
+          resting = !resting;
+          keep("farbspiel-preview-paused", resting ? "1" : "0");
+          render();
+        });
+
+        async function poll() {
+          if (polling || document.hidden || saving || switching) return;
+          polling = true;
+          await call("/api/status");
+          polling = false;
+        }
+        setInterval(() => {
+          render();
+          poll();
+        }, 2000);
+        document.addEventListener("visibilitychange", () => {
+          walkedAt = null;
+          if (document.hidden) return;
+          resumed = performance.now();
+          render();
+          poll();
+        });
+        poll();
+      })();
+    </script>
+  </body>
+</html>

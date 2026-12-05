@@ -615,16 +615,26 @@
           </div>
           <div>
             <label class="lab" for="r-bri">Helligkeit <span class="val" id="o-bri" aria-hidden="true"></span></label>
-            <input class="range" id="r-bri" type="range" min="5" max="100" step="1" />
+            <input class="range" id="r-bri" type="range" min="1" max="100" step="1" />
           </div>
           <fieldset>
             <legend class="lab">Farben oben und unten</legend>
             <div class="row3" id="offs"></div>
+            <label for="r-offset">Versatz <span id="o-offset"></span></label>
+            <input class="range" id="r-offset" type="range" min="0" max="359" step="1" />
           </fieldset>
-          <p id="still-note" hidden>Dieses Programm steht still. Tempo und Farbversatz sind deaktiviert.</p>
+          <div>
+            <label class="lab" for="r-transition">Weichheit <span id="o-transition"></span></label>
+            <input class="range" id="r-transition" type="range" min="0" max="100" step="1" />
+          </div>
+          <fieldset><legend class="lab">Wiedergabe</legend><div class="row2" id="plays"></div></fieldset>
+          <fieldset><legend class="lab">Richtung</legend><div class="row2" id="direction"></div></fieldset>
+          <p id="still-note" hidden>Dieses Programm steht still. Tempo, Versatz, Weichheit und Laufrichtung sind deaktiviert.</p>
           <fieldset>
             <legend class="lab">Endet nach</legend>
             <div class="row3" id="durs"></div>
+            <label for="r-duration">Minuten (0 = ohne Ende)</label>
+            <input id="r-duration" type="number" min="0" max="1440" step="1" />
           </fieldset>
           <fieldset>
             <legend class="lab">Danach</legend>
@@ -638,16 +648,16 @@
       "use strict";
       (function () {
         const $ = (id) => document.getElementById(id);
-        const GROUP = { season: "Saison", mood: "Stimmung", nature: "Natur", colour: "Farben" };
+        const GROUP = { season: "Saison", mood: "Stimmung", nature: "Natur", colour: "Farben", mine: "Meine Szenen" };
         const REASON = {
           user: "manuell beendet",
           timer: "nach der eingestellten Zeit beendet",
           foreign: "durch einen anderen Lichtbefehl beendet",
           shutdown: "beim Beenden des Dienstes gestoppt",
         };
-        const LOOK = { warm: "Warmweiß", off: "Aus" };
-        const ROUND_MIN = 8;
-        const ROUND_MAX = 300;
+        const LOOK = { default: "Warmweiß", off: "Aus" };
+        const ROUND_MIN = 2;
+        const ROUND_MAX = 3600;
 
         const FRESH_MS = 7000; // older than this, the last status is no longer shown as live
         const LIMIT_MS = 4000;
@@ -668,9 +678,10 @@
         // status is sure to contain the saved value; until then the choice stays on top.
         const dirty = new Map();
         const unsent = () => [...dirty.values()].some((item) => !item.acked);
-        const page = [...crypto.getRandomValues(new Uint8Array(8))]
+        const clientId = () => [...crypto.getRandomValues(new Uint8Array(8))]
           .map((byte) => byte.toString(16).padStart(2, "0"))
           .join("");
+        let page = clientId();
         let op = 0; // order of the changes made here; the service refuses a late older one
         let version = 0;
         let wanted = null; // the newest start or stop that is still to be sent
@@ -692,19 +703,66 @@
         // Colours: the same functions as the service (contract in farbspiel.py).
         const tri = (u) => 1 - Math.abs(2 * u - 1);
         const frac = (x) => ((x % 1) + 1) % 1;
-        function colourAt(program, phase) {
+        function colourAt(program, phase, settings = program) {
           const stops = program.colours;
-          const u = frac(phase);
           if (program.kind === "still") return stops[0];
-          if (program.kind === "steps")
-            return stops[Math.floor(Number((u * stops.length).toFixed(10))) % stops.length];
-          const position = program.kind === "ring" ? u : tri(u) * (stops.length - 1);
-          const index = Math.min(stops.length - 2, Math.floor(position));
-          const part = position - index;
-          const start = stops[index], end = stops[index + 1];
-          if ("ct" in start) return { ct: Math.round(start.ct + (end.ct - start.ct) * part) };
-          return { hue: start.hue + (end.hue - start.hue) * part,
-                   sat: start.sat + (end.sat - start.sat) * part };
+          let q = frac(settings.direction === "reverse" ? -phase : phase);
+          let x = settings.plays === "pingpong" ? tri(q) : q;
+          if (settings.plays === "pingpong") {
+            if (x <= stops[0].position) return stops[0];
+            if (x >= stops.at(-1).position) return stops.at(-1);
+          }
+          const pairs = stops.slice(1).map((b, i) => [stops[i], b]);
+          if (settings.plays === "loop") {
+            pairs.push([stops.at(-1), {...stops[0], position: stops[0].position + 1}]);
+            if (x < stops[0].position) x++;
+          }
+          const pair = pairs.find(([a, b]) => a.position <= x && x < b.position);
+          if (!pair) return stops[0];
+          const [a, b] = pair, soft = settings.transition / 100;
+          const w = soft ? Math.max(0, ((x-a.position)/(b.position-a.position)-(1-soft))/soft) : 0;
+          return blend(a, b, w);
+        }
+        // Ideal preview only; Live always displays the captured sent pair.
+        function blend(a, b, w) {
+          if (w <= 1e-9) return a;
+          if (w >= 1-1e-9) return b;
+          if ("ct" in a && "ct" in b) return {ct: a.ct + (b.ct-a.ct)*w};
+          if ("hue" in a && "hue" in b) {
+            const norm = h => ((h%360)+360)%360, start = norm(a.hue);
+            let d = Math.round(norm(norm(b.hue)-start)*10000)/10000;
+            if (d > 180) d-=360;
+            return {hue: norm(start+d*w), sat:a.sat+(b.sat-a.sat)*w};
+          }
+          const xy = c => {
+            if ("ct" in c) {
+              const t=1000000/c.ct;
+              const x=t<=4000 ? -.2661239e9/t**3-.2343580e6/t**2+.8776956e3/t+.179910
+                : -3.0258469e9/t**3+2.1070379e6/t**2+.2226347e3/t+.240390;
+              const y=t<=2222 ? -1.1063814*x**3-1.34811020*x*x+2.18555832*x-.20219683
+                : t<=4000 ? -.9549476*x**3-1.37418593*x*x+2.09137015*x-.16748867
+                : 3.0817580*x**3-5.87338670*x*x+3.75112997*x-.37001483;
+              return [x,y];
+            }
+            const h=frac(c.hue/360)*6,s=c.sat/100;
+            const rgb=[5,3,1].map(n=>1-s*Math.max(0,Math.min((n+h)%6,4-(n+h)%6,1)))
+              .map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);
+            const xyz=[[.4124564,.3575761,.1804375],[.2126729,.7151522,.0721750],[.0193339,.1191920,.9503041]]
+              .map(row=>row.reduce((sum,v,i)=>sum+v*rgb[i],0));
+            const sum=xyz.reduce((a,b)=>a+b); return [xyz[0]/sum,xyz[1]/sum];
+          };
+          const [ax,ay]=xy(a),[bx,by]=xy(b),x=ax+(bx-ax)*w,y=ay+(by-ay)*w;
+          const xyz=[x/y,1,(1-x-y)/y];
+          let rgb=[[3.2404548360214087,-1.5371388501025751,-.4985315468684809],
+            [-.9692663898756537,1.876010928842491,.04155608234667354],
+            [.05564341960421366,-.20402585426769815,1.0572251624579287]]
+            .map(row=>Math.max(0,row.reduce((sum,v,i)=>sum+v*xyz[i],0)));
+          const scale=Math.max(1,...rgb);
+          rgb=rgb.map(v=>v/scale).map(v=>v<=.0031308?12.92*v:1.055*v**(1/2.4)-.055);
+          const max=Math.max(...rgb),min=Math.min(...rgb),d=max-min;
+          let h=0;
+          if(d) h=max===rgb[0]?(rgb[1]-rgb[2])/d:max===rgb[1]?(rgb[2]-rgb[0])/d+2:(rgb[0]-rgb[1])/d+4;
+          return {hue:frac(h/6)*360,sat:max?d/max*100:0};
         }
         // sRGB, 0..1 per channel: one value for the page and for the 3D preview.
         function paintOf(colour) {
@@ -729,11 +787,11 @@
         function strip(program) {
           if (program.kind === "still")
             return "linear-gradient(to right, " + program.colours.map((c) => toCss(paintOf(c))).join(", ") + ")";
-          const steps = program.kind === "steps" ? program.colours.length : 24;
+          const steps = 120;
           const parts = [];
           for (let i = 0; i < steps; i++) {
             const colour = toCss(paintOf(colourAt(program, (i + 0.5) / steps)));
-            if (program.kind === "steps")
+            if (program.transition === 0)
               parts.push(colour + " " + (100 * i) / steps + "% " + (100 * (i + 1)) / steps + "%");
             else parts.push(colour);
           }
@@ -841,9 +899,11 @@
           { value: 0, text: "ohne Ende" },
         ]);
         options($("endl"), "end", [
-          { value: "warm", text: "Warmweiß" },
+          { value: "default", text: "Warmweiß" },
           { value: "off", text: "Aus" },
         ]);
+        options($("plays"), "plays", [{value:"loop",text:"Im Kreis"},{value:"pingpong",text:"Hin und zurück"}]);
+        options($("direction"), "direction", [{value:"forward",text:"Vorwärts"},{value:"reverse",text:"Rückwärts"}]);
 
         function change(key, value, now) {
           if (!status) return;
@@ -851,6 +911,7 @@
           if (key === "program") {
             const scene = status.programs.find((p) => p.id === value);
             changes.brightness = scene.bri;
+            for (const field of ["transition", "plays", "direction"]) changes[field] = scene[field];
             if (scene.tempo !== null) changes.round = scene.tempo;
           }
           for (const [field, next] of Object.entries(changes))
@@ -899,6 +960,122 @@
           poll();
         }
 
+        function validStatus(d) {
+          const obj = v => v !== null && typeof v === "object" && !Array.isArray(v);
+          const exact = (v, keys) => obj(v) && Object.keys(v).sort().join() === [...keys].sort().join();
+          const num = (v,a,b) => typeof v === "number" && Number.isFinite(v) && v>=a && v<=b;
+          const int = (v,a,b) => Number.isInteger(v) && num(v,a,b);
+          const dec = (v,a,b) => num(v,a,b) && Math.abs(v*10000-Math.round(v*10000))<1e-8;
+          const name = (v,n=32) => typeof v === "string" && [...v].length>=1 && [...v].length<=n && !/^\p{White_Space}+$/u.test(v)
+            && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]/u.test(v);
+          const colour = (v, wire=false) => (exact(v,["ct"]) && int(v.ct,153,500)) ||
+            (exact(v,["hue","sat"]) && num(v.hue,0,wire?359.999999:720) && num(v.sat,0,100)
+              && (wire || (dec(v.hue,0,720) && dec(v.sat,0,100))));
+          const equal = (a,b) => {
+            if (a===b) return true;
+            if (Array.isArray(a)) return Array.isArray(b) && a.length===b.length && a.every((v,i)=>equal(v,b[i]));
+            return obj(a) && obj(b) && exact(b,Object.keys(a)) && Object.keys(a).every(k=>equal(a[k],b[k]));
+          };
+          const fields=["running","started_at","ends_at","last_end","settings","now","lamps","mqtt","favourites","chosen"];
+          if (!exact(d,[...fields,"contract_version","library_revision","library_pending","server_time","programs","hidden_programs","lights"])
+              || d.contract_version!==2 || !int(d.library_revision,0,Number.MAX_SAFE_INTEGER)
+              || typeof d.library_pending!=="boolean" || !Number.isFinite(d.server_time)
+              || !Array.isArray(d.programs) || !Array.isArray(d.hidden_programs)
+              || d.programs.length+d.hidden_programs.length>63 || d.hidden_programs.length>31) return false;
+          const programs=[...d.programs,...d.hidden_programs], ids=new Set();
+          const scene = p => {
+            if(!exact(p,["id","names","group","kind","colours","tempo","bri","season","transition","plays","direction","edited","targets"])
+                || typeof p.id!=="string" || !/^[a-z0-9-]{1,24}$/.test(p.id) || ids.has(p.id)
+                || !exact(p.names,["en","de"]) || !name(p.names.en) || !name(p.names.de)
+                || !Object.hasOwn(GROUP,p.group) || !["moving","still"].includes(p.kind)
+                || (p.group==="mine")!==/^mine-[0-9a-f]{16}$/.test(p.id)
+                || typeof p.edited!=="boolean" || (p.group==="mine" && p.edited)
+                || !equal(p.targets,{pendant:{source:"self"}}) || !int(p.bri,1,100)
+                || !int(p.transition,0,100) || !["loop","pingpong"].includes(p.plays)
+                || !["forward","reverse"].includes(p.direction) || !Array.isArray(p.colours)) return false;
+            ids.add(p.id);
+            if(p.season!==null) {
+              if (!exact(p.season,["from","to"]) || p.group==="mine" || p.id==="birthday") return false;
+              const days=Object.values(p.season).map(v=>typeof v==="string" && /^\d{4}-\d{2}-\d{2}$/.test(v)?Date.parse(v):NaN);
+              if(!days.every(Number.isFinite) || Object.values(p.season).some((v,i)=>new Date(days[i]).toISOString().slice(0,10)!==v)
+                || days[1]<days[0] || days[1]-days[0]>92*86400000) return false;
+            }
+            if(p.kind==="still") return p.colours.length===2 && p.colours.every(c=>colour(c)) && p.tempo===null
+              && p.transition===0 && p.plays==="loop" && p.direction==="forward";
+            return int(p.tempo,2,3600) && p.colours.length>=2 && p.colours.length<=8 && p.colours.every((c,i)=> {
+              if(!obj(c))return false;
+              const {position,...value}=c;
+              return dec(position,0,1) && colour(value) && (!i || position>p.colours[i-1].position);
+            }) && (p.plays!=="loop" || p.colours.at(-1).position-p.colours[0].position<1);
+          };
+          if(!programs.every(scene) || d.hidden_programs.some(p=>p.group==="mine")
+              || programs.filter(p=>p.group==="mine").length>32) return false;
+          for(const list of [d.programs,d.hidden_programs])
+            if(list.some((p,i)=>i && Object.keys(GROUP).indexOf(p.group)<Object.keys(GROUP).indexOf(list[i-1].group)))return false;
+          const s=d.settings;
+          if(!exact(s,["light","program","round","brightness","offset","duration","end","transition","plays","direction"])
+              || s.light!=="pendant" || !ids.has(s.program) || !int(s.round,2,3600) || !int(s.brightness,1,100)
+              || !int(s.offset,0,359) || !int(s.duration,0,1440) || !["default","off"].includes(s.end)
+              || !int(s.transition,0,100) || !["loop","pingpong"].includes(s.plays) || !["forward","reverse"].includes(s.direction)
+              || typeof d.running!=="boolean" || !["connected","disconnected"].includes(d.mqtt)
+              || !exact(d.lamps,["up","down"]) || !Object.values(d.lamps).every(v=>["online","offline","unknown"].includes(v))) return false;
+          const selected=programs.find(p=>p.id===s.program);
+          if(d.running ? !Number.isFinite(d.started_at) || !d.programs.some(p=>p.id===s.program)
+              || (s.duration ? d.ends_at!==d.started_at+s.duration*60 : d.ends_at!==null)
+            : d.started_at!==null || d.ends_at!==null) return false;
+          if(d.last_end!==null && (!exact(d.last_end,["at","reason","look"]) || !Number.isFinite(d.last_end.at)
+              || !Object.hasOwn(REASON,d.last_end.reason) || !["default","off","none"].includes(d.last_end.look)))return false;
+          if(!exact(d.now,["phase","interval","sent"]) || !num(d.now.phase,0,1) || d.now.phase===1
+              || (selected.kind==="still" ? d.now.interval!==null : !num(d.now.interval,1,3600)))return false;
+          const sent=d.now.sent;
+          if(sent!==null && (!d.running || !exact(sent,["up","down","program","round","brightness","offset","transition","plays","direction"])
+              || !ids.has(sent.program) || !colour(sent.up,true) || !colour(sent.down,true) || !int(sent.round,2,3600)
+              || !int(sent.brightness,1,100) || !int(sent.offset,0,359) || !int(sent.transition,0,100)
+              || !["loop","pingpong"].includes(sent.plays) || !["forward","reverse"].includes(sent.direction)))return false;
+          if(!Array.isArray(d.favourites) || d.favourites.length!==6 || !d.favourites.every((v,i)=>exact(v,["id","name","colour"])
+              && v.id===String(i+1) && name(v.name) && colour(v.colour)) || !["1","2","3","4","5","6"].includes(d.chosen))return false;
+          if(!Array.isArray(d.lights) || d.lights.length!==1)return false;
+          const l=d.lights[0];
+          if(!exact(l,["id","name","kind","state","devices","playback"]) || l.id!=="pendant" || l.kind!=="pendant"
+              || !name(l.name,64) || !["ready","offline"].includes(l.state) || !Array.isArray(l.devices) || l.devices.length!==2
+              || !exact(l.playback,fields) || !fields.every(k=>equal(d[k],l.playback[k])))return false;
+          const device = r => exact(r,["ieee"])?typeof r.ieee==="string" && /^0x[0-9a-f]{16}$/.test(r.ieee)
+            : exact(r,["mac"])?typeof r.mac==="string" && /^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(r.mac)
+            : exact(r,["z2m"]) && name(r.z2m,128);
+          return l.devices.every(device) && !equal(l.devices[0],l.devices[1]);
+        }
+
+        function parseStatus(raw) {
+          // JSON.parse erases the difference between 2 and 2.0. Preserve the
+          // contract's integer lexical rule before decoding the exact shape.
+          const tokens = raw.match(/"(?:\\.|[^"\\])*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[{}\[\],:]|true|false|null/g) || [];
+          const integers = new Set(["contract_version","library_revision","round","brightness","offset","duration","transition","tempo","bri","ct"]);
+          const decoded=JSON.parse(raw); // Validate grammar before the lexical walk.
+          let cursor=0;
+          function walk(path) {
+            const token=tokens[cursor++];
+            if(token==="{") {
+              const keys=new Set();
+              while(tokens[cursor]!=="}") {
+                const key=JSON.parse(tokens[cursor++]);
+                if(keys.has(key))throw new Error("invalid_status");
+                keys.add(key);cursor++;walk([...path,key]);
+                if(tokens[cursor]===",")cursor++;
+              }
+              cursor++;
+            } else if(token==="[") {
+              while(tokens[cursor]!=="]") {walk(path);if(tokens[cursor]===",")cursor++;}
+              cursor++;
+            } else if(/^-?[0-9]/.test(token)) {
+              if(integers.has(path.at(-1)) && /[.eE]/.test(token))throw new Error("invalid_status");
+              if(["programs","hidden_programs"].includes(path[0]) &&
+                  (/[eE]/.test(token) || (token.split(".")[1] || "").length>4))throw new Error("invalid_status");
+            }
+          }
+          walk([]);
+          return decoded;
+        }
+
         async function call(path, body) {
           const mine = ++seq;
           const sent = performance.now();
@@ -907,6 +1084,7 @@
           let ok = false;
           let data = null;
           try {
+            if (op === 999999999) { page = clientId(); op = 0; }
             const reply = await fetch(path, {
               method: body === undefined ? "GET" : "POST",
               headers:
@@ -917,12 +1095,15 @@
                       "X-Farbspiel": "1",
                       "X-Farbspiel-Op": page + "." + ++op,
                     },
-              body: body === undefined ? undefined : JSON.stringify(body),
+              body: body === undefined ? undefined : JSON.stringify({...body, contract_version:2}),
               cache: "no-store",
               signal: abort.signal,
             });
-            data = await reply.json();
+            const raw = await reply.text();
+            if (new TextEncoder().encode(raw).length > 131072) throw new Error("invalid_status");
+            data = parseStatus(raw);
             if (!reply.ok) throw new Error(data && data.error ? String(data.error) : "internal");
+            if (!validStatus(data)) throw new Error("invalid_status");
             ok = true;
             if (mine > settled) {
               settled = mine;
@@ -963,6 +1144,7 @@
         }
         function slider(id, value) {
           const el = $(id);
+          if (el.type === "number" && document.activeElement === el) return;
           if (dragging !== el.dataset.key && el.value !== String(value)) el.value = String(value);
           const min = Number(el.min);
           const part = (Number(el.value) - min) / (Number(el.max) - min);
@@ -992,7 +1174,7 @@
         }
         function render() {
           const live = isLive();
-          const broker = status !== null && status.mqtt === "connected";
+          const broker = live && status.mqtt === "connected" && status.lights[0].state === "ready";
           const late = status !== null && !live && performance.now() - resumed > LIMIT_MS;
           const note =
             fault === "down" || late
@@ -1000,11 +1182,12 @@
               : status !== null && !broker
                 ? "Keine Verbindung zum MQTT-Broker. Die Lampen lassen sich gerade nicht steuern."
                 : performance.now() - missed < MISSED_MS
-                  ? "Die letzte Eingabe ist nicht angekommen. Bitte noch einmal versuchen."
+                  ? "Die letzte Eingabe wurde nicht bestätigt. Bitte den aktuellen Stand prüfen."
                   : "";
           $("note").classList.toggle("show", note !== "");
           say("note-t", note);
           for (const id of ["b-start", "b-warm", "b-off"]) $(id).disabled = !broker;
+          for (const input of document.querySelectorAll(".panel input")) input.disabled = !live;
           if (!status) {
             say("st1", fault ? "Nicht verbunden" : "Wird geladen");
             return;
@@ -1053,9 +1236,16 @@
           check("offset", setting("offset"));
           check("duration", setting("duration"));
           check("end", setting("end"));
-          const still = status.programs.find((p) => p.id === setting("program")).kind === "still";
-          $("r-round").disabled = still;
-          for (const input of document.getElementsByName("offset")) input.disabled = still;
+          const selected = status.programs.find((p) => p.id === setting("program"));
+          const still = !selected || selected.kind === "still";
+          $("b-start").disabled = !broker || !selected;
+          for (const id of ["r-round", "r-offset", "r-transition"]) $(id).disabled = !live || still;
+          for (const key of ["offset", "plays", "direction"])
+            for (const input of document.getElementsByName(key)) input.disabled = !live || still;
+          for (const key of ["plays", "direction"]) check(key, setting(key));
+          for (const key of ["offset", "transition", "duration"]) slider("r-"+key, setting(key));
+          say("o-offset", setting("offset")+"°");
+          say("o-transition", setting("transition")+" %");
           for (const el of [$("r-round"), $("offs").closest("fieldset")]) {
             if (still) attr(el, "aria-describedby", "still-note");
             else el.removeAttribute("aria-describedby");
@@ -1074,9 +1264,7 @@
           paint();
         }
 
-        // Preview: the service's phase, carried on by a clock that wall-time changes cannot move.
-        // Party shows the colours the service has sent, then the slots that follow them.
-        const FADE_S = 0.3;
+        // Ideal idle preview uses a monotonic clock. Live shows the sent pair.
         // A play shows the settings of the last step that was sent, not those still waiting for
         // the next one. Without a play the preview runs through what is chosen here.
         function shownSettings() {
@@ -1095,46 +1283,23 @@
           if (mode === "") return show();
           const set = shownSettings();
           const program = status.programs.find((p) => p.id === set.program) || status.programs[0];
+          if (!program) return show();
           walked += Math.min(passed, 2000) / 1000 / set.round;
           if (mode === "live") {
             const sent = status.now.sent;
             // Nothing sent yet: no colour to show.
             if (!sent) return show();
-            // The service's phase already runs at a tempo that was not sent yet: the last
-            // colours that were sent stay until the next step.
-            if (program.kind === "still" || ["program", "round", "offset"].some((key) => sent[key] !== status.settings[key])) {
-              tint(paintOf(sent.up), paintOf(sent.down));
-              return show();
-            }
+            tint(paintOf(sent.up), paintOf(sent.down));
+            return show();
           }
           const first = status.running ? status.now.phase : 0;
           const run = status.running ? (now - anchor) / 1000 / set.round : walked;
           const phase = frac(first + run);
-          let up = paintOf(colourAt(program, phase));
-          let down = paintOf(colourAt(program, frac(phase + set.offset / 360)));
+          let up = paintOf(colourAt(program, phase, set));
+          let down = paintOf(colourAt(program, frac(phase + set.offset / 360), set));
           if (program.kind === "still") {
             up = paintOf(program.colours[0]);
             down = paintOf(program.colours[1]);
-          }
-          if (program.kind === "steps") {
-            const n = program.colours.length;
-            const slot = Math.floor((first + run) * n);
-            const start = Math.floor(first * n);
-            const sent = status.running ? status.now.sent : null;
-            const at = (k) => {
-              if (k === start && sent) return [sent.up, sent.down];
-              const i = ((k % n) + n) % n;
-              return [program.colours[i], program.colours[(i + Math.floor(set.offset / 360 * n)) % n]];
-            };
-            const mix = (i) => {
-              const own = paintOf(at(slot)[i]);
-              const part = (((first + run) * n - slot) * set.round) / n / FADE_S;
-              if (slot === start || part >= 1) return own;
-              const before = paintOf(at(slot - 1)[i]);
-              return own.map((value, channel) => before[channel] + (value - before[channel]) * part);
-            };
-            up = mix(0);
-            down = mix(1);
           }
           tint(up, down);
           show();
@@ -1204,6 +1369,12 @@
           });
         }
         bind("r-round", "round", toRound);
+        bind("r-offset", "offset", Number);
+        bind("r-transition", "transition", Number);
+        $("r-duration").addEventListener("change", () => {
+          const el = $("r-duration"), value = Number(el.value);
+          if (el.value !== "" && Number.isInteger(value) && value >= 0 && value <= 1440) change("duration", value, true);
+        });
         bind("r-bri", "brightness", (v) => v);
 
         $("b-start").addEventListener("click", () => {
@@ -1214,7 +1385,7 @@
         });
         for (const look of ["warm", "off"])
           $("b-" + look).addEventListener("click", () =>
-            act({ path: "/api/stop", body: { look: look } }),
+            act({ path: "/api/stop", body: { look: look === "warm" ? "default" : look } }),
           );
 
         function theme(value) {
