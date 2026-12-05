@@ -7,6 +7,7 @@ Only bind EPERM/EACCES may skip TCP; LIGHTYCON_V3_REQUIRE_LOOPBACK=1 forbids it.
 from contextlib import ExitStack
 from copy import deepcopy
 import errno
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -25,9 +26,10 @@ from unittest.mock import patch
 
 from service import farbspiel
 from service import v3_runtime as v3
+from service.adapters.wled import WledMissingMap
 from fakes.ha_fake import FakeHA, FakeHAServer
 from fakes.nanoleaf_fake import NanoleafFake
-from fakes.wled_fake import WledFake
+from fakes.wled_fake import MISSING_MAP_RESPONSE, WledFake
 import test_v3_runtime as support
 
 
@@ -61,10 +63,12 @@ def memory_request(module, server, method, path, value=None, *, body=None, opera
 
 class FrozenV2Tests(unittest.TestCase):
     def test_every_v2_route_and_mqtt_stream_match_pinned_main_when_switch_off(self):
-        # This is the coordinator's immutable main/base, not a second copy of
-        # the edited implementation or generated expected responses.
+        # Exact producer bytes from a30acffd:service/farbspiel.py. Keep the
+        # original sibling-library resolution, but require no git or history.
         root = Path(__file__).resolve().parents[1]
-        baseline = subprocess.check_output(["git", "show", "a30acffd:service/farbspiel.py"], cwd=root)
+        baseline = (root / "tests/fixtures/farbspiel-a30acffd.py").read_bytes()
+        self.assertEqual(hashlib.sha256(baseline).hexdigest(),
+                         "04b1342a5d67ab27f930eeb82d3ea7f467afbd958ae52060a01f58cbfb7e0e80")
         old = types.ModuleType("v3_runtime_baseline")
         old.__file__ = str(root / "service/farbspiel.py")
         exec(compile(baseline, old.__file__, "exec"), old.__dict__)
@@ -155,20 +159,35 @@ class DeviceServer:
     """HTTP bridge around existing typed device fakes; no protocol shortcuts."""
     def __init__(self, fake, kind):
         self.fake, self.kind = fake, kind
+        self.errors = []
 
-    def __enter__(self):
-        fake, kind = self.fake, self.kind
+    def handler_class(self):
+        fake, kind, errors = self.fake, self.kind, self.errors
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def handle_device(self):
+                try:
+                    self.device_reply()
+                except Exception as error:
+                    # ThreadingHTTPServer otherwise logs and swallows these,
+                    # turning broken fixtures into misleading client timeouts.
+                    errors.append(error)
+                    self.send_error(500, "device bridge failed")
+
+            def device_reply(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length else b""
                 body = json.loads(raw) if raw else None
                 if kind == "wled":
-                    value = fake.request(self.command, self.path, body, deadline=v3.clock().mono + 3,
-                                         is_current=lambda: True)
+                    try:
+                        value = fake.request(self.command, self.path, body, deadline=v3.clock().mono + 3,
+                                             is_current=lambda: True)
+                    except WledMissingMap:
+                        self.close_connection = True
+                        self.wfile.write(MISSING_MAP_RESPONSE)
+                        return
                     status, raw = 200, json.dumps(value, separators=(",", ":")).encode()
                 else:
                     parts = self.path.split("/")
@@ -189,7 +208,14 @@ class DeviceServer:
                 self.end_headers()
                 self.wfile.write(raw)
             do_GET = do_POST = do_PUT = handle_device
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        return Handler
+
+    def check_errors(self):
+        if self.errors:
+            raise AssertionError("device HTTP bridge failed") from self.errors[0]
+
+    def __enter__(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler_class())
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs=dict(poll_interval=.01), daemon=True)
         self.thread.start()
         self.endpoint = dict(address="127.0.0.1", port=self.server.server_port)
@@ -199,6 +225,47 @@ class DeviceServer:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+        self.check_errors()
+
+
+class DeviceBridgeTests(unittest.TestCase):
+    def request(self, bridge, method, path, body=b""):
+        request = MemorySocket((f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+        bridge.handler_class()(request, ("127.0.0.1", 12345), types.SimpleNamespace())
+        return request.output.getvalue()
+
+    def test_missing_map_is_the_exact_firmware_shaped_wire_response(self):
+        bridge = DeviceServer(WledFake(), "wled")
+        for path in ("/ledmap.json", "/ledmap1.json"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(bridge, "GET", path), MISSING_MAP_RESPONSE)
+        bridge.check_errors()
+
+    def test_successful_wled_reply_remains_json(self):
+        fake = WledFake()
+        bridge = DeviceServer(fake, "wled")
+        response = http.client.HTTPResponse(MemorySocket(self.request(bridge, "GET", "/json/si")))
+        response.begin()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.loads(response.read()), dict(info=fake.info, state=fake.state))
+        bridge.check_errors()
+
+    def test_other_fake_errors_answer_500_and_fail_the_bridge_check(self):
+        for fault in ("offline", "connect-before-send", "throttle", "timeout-before-write", "timeout-after-write",
+                      "unexpected-path"):
+            with self.subTest(fault=fault):
+                fake = WledFake()
+                fake.offline = fault == "offline"
+                fake.fault = fault
+                bridge = DeviceServer(fake, "wled")
+                path = "/unexpected" if fault == "unexpected-path" else "/json/state"
+                reply = self.request(bridge, "POST", path, b'{"seg":[{"id":0,"on":false}]}')
+                self.assertIn(b" 500 device bridge failed\r\n", reply.split(b"\r\n", 1)[0] + b"\r\n")
+                self.assertEqual(len(bridge.errors), 1)
+                with self.assertRaisesRegex(AssertionError, "^device HTTP bridge failed$") as failure:
+                    bridge.check_errors()
+                self.assertIs(failure.exception.__cause__, bridge.errors[0])
 
 
 class InProcessCompositionTests(unittest.TestCase):
@@ -331,14 +398,14 @@ class LoopbackTests(unittest.TestCase):
             thread.start()
             try:
                 runtime.start()
-                def http(method, path, value=None, *, extra=()):
+                def call(method, path, value=None, *, extra=()):
                     connection = http.client.HTTPConnection("127.0.0.1", host.server_port, timeout=4)
                     body = None if value is None else json.dumps(value, separators=(",", ":"))
                     headers = {"Host": authority}
                     if method == "POST":
                         headers.update({"Content-Type": "application/json", "X-Farbspiel": "1",
-                                        "X-Farbspiel-Op": "0123456789abcdef." + str(http.counter)})
-                        http.counter += 1
+                                        "X-Farbspiel-Op": "0123456789abcdef." + str(call.counter)})
+                        call.counter += 1
                     headers.update(extra)
                     connection.request(method, path, body=body, headers=headers)
                     response = connection.getresponse()
@@ -346,30 +413,30 @@ class LoopbackTests(unittest.TestCase):
                     result = response.status, dict(response.getheaders()), json.loads(raw) if raw else None
                     connection.close()
                     return result
-                http.counter = 1
+                call.counter = 1
                 self.wait_for(lambda: all(runtime.registry.get(lid).adapter.truth().state == "ready"
                                           for lid in ("strip", "panels", "via-ha")))
                 self.wait_for(lambda: bool(runtime.registry.get("panels").adapter.read_effects().items))
                 self.wait_for(lambda: runtime.registry.get("strip").adapter.read_layout().status == "ready")
-                code, headers, status = http("GET", "/api/status")
+                code, headers, status = call("GET", "/api/status")
                 self.assertEqual((code, status["contract_version"]), (200, 3))
                 self.assertEqual(headers["X-Lightycon-Library-Durable"], "false")
                 self.assertNotIn("light.reference", json.dumps(status))
                 self.assertNotIn(str(self.files.root), json.dumps(status))
-                self.assertEqual(http("POST", "/api/start", dict(contract_version=3, light="listed"))[::2],
+                self.assertEqual(call("POST", "/api/start", dict(contract_version=3, light="listed"))[::2],
                                  (400, {"error": "listed-only"}))
                 for lid in ("strip", "via-ha"):
-                    self.assertEqual(http("POST", "/api/start", dict(contract_version=3, light=lid))[0], 200)
+                    self.assertEqual(call("POST", "/api/start", dict(contract_version=3, light=lid))[0], 200)
                 self.wait_for(lambda: bool(wled.pixels) and bool(core.calls))
                 effect = runtime.registry.get("panels").adapter.read_effects().items[0].id
-                self.assertEqual(http("POST", "/api/effects/play", dict(contract_version=3, light="panels", effect=effect))[0], 200)
+                self.assertEqual(call("POST", "/api/effects/play", dict(contract_version=3, light="panels", effect=effect))[0], 200)
                 self.assertTrue(nanoleaf.commands)
-                self.assertEqual(http("GET", "/__fake/control")[::2], (404, {"error": "bad-request"}))
-                self.assertEqual(http("GET", "/api/status?x=1")[::2], (400, {"error": "bad-request"}))
-                self.assertEqual(http("GET", "/api/status", extra=(("Origin", "http://example.invalid"),))[::2],
+                self.assertEqual(call("GET", "/__fake/control")[::2], (404, {"error": "bad-request"}))
+                self.assertEqual(call("GET", "/api/status?x=1")[::2], (400, {"error": "bad-request"}))
+                self.assertEqual(call("GET", "/api/status", extra=(("Origin", "http://example.invalid"),))[::2],
                                  (403, {"error": "bad-request"}))
-                self.assertEqual(http("HEAD", "/api/status")[0], 501)
-                self.assertEqual(http("POST", "/api/stop", dict(contract_version=3, light="strip", look="off"))[0], 200)
+                self.assertEqual(call("HEAD", "/api/status")[0], 501)
+                self.assertEqual(call("POST", "/api/stop", dict(contract_version=3, light="strip", look="off"))[0], 200)
                 self.assertFalse(wled.state["on"])
                 self.assertEqual(wled.violations, [])
                 self.assertEqual(core.violations, 0)
