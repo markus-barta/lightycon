@@ -2083,19 +2083,106 @@ class HueAdapter:
         with self.bridge._lock:
             self._commands = [c for c in self._commands if c["dispatch"] != dispatch]
 
+    @staticmethod
+    def _echo_state(update):
+        # Resource identity/metadata and advertised capabilities are not light
+        # state. Keep every supported state surface, including those we never
+        # command: e.g. a person's gradient/effect must still cancel a look.
+        state_keys = {"on", "dimming", "dimming_delta", "color", "color_delta",
+                      "color_temperature", "color_temperature_delta", "dynamics",
+                      "alert", "signaling", "gradient", "effects", "effects_v2",
+                      "timed_effects", "powerup", "identify"}
+        capabilities = {"dimming": {"min_dim_level"}, "color": {"gamut", "gamut_type"},
+                        "color_temperature": {"mirek_schema"}, "dynamics": {"status_values"},
+                        "effects": {"status_values", "effect_values"},
+                        "alert": {"action_values"}, "signaling": {"signal_values"},
+                        "gradient": {"points_capable", "pixel_count"}}
+        fields = {}
+        for key in state_keys.intersection(update):
+            value = update[key]
+            if isinstance(value, dict):
+                value = {k: v for k, v in value.items() if k not in capabilities.get(key, ())}
+                if key == "effects_v2":
+                    value = deepcopy(value)
+                    for part in ("action", "status"):
+                        if isinstance(value.get(part), dict):
+                            value[part].pop("effect_values", None)
+                            if not value[part]:
+                                value.pop(part)
+                if not value:
+                    continue
+            fields[key] = value
+        return fields
+
+    @staticmethod
+    def _matches_echo(command, fields):
+        # Expand only known companions, never arbitrary state from the cache or
+        # the event. In particular a CT command may produce xy, and an xy command
+        # leaves CT invalid; neither permits an unrelated colour/mode change.
+        expected = deepcopy(command)
+        ct = command.get("color_temperature", {}).get("mirek")
+        if ct is not None:
+            expected["color_temperature"]["mirek_valid"] = True
+            expected["color"] = dict(xy=_xy(dict(ct=ct)))
+        elif "color" in command:
+            expected["color_temperature"] = dict(mirek=None, mirek_valid=False)
+        if "dynamics" in command:
+            expected["dynamics"].update(status="none", speed=0.0, speed_valid=False)
+        if {"on", "dimming", "color", "color_temperature"}.intersection(command):
+            expected["effects"] = dict(status="no_effect", effect="no_effect")
+            expected["effects_v2"] = dict(status=dict(effect="no_effect"))
+
+        def equal(actual, wanted, path):
+            if isinstance(wanted, dict):
+                if not isinstance(actual, dict):
+                    return False
+                if path == ("color", "xy") and actual.keys() != {"x", "y"}:
+                    return False
+                return all(k in wanted and equal(v, wanted[k], path + (k,)) for k, v in actual.items())
+            if type(wanted) in (float, int):
+                if not _number(actual, -math.inf, math.inf):
+                    return False
+                tolerance = .0001
+                if path == ("dimming", "brightness"):
+                    # The PUT uses four decimals; CLIP reports two decimals.
+                    if not _number(actual, 0, 100):
+                        return False
+                    tolerance = .005
+                elif path == ("color_temperature", "mirek"):
+                    if not _integer(actual, 153, 500):
+                        return False
+                    tolerance = 1  # integer-mirek device quantisation
+                elif path in (("color", "xy", "x"), ("color", "xy", "y")):
+                    if not _number(actual, 0, 1):
+                        return False
+                    # Direct xy: four-decimal reports and the Zigbee grid.
+                    # Derived CT xy: allow the bridge's white-point conversion
+                    # to differ slightly from our Planckian approximation.
+                    tolerance = .002 if ct is not None else .0001
+                return abs(actual - wanted) <= tolerance + 1e-9
+            return type(actual) is type(wanted) and actual == wanted
+
+        return bool(fields) and equal(fields, expected, ())
+
     def _own_echo(self, kind, update):
         """Called under the cache lock; never waits or performs network I/O."""
         if kind != "light":
             return False
-        fields = {k: v for k, v in update.items() if k not in ("id", "type")}
-        if "owner" in fields:
+        if (isinstance(update.get("gradient"), dict)
+                and {"points_capable", "pixel_count"}.intersection(update["gradient"])
+                and self._topology_changed(kind, update)):
+            return False
+        if "owner" in update:
+            # Owner is not command state, but must not defeat the private
+            # binding/authority check when present in a real bridge echo.
             element = next(e for e in self.binding.elements if e.light == update["id"])
-            if fields.pop("owner") != dict(rtype="device", rid=element.device):
+            if update["owner"] != dict(rtype="device", rid=element.device):
                 return False
+        fields = self._echo_state(update)
         now = self.clock().mono
         self._commands = [c for c in self._commands if c["until"] >= now]
-        if "mode" in fields:
-            mode = fields.pop("mode")
+        if "mode" in update:
+            mode = update["mode"]
             command = self._mode_command
             if mode == "streaming" and self.bridge._leases.get(self.binding.area) is self:
                 area = self.bridge._areas.get(self.binding.area, {})
@@ -2113,12 +2200,12 @@ class HueAdapter:
                 # and the operation's authoritative ownership read. Guard and
                 # foreign state updates are never buffered.
                 command["buffered"] = True
-            if not fields:
-                return True
+        if not fields:
+            return True
         # Every changed field must be part of ONE still-plausible command for
         # this exact resource. Arbitrary state equality or a recent timestamp
         # alone does not classify an update as an own echo.
-        return any(c["element"] == update["id"] and self._matches(c["fields"], fields)
+        return any(c["element"] == update["id"] and self._matches_echo(c["fields"], fields)
                    for c in self._commands)
 
     def _resolve_mode_echo(self):

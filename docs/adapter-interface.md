@@ -466,9 +466,18 @@ old waiters when consuming `on_cancel`. Sparse events/heartbeats never renew com
 guard freshness. CLIP light echoes correlate against at most 256 converted
 commands, registered before transport entry and retained through each command's
 transition plus a bounded two-second reporting allowance. Matching uses the exact
-bound resource and all observed changed fields from one still-plausible command
-(power exact, numeric fields within 0.0001); a sparse echo can match an older
-command while a newer look waits. Definitely unsent/rejected candidates are
+bound resource and all observed light-state fields from one still-plausible
+command; resource metadata (`id_v1`, `metadata`, and capability advertisements
+such as gamut/schema/effect lists) is excluded. A supplied owner must still match
+the private binding, and changed topology still cancels. Power is exact;
+brightness allows 0.005 percentage points for two-decimal reports, CT allows one
+integer mirek, and direct xy allows 0.0001 per coordinate. Known command companions
+include `mirek_valid`, invalid/null CT after xy, inactive dynamics/effect status,
+and the xy a bridge derives from CT. Derived CT xy must be within 0.002 per
+coordinate of the local Planckian approximation; it is not an arbitrary colour
+allowance. Other state fields and contradictory companions still cancel. A
+sparse echo can match an older command while a newer look waits.
+Definitely unsent/rejected candidates are
 removed. This limited association cannot establish physical delivery or clear
 quarantine. Fields outside the candidate, expired candidates, deletes and foreign
 changes still cancel immediately. A look has an independent cancellation token;
