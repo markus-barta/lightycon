@@ -11,15 +11,17 @@ import unittest
 from unittest.mock import patch
 
 from service.adapters.base import (
-    Adapter, AdapterConfig, AdapterError, ColourFrame, PlaySettings, Sample, revision,
+    Adapter, AdapterConfig, AdapterError, ColourFrame, DispatchContext, DispatchResult,
+    PlaySettings, Sample, public_times, revision,
 )
 from service.adapters.memory import ManualClock
 from service.adapters.wled import (
     WledAdapter, WledCallError, WledThrottle, WledTransport, WireEvidence, colour_rgb, validate_state,
     _contract_samples, document_capacity, document_memory, ROOT_STATE_KEYS, SEGMENT_STATE_KEYS,
 )
+from fakes.wled_calls import call as fixture_call
 from fakes.wled_fake import WledFake, grouped_strip, matrix_fixture, segment
-from test_adapter_interface import AdapterConformance, ErrorAssertions
+from test_adapter_interface import AdapterConformance, ErrorAssertions, _call as dispatch_call
 
 
 class FakeOracle:
@@ -41,13 +43,13 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         super().setUp()
         self.fake = WledFake()
         self.adapter = self.fake.adapter()
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
 
     def ready(self, fake=None, evidence=None):
         if fake is not None:
             self.fake, self.adapter = fake, fake.adapter(evidence=evidence)
-            self.adapter.refresh("health")
-        self.adapter.refresh("layout")
+            fixture_call(self.adapter, 'refresh', "health")
+        fixture_call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().status, "ready")
         return self.adapter.read_layout()
 
@@ -67,14 +69,14 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             self.assertIsInstance(adapter, Adapter)
             self.assertEqual(fake.requests, [])
             self.assertTrue(adapter.pairing_status())
-            self.assertEqual(adapter.pairing_start().body(), dict(contract_version=3, paired=True))
+            self.assertEqual(fixture_call(adapter, 'pairing_start').body(), dict(contract_version=3, paired=True))
             self.assertFalse(adapter.truth().reachable)
             self.assertEqual(fake.requests, [])
 
     def test_passive_projections_are_detached_and_do_not_poll(self):
         self.ready()
-        self.adapter.refresh("effect-list")
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "effect-list")
+        fixture_call(self.adapter, 'refresh', "current")
         before = deepcopy(self.fake.requests)
         layout = self.adapter.read_layout()
         self.assertEqual(layout.revision, revision(dict(geometry=layout.geometry, path=layout.path)))
@@ -96,7 +98,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.ready(grouped_strip())
         frame = self.frame([dict(hue=0, sat=100), dict(hue=120, sat=100)])
         self.assertEqual([s.point for s in frame.samples], ["seg:0:0", "seg:0:1"])
-        result = self.adapter.apply_colours(frame)
+        result = fixture_call(self.adapter, 'apply_colours', frame)
         self.assertEqual({a for a, c in self.fake.pixels.items() if c == (255, 0, 0)}, {0, 1, 9, 10})
         self.assertEqual({a for a, c in self.fake.pixels.items() if c == (0, 255, 0)}, {3, 4, 6, 7})
         self.assertTrue({2, 5, 8}.isdisjoint(self.fake.pixels))
@@ -107,7 +109,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         fake = WledFake(count=8, segments=[segment(start=2, stop=8, rev=True, of=2)])
         self.ready(fake)
         frame = self.frame([dict(hue=0, sat=100)] + [dict(hue=120, sat=100)]*5)
-        self.adapter.apply_colours(frame)
+        fixture_call(self.adapter, 'apply_colours', frame)
         # Contract a=2 -> t=2 -> destination=2+(5-2)=5.
         self.assertEqual({a for a, c in fake.pixels.items() if c == (255, 0, 0)}, {5})
         self.assertEqual(set(fake.pixels), set(range(2, 8)))
@@ -116,7 +118,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
     def test_partial_group_and_single_sample(self):
         fake = WledFake(count=5, segments=[segment(stop=5, grp=3, spc=1)])
         self.ready(fake)
-        self.adapter.apply_colours(self.frame([dict(hue=0, sat=100), dict(hue=120, sat=100)]))
+        fixture_call(self.adapter, 'apply_colours', self.frame([dict(hue=0, sat=100), dict(hue=120, sat=100)]))
         self.assertEqual(set(fake.pixels), {0, 1, 2, 4})
         fake = WledFake(count=3, segments=[segment(stop=3, grp=3)])
         layout = self.ready(fake)
@@ -126,8 +128,8 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         fake = WledFake(count=8, segments=[segment(12, 4, 8, fx=3), segment(2, 0, 4, fx=1)])
         layout = self.ready(fake)
         self.assertEqual([p["id"] for p in layout.path["points"][:4]], ["seg:2:0", "seg:12:0", "seg:2:1", "seg:12:1"])
-        self.adapter.refresh("effect-list")
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "effect-list")
+        fixture_call(self.adapter, 'refresh', "current")
         effects = self.adapter.read_effects()
         self.assertEqual([(c.scope, c.effect.id) for c in effects.current], [("segment:2", "wled:1"), ("segment:12", "wled:3")])
 
@@ -138,7 +140,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.assertEqual(layout.path["aspect"], 1.5)
         self.assertEqual(layout.geometry["matrix"]["map"], [0, 1, -1, 2, 6, 5, 4, 3, 7, -1, 8, 9])
         self.assertEqual(len(layout.path["points"]), 6)
-        self.adapter.apply_colours(self.frame([dict(hue=120, sat=100)]*6))
+        fixture_call(self.adapter, 'apply_colours', self.frame([dict(hue=120, sat=100)]*6))
         self.assertEqual(set(fake.pixels), {0, 1, 2, 4, 5, 6, 7, 8, 9})
         self.assertNotIn(3, fake.pixels)  # segment 2's spacing LED
         self.assertTrue(all(c == (0, 255, 0) for c in fake.pixels.values()))
@@ -151,8 +153,8 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             if kind == "wrong-geometry": evidence = replace(evidence, geometry_revision="0"*64)
             if kind == "wrong-expansion": evidence = replace(evidence, expansion=evidence.expansion[:-1])
             adapter = fake.adapter(evidence=evidence)
-            adapter.refresh("health")
-            adapter.refresh("layout")
+            fixture_call(adapter, 'refresh', "health")
+            fixture_call(adapter, 'refresh', "layout")
             self.assertEqual((adapter.read_layout().status, adapter.read_layout().reason), ("unsupported", "not-supported"), kind)
             self.assertFalse(adapter.capabilities().spatial)
             self.assertEqual([r for r in fake.requests if r[1] == "POST"], [])
@@ -170,7 +172,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         fake.mapping = None
         layout = self.ready(fake, evidence)
         self.assertEqual(layout.geometry["matrix"]["source"], "device-matrix")
-        self.adapter.apply_colours(self.frame([dict(ct=370)]*6))
+        fixture_call(self.adapter, 'apply_colours', self.frame([dict(ct=370)]*6))
         self.assertEqual(set(fake.pixels), {0, 1, 2, 4, 5, 6, 7, 8, 9})
 
     def test_2d_transpose_reverse_y_and_offset_apply_once(self):
@@ -191,21 +193,21 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         layout = self.ready(fake, evidence)
         samples = tuple(Sample(p["id"], dict(hue=0 if p["id"] == "seg:0:0" else 120, sat=100))
                         for p in layout.path["points"])
-        self.adapter.apply_colours(ColourFrame(0, PlaySettings(), samples, layout.revision))
+        fixture_call(self.adapter, 'apply_colours', ColourFrame(0, PlaySettings(), samples, layout.revision))
         self.assertEqual({a for a, c in fake.pixels.items() if c == (255, 0, 0)}, {2})
         self.assertEqual(set(fake.pixels), set(range(6)))
 
     def test_nonrepresentable_native_group_mirror_never_guesses(self):
         fake = WledFake(count=12, segments=[segment(stop=12, grp=2, spc=1, mi=True)])
         adapter = fake.adapter()
-        adapter.refresh("layout")
+        fixture_call(adapter, 'refresh', "layout")
         self.assertEqual(adapter.read_layout().reason, "not-supported")
 
     def test_1d_active_default_map_is_read_and_never_assumed_identity(self):
         for mapping, reason in (([0, 1, 2, 3], None), ([3, 2, 1, 0], "not-supported")):
             fake = WledFake(mapping=mapping)
             adapter = fake.adapter()
-            adapter.refresh("layout")
+            fixture_call(adapter, 'refresh', "layout")
             self.assertEqual(adapter.read_layout().reason, reason)
             self.assertTrue(any(r[2] == "/ledmap.json" for r in fake.requests))
             self.assertEqual(adapter.capabilities().spatial, reason is None)
@@ -214,8 +216,8 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.ready()
         frame = self.frame()
         self.fake.mapping = dict(map=[3, 2, 1, 0])
-        self.adapter.refresh("layout", force=True)
-        self.assertRefused("unsupported", lambda: self.adapter.apply_colours(frame))
+        fixture_call(self.adapter, 'refresh', "layout", force=True)
+        self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertEqual(self.writes(), [])
 
     def test_2d_unknown_mirror_y_or_missing_active_map_refuses_spatial(self):
@@ -224,7 +226,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             if mode == "mirror-y": fake.state["seg"][0]["mY"] = True
             else: fake.mapping = None
             adapter = fake.adapter(evidence=evidence)
-            adapter.refresh("layout")
+            fixture_call(adapter, 'refresh', "layout")
             self.assertEqual(adapter.read_layout().reason, "not-supported")
             self.assertFalse(adapter.capabilities().spatial)
 
@@ -232,37 +234,37 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.ready()
         frame = self.frame()
         self.fake.clock.advance(self.adapter._layout.observed.mono+899-self.fake.clock().mono)
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         self.adapter.transport._next_http = self.adapter._layout.observed.mono + 900.1
-        self.assertRefused("cache-stale", lambda: self.adapter.apply_colours(frame))
+        self.assertRefused("cache-stale", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertEqual(self.writes(), [])
         # A fresh effect list is independent, but it too must remain fresh at
         # the final socket handoff after authoritative reads and budget wait.
-        self.adapter.refresh("effect-list")
+        fixture_call(self.adapter, 'refresh', "effect-list")
         self.fake.clock.advance(self.adapter._effects.listed.mono+899-self.fake.clock().mono)
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         self.adapter.transport._next_http = self.adapter._effects.listed.mono + 900.1
-        self.assertRefused("cache-stale", lambda: self.adapter.play_effect("wled:1", PlaySettings()))
+        self.assertRefused("cache-stale", lambda: fixture_call(self.adapter, 'play_effect', "wled:1", PlaySettings()))
         self.assertEqual(self.writes(), [])
 
     def test_runtime_state_does_not_fabricate_readback_after_effect_select(self):
-        self.adapter.refresh("effect-list")
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "effect-list")
+        fixture_call(self.adapter, 'refresh', "current")
         old = self.adapter.read_effects()
-        self.adapter.play_effect("wled:1", PlaySettings())
+        fixture_call(self.adapter, 'play_effect', "wled:1", PlaySettings())
         self.assertEqual(self.adapter.read_effects(), old)
-        self.adapter.refresh("current", force=True)
+        fixture_call(self.adapter, 'refresh', "current", force=True)
         self.assertEqual(self.adapter.read_effects().current[0].effect.id, "wled:1")
 
     def test_unreachable_refresh_never_auto_resumes_previous_frame(self):
         self.ready()
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         before = len(self.writes())
         self.fake.offline = True
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.fake.offline = False
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertEqual(len(self.writes()), before)
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
@@ -272,21 +274,21 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 fake = WledFake()
                 adapter = fake.adapter()
                 if previously_healthy:
-                    adapter.refresh("health")
+                    fixture_call(adapter, 'refresh', "health")
                 fake.offline = True
-                adapter.refresh("health", force=True)
+                fixture_call(adapter, 'refresh', "health", force=True)
                 truth = adapter.truth()
                 self.assertEqual((truth.state, truth.reachable, truth.connection["blocked"]),
                                  ("offline", False, "device-unreachable"))
                 self.assertFalse(adapter.observe().guard_known)
-                self.assertRefused("device-unreachable", lambda: adapter.set_power(False))
+                self.assertRefused("device-unreachable", lambda: fixture_call(adapter, 'set_power', False))
                 self.assertFalse(any(r[1] == "POST" for r in fake.requests))
                 fake.offline = False
-                adapter.refresh("health", force=True)
+                fixture_call(adapter, 'refresh', "health", force=True)
                 self.assertEqual(adapter.truth().state, "ready")
                 adapter._obs = replace(adapter.observe(), guard_known=False)
                 self.assertEqual(adapter.truth().connection["blocked"], "sync-unknown")
-                self.assertRefused("sync-unknown", lambda: adapter.set_power(False))
+                self.assertRefused("sync-unknown", lambda: fixture_call(adapter, 'set_power', False))
 
     def test_fake_capture_lists_every_strip_group_and_matrix_point(self):
         matrix, evidence = matrix_fixture()
@@ -294,12 +296,12 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             with self.subTest(kind="matrix" if wire else "strip", count=fake.info["leds"]["count"]):
                 layout = self.ready(fake, wire)
                 expected = {p["id"] for p in layout.path["points"]}
-                self.adapter.apply_colours(self.frame())
+                fixture_call(self.adapter, 'apply_colours', self.frame())
                 captured = [p for e in fake.capture()["events"] if e["operation"] == "colour" for p in e["points"]]
                 self.assertEqual(set(captured), expected)
                 self.assertEqual(len(captured), len(expected))
                 fake.events.clear()
-                self.adapter.set_power(False)
+                fixture_call(self.adapter, 'set_power', False)
                 captured = [p for e in fake.capture()["events"] if e["operation"] == "off" for p in e["points"]]
                 self.assertEqual(set(captured), expected)
                 self.assertEqual(len(captured), len(expected))
@@ -317,7 +319,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                     if path == "/ledmap.json": fake.state["ledmap"] = 1
                 fake.hook = hook
             adapter = fake.adapter(evidence=evidence)
-            adapter.refresh("layout")
+            fixture_call(adapter, 'refresh', "layout")
             self.assertEqual(adapter.read_layout().reason, "invalid-layout", change)
             self.assertFalse(adapter.capabilities().spatial)
 
@@ -327,31 +329,31 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             fake = WledFake()
             fake.state["seg"][0][field] = value
             adapter = fake.adapter()
-            adapter.refresh("layout")
+            fixture_call(adapter, 'refresh', "layout")
             self.assertEqual(adapter.read_layout().reason, "invalid-layout", field)
         for field in ("grp", "spc", "of", "rev", "mi"):
             fake = WledFake()
             fake.state["seg"][0].pop(field)
             adapter = fake.adapter()
-            adapter.refresh("layout")
+            fixture_call(adapter, 'refresh', "layout")
             self.assertEqual(adapter.read_layout().reason, "invalid-layout", field)
 
     def test_layout_count_limit_does_not_disable_native_effects(self):
         fake = WledFake(count=1151)
         self.fake, self.adapter = fake, fake.adapter()
-        self.adapter.refresh("health")
-        self.adapter.refresh("layout")
+        fixture_call(self.adapter, 'refresh', "health")
+        fixture_call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().reason, "size-limit")
         self.assertFalse(self.adapter.capabilities().spatial)
-        self.assertRefused("layout-size-limit", lambda: self.adapter.apply_colours(ColourFrame(0, PlaySettings(), (Sample("seg:0:0", dict(ct=370)),))))
-        self.adapter.refresh("effect-list")
-        self.adapter.play_effect("wled:1", PlaySettings())
+        self.assertRefused("layout-size-limit", lambda: fixture_call(self.adapter, 'apply_colours', ColourFrame(0, PlaySettings(), (Sample("seg:0:0", dict(ct=370)),))))
+        fixture_call(self.adapter, 'refresh', "effect-list")
+        fixture_call(self.adapter, 'play_effect', "wled:1", PlaySettings())
         self.assertTrue(self.writes())
 
     def test_grouping_can_make_large_physical_strip_fit(self):
         fake = WledFake(count=2000, segments=[segment(stop=2000, grp=4)])
         self.fake, self.adapter = fake, fake.adapter()
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         layout = self.ready()
         self.assertEqual(len(layout.path["points"]), 500)
         self.assertEqual(layout.geometry["led_count"], 2000)
@@ -359,49 +361,49 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
     def test_small_device_json_buffer_refuses_complete_layout(self):
         fake = WledFake(count=100)
         adapter = fake.adapter(max_write_bytes=256)
-        adapter.refresh("layout")
+        fixture_call(adapter, 'refresh', "layout")
         self.assertEqual(adapter.read_layout().reason, "size-limit")
         self.assertFalse(adapter.capabilities().spatial)
         self.assertFalse(any(r[1] == "POST" for r in fake.requests))
 
     def test_effect_catalogue_ids_duplicate_labels_and_current_none(self):
-        self.adapter.refresh("effect-list")
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "effect-list")
+        fixture_call(self.adapter, 'refresh', "current")
         effects = self.adapter.read_effects()
         self.assertEqual([i.id for i in effects.items], ["wled:0", "wled:1", "wled:2", "wled:3"])
         self.assertEqual(effects.items[1].name, effects.items[2].name)
         self.assertEqual([(c.scope, c.effect) for c in effects.current], [("segment:0", None)])
         first = effects.revision
         self.fake.clock.advance(5)
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "current")
         self.assertEqual(self.adapter.read_effects().revision, first)
 
     def test_unknown_current_does_not_block_fresh_native_selection(self):
-        self.adapter.refresh("effect-list")
+        fixture_call(self.adapter, 'refresh', "effect-list")
         self.fake.state["seg"][0]["fx"] = 500
         self.fake.clock.advance(10)
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "current")
         self.assertEqual(self.adapter.read_effects().reason, "unknown-current")
         self.assertEqual(self.adapter.read_effects().current, ())
-        result = self.adapter.play_effect("wled:2", PlaySettings())
+        result = fixture_call(self.adapter, 'play_effect', "wled:2", PlaySettings())
         self.assertEqual(result["sent"]["effect"], dict(id="wled:2", name="Reference"))
         self.assertEqual(self.writes()[-1][3]["seg"][0]["fx"], 2)
 
     def test_effect_list_expiry_is_independent_of_current(self):
-        self.adapter.refresh("effect-list")
+        fixture_call(self.adapter, 'refresh', "effect-list")
         listed = self.adapter._effects.listed.mono
         self.fake.clock.advance(listed+900-self.fake.clock().mono)
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "current")
         self.assertTrue(self.adapter._effects.list_valid(type(self.fake.clock())(0, listed+900)))
         self.assertFalse(self.adapter._effects.list_valid(type(self.fake.clock())(0, listed+900.0001)))
         self.assertEqual(self.adapter._effects.listed.mono, listed)
-        self.assertRefused("cache-stale", lambda: self.adapter.play_effect("wled:1", PlaySettings()))
+        self.assertRefused("cache-stale", lambda: fixture_call(self.adapter, 'play_effect', "wled:1", PlaySettings()))
 
     def test_effect_name_or_catalogue_limits_refuse_whole_list(self):
         for effects in (["x"*97], ["\u202eUnsafe"], ["\ud800"], ["Reference"]*513):
             self.fake.clock.advance(5)
             self.fake.effects = effects
-            self.adapter.refresh("effect-list")
+            fixture_call(self.adapter, 'refresh', "effect-list")
             self.assertEqual((self.adapter.read_effects().status, self.adapter.read_effects().reason), ("unavailable", "size-limit"))
             self.assertFalse(self.adapter.capabilities().effects)
 
@@ -409,64 +411,64 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         fake = WledFake(count=256, segments=[segment(i, i, i+1, fx=1) for i in range(256)])
         fake.effects = ["\""*96]*512
         adapter = fake.adapter()
-        adapter.refresh("health")
-        adapter.refresh("effect-list")
+        fixture_call(adapter, 'refresh', "health")
+        fixture_call(adapter, 'refresh', "effect-list")
         self.assertNotEqual(adapter.read_effects().reason, "size-limit")  # list alone fits
-        adapter.refresh("current")
+        fixture_call(adapter, 'refresh', "current")
         self.assertEqual(adapter.read_effects().reason, "size-limit")  # complete answer does not
         self.assertFalse(adapter.capabilities().effects)
 
     def test_effect_lookup_rejects_names_unknown_ids_and_objects(self):
-        self.adapter.refresh("effect-list")
+        fixture_call(self.adapter, 'refresh', "effect-list")
         for value in ("Reference", "wled:01", "wled:4", {"id": "wled:1", "name": "Reference"}):
-            self.assertRefused("bad-request", lambda: self.adapter.play_effect(value, PlaySettings()))
+            self.assertRefused("bad-request", lambda: fixture_call(self.adapter, 'play_effect', value, PlaySettings()))
         self.assertEqual(self.writes(), [])
 
     def test_only_owned_freezes_released_before_native_effect(self):
         self.ready()
-        self.adapter.apply_colours(self.frame())
-        self.adapter.refresh("effect-list")
-        self.adapter.play_effect("wled:1", PlaySettings())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
+        fixture_call(self.adapter, 'refresh', "effect-list")
+        fixture_call(self.adapter, 'play_effect', "wled:1", PlaySettings())
         self.assertIs(self.writes()[-1][3]["seg"][0]["frz"], False)
         self.assertFalse(self.fake.state["seg"][0]["frz"])
-        self.adapter.play_effect("wled:2", PlaySettings())
+        fixture_call(self.adapter, 'play_effect', "wled:2", PlaySettings())
         self.assertNotIn("frz", self.writes()[-1][3]["seg"][0])
 
     def test_external_live_playlist_block_every_safe_look(self):
         for source in ("live", "playlist"):
             fake = WledFake()
             adapter = fake.adapter()
-            adapter.refresh("health")
+            fixture_call(adapter, 'refresh', "health")
             if source == "live": fake.info["live"] = True
             if source == "freeze": fake.state["seg"][0]["frz"] = True
             if source == "playlist": fake.state["pl"] = 2
             # Authoritative recheck catches ownership changes after health.
-            self.assertRefused("syncing", lambda: adapter.set_power(False))
+            self.assertRefused("syncing", lambda: fixture_call(adapter, 'set_power', False))
             self.assertFalse(any(r[1] == "POST" for r in fake.requests))
 
     def test_external_ordinary_change_cancels_complete_frame_without_repaint(self):
         self.ready()
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         before = len(self.writes())
         self.fake.state["bri"] = 40
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(len(self.writes()), before)
         self.assertEqual(self.adapter.truth().state, "ready")
         self.assertEqual(self.adapter.last_end(), "foreign")
-        self.assertRefused("unsupported", lambda: self.adapter.set_power(True, colour=dict(ct=370)))
-        self.adapter.set_power(False)
+        self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'set_power', True, colour=dict(ct=370)))
+        fixture_call(self.adapter, 'set_power', False)
 
     def test_listed_only_second_controller_never_driven(self):
         first, second = WledFake(light="strip-a"), WledFake(light="strip-b")
         a, b = first.adapter(), second.adapter(listed_only=True)
         for adapter in (a, b):
-            for surface in ("health", "layout", "effect-list", "current"): adapter.refresh(surface)
-        a.set_power(False)
+            for surface in ("health", "layout", "effect-list", "current"): fixture_call(adapter, 'refresh', surface)
+        fixture_call(a, 'set_power', False)
         before = deepcopy(second.requests)
-        for action in (b.pairing_start, lambda: b.set_power(False), lambda: b.set_power(True),
-                       lambda: b.play_effect("invalid", PlaySettings()),
-                       lambda: b.apply_colours(None)):
+        for action in (b.pairing_start, lambda: fixture_call(b, 'set_power', False), lambda: fixture_call(b, 'set_power', True),
+                       lambda: fixture_call(b, 'play_effect', "invalid", PlaySettings()),
+                       lambda: fixture_call(b, 'apply_colours', None)):
             self.assertRefused("listed-only", action)
         self.assertEqual(second.requests, before)
         self.assertTrue(all(e.operation == "read" for e in second.events))
@@ -482,13 +484,13 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                    replace(frame, samples=(Sample(frame.samples[0].point, dict(hue=.01, sat=100)),)),
                    replace(frame, settings=replace(frame.settings, brightness=True)))
         for value in invalid:
-            self.assertRefused("bad-request", lambda: self.adapter.apply_colours(value))
-        self.assertRefused("cache-stale", lambda: self.adapter.apply_colours(replace(frame, layout_revision="0"*64)))
+            self.assertRefused("bad-request", lambda: fixture_call(self.adapter, 'apply_colours', value))
+        self.assertRefused("cache-stale", lambda: fixture_call(self.adapter, 'apply_colours', replace(frame, layout_revision="0"*64)))
         self.assertEqual(self.fake.requests, before)
 
     def test_frame_digest_copy_brightness_once_and_instantaneous_pixels(self):
         self.ready()
-        result = self.adapter.apply_colours(self.frame(brightness=50))
+        result = fixture_call(self.adapter, 'apply_colours', self.frame(brightness=50))
         sent = dict(result["sent"])
         digest = sent.pop("frame")
         self.assertEqual(digest, revision(dict(sent=sent, samples=result["samples"])))
@@ -509,45 +511,45 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
 
     def test_power_and_default_look_do_not_need_layout_or_effect_cache(self):
         self.fake.state["seg"][0]["fx"] = 3
-        self.adapter.set_power(True, colour=dict(ct=370))
+        fixture_call(self.adapter, 'set_power', True, colour=dict(ct=370))
         body = self.writes()[-1][3]
         self.assertEqual(body["bri"], round(200*255/254))
         self.assertEqual(body["tt"], 20)
         self.assertEqual(body["seg"][0]["fx"], 0)
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
     def test_global_power_refuses_new_unreviewed_active_segments(self):
         self.fake.state["seg"].append(segment(1, 4, 6))
-        self.assertRefused("unsupported", lambda: self.adapter.set_power(False))
+        self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'set_power', False))
         self.assertEqual(self.writes(), [])
 
     def test_udp_notification_enabled_or_unknown_never_drives_other_controllers(self):
         for value in (dict(send=True), dict(send=0), {}, None):
             self.fake.state["udpn"] = value
-            self.assertRefused("unsupported", lambda: self.adapter.set_power(False))
+            self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'set_power', False))
             self.assertEqual(self.writes(), [])
             self.assertFalse(self.adapter.capabilities().on_off)
             self.fake.state["udpn"] = dict(send=False)
             self.fake.clock.advance(5)
-            self.adapter.refresh("health")
+            fixture_call(self.adapter, 'refresh', "health")
 
     def test_unknown_freeze_or_playlist_guard_never_becomes_ready(self):
         for key in ("frz", "pl"):
             fake = WledFake()
             (fake.state["seg"][0] if key == "frz" else fake.state).pop(key)
             adapter = fake.adapter()
-            adapter.refresh("health")
+            fixture_call(adapter, 'refresh', "health")
             self.assertEqual(adapter.truth().connection["blocked"], "sync-unknown")
             self.assertFalse(adapter.truth().reachable)
-            self.assertRefused("sync-unknown", lambda: adapter.set_power(False))
+            self.assertRefused("sync-unknown", lambda: fixture_call(adapter, 'set_power', False))
 
     def test_layout_geometry_change_invalidates_pinned_frame_before_write(self):
         self.ready()
         frame = self.frame()
         self.fake.state["seg"][0]["rev"] = True
-        self.adapter.refresh("health", force=True)
-        self.assertRefused("unsupported", lambda: self.adapter.apply_colours(frame))
+        fixture_call(self.adapter, 'refresh', "health", force=True)
+        self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertEqual(self.writes(), [])
 
     def test_map_change_without_identity_change_is_rechecked_before_frame(self):
@@ -555,8 +557,8 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.ready(fake, evidence)
         frame = self.frame()
         fake.mapping["map"][0], fake.mapping["map"][1] = fake.mapping["map"][1], fake.mapping["map"][0]
-        self.adapter.refresh("layout", force=True)
-        self.assertRefused("unsupported", lambda: self.adapter.apply_colours(frame))
+        fixture_call(self.adapter, 'refresh', "layout", force=True)
+        self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertEqual(self.writes(), [])
 
     def test_cancellation_before_handoff_and_after_response(self):
@@ -566,30 +568,31 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             if path == "/json/si": self.adapter.cancel()
         self.fake.clock.advance(10)
         self.fake.hook = before
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(frame))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertEqual(self.writes(), [])
         self.fake.hook = None
         def after(method, path, body):
             if method == "POST": self.adapter.cancel()
         self.fake.hook = after
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(frame))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
         self.assertTrue(self.adapter.dispatch_status().cancelled)
         self.assertEqual(self.adapter._owned_freezes, {0})
         self.fake.hook = None
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         self.assertIs(self.writes()[-1][3]["seg"][0]["frz"], False)
 
     def test_cancellation_between_dispatch_and_publication_never_revives_frame(self):
         self.ready()
         dispatch = self.adapter._dispatch
         def finish_then_cancel(*args, **kwargs):
-            dispatch(*args, **kwargs)
+            result = dispatch(*args, **kwargs)
             self.adapter.cancel()
+            return result
         with patch.object(self.adapter, "_dispatch", side_effect=finish_then_cancel):
-            self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
     def test_matrix_dimensions_change_refuses_cached_layout_before_write(self):
@@ -597,8 +600,8 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.ready(fake, evidence)
         frame = self.frame()
         fake.info["leds"]["matrix"] = dict(w=3, h=4)
-        self.adapter.refresh("health", force=True)
-        self.assertRefused("unsupported", lambda: self.adapter.apply_colours(frame))
+        fixture_call(self.adapter, 'refresh', "health", force=True)
+        self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertEqual(self.writes(), [])
 
     def test_timeout_before_or_after_write_is_quarantined_without_replay(self):
@@ -606,7 +609,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             fake = WledFake()
             self.ready(fake)
             fake.fault = fault
-            self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
             self.assertIsNone(self.adapter.read_frame()["frame"])
             self.assertTrue(self.adapter.observe().ambiguous)
             self.assertEqual(len(self.writes()), 1)
@@ -614,14 +617,14 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
     def test_power_preparation_partial_batch_never_publishes(self):
         self.ready()
         self.fake.state["on"] = False
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         posts = []
         def hook(method, path, body):
             if method == "POST":
                 posts.append(body)
                 if len(posts) == 2: self.fake.fault = "timeout-before-write"
         self.fake.hook = hook
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertNotIn("i", posts[0]["seg"][0])
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertTrue(self.adapter.observe().ambiguous)
@@ -630,7 +633,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         layout = self.ready()
         self.fake.clock.advance(5)
         self.fake.offline = True
-        self.adapter.refresh("layout", force=True)
+        fixture_call(self.adapter, 'refresh', "layout", force=True)
         detail = self.adapter.read_layout()
         self.assertEqual((detail.status, detail.reason, detail.revision), ("stale", "device-unreachable", layout.revision))
         self.assertTrue(self.adapter.truth().paired)
@@ -638,20 +641,20 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
 
     def test_failed_authoritative_dispatch_read_revokes_reachability(self):
         self.fake.offline = True
-        self.assertRefused("device-unreachable", lambda: self.adapter.set_power(False))
+        self.assertRefused("device-unreachable", lambda: fixture_call(self.adapter, 'set_power', False))
         self.assertFalse(self.adapter.truth().reachable)
         self.assertTrue(self.adapter.truth().paired)
         self.assertEqual(self.writes(), [])
 
     def test_polls_coalesce_without_renewing_success_times(self):
-        self.adapter.refresh("effect-list")
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "effect-list")
+        fixture_call(self.adapter, 'refresh', "current")
         before = len(self.fake.requests)
         observed = self.adapter.read_effects().observed_at
         listed = self.adapter._effects.listed
         for _ in range(5):
-            self.adapter.refresh("health")
-            self.adapter.refresh("current")
+            fixture_call(self.adapter, 'refresh', "health")
+            fixture_call(self.adapter, 'refresh', "current")
         self.assertEqual(len(self.fake.requests), before)
         self.assertEqual(self.adapter.read_effects().observed_at, observed)
         self.assertEqual(self.adapter._effects.listed, listed)
@@ -670,7 +673,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             raise RuntimeError("synthetic-private-diagnostic")
         transport = WledTransport(fail, clock=self.fake.clock, wait=self.fake.clock.advance)
         adapter = WledAdapter(AdapterConfig("strip", "wled"), transport=transport)
-        adapter.refresh("health")
+        fixture_call(adapter, 'refresh', "health")
         public = json.dumps(dict(truth=as_public(adapter.truth()), layout=adapter.read_layout().envelope("strip"), capture=self.fake.capture()))
         self.assertNotIn("synthetic-private-diagnostic", public)
         for event in self.fake.capture()["events"]:
@@ -683,7 +686,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             self.adapter.cancel()
             return publish(*args, **kwargs)
         with patch.object(self.adapter, "_publish", side_effect=validation):
-            self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertEqual(self.writes(), [])
         self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
         self.assertTrue(self.adapter.dispatch_status().cancelled)
@@ -701,7 +704,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                     raise AssertionError("barrier timed out")
         def write():
             try:
-                self.adapter.apply_colours(frame)
+                fixture_call(self.adapter, 'apply_colours', frame)
             except AdapterError as error:
                 errors.append(error.word)
         def passive():
@@ -726,7 +729,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 reader.join(5)
         self.assertFalse(writer.is_alive())
         self.assertFalse(reader.is_alive())
-        self.assertEqual(errors, ["stale"])
+        self.assertEqual(errors, ["deadline-exceeded"])
         self.assertEqual(self.adapter._owned_freezes, {0})
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertIsNone(self.adapter.read_frame()["frame"])
@@ -737,66 +740,66 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         cached = self.adapter.read_layout()
         def hook(method, path, body):
             if method == "POST":
-                self.adapter.refresh("health", force=True)
-                self.adapter.refresh("layout", force=True)
+                fixture_call(self.adapter, 'refresh', "health", force=True)
+                fixture_call(self.adapter, 'refresh', "layout", force=True)
                 self.assertEqual(self.adapter.observe(), before)
                 self.assertEqual(self.adapter.read_layout(), cached)
         self.fake.hook = hook
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertIsNotNone(self.adapter.read_frame()["frame"])
         self.fake.hook = None
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_skipped_poll_does_not_extend_health_or_count_backoff_failure(self):
         before = self.adapter.observe()
         self.fake.clock.advance(30.0001)
         with self.adapter.transport.operation():
-            self.adapter.refresh("health")
+            fixture_call(self.adapter, 'refresh', "health")
             self.assertEqual(self.adapter.observe(), before)
             self.assertEqual(self.adapter.transport._failures, 0)
         self.assertFalse(self.adapter.truth().reachable)
-        self.assertRefused("device-unreachable", lambda: self.adapter.set_power(False))
+        self.assertRefused("device-unreachable", lambda: fixture_call(self.adapter, 'set_power', False))
 
     def test_buffer_and_parse_application_refusals_are_definite(self):
         for fault in ("reject-buffer", "reject-json"):
             self.ready(WledFake())
             self.fake.fault = fault
-            self.assertRefused("device-unreachable", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("device-unreachable", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
             self.assertEqual(self.adapter.dispatch_status().outcome, "definitely-rejected")
             self.assertFalse(self.adapter.observe().ambiguous)
             self.assertTrue(self.adapter.truth().reachable)
             self.assertEqual(self.fake.pixels, {})
             self.fake.fault = None
-            self.adapter.set_power(False)
+            fixture_call(self.adapter, 'set_power', False)
 
     def test_known_partial_rejected_second_component_does_not_quarantine(self):
         self.ready()
         self.fake.state["on"] = False
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         def hook(method, path, body):
             if method == "POST" and "i" in body["seg"][0]:
                 self.fake.fault = "reject-json"
         self.fake.hook = hook
-        self.assertRefused("device-unreachable", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("device-unreachable", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         result = self.adapter.dispatch_status()
         self.assertEqual((result.outcome, result.components), ("known-partial", ("accepted", "definitely-rejected")))
         self.assertTrue(result.cancelled)
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.fake.fault = self.fake.hook = None
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
 
     def test_known_partial_cancel_after_preparation_accounts_for_acceptance(self):
         self.ready()
         self.fake.state["on"] = False
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         def hook(method, path, body):
             if method == "POST":
                 self.adapter.cancel()
         self.fake.hook = hook
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertEqual(self.adapter.dispatch_status().outcome, "known-partial")
         self.assertEqual(self.adapter.dispatch_status().components, ("accepted",))
         self.assertFalse(self.adapter.observe().ambiguous)
@@ -806,11 +809,11 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
     def test_connect_proof_not_sent_and_generic_failure_uncertain(self):
         self.ready()
         self.fake.fault = "connect-before-send"
-        self.assertRefused("device-unreachable", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("device-unreachable", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
         self.assertFalse(self.adapter.observe().ambiguous)
         self.fake.fault = "timeout-before-write"
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertEqual(self.adapter.dispatch_status().outcome, "uncertain")
         self.assertTrue(self.adapter.dispatch_status().cancelled)
 
@@ -818,18 +821,18 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.ready()
         self.fake.pending_writes = True
         self.fake.fault = "timeout-after-write"
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         pending = self.adapter.dispatch_status()
         self.assertEqual((pending.segments, pending.route, pending.writes), ((0,), "direct", (1,)))
         self.fake.fault = None
         before = len(self.fake.requests)
         self.adapter.cancel()
-        self.assertFalse(self.adapter.reconcile(epoch=pending.epoch))
+        self.assertFalse(fixture_call(self.adapter, 'reconcile', epoch=pending.epoch))
         self.assertEqual(len(self.fake.requests), before)
         self.assertTrue(self.adapter.observe().ambiguous)
         # Unrelated catalogue/layout success does not reconcile.
-        self.adapter.refresh("effect-list", force=True)
-        self.adapter.refresh("layout", force=True)
+        fixture_call(self.adapter, 'refresh', "effect-list", force=True)
+        fixture_call(self.adapter, 'refresh', "layout", force=True)
         self.assertTrue(self.adapter.observe().ambiguous)
         self.fake.pending_writes = False
         # All writes are terminal, but incomplete ownership/control evidence
@@ -838,60 +841,60 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                            (self.fake.state["seg"][0], "fx"), (self.fake.state["seg"][0], "frz"),
                            (self.fake.state["seg"][0], "col")):
             old = where.pop(key)
-            self.assertFalse(self.adapter.reconcile(epoch=pending.epoch))
+            self.assertFalse(fixture_call(self.adapter, 'reconcile', epoch=pending.epoch))
             self.assertTrue(self.adapter.observe().ambiguous)
             where[key] = old
         self.fake.mapping = dict(map=[3, 2, 1, 0])
-        self.assertFalse(self.adapter.reconcile(epoch=pending.epoch))
+        self.assertFalse(fixture_call(self.adapter, 'reconcile', epoch=pending.epoch))
         self.fake.mapping = None
         # A different observed result qualifies; it never becomes a receipt.
         self.fake.state["bri"] = 22
         self.adapter._current = lambda: False  # cancelled controller generation
-        self.assertTrue(self.adapter.reconcile(epoch=pending.epoch))
+        self.assertTrue(fixture_call(self.adapter, 'reconcile', epoch=pending.epoch))
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter._state["bri"], 22)
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(len(self.writes()), 1)
         self.assertEqual(self.adapter.truth().state, "ready")
         self.adapter._current = lambda: True
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
 
     def test_restart_reinjects_quarantine_without_clearing_or_replaying(self):
         self.ready()
         self.fake.fault = "timeout-after-write"
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         pending = self.adapter.quarantine_status()
         self.fake.fault = None
         self.fake.pending_writes = True
         restored = self.fake.adapter(quarantine=pending)
         self.assertEqual(restored.quarantine_status(), pending)
         self.assertTrue(restored.observe().ambiguous)
-        self.assertFalse(restored.reconcile())
+        self.assertFalse(fixture_call(restored, 'reconcile'))
         self.assertIsNone(restored.read_frame()["frame"])
         self.assertEqual(len(self.writes()), 1)
         self.assertRefused("bad-request", lambda: self.fake.adapter(quarantine=pending, binding_id="changed-target"))
         other = WledFake(light="other-strip")
         self.assertRefused("bad-request", lambda: other.adapter(quarantine=pending))
         self.fake.pending_writes = False
-        self.assertTrue(restored.reconcile())
+        self.assertTrue(fixture_call(restored, 'reconcile'))
         self.assertIsNone(restored.quarantine_status())
         self.assertFalse(restored.observe().ambiguous)
         self.assertIsNone(restored.read_frame()["frame"])
         self.assertEqual(len(self.writes()), 1)
-        restored.set_power(False)
+        fixture_call(restored, 'set_power', False)
         self.assertGreater(restored.dispatch_status().writes[0], pending.writes[-1])
 
     def test_reconciliation_map_identity_race_cannot_clear_epoch(self):
         fake, evidence = matrix_fixture()
         self.ready(fake, evidence)
         fake.fault = "timeout-after-write"
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         fake.fault = None
         def hook(method, path, body):
             if path == "/ledmap.json":
                 fake.state["ledmap"] = 1
         fake.hook = hook
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def test_response_serialization_cannot_publish_past_three_seconds(self):
@@ -904,7 +907,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 self.fake.clock.advance(3)
             return publish(*args, **kwargs)
         with patch.object(self.adapter, "_publish", side_effect=delayed_publication):
-            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
         self.assertTrue(self.adapter.dispatch_status().cancelled)
@@ -915,13 +918,13 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         for _ in range(2):
             self.adapter.cancel()  # controller starts a new run after recovery
             self.fake.fault = "timeout-after-write"
-            self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
             pending = self.adapter.dispatch_status()
             self.fake.fault = None
             if pending.epoch == 1:
-                self.assertTrue(self.adapter.reconcile(epoch=1))
+                self.assertTrue(fixture_call(self.adapter, 'reconcile', epoch=1))
         before = len(self.fake.requests)
-        self.assertFalse(self.adapter.reconcile(epoch=1))
+        self.assertFalse(fixture_call(self.adapter, 'reconcile', epoch=1))
         self.assertEqual(len(self.fake.requests), before)
         self.assertTrue(self.adapter.observe().ambiguous)
         def newer_epoch(method, path, body):
@@ -930,46 +933,46 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                     self.adapter._epoch += 1
                     self.adapter._quarantine = replace(self.adapter._quarantine, epoch=self.adapter._epoch)
         self.fake.hook = newer_epoch
-        self.assertFalse(self.adapter.reconcile(epoch=2))
+        self.assertFalse(fixture_call(self.adapter, 'reconcile', epoch=2))
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def test_no_ordering_binding_never_treats_a_later_read_as_reconciliation(self):
         self.ready()
         self.adapter.transport._writes_settled = None
         self.fake.fault = "timeout-after-write"
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.fake.fault = None
         self.fake.clock.advance(3600)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertTrue(self.adapter.observe().ambiguous)
-        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(False))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'set_power', False))
 
     def test_stop_cancels_even_when_sync_or_quarantine_refuses_look(self):
         self.ready()
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         self.fake.info["live"] = True
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         generation = self.adapter._generation
-        self.assertRefused("syncing", lambda: self.adapter.set_power(False))
+        self.assertRefused("syncing", lambda: fixture_call(self.adapter, 'set_power', False))
         self.assertGreater(self.adapter._generation, generation)
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(len(self.writes()), 1)
 
     def test_restart_unknown_freeze_is_foreign_static_and_fresh_start_works(self):
         self.ready()
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         self.adapter = self.fake.adapter()  # process-local ownership lost
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         self.assertEqual(self.adapter.truth().state, "ready")
         self.assertEqual(self.adapter.last_end(), "foreign")
-        self.adapter.refresh("effect-list")
-        self.assertRefused("unsupported", lambda: self.adapter.play_effect("wled:1", PlaySettings()))
-        self.assertRefused("unsupported", lambda: self.adapter.set_power(True, colour=dict(ct=370)))
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'refresh', "effect-list")
+        self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'play_effect', "wled:1", PlaySettings()))
+        self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'set_power', True, colour=dict(ct=370)))
+        fixture_call(self.adapter, 'set_power', False)
         self.assertNotIn("frz", self.writes()[-1][3]["seg"][0])
-        self.adapter.refresh("layout")
-        self.adapter.apply_colours(self.frame())
-        self.adapter.set_power(True, colour=dict(ct=370))
+        fixture_call(self.adapter, 'refresh', "layout")
+        fixture_call(self.adapter, 'apply_colours', self.frame())
+        fixture_call(self.adapter, 'set_power', True, colour=dict(ct=370))
         self.assertIs(self.writes()[-1][3]["seg"][0]["frz"], False)
         self.assertFalse(self.adapter.observe().external_sync)
 
@@ -981,7 +984,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         for n in range(21):
             due = start + n
             self.fake.clock.advance(max(0, due-self.fake.clock().mono))
-            self.adapter.apply_colours(self.frame(brightness=50 if n % 2 else 80))
+            fixture_call(self.adapter, 'apply_colours', self.frame(brightness=50 if n % 2 else 80))
         writes = self.writes()
         self.assertEqual(len(writes), 21)
         self.assertTrue(all("i" in r[3]["seg"][0] for r in writes))
@@ -995,8 +998,8 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
 
     def test_bulk_floor_independent_of_http_read_cost(self):
         self.ready()
-        self.adapter.apply_colours(self.frame())
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         times = [r[0] for r in self.writes()]
         self.assertEqual(times[1]-times[0], 1)
         self.assertEqual(len(self.writes()), 2)
@@ -1006,7 +1009,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             with self.subTest(field=field):
                 self.ready(WledFake())
                 frame = self.frame(brightness=80)
-                self.adapter.apply_colours(frame)
+                fixture_call(self.adapter, 'apply_colours', frame)
                 if field == "on": self.fake.state["on"] = False
                 if field == "bri": self.fake.state["bri"] = 40
                 if field == "segment-on": self.fake.state["seg"][0]["on"] = False
@@ -1015,7 +1018,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 # The frame-before-poll interleaving from the independent gate.
                 for _ in range(3):
                     self.fake.clock.advance(1)
-                    self.adapter.apply_colours(frame)
+                    fixture_call(self.adapter, 'apply_colours', frame)
                     self.assertEqual(set(self.writes()[-1][3]), {"seg"})
                     self.assertEqual(set(self.writes()[-1][3]["seg"][0]), {"id", "i"})
                 if field == "on": self.assertFalse(self.fake.state["on"])
@@ -1024,35 +1027,35 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 if field == "segment-bri": self.assertEqual(self.fake.state["seg"][0]["bri"], 40)
                 self.fake.clock.advance(10)
                 before = len(self.writes())
-                self.adapter.refresh("health")
+                fixture_call(self.adapter, 'refresh', "health")
                 self.assertEqual(self.adapter.last_end(), "foreign")
                 self.assertIsNone(self.adapter.read_frame()["frame"])
                 self.assertEqual(len(self.writes()), before)
                 # Queued frames of the ended run must never become initial
                 # intents, including frames carrying a brightness change.
                 for brightness in (80, 50, 80):
-                    self.assertRefused("stale", lambda: self.adapter.apply_colours(
+                    self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours',
                         replace(frame, settings=replace(frame.settings, brightness=brightness))))
                     self.assertEqual(len(self.writes()), before)
                 self.adapter.cancel()  # explicit controller new run
-                self.adapter.apply_colours(frame)
+                fixture_call(self.adapter, 'apply_colours', frame)
                 self.assertTrue(self.fake.state["on"])
 
     def test_health_failure_latches_end_after_health_recovers(self):
         self.ready()
         frame = self.frame()
-        self.adapter.apply_colours(frame)
+        fixture_call(self.adapter, 'apply_colours', frame)
         before = len(self.writes())
         self.fake.offline = True
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.fake.offline = False
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertEqual(self.adapter.truth().state, "ready")
         for _ in range(3):
-            self.assertRefused("stale", lambda: self.adapter.apply_colours(frame))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertEqual(len(self.writes()), before)
         self.adapter.cancel()
-        self.adapter.apply_colours(frame)
+        fixture_call(self.adapter, 'apply_colours', frame)
 
     def test_accepted_but_late_frame_latches_end(self):
         self.ready()
@@ -1061,20 +1064,20 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             if method == "POST":
                 self.fake.clock.advance(3)
         self.fake.hook = late
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.fake.hook = None
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
         self.assertIsNone(self.adapter.read_frame()["frame"])
         before = len(self.writes())
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(frame))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertEqual(len(self.writes()), before)
         self.adapter.cancel()
-        self.adapter.apply_colours(frame)
+        fixture_call(self.adapter, 'apply_colours', frame)
 
     def test_known_partial_latches_end_until_controller_new_run(self):
         self.ready()
         self.fake.state["on"] = False
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         frame = self.frame()
         posts = []
         def reject_pixels(method, path, body):
@@ -1083,25 +1086,25 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 if len(posts) == 2:
                     self.fake.fault = "reject-buffer"
         self.fake.hook = reject_pixels
-        self.assertRefused("device-unreachable", lambda: self.adapter.apply_colours(frame))
+        self.assertRefused("device-unreachable", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.fake.hook, self.fake.fault = None, None
         self.assertEqual(self.adapter.dispatch_status().outcome, "known-partial")
         self.assertFalse(self.adapter.observe().ambiguous)
         before = len(self.writes())
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(frame))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', frame))
         self.assertEqual(len(self.writes()), before)
         self.adapter.cancel()
-        self.adapter.apply_colours(frame)
+        fixture_call(self.adapter, 'apply_colours', frame)
 
     def test_brightness_change_observes_off_before_implicit_power_on(self):
         self.ready()
-        self.adapter.apply_colours(self.frame(brightness=80))
+        fixture_call(self.adapter, 'apply_colours', self.frame(brightness=80))
         self.fake.state["on"] = False
         before = len(self.writes())
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame(brightness=50)))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame(brightness=50)))
         self.assertFalse(self.fake.state["on"])
         self.assertEqual(len(self.writes()), before)
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame(brightness=50)))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame(brightness=50)))
 
     def test_fake_models_brightness_implied_power_on(self):
         self.fake.state["on"] = False
@@ -1114,7 +1117,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.fake.requests.clear()
         for n in range(21):
             self.fake.clock.advance(max(0, start+n-self.fake.clock().mono))
-            self.adapter.apply_colours(self.frame(brightness=80))
+            fixture_call(self.adapter, 'apply_colours', self.frame(brightness=80))
         self.assertEqual(len(self.writes()), 21)
         reads = [r for r in self.fake.requests if r[1] == "GET"]
         self.assertEqual(len(reads), 2)
@@ -1124,19 +1127,19 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.ready()
         frame = self.frame()
         self.fake.state["seg"][0]["stop"] = self.fake.info["leds"]["count"]+1
-        self.adapter.refresh("layout", force=True)
+        fixture_call(self.adapter, 'refresh', "layout", force=True)
         self.assertEqual(self.adapter.read_layout().reason, "invalid-layout")
         self.assertFalse(self.adapter.capabilities().spatial)
         with self.assertRaises(AdapterError) as caught:
-            self.adapter.apply_colours(frame)
+            fixture_call(self.adapter, 'apply_colours', frame)
         self.assertEqual((caught.exception.status, caught.exception.word), (400, "unsupported"))
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
 
     def test_off_preserves_master_and_segment_brightness(self):
         self.fake.state["bri"] = 71
         self.fake.state["seg"][0]["bri"] = 93
-        self.adapter.refresh("health", force=True)
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
+        fixture_call(self.adapter, 'set_power', False)
         body = self.writes()[-1][3]
         self.assertNotIn("bri", body)
         self.assertNotIn("bri", body["seg"][0])
@@ -1152,21 +1155,21 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             fake = WledFake(matrix=matrix, segments=[segment(stop=2, stopY=2)] if matrix else None)
             fake.effects = ["Reference"]*187
             adapter = fake.adapter()
-            adapter.refresh("health")
-            adapter.refresh("effect-list")
+            fixture_call(adapter, 'refresh', "health")
+            fixture_call(adapter, 'refresh', "effect-list")
             ids = {int(ref.id[5:]) for ref in adapter.read_effects().items}
             self.assertEqual(ids, set(range(187)) if matrix else set(range(187))-two_d)
             if not matrix:
-                self.assertRefused("bad-request", lambda: adapter.play_effect("wled:114", PlaySettings()))
+                self.assertRefused("bad-request", lambda: fixture_call(adapter, 'play_effect', "wled:114", PlaySettings()))
 
     def test_alternate_build_capacity_does_not_authorize_0153_pixel_codec(self):
         fake = grouped_strip()
         fake.info["ver"] = "0.16.0"
         adapter = fake.adapter(build_firmware="0.16.0")
-        adapter.refresh("health")
+        fixture_call(adapter, 'refresh', "health")
         self.assertEqual(adapter.truth().state, "ready")
         self.assertGreater(adapter.transport.capacity(fake.info), 0)
-        adapter.refresh("layout")
+        fixture_call(adapter, 'refresh', "layout")
         self.assertEqual(adapter.read_layout().reason, "not-supported")
         self.assertFalse(adapter.capabilities().spatial)
         # An independently reviewed expansion still permits that build.
@@ -1175,27 +1178,27 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         geometry = dict(type="wled", led_count=11, matrix=None, segments=[seg])
         evidence = WireEvidence("0.16.0", revision(geometry), ((0, 0, (0, 1, 9, 10)), (0, 1, (3, 4, 6, 7))))
         adapter.evidence = evidence
-        adapter.refresh("layout", force=True)
+        fixture_call(adapter, 'refresh', "layout", force=True)
         self.assertEqual(adapter.read_layout().status, "ready")
 
     def test_observed_1d_change_withdraws_2d_modes_without_renewing_catalogue(self):
         fake = WledFake(matrix=(2, 2), segments=[segment(stop=2, stopY=2)])
         fake.effects = ["Reference"]*187
         adapter = fake.adapter()
-        adapter.refresh("health")
-        adapter.refresh("effect-list")
+        fixture_call(adapter, 'refresh', "health")
+        fixture_call(adapter, 'refresh', "effect-list")
         listed = adapter._effects.listed
         self.assertIn("wled:114", {ref.id for ref in adapter.read_effects().items})
         fake.state["seg"][0]["stopY"] = 1
-        adapter.refresh("health", force=True)
+        fixture_call(adapter, 'refresh', "health", force=True)
         self.assertNotIn("wled:114", {ref.id for ref in adapter.read_effects().items})
         self.assertEqual(adapter._effects.listed, listed)
-        self.assertRefused("bad-request", lambda: adapter.play_effect("wled:114", PlaySettings()))
+        self.assertRefused("bad-request", lambda: fixture_call(adapter, 'play_effect', "wled:114", PlaySettings()))
 
     def test_only_explicit_brightness_change_adds_master_brightness(self):
         self.ready()
-        self.adapter.apply_colours(self.frame(brightness=80))
-        self.adapter.apply_colours(self.frame(brightness=50))
+        fixture_call(self.adapter, 'apply_colours', self.frame(brightness=80))
+        fixture_call(self.adapter, 'apply_colours', self.frame(brightness=50))
         body = self.writes()[-1][3]
         self.assertEqual(set(body), {"bri", "seg"})
         self.assertEqual(body["bri"], 128)
@@ -1203,21 +1206,21 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
 
     def test_primary_colour_write_preserves_independently_observed_secondary_slots(self):
         self.fake.state["seg"][0]["col"] = [[255, 255, 255], [10, 20, 30], [40, 50, 60]]
-        self.adapter.refresh("health", force=True)
-        self.adapter.set_power(True, colour=dict(hue=0, sat=100))
+        fixture_call(self.adapter, 'refresh', "health", force=True)
+        fixture_call(self.adapter, 'set_power', True, colour=dict(hue=0, sat=100))
         self.assertEqual(self.fake.state["seg"][0]["col"], [[255, 0, 0], [10, 20, 30], [40, 50, 60]])
         self.fake.clock.advance(10)
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         self.assertIsNone(self.adapter.last_end())
         self.assertTrue(self.adapter._matches({"seg": [{"id": 0, "col": [[255, 0, 0]]}]}, self.fake.state))
 
     def test_unfreeze_seen_by_health_ends_run_without_restoration(self):
         self.ready()
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         self.fake.state["seg"][0]["frz"] = False
         before = len(self.writes())
         self.fake.clock.advance(10)
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         self.assertEqual(self.adapter.last_end(), "foreign")
         self.assertEqual(len(self.writes()), before)
         self.assertFalse(self.fake.state["seg"][0]["frz"])
@@ -1234,7 +1237,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                         return reply
                     return request(method, *args, **kwargs)
                 self.adapter.transport._request = malformed
-                self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+                self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
                 self.assertEqual(self.adapter.dispatch_status().outcome, "uncertain")
                 self.assertTrue(self.adapter.observe().ambiguous)
                 self.assertIsNone(self.adapter.read_frame()["frame"])
@@ -1245,22 +1248,22 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 self.ready(WledFake(chip=chip))
                 self.assertEqual(document_capacity(self.fake.info), 32767)
                 self.assertTrue(self.adapter.capabilities().on_off)
-                self.adapter.apply_colours(self.frame())
-                self.adapter.set_power(False)
+                fixture_call(self.adapter, 'apply_colours', self.frame())
+                fixture_call(self.adapter, 'set_power', False)
         fake = WledFake(chip="unknown")
         adapter = fake.adapter()
-        adapter.refresh("health")
-        adapter.refresh("layout")
+        fixture_call(adapter, 'refresh', "health")
+        fixture_call(adapter, 'refresh', "layout")
         self.assertNotEqual(adapter.truth().state, "ready")
         self.assertFalse(adapter.capabilities().on_off)
         self.assertEqual(adapter.read_layout().reason, "not-supported")
-        self.assertRefused("unsupported", lambda: adapter.set_power(False))
+        self.assertRefused("unsupported", lambda: fixture_call(adapter, 'set_power', False))
         self.assertFalse(any(r[1] == "POST" for r in fake.requests))
 
     def test_stop_waits_for_cancelled_frame_permit_within_original_budget(self):
         self.ready()
         frame = self.frame()
-        self.adapter.apply_colours(frame)
+        fixture_call(self.adapter, 'apply_colours', frame)
         entered, release, stopped, cancelled = (threading.Event() for _ in range(4))
         results = []
         def wait(seconds):
@@ -1269,11 +1272,11 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             self.fake.clock.advance(seconds)
         self.adapter.transport._wait = wait
         def write():
-            try: self.adapter.apply_colours(frame)
+            try: fixture_call(self.adapter, 'apply_colours', frame)
             except AdapterError as error: results.append(error.word)
         def stop():
             try:
-                self.adapter.set_power(False)
+                fixture_call(self.adapter, 'set_power', False)
                 stopped.set()
             except AdapterError as error:
                 results.append("stop:" + error.word)
@@ -1298,7 +1301,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.assertFalse(writer.is_alive() or stopper.is_alive())
         self.assertTrue(stopped.is_set())
         self.assertFalse(self.fake.state["on"])
-        self.assertEqual(results, ["stale"])
+        self.assertEqual(results, ["deadline-exceeded"])
         self.assertLess(self.fake.clock().mono-received, 3)
 
     def test_latest_look_fences_obsolete_permit_waiter(self):
@@ -1318,7 +1321,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 self.assertTrue(release.wait(5))
         def look(on):
             try:
-                self.adapter.set_power(on)
+                fixture_call(self.adapter, 'set_power', on)
                 results.append((on, "sent"))
             except AdapterError as error:
                 results.append((on, error.word))
@@ -1336,7 +1339,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             for worker in (owner, older, latest):
                 if worker.ident is not None: worker.join(5)
         self.assertFalse(any(worker.is_alive() for worker in (owner, older, latest)))
-        self.assertCountEqual(results, [(True, "stale"), (False, "sent")])
+        self.assertCountEqual(results, [(True, "deadline-exceeded"), (False, "sent")])
         self.assertFalse(self.fake.state["on"])
         self.assertEqual(len(self.writes()), 1)
 
@@ -1344,15 +1347,15 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         observed = self.adapter.observe()
         self.fake.clock.advance(5)
         with self.adapter.transport.operation():
-            self.adapter.refresh("health", force=True)
+            fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertEqual(self.adapter.observe(), observed)
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         self.assertGreater(self.adapter.observe().direct_health, observed.direct_health)
 
     def test_set_power_original_deadline_and_response_reservation_prevent_send(self):
         self.ready()
         self.adapter.transport._next_http = self.fake.clock().mono + 3.01
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'set_power', False))
         self.assertEqual(self.writes(), [])
         self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
 
@@ -1360,14 +1363,14 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         adapter = self.fake.adapter(listed_only=True)
         adapter._frame = {"sent": "sentinel"}
         before = adapter._generation
-        self.assertRefused("listed-only", lambda: adapter.set_power(False))
+        self.assertRefused("listed-only", lambda: fixture_call(adapter, 'set_power', False))
         self.assertEqual(adapter._generation, before)
         self.assertEqual(adapter._frame, {"sent": "sentinel"})
 
     def test_600ms_latency_no_longer_makes_a_frame_ambiguous(self):
         self.ready()
         self.fake.hook = lambda *args: self.fake.clock.advance(.6)
-        self.adapter.apply_colours(self.frame(brightness=50))
+        fixture_call(self.adapter, 'apply_colours', self.frame(brightness=50))
         self.assertEqual(len(self.writes()), 1)
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
         self.assertFalse(self.adapter.observe().ambiguous)
@@ -1384,7 +1387,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 self.fake.clock.advance(2.01)
         self.fake.hook = late_reply
         with patch.object(self.adapter, "_publish", side_effect=expensive_validation):
-            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertGreaterEqual(self.fake.clock().mono-received, 3)
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
         self.assertTrue(self.adapter.dispatch_status().cancelled)
@@ -1394,12 +1397,12 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
 
     def test_unknown_1d_firmware_cannot_use_0153_wire_codec(self):
         self.fake.info["ver"] = "0.16.0"
-        self.adapter.refresh("health", force=True)
-        self.adapter.refresh("layout")
+        fixture_call(self.adapter, 'refresh', "health", force=True)
+        fixture_call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().reason, "not-supported")
         self.assertFalse(self.adapter.capabilities().spatial)
         self.assertFalse(self.adapter.capabilities().on_off)
-        self.assertRefused("unsupported", lambda: self.adapter.set_power(False))
+        self.assertRefused("unsupported", lambda: fixture_call(self.adapter, 'set_power', False))
         self.assertEqual(self.writes(), [])
 
     def test_1150_point_ceiling_independent_of_device_buffer(self):
@@ -1419,7 +1422,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             for count in (1, 200, 300, 500, 700, 900, 1000, 1150):
                 fake = WledFake(count=count, chip=chip)
                 adapter = fake.adapter()
-                adapter.refresh("layout")
+                fixture_call(adapter, 'refresh', "layout")
                 self.assertEqual(document_capacity(fake.info), capacity)
                 if adapter.read_layout().status == "ready":
                     accepted = True
@@ -1429,7 +1432,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                     layout = adapter.read_layout()
                     frame = ColourFrame(0, PlaySettings(), tuple(Sample(p["id"], dict(hue=300, sat=100))
                         for p in layout.path["points"]), layout.revision)
-                    adapter.apply_colours(frame)
+                    fixture_call(adapter, 'apply_colours', frame)
                     self.assertEqual(len(fake.pixels), count)
                 else:
                     rejected = True
@@ -1438,7 +1441,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
             self.assertTrue(accepted and rejected)
         fake = WledFake(count=2000, segments=[segment(stop=2000, grp=2)], chip="ESP32-S2")
         adapter = fake.adapter(max_write_bytes=24576)
-        adapter.refresh("layout")
+        fixture_call(adapter, 'refresh', "layout")
         self.assertEqual(adapter.read_layout().reason, "size-limit")
         self.assertFalse(any(r[1] == "POST" for r in fake.requests))
 
@@ -1459,9 +1462,9 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
 
     def test_reserved_effect_slots_cannot_be_selected(self):
         self.fake.effects = ["Solid", "RSVD", "Reference", "RSVD"]
-        self.adapter.refresh("effect-list")
+        fixture_call(self.adapter, 'refresh', "effect-list")
         self.assertEqual([r.id for r in self.adapter.read_effects().items], ["wled:0", "wled:2"])
-        self.assertRefused("bad-request", lambda: self.adapter.play_effect("wled:1", PlaySettings()))
+        self.assertRefused("bad-request", lambda: fixture_call(self.adapter, 'play_effect', "wled:1", PlaySettings()))
         self.assertEqual(self.writes(), [])
 
     def test_malformed_second_2d_snapshot_has_no_raw_exception(self):
@@ -1474,7 +1477,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 if len(calls) == 2:
                     fake.state = ["malformed"]
         fake.hook = hook
-        self.adapter.refresh("layout")
+        fixture_call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().status, "unavailable")
         self.assertEqual(self.writes(), [])
 
@@ -1583,12 +1586,12 @@ class SafetyAndBudgetTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         fake = grouped_strip()
         adapter = fake.adapter()
         for surface in ("health", "layout", "effect-list", "current"):
-            adapter.refresh(surface)
+            fixture_call(adapter, 'refresh', surface)
         layout = adapter.read_layout()
         frame = ColourFrame(0, PlaySettings(), tuple(Sample(p["id"], dict(ct=370)) for p in layout.path["points"]), layout.revision)
-        adapter.apply_colours(frame)
-        adapter.apply_colours(frame)
-        adapter.set_power(False)
+        fixture_call(adapter, 'apply_colours', frame)
+        fixture_call(adapter, 'apply_colours', frame)
+        fixture_call(adapter, 'set_power', False)
         times = [r[0] for r in fake.requests]
         self.assertTrue(all(b-a >= .5 for a, b in zip(times, times[1:])))
         bulk = [r[0] for r in fake.requests if r[1] == "POST" and any("i" in s for s in r[3]["seg"])]
@@ -1598,10 +1601,10 @@ class SafetyAndBudgetTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         fake = WledFake()
         transport = fake.transport()
         adapter = WledAdapter(AdapterConfig("strip", "wled"), transport=transport)
-        adapter.refresh("health")
+        fixture_call(adapter, 'refresh', "health")
         before = list(fake.requests)
         with transport.operation():
-            self.assertRefused("deadline-exceeded", lambda: adapter.set_power(False))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(adapter, 'set_power', False))
             self.assertRefused("deadline-exceeded", lambda: enter_operation(transport))
         self.assertEqual(fake.requests, before)
 
@@ -1678,34 +1681,108 @@ def enter_operation(transport):
 class WledConformance(FakeOracle, AdapterConformance, unittest.TestCase):
     @staticmethod
     def make_adapter(clock, listed_only):
-        return WledFake(clock=clock).adapter(listed_only=listed_only)
+        fake = WledFake(clock=clock)
+        adapter = fake.adapter(listed_only=listed_only)
+        adapter.events, adapter.wire_fake = fake.events, fake
+        return adapter
+
+    def test_dispatch_classes_and_complete_batch_publication(self):
+        # WLED has one power component. Its real two-component batch is a
+        # power-up preparation followed by pixels; exercise that wire path.
+        fake = self.adapter.wire_fake
+        self.assertEqual(dispatch_call(self.adapter, "set_power", False).outcome, "accepted")
+        for fault, outcome in (("connect-before-send", "not-sent"), ("reject-json", "definitely-rejected")):
+            fake.fault = None
+            dispatch_call(self.adapter, "refresh", "health", force=True)
+            fake.fault = fault
+            result = dispatch_call(self.adapter, "set_power", False)
+            self.assertEqual((result.outcome, result.error, result.components),
+                             (outcome, "device-unreachable", (outcome,)))
+            self.assertIsNone(self.adapter.snapshot().quarantine)
+            self.assertIsNone(result.frame)
+        fake.fault = None
+        dispatch_call(self.adapter, "refresh", "layout")
+        layout = self.adapter.read_layout()
+        frame = ColourFrame(0, PlaySettings(), tuple(Sample(p["id"], dict(ct=370))
+                           for p in layout.path["points"]), layout.revision)
+        for fault, outcome in (("reject-json", "known-partial"), ("timeout-after-write", "uncertain")):
+            fake.fault = None
+            fake.state["on"] = False
+            fake.hook = None
+            dispatch_call(self.adapter, "refresh", "health", force=True)
+            self.adapter.cancel()
+            def second_component(method, path, body):
+                if method == "POST" and any("i" in s for s in body["seg"]):
+                    fake.fault = fault
+            fake.hook = second_component
+            result = dispatch_call(self.adapter, "apply_colours", frame)
+            component = "definitely-rejected" if outcome == "known-partial" else "uncertain"
+            self.assertEqual((result.outcome, result.components, result.cancelled),
+                             (outcome, ("accepted", component), True))
+            self.assertIsNone(result.frame)
+            self.assertIsNone(self.adapter.read_frame()["frame"])
+            if outcome == "uncertain":
+                snapshot = self.adapter.snapshot()
+                self.assertEqual((result.error, result.quarantine_epoch),
+                                 ("ambiguous-command", snapshot.quarantine.epoch))
+                self.assertEqual(snapshot.quarantine.route, "direct")
+                self.assertTrue(snapshot.quarantine.outputs and snapshot.quarantine.dispatches)
+            else:
+                self.assertEqual(result.error, "device-unreachable")
+                self.assertIsNone(self.adapter.snapshot().quarantine)
+
+    def test_stop_and_acknowledgement_never_clear_quarantine(self):
+        fake = self.adapter.wire_fake
+        fake.fault = "timeout-after-write"
+        result = dispatch_call(self.adapter, "set_power", False)
+        self.assertEqual(result.outcome, "uncertain")
+        epoch = result.quarantine_epoch
+        before = list(fake.events)
+        result = dispatch_call(self.adapter, "set_power", False, stop=True)
+        self.assertEqual((result.outcome, result.error, result.cancelled, result.quarantine_epoch),
+                         ("not-sent", "ambiguous-command", True, epoch))
+        self.assertEqual(fake.events, before)
+        self.assertEqual(dispatch_call(self.adapter, "pairing_start").outcome, "accepted")
+        fake.fault = None
+        for surface in ("health", "layout", "effect-list", "current"):
+            self.assertEqual(dispatch_call(self.adapter, "refresh", surface, force=True).outcome, "accepted")
+            self.assertEqual(self.adapter.snapshot().quarantine.epoch, epoch)
+        self.assertEqual(self.adapter.configure_connection(mode="direct", fallback=False).outcome, "accepted")
+        self.assertTrue(self.adapter.observe().ambiguous)
+        quarantine = self.adapter.snapshot().quarantine
+        result = dispatch_call(self.adapter, "reconcile", epoch=epoch)
+        self.assertEqual((result.outcome, result.error, result.quarantine_epoch), ("accepted", None, None))
+        snapshot = self.adapter.snapshot()
+        self.assertIsNone(snapshot.quarantine)
+        self.assertTrue(snapshot.reconciliation.qualifies(quarantine))
+        self.assertIsNone(self.adapter.read_frame()["frame"])
 
     def test_effect_list_and_current_have_independent_windows(self):
         # The reusable memory case assumes zero-duration requests. This real
         # budget fixture advances virtual time while waiting for HTTP slots;
         # measure each exact boundary from its successful observation instead.
-        self.adapter.refresh("effect-list")
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "effect-list")
+        fixture_call(self.adapter, 'refresh', "current")
         effects = self.adapter.read_effects()
         self.assertEqual(effects.status, "ready")
         self.assertIsNone(effects.current[0].effect)
-        self.assertRefused("bad-request", lambda: self.adapter.play_effect("unknown", PlaySettings()))
+        self.assertRefused("bad-request", lambda: fixture_call(self.adapter, 'play_effect', "unknown", PlaySettings()))
         current = self.adapter._effects.observed
         self.assertEqual(self.adapter.read_effects(at=replace(current, mono=current.mono+30)).status, "ready")
         self.assertEqual(self.adapter.read_effects(at=replace(current, mono=current.mono+30.0001)).status, "stale")
         self.clock.advance(30.0001)
-        self.adapter.refresh("health")
-        result = self.adapter.play_effect(effects.items[0].id, PlaySettings())
+        fixture_call(self.adapter, 'refresh', "health")
+        result = fixture_call(self.adapter, 'play_effect', effects.items[0].id, PlaySettings())
         self.assertEqual(result["samples"], [])
         self.assertIsNone(result["sent"]["program"])
         listed = self.adapter._effects.listed
         self.assertTrue(self.adapter._effects.list_valid(replace(listed, mono=listed.mono+900)))
         self.assertFalse(self.adapter._effects.list_valid(replace(listed, mono=listed.mono+900.0001)))
         self.clock.advance(listed.mono+900.0001-self.clock().mono)
-        self.adapter.refresh("health")
-        self.adapter.refresh("current")
+        fixture_call(self.adapter, 'refresh', "health")
+        fixture_call(self.adapter, 'refresh', "current")
         self.assertEqual(self.adapter._effects.listed, listed)
-        self.assertRefused("cache-stale", lambda: self.adapter.play_effect(effects.items[0].id, PlaySettings()))
+        self.assertRefused("cache-stale", lambda: fixture_call(self.adapter, 'play_effect', effects.items[0].id, PlaySettings()))
 
 
 if __name__ == "__main__":

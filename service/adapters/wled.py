@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from functools import wraps
 import colorsys
 import json
 import logging
@@ -27,10 +28,12 @@ import threading
 import time
 
 from .base import (
-    AdapterConfig, AdapterError, ColourFrame, EffectCurrent, EffectRef, Effects,
+    Adapter, AdapterConfig, AdapterError, AdapterSnapshot, ColourFrame, DispatchContext,
+    DispatchRecord, DispatchResult, EffectCurrent, EffectRef, Effects,
     EffectsCache, Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_LAYOUT_POINTS,
-    MAX_RAW_BYTES, Moment, PairingReply, PlaySettings, RouteObservation, Support,
-    canonical_bytes, capabilities, connection_truth, fresh, require_fits, revision,
+    MAX_RAW_BYTES, Moment, PairingReply, PlaySettings, QuarantineState,
+    ReconciliationSnapshot, RouteObservation, Support,
+    canonical_bytes, capabilities, connection_truth, fresh, public_times, require_fits, revision,
 )
 
 
@@ -45,6 +48,29 @@ def _number(value, low, high):
 def _need(condition, word="bad-request"):
     if not condition:
         raise AdapterError(word)
+
+
+def _mutation(*, passive=False):
+    """Sanitized v2 admission; dispatch accounting is returned by _dispatch itself."""
+    def decorate(method):
+        @wraps(method)
+        def call(self, *args, context=None, **kwargs):
+            if not passive and self.config.listed_only:
+                return self._result("not-sent", error="listed-only")
+            stopping = method.__name__ == "set_power" and kwargs.get("stop", False) is True
+            if stopping:
+                self.cancel()
+            generation = self._generation
+            try:
+                self._check_context(context)
+                return method(self, *args, context=context, **kwargs)
+            except AdapterError as error:
+                return self._result("not-sent", error="deadline-exceeded" if error.word == "stale" else error.word,
+                                    cancelled=stopping or generation != self._generation)
+            except Exception:
+                return self._result("not-sent", error="internal", cancelled=stopping or generation != self._generation)
+        return call
+    return decorate
 
 
 def _colour(value):
@@ -127,7 +153,7 @@ SEGMENT_STATE_KEYS = frozenset({"id", "on", "bri", "fx", "col", "frz", "i"})
 
 @dataclass(frozen=True)
 class DispatchStatus:
-    """Private controller result; error words alone do not describe a dispatch.
+    """Private recovery journal record; controllers consume DispatchResult.
 
     Components are in dispatch order. Epoch identifies the physical outputs on
     this immutable direct binding. Cancellation never erases sent accounting.
@@ -699,7 +725,7 @@ def _effect_supported(info, state, index):
     return all_2d or (index not in _EFFECTS_2D_0153 if info.get("ver") == "0.15.3" else index == 0)
 
 
-class WledAdapter:
+class WledAdapter(Adapter):
     """Direct-only adapter. HA mode is owned by the separate HA adapter."""
 
     def __init__(self, config: AdapterConfig, *, transport: WledTransport,
@@ -736,6 +762,8 @@ class WledAdapter:
         self._plan = {}
         self._epoch = 0
         self._quarantine = None
+        self._reconciliation = None
+        self._dispatch_records = []
         self._dispatch_status = DispatchStatus(segments=self.segment_ids, binding=self._binding)
         self._last_end = None
         self._last_accepted = None
@@ -783,6 +811,8 @@ class WledAdapter:
             self._journal_pending = quarantine
             self.transport.restore_uncertain(tuple(w for w, c in zip(quarantine.writes, quarantine.components)
                                                    if c == "uncertain"))
+            self._dispatch_records = [DispatchRecord(w, quarantine.epoch, self._late_results.get(w, c),
+                late_reply=w in self._late_results) for w, c in zip(quarantine.writes, quarantine.components)]
 
     @staticmethod
     def _valid_controls(value):
@@ -1034,6 +1064,8 @@ class WledAdapter:
     def _late_reply(self, sequence, outcome):
         with self._snapshot_lock:
             self._late_results[sequence] = outcome
+            self._dispatch_records = [replace(record, outcome=outcome, draining=False, late_reply=True)
+                                      if record.ordinal == sequence else record for record in self._dispatch_records]
             pending = self._quarantine
             if pending is not None and sequence in pending.writes:
                 components = tuple(self._late_results.get(w, c) if c == "uncertain" else c
@@ -1048,10 +1080,94 @@ class WledAdapter:
 
     def observe(self):
         with self._snapshot_lock:
-            return self._obs
+            return deepcopy(self._obs)
+
+    def _result(self, outcome, **kwargs):
+        with self._snapshot_lock:
+            return DispatchResult(outcome, quarantine_epoch=self._quarantine.epoch if self._quarantine else None,
+                                  **kwargs)
+
+    def _check_context(self, context):
+        _need(isinstance(context, DispatchContext) and callable(context.is_current)
+              and _number(context.deadline, 0, 1e100), "deadline-exceeded")
+        _need(context.is_current() is True and self.clock().mono < context.deadline, "deadline-exceeded")
+
+    @property
+    def verified_direct(self):
+        return True
+
+    def snapshot(self):
+        with self._snapshot_lock:
+            pending = self._quarantine
+            quarantine = (QuarantineState(pending.epoch, pending.route,
+                tuple(f"segment:{sid}" for sid in pending.segments), pending.writes, pending.binding)
+                if pending else None)
+            records = {record.ordinal: record for record in self._dispatch_records}
+            if pending:
+                for ordinal, outcome in zip(pending.writes, pending.components):
+                    records.setdefault(ordinal, DispatchRecord(ordinal, pending.epoch,
+                        self._late_results.get(ordinal, outcome), late_reply=ordinal in self._late_results))
+            with self.transport._recovery_lock:
+                records = tuple(replace(record, draining=self.transport._recoveries.get(record.ordinal)
+                                        is self.transport._draining and self.transport._draining is not None)
+                                for record in records.values())[-32:]
+            return deepcopy(AdapterSnapshot(self._obs, self._generation, quarantine,
+                                             self._reconciliation, records))
+
+    def connection_refusal(self, *, mode, fallback):
+        with self._snapshot_lock:
+            if self.config.listed_only:
+                return "listed-only"
+            if mode not in ("direct", "home-assistant") or type(fallback) is not bool:
+                return "bad-request"
+            # This binding owns direct WLED only; HA requires its own adapter.
+            if mode == "home-assistant" or fallback:
+                return "ha-unbound"
+            return None
+
+    def configure_connection(self, *, mode, fallback):
+        with self._snapshot_lock:
+            refusal = self.connection_refusal(mode=mode, fallback=fallback)
+            if refusal:
+                return self._result("not-sent", error=refusal)
+            self.config = replace(self.config, mode=mode, fallback=fallback)
+            return self._result("accepted")
+
+    def clear_frame(self):
+        with self._snapshot_lock:
+            if self.config.listed_only:
+                return self._result("not-sent", error="listed-only")
+            self._frame = None
+            return self._result("accepted")
+
+    def effect_list_valid(self, *, at):
+        with self._snapshot_lock:
+            return bool(self._effects and not self._effects_invalid and self._effects.list_valid(at))
+
+    @_mutation()
+    def publish_frame(self, frame, *, context=None):
+        with self._snapshot_lock:
+            generation, previous = self._generation, deepcopy(self._frame)
+        candidate = deepcopy(frame)
+        _need(previous is not None and isinstance(candidate, dict) and candidate.keys() == {"sent", "samples"})
+        _need(isinstance(candidate.get("sent"), dict))
+        program = candidate["sent"].get("program")
+        _need(isinstance(program, str) and re.fullmatch(r"[a-z0-9-]{1,24}", program))
+        expected = deepcopy(previous)
+        expected["sent"]["program"] = program
+        sent = {key: value for key, value in expected["sent"].items() if key != "frame"}
+        expected["sent"]["frame"] = revision(dict(sent=sent, samples=expected["samples"]))
+        _need(candidate == expected)
+        require_fits(dict(contract_version=3, light=self.config.light, frame=candidate))
+        self._check_context(context)
+        with self._snapshot_lock:
+            _need(generation == self._generation and self._frame == previous, "deadline-exceeded")
+            self._check_context(context)
+            self._frame = candidate
+            return self._result("accepted", frame=deepcopy(candidate))
 
     def dispatch_status(self):
-        """Explicit private outcome/cancellation channel for the controller."""
+        """Private recovery diagnostic; not the controller result channel."""
         with self._snapshot_lock:
             return self._dispatch_status
 
@@ -1102,12 +1218,19 @@ class WledAdapter:
     def pairing_status(self):
         return True
 
-    def pairing_start(self):
-        _need(not self.config.listed_only, "listed-only")
-        return PairingReply(200, True)
+    @_mutation()
+    def pairing_start(self, *, context=None):
+        return self._result("accepted", pairing=PairingReply(200, True))
 
     def cancel(self):
         """Controller fence, admitting a new run; no device write."""
+        with self._snapshot_lock:
+            if self.config.listed_only:
+                return self._result("not-sent", error="listed-only")
+            self._cancel_local()
+            return self._result("accepted", cancelled=True)
+
+    def _cancel_local(self):
         with self._snapshot_lock:
             self._generation += 1
             self._run_ended = False
@@ -1117,21 +1240,33 @@ class WledAdapter:
     def _end_run(self):
         """Adapter end: queued frames remain fenced until controller cancel."""
         with self._snapshot_lock:
-            self.cancel()
+            self._cancel_local()
             self._run_ended = True
 
-    def _begin(self, *, stop=False):
+    def _begin(self, context, *, stop=False):
         _need(not self.config.listed_only, "listed-only")
         with self._snapshot_lock:
             self._dispatch_status = DispatchStatus(cancelled=stop, segments=self.segment_ids,
                 epoch=self._quarantine.epoch if self._quarantine else None, binding=self._binding)
             if stop:
                 self.cancel()
-            return self._fence()
+            return self._fence(context)
 
-    def _fence(self):
+    def _fence(self, context):
         generation = self._generation
-        return lambda: generation == self._generation and self._current()
+        def current():
+            return (generation == self._generation and self._current() is True
+                    and context.is_current() is True and self.clock().mono < context.deadline)
+        current.generation = generation
+        return current
+
+    def _finish_dispatch(self, result, fence):
+        with self._snapshot_lock:
+            if result.error is None and not fence():
+                if fence.generation == self._generation:
+                    self._end_run()
+                return replace(result, error="deadline-exceeded", cancelled=True, frame=None)
+            return result
 
     def _get(self, path, deadline, fence):
         return self.transport.call("GET", path, deadline=deadline, is_current=fence)
@@ -1249,24 +1384,21 @@ class WledAdapter:
             if surface in ("effect-list", "current") and self._effects:
                 self._effects = replace(self._effects, failed=True)
 
-    def refresh(self, surface, *, force=False):
+    @_mutation(passive=True)
+    def refresh(self, surface, *, force=False, context=None):
         _need(surface in ("health", "layout", "effect-list", "current"))
-        deadline = self.clock().mono + 3
+        deadline = context.deadline
         with self._snapshot_lock:
-            epoch = self._quarantine.epoch if self._quarantine else None
             health_due = force or self._poll_required or not fresh(self._state_at, self.clock().mono, 9.999999)
-        if epoch is not None and surface in ("health", "current"):
-            self.reconcile(epoch=epoch, deadline=deadline)
-            return
         with self._snapshot_lock:
             if surface in ("layout", "effect-list"):
                 attribute = "_last_layout_attempt" if surface == "layout" else "_last_list_attempt"
                 if not force and fresh(getattr(self, attribute), self.clock().mono, 4.999999):
-                    return
-        fence = self._fence()
+                    return self._result("not-sent", error="deadline-exceeded")
+        fence = self._fence(context)
         observing_health = False
         try:
-            with self.transport.operation():
+            with self.transport.operation(deadline=deadline, is_current=fence):
                 if surface == "effect-list":
                     info, state = self._snapshot(deadline, fence)
                     raw = self._get("/json/eff", deadline, fence)
@@ -1282,7 +1414,7 @@ class WledAdapter:
                         _need(fence(), "stale")
                         self._effects, self._effects_invalid = cache, False
                         self._last_list_attempt = self.clock().mono
-                    return
+                    return self._result("accepted")
                 observing_health = True
                 info, state = self._snapshot(deadline, fence, force=force)
                 observing_health = False
@@ -1298,12 +1430,13 @@ class WledAdapter:
             with self._snapshot_lock:
                 self._layout, self._plan, self._layout_reason = None, {}, error.reason
                 self._end_run()
+            return self._result("not-sent", error="unsupported")
         except AdapterError as error:
             if isinstance(error, WledCallError) and error.skipped or error.word == "stale":
                 if surface in ("health", "current") and health_due:
                     with self._snapshot_lock:
                         self._poll_required = True
-                return  # skipped observations change no cache/failure marker
+                return self._result("not-sent", error="deadline-exceeded" if error.word == "stale" else error.word)
             with self._snapshot_lock:
                 if error.word == "size-limit" and surface in ("effect-list", "current", "health"):
                     self._effects, self._effects_invalid = None, True
@@ -1314,24 +1447,28 @@ class WledAdapter:
                     self._read_failed("health" if observing_health else surface)
                     if observing_health and surface == "layout" and self._layout:
                         self._layout = replace(self._layout, failed=True)
+            return self._result("not-sent", error=error.word)
+        return self._result("accepted")
 
-    def reconcile(self, *, epoch=None, deadline=None):
+    @_mutation(passive=True)
+    def reconcile(self, *, epoch, context=None):
         """Scheduled while offline/stopped, independently of playback generation.
 
         Proof-based recovery and A7's named availability relaxation are distinct.
         /json/si then a validated map/segment identity covers the WLED evidence
         row. Pixel values are unobservable; clearing never creates a receipt.
         """
-        deadline = self.clock().mono + 3 if deadline is None else deadline
+        deadline = context.deadline
+        _need(_integer(epoch, 1, 2**63-1))
         with self._snapshot_lock:
             pending = self._quarantine
-            if pending is None or epoch is not None and epoch != pending.epoch:
-                return False
+            _need(pending is not None and epoch == pending.epoch, "ambiguous-command")
         def current():
             with self._snapshot_lock:
-                return self._quarantine is not None and self._quarantine.epoch == pending.epoch
+                return (self._quarantine is not None and self._quarantine.epoch == pending.epoch
+                        and context.is_current() is True and self.clock().mono < deadline)
         try:
-            with self.transport.operation():
+            with self.transport.operation(deadline=deadline, is_current=current):
                 # Retry failed storage before recovery. In particular a late
                 # pre-send save must finish before a retirement supersedes it.
                 if self._storage_failed:
@@ -1349,7 +1486,7 @@ class WledAdapter:
                     # never serve as its post-window clearance evidence.
                     if suspicion and not fresh(self._state_at, self.clock().mono, 9.999999):
                         self._snapshot(deadline, current, force=True)
-                    return False
+                    return self._result("not-sent", error="ambiguous-command")
                 info, state = self._read_snapshot(deadline, current)
                 raw = self._active_map(state.get("ledmap", 0), deadline, current)
                 geometry = self._geometry(info, state, raw)
@@ -1360,22 +1497,23 @@ class WledAdapter:
                              and latest_info.get("ver") == info.get("ver"))
                 observed = self.clock()
                 if proof and not self.transport.settled(pending.writes):
-                    return False
+                    return self._result("not-sent", error="ambiguous-command")
                 if relaxation and (latest_info.get("ver") != "0.15.3"
                         or uncertain_writes and not self.transport.relaxation_ready(uncertain_writes)):
-                    return False
+                    return self._result("not-sent", error="ambiguous-command")
                 with self._snapshot_lock:
                     if not current():
-                        return False
+                        return self._result("not-sent", error="deadline-exceeded")
                     if self._storage_failed:
-                        return False
+                        return self._result("not-sent", error="deadline-exceeded")
                     # Preserve current external-sync and explicit membership
                     # guards. Clearance never makes an unsafe route writable.
                     if (latest_info["live"] or latest_state["pl"] != -1
                             or latest_state.get("udpn", {}).get("send") is not False
                             or not self.transport.capacity(latest_info)):
                         self._commit_snapshot(latest_info, latest_state, observed)
-                        return False
+                        return self._result("not-sent", error="syncing" if latest_info["live"] or latest_state["pl"] != -1
+                                            else "unsupported")
                     self._owned_freezes.clear()
                     self._expected = None
                     self._commit_snapshot(latest_info, latest_state, observed)
@@ -1402,7 +1540,18 @@ class WledAdapter:
                 self._save_recovery(deadline)
                 with self._snapshot_lock:
                     if superseded or not current() or self._storage_failed:
-                        return False
+                        return self._result("not-sent", error="deadline-exceeded")
+                    self._reconciliation = ReconciliationSnapshot(pending.epoch, observed,
+                        max(pending.writes, default=self.transport._sequence),
+                        dict(**self._controls(latest_state), live=latest_info["live"],
+                             playlist=latest_state["pl"], udp_send=latest_state["udpn"]["send"],
+                             geometry=deepcopy(geometry), ledmap=latest_state.get("ledmap", 0),
+                             firmware=latest_info["ver"]),
+                        ordered=bool(proof), control_complete=True, ownership_complete=True,
+                        device_derived=True, cleared_by_relaxation=bool(relaxation and not proof))
+                    if relaxation and not proof:
+                        self._dispatch_records = [replace(record, cleared_by_relaxation=True)
+                            if record.ordinal in pending.writes else record for record in self._dispatch_records]
                     self._obs = replace(self._obs, ambiguous=False)
                     self._quarantine = None
                     self._frame = None
@@ -1414,13 +1563,13 @@ class WledAdapter:
                             self.transport._recoveries.pop(write, None)
                     if self._effects:
                         self._refresh_current(latest_state)
-                return True
+                return self._result("accepted")
         except AdapterError as error:
             if current() and error.word == "device-unreachable" and not getattr(error, "skipped", False):
                 self._read_failed("health")
-            return False
+            return self._result("not-sent", error="deadline-exceeded" if error.word == "stale" else error.word)
         except _LayoutFailure:
-            return False
+            return self._result("not-sent", error="unsupported")
 
     def _active_map(self, map_id, deadline, fence):
         try:
@@ -1525,12 +1674,13 @@ class WledAdapter:
         _need(truth.state == "ready", truth.connection["blocked"] or "device-unreachable")
 
     def _publish(self, samples, settings, effect=None):
-        sent = dict(at=round(self.clock().wall, 4), route="direct", **asdict(settings),
+        sent = dict(at=self.clock().wall, route="direct", **asdict(settings),
                     effect=asdict(effect) if effect else None, confirmation="response")
         if effect:
             sent["program"] = None
         public = [asdict(sample) for sample in samples]
-        result = dict(sent=dict(sent, frame=revision(dict(sent=sent, samples=public))), samples=public)
+        result = public_times(dict(sent=sent, samples=public))
+        result["sent"]["frame"] = revision(result)
         require_fits(dict(contract_version=3, light=self.config.light, frame=result))
         return result
 
@@ -1593,9 +1743,23 @@ class WledAdapter:
 
     def _dispatch(self, body, fence, deadline, *, layout_revision=None, effect_id=None, complete=None):
         components, writes = [], []
+        generation = fence.generation
         reading = False
         required_components = 1
         marked = False
+        def result(outcome, *, error=None, cancelled=False, frame=None):
+            with self._snapshot_lock:
+                # The journal retains transmitted components only. Public batch
+                # accounting additionally includes a remainder fenced pre-send.
+                public_components = tuple(components + ["not-sent"] * (required_components-len(components)))
+                known = {record.ordinal: record for record in self._dispatch_records}
+                for ordinal, classification in zip(writes, components):
+                    late = self._late_results.get(ordinal)
+                    known[ordinal] = DispatchRecord(ordinal, self._epoch, late or classification,
+                        late_reply=late is not None and classification == "uncertain")
+                self._dispatch_records = list(known.values())[-32:]
+                return self._result(outcome, components=public_components, error=error,
+                                    cancelled=cancelled, frame=frame)
         def mark(sequence, payload):
             nonlocal marked
             with self._snapshot_lock:
@@ -1704,16 +1868,17 @@ class WledAdapter:
                 # Construct/publish the accepted response within its deadline,
                 # before retirement can spend the remaining storage budget.
                 # A retirement timeout must not relabel a delivered look.
-                result = complete(sequence) if complete is not None else sequence
+                frame = complete(sequence) if complete is not None else None
                 # Immediate durable retirement avoids restoring a completed
-                # spatial run as uncertain. A storage miss cannot turn an
-                # already delivered look into a deadline-exceeded response.
+                # spatial run as uncertain. A storage miss cannot reclassify
+                # acceptance; _finish_dispatch still fences an expired receipt.
                 try:
                     self._save_recovery(deadline)
                 except AdapterError:
                     logging.getLogger(__name__).warning("wled-retirement-save-failed light=%s", self.config.light)
-                return result
-        except AdapterError as error:
+                return result("accepted", frame=frame)
+        except Exception as error:
+            word = error.word if isinstance(error, AdapterError) else "internal"
             if not components:
                 components.append("not-sent")
             uncertain = "uncertain" in components
@@ -1733,11 +1898,11 @@ class WledAdapter:
                     self._journal_pending = self._quarantine
                 else:
                     cancelled = outcome in ("accepted", "known-partial") or not fence()
-                    if cancelled and fence():
+                    if cancelled and generation == self._generation:
                         self._end_run()
                     self._dispatch_status = DispatchStatus(outcome, tuple(components), cancelled,
                         segments=self.segment_ids, writes=tuple(writes), binding=self._binding)
-                    if reading and error.word == "device-unreachable" and not getattr(error, "skipped", False):
+                    if reading and word == "device-unreachable" and not getattr(error, "skipped", False):
                         self._read_failed("health")
                     if marked:
                         self._journal_pending = None
@@ -1757,11 +1922,19 @@ class WledAdapter:
                     late_results = tuple(self._late_results.items())
                 for sequence, late_outcome in late_results:
                     self._late_reply(sequence, late_outcome)
-            raise
+            if uncertain:
+                word = "ambiguous-command"
+                cancelled = True
+            elif outcome == "accepted":
+                word = "deadline-exceeded" if word in ("stale", "deadline-exceeded") else "internal"
+            elif word == "stale":
+                word = "deadline-exceeded"
+            return result(outcome, error=word, cancelled=cancelled)
 
-    def apply_colours(self, frame: ColourFrame):
-        deadline = self.clock().mono + 3
-        fence = self._begin()
+    @_mutation()
+    def apply_colours(self, frame: ColourFrame, *, context=None):
+        deadline = context.deadline
+        fence = self._begin(context)
         self._allow()
         _need(isinstance(frame, ColourFrame))
         _settings(frame.settings)
@@ -1787,12 +1960,12 @@ class WledAdapter:
             body["bri"] = round(frame.settings.brightness*255/100)
         result = self._dispatch(body, fence, deadline, layout_revision=layout.revision,
             complete=lambda write: self._complete(frame.samples, frame.settings, fence, write=write, deadline=deadline))
-        _need(fence(), "stale")
-        return result
+        return self._finish_dispatch(result, fence)
 
-    def play_effect(self, effect, settings):
-        deadline = self.clock().mono + 3
-        fence = self._begin()
+    @_mutation()
+    def play_effect(self, effect, settings, *, context=None):
+        deadline = context.deadline
+        fence = self._begin(context)
         self._allow()
         _settings(settings)
         _need(isinstance(effect, str))
@@ -1806,14 +1979,13 @@ class WledAdapter:
         result = self._dispatch(dict(on=True, bri=round(settings.brightness*255/100), seg=segments),
             fence, deadline, effect_id=effect,
             complete=lambda write: self._complete((), settings, fence, effect=ref, write=write, deadline=deadline))
-        _need(fence(), "stale")
-        return result
+        return self._finish_dispatch(result, fence)
 
-    def set_power(self, on, *, colour=None, brightness=200, transition=2):
-        deadline = self.clock().mono + 3
-        fence = self._begin(stop=True)  # Stop cancels output even if its look refuses.
-        if on is False and self.observe().ambiguous:
-            self.reconcile(deadline=deadline)
+    @_mutation()
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, context=None):
+        deadline = context.deadline
+        _need(type(stop) is bool)
+        fence = self._begin(context, stop=True)  # A look replaces current output.
         self._allow()
         _need(colour is None or isinstance(colour, Mapping))
         colour = dict(colour) if colour is not None else None
@@ -1828,7 +2000,11 @@ class WledAdapter:
             if sid in self._owned_freezes:
                 seg["frz"] = False
             segments.append(seg)
-        self._dispatch(dict(on=on, **(dict(bri=round(brightness*255/254)) if on else {}),
+        result = self._dispatch(dict(on=on, **(dict(bri=round(brightness*255/254)) if on else {}),
                             tt=round(transition*10), seg=segments),
                        fence, deadline)
-        self.cancel()
+        result = self._finish_dispatch(result, fence)
+        with self._snapshot_lock:
+            if result.outcome == "accepted" and result.error is None and fence():
+                self.cancel()
+        return replace(result, cancelled=True)

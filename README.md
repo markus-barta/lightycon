@@ -189,10 +189,16 @@ WLED 0.15.3; other firmware and 2D transforms require reviewed `WireEvidence`.
 It never writes presets, configuration, geometry, playlists or realtime override.
 The socket-free fake proves protocol behavior, not hardware commissioning.
 
-`dispatch_status()` reports not-sent, accepted, definitely-rejected,
-known-partial or uncertain components separately from cancellation. An uncertain
-write quarantines its bound outputs. Schedule health/current refreshes even
-while stopped or offline: they invoke epoch-scoped reconciliation. Production
+Every interface-v2 mutation returns `DispatchResult`: not-sent, accepted,
+definitely-rejected, known-partial or uncertain, with the fixed error word,
+cancellation, current quarantine epoch and ordered component accounting.
+Frames and pairing replies are unwrapped from successful results.
+`snapshot()` returns detached observation, generation, quarantine scope,
+reconciliation evidence and bounded dispatch/late-reply accounting; the legacy
+`dispatch_status()` record remains a private recovery diagnostic. An uncertain
+write quarantines its bound outputs. Schedule health/current refreshes and
+explicit `reconcile(epoch=..., context=...)` independently, even while stopped
+or offline. Ordinary refreshes and Stop acknowledgements never clear quarantine. Production
 direct HTTP uses `WledHttpBinding` with a `RecoveryJournal` injected into the
 adapter. The private journal directory must already be owned by the service
 user with mode 0700, use a resolved absolute path, and contain no symlink.
@@ -207,7 +213,9 @@ never restored as uncertain or used as a late-write signature. A crash between
 the device reply and the retirement commit still conservatively quarantines the
 unresolved mark; recovery leaves playback stopped. If retirement storage fails,
 the accepted look stays accepted and a bounded diagnostic records the storage
-issue; the next durable mark retries storage. A failed or slow **pre-send**
+issue; the next durable mark retries storage. If retirement exhausts the receipt
+deadline, the result retains `accepted` with `deadline-exceeded`, cancellation
+and no frame; playback stays stopped. A failed or slow **pre-send**
 commit is `not-sent` / `deadline-exceeded`, creates no command ambiguity and leaves
 a retryable storage-dirty flag. Every later send still requires a successful
 durable mark, which clears that flag. A potentially late storage worker is
@@ -289,7 +297,7 @@ an explicit new Start. The detector does not attribute the change's origin.
 Pixel-only changes are unobservable and cannot
 trigger this detector; neither can changes overwritten before observation.
 Monitoring survives restart with a fresh conservative 10-minute interval.
-Off can reconcile first, but cannot race an outstanding uncertain write.
+Off refuses during quarantine; explicit epoch reconciliation must complete first.
 Unknown static freezes are foreign looks: off and fresh spatial output are
 allowed; colour/effect looks requiring an unowned release are `unsupported`.
 
@@ -301,7 +309,7 @@ segment brightness. Health retains the independently observed
 effect identity and checks power/brightness/freeze, realtime ownership and
 membership every 10 seconds. A trustworthy divergence cancels without a look.
 Adapter-originated ends (including failed health and partial/late dispatches)
-latch: further frames are `stale` until the controller calls `cancel()` to fence
+latch: further frames return `deadline-exceeded` until the controller calls `cancel()` to fence
 the old generation and start a new run. Recovery and later healthy observations
 never reset this latch. Invalid layouts refuse spatial Start as `400 unsupported`.
 The acknowledgement contains only `success`, so it does not refresh health or
@@ -318,8 +326,14 @@ eligible tick and never renews freshness or poisons caches. Frames fail fast on
 lane contention; looks wait within the original deadline, after Stop cancels
 local work. New looks fence obsolete waiters. Spacing waits, permit waits and
 the configured response allowance are included in the three-second deadline.
-The deadline starts at adapter entry until the shared interface accepts the
-controller's complete-request deadline.
+All I/O mutations accept the original `DispatchContext` with the controller's
+complete-request receipt deadline and generation/ownership fence. Queuing never
+restarts that deadline; a missing, expired or superseded context safely refuses
+`deadline-exceeded`. Local cancel, frame clear, effect-list validity and connection
+precheck/commit perform no I/O. Frame publication can only remap the program of
+the current complete accepted receipt, with unchanged samples and a recomputed
+canonical public-time hash. This direct-only binding refuses HA selection or
+fallback without an HA binding; saving the same direct preferences preserves caches.
 
 Spatial preflight measures ArduinoJson-6 document memory independently from
 encoded JSON bytes: ESP32-S2 24576, other reviewed ESP32 architectures (including

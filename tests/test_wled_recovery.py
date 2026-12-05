@@ -17,8 +17,9 @@ from service.adapters.base import AdapterConfig, AdapterError, ColourFrame, Play
 from service.adapters.memory import ManualClock
 from service.adapters.wled import WledAdapter, WledMissingMap, WledPending, WledThrottle, WledTransport
 from service.adapters.wled_io import RecoveryJournal, WledHttpBinding, _HttpAttempt
+from fakes.wled_calls import call as fixture_call
 from fakes.wled_fake import WledFake, MISSING_MAP_PAGE, MISSING_MAP_RESPONSE
-from test_adapter_interface import ErrorAssertions
+from test_adapter_interface import ErrorAssertions, _call as dispatch_call
 
 
 class ControlledAttempt:
@@ -86,7 +87,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.binding = ControlledBinding(self.fake)
         self.adapter = self.make_adapter()
         self.adapter._save_recovery()  # explicit fixture commissioning
-        self.adapter.refresh("layout")
+        fixture_call(self.adapter, 'refresh', "layout")
 
     def tearDown(self):
         self.journal.close()
@@ -103,35 +104,35 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
 
     def uncertain(self):
         self.binding.pending = True
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         return self.adapter.quarantine_status()
 
     def finish_relaxation(self):
         attempt = self.binding.last_attempt
         self.fake.clock.advance(max(0, attempt.drain_until-self.fake.clock().mono))
-        self.assertFalse(self.adapter.reconcile())  # abort starts S, no read
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))  # abort starts S, no read
         self.assertEqual(attempt.aborts, 1)
         self.fake.clock.advance(3)
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.binding.pending = False
 
     def monitor(self, brightness=80):
         self.adapter.cancel()
-        self.adapter.refresh("layout", force=True)
+        fixture_call(self.adapter, 'refresh', "layout", force=True)
         self.binding.pending = True
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame(brightness=brightness)))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame(brightness=brightness)))
         self.fake.state["bri"] = 22
         self.finish_relaxation()
 
     def suspect(self, brightness=204):
         self.fake.state.update(on=True, bri=brightness)
         self.fake.state["seg"][0].update(on=True, bri=255)
-        self.adapter.refresh("layout", force=True)
+        fixture_call(self.adapter, 'refresh', "layout", force=True)
         return self.adapter.quarantine_status()
 
     def finish_suspicion(self):
         self.fake.clock.advance(max(0, self.adapter._suspicion_until-self.fake.clock().mono))
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
     def restart(self, *, wall=50, mono=0):
@@ -144,20 +145,31 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
 
     def test_drain_keeps_single_lane_and_late_reply_reclassifies_without_publication(self):
         pending = self.uncertain()
+        snapshot = self.adapter.snapshot()
+        self.assertEqual((snapshot.dispatches[-1].outcome, snapshot.dispatches[-1].draining), ("uncertain", True))
         before = len(self.fake.requests)
-        self.assertFalse(self.adapter.reconcile())
-        self.adapter.refresh("effect-list", force=True)
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
+        fixture_call(self.adapter, 'refresh', "effect-list", force=True)
         self.assertEqual(len(self.fake.requests), before)
         self.binding.last_attempt.reply(b'{"success":true}')
+        snapshot = self.adapter.snapshot()
+        record = snapshot.dispatches[-1]
+        self.assertEqual((record.ordinal, record.epoch, record.outcome, record.draining, record.late_reply),
+                         (pending.writes[0], pending.epoch, "accepted", False, True))
+        self.assertEqual(snapshot.quarantine.epoch, pending.epoch)
         status = self.adapter.dispatch_status()
         self.assertEqual((status.outcome, status.cancelled), ("accepted", True))
         self.assertEqual(status.reclassified, ((pending.writes[0], "accepted"),))
         self.assertIsNotNone(self.adapter.quarantine_status())
         self.assertIsNone(self.adapter.read_frame()["frame"])
-        self.assertFalse(self.adapter.reconcile())  # reply alone is not a barrier
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))  # reply alone is not a barrier
         self.fake.clock.advance(33)
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(self.adapter.recovery_status()["clearance"]["method"], "cleared by relaxation")
+        snapshot = self.adapter.snapshot()
+        self.assertTrue(snapshot.reconciliation.cleared_by_relaxation)
+        self.assertFalse(snapshot.reconciliation.ordered)
+        self.assertTrue(snapshot.dispatches[-1].cleared_by_relaxation)
         self.assertEqual(self.journal.load()["monitor"], [])  # observed accepted; never a late-write signature
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), 1)
@@ -166,6 +178,8 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.uncertain()
         self.binding.last_attempt.reply({"error": 3})
         self.assertEqual(self.adapter.dispatch_status().outcome, "definitely-rejected")
+        record = self.adapter.snapshot().dispatches[-1]
+        self.assertEqual((record.outcome, record.late_reply, record.draining), ("definitely-rejected", True, False))
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def test_gracefully_closed_late_acceptance_keeps_D_plus_S_then_allows_recovery(self):
@@ -187,7 +201,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                 "service.adapters.wled_io.socket.socket", return_value=sock), patch.object(
                 _HttpAttempt, "wait", caller_deadline):
             try:
-                self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+                self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
                 attempt = binding.last_attempt
                 release.set()
                 attempt._thread.join(5)
@@ -203,10 +217,10 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(self.adapter.observe().ambiguous)
         before = len(self.fake.requests)
         self.fake.clock.advance(max(attempt.drain_until, attempt.closed_at)+2.999-self.fake.clock().mono)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(len(self.fake.requests), before)
         self.fake.clock.advance(.001)
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(self.journal.load()["monitor"], [])
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
@@ -222,18 +236,18 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         before = len(self.fake.requests)
         attempt = self.binding.last_attempt
         self.fake.clock.advance(29.999)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(attempt.aborts, 0)
         self.assertEqual(len(self.fake.requests), before)
         self.fake.clock.advance(attempt.drain_until-self.fake.clock().mono)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         closed = self.fake.clock().mono
         self.assertEqual(attempt.aborts, 1)
         self.fake.clock.advance(2.999)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(len(self.fake.requests), before)
         self.fake.clock.advance(closed+3-self.fake.clock().mono)
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         reads = self.fake.requests[before:]
         self.assertEqual([r[2] for r in reads], ["/json/si", "/ledmap.json", "/json/si"])
         self.assertTrue(all(r[0] >= closed + 3 for r in reads))
@@ -243,23 +257,23 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.uncertain()
         attempt = self.binding.last_attempt
         self.fake.clock.advance(30)
-        self.adapter.reconcile()
+        fixture_call(self.adapter, 'reconcile')
         self.fake.clock.advance(3)
         attempt.closure_verified = False
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         attempt.closure_verified = True
         bri = self.fake.state.pop("bri")
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.fake.state["bri"] = bri
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
 
     def test_external_owner_and_new_epoch_block_clearance(self):
         self.uncertain()
         self.fake.clock.advance(30)
-        self.adapter.reconcile()
+        fixture_call(self.adapter, 'reconcile')
         self.fake.clock.advance(3)
         self.fake.info["live"] = True
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(self.adapter.truth().connection["blocked"], "syncing")
         self.fake.info["live"] = False
         def changed(method, path, body):
@@ -267,15 +281,15 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                 self.adapter._epoch += 1
                 self.adapter._quarantine = replace(self.adapter._quarantine, epoch=self.adapter._epoch)
         self.fake.hook = changed
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def test_crash_before_timeout_restores_pending_and_restarts_delay_not_monotonic_time(self):
         self.fake.clock.advance(10000)
-        self.adapter.refresh("layout", force=True)
+        fixture_call(self.adapter, 'refresh', "layout", force=True)
         self.binding.crash = True
         with self.assertRaises(SystemExit):
-            self.adapter.apply_colours(self.frame())
+            fixture_call(self.adapter, 'apply_colours', self.frame())
         saved = self.journal.load()
         self.assertEqual(saved["pending"]["outcome"], "uncertain")
         self.assertEqual(saved["sequence"], 1)
@@ -287,12 +301,12 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(restored.observe().ambiguous)
         self.assertIsNone(restored.read_frame()["frame"])
         self.fake.clock.advance(2.999)
-        self.assertFalse(restored.reconcile())
+        self.assertFalse(fixture_call(restored, 'reconcile'))
         self.fake.clock.advance(.001)
-        self.assertTrue(restored.reconcile())
+        self.assertTrue(fixture_call(restored, 'reconcile'))
         self.assertIsNone(restored.read_frame()["frame"])
         previous = restored.recovery_status()["epoch"]
-        restored.set_power(False)
+        fixture_call(restored, 'set_power', False)
         self.assertGreater(self.journal.load()["epoch"], previous)
         self.assertGreater(restored.dispatch_status().writes[-1], 1)
 
@@ -307,11 +321,11 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                              ("offline", False, "ambiguous-command"))
             self.assertFalse(self.adapter.observe().guard_known)
             self.assertIsNone(self.adapter.observe().direct_health)
-            self.assertFalse(self.adapter.reconcile())
-            self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(False))
+            self.assertFalse(fixture_call(self.adapter, 'reconcile'))
+            self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'set_power', False))
             self.assertEqual(len(self.fake.requests), before)
         self.fake.clock.advance(.001)
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_in_process_rebuild_preserves_draining_attempt_and_waits_S_after_its_abort(self):
@@ -323,29 +337,29 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertIs(transport._recoveries[pending.writes[0]], attempt)
         self.fake.clock.advance(attempt.drain_until-self.fake.clock().mono+10)
         before = len(self.fake.requests)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(attempt.aborts, 1)
         closed = attempt.closed_at
         self.assertEqual(closed, self.fake.clock().mono)
         self.assertEqual(len(self.fake.requests), before)
         self.fake.clock.advance(2.999)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(len(self.fake.requests), before)
         self.fake.clock.advance(.001)
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.assertTrue(all(r[0] >= closed+3 for r in self.fake.requests[before:]))
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
     def test_clean_restart_preserves_epoch_and_dispatch_sequence(self):
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         previous = self.journal.load()
         self.assertIsNone(previous["pending"])
         self.journal.close()
         self.journal = RecoveryJournal(self.path)
         self.binding = ControlledBinding(self.fake)
         restored = self.make_adapter()
-        restored.refresh("health")
-        restored.set_power(True)
+        fixture_call(restored, 'refresh', "health")
+        fixture_call(restored, 'set_power', True)
         self.assertGreater(self.journal.load()["epoch"], previous["epoch"])
         self.assertGreater(restored.dispatch_status().writes[-1], previous["sequence"])
 
@@ -358,13 +372,13 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
     def test_pretransmission_persistence_failure_prevents_all_request_bytes(self):
         before = len([r for r in self.fake.requests if r[1] == "POST"])
         with patch.object(self.journal, "save", side_effect=OSError()):
-            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), before)
         self.assertTrue(self.adapter.recovery_status()["storage_failed"])
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
         self.assertIsNone(self.adapter.quarantine_status())
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         self.assertFalse(self.adapter.recovery_status()["storage_failed"])
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
 
@@ -377,7 +391,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.assertTrue(release.wait(5))
             return save(*args, **kwargs)
         def write():
-            try: self.adapter.apply_colours(self.frame())
+            try: fixture_call(self.adapter, 'apply_colours', self.frame())
             except AdapterError as error: errors.append(error.word)
         def cancel():
             self.adapter.cancel()
@@ -397,7 +411,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                 writer.join(5)
                 reader.join(5)
         self.assertFalse(writer.is_alive() or reader.is_alive())
-        self.assertEqual(errors, ["stale"])
+        self.assertEqual(errors, ["deadline-exceeded"])
         self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
 
     def test_durable_commit_must_finish_before_original_dispatch_deadline(self):
@@ -406,13 +420,13 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.fake.clock.advance(3)
             return save(*args, **kwargs)
         with patch.object(self.journal, "save", side_effect=late):
-            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertTrue(self.adapter.recovery_status()["storage_failed"])
         self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
         self.assertIsNone(self.adapter.quarantine_status())
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         self.assertFalse(self.adapter.recovery_status()["storage_failed"])
         self.assertFalse(self.fake.state["on"])
 
@@ -422,12 +436,12 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.fake.clock.advance(3.2)
             return sync(fd)
         with patch("service.adapters.wled_io.os.fsync", side_effect=delayed):
-            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
         self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertIsNone(self.adapter.quarantine_status())
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         self.assertFalse(self.adapter.recovery_status()["storage_failed"])
         self.assertFalse(self.fake.state["on"])
 
@@ -442,9 +456,9 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.journal = RecoveryJournal(self.path)
         self.assertEqual(self.journal.load(), committed)
         self.adapter = self.make_adapter()
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         try:
-            self.adapter.set_power(False)
+            fixture_call(self.adapter, 'set_power', False)
         except AdapterError as error:
             self.fail(f"safe scratch must allow the next save: {error.word}")
         self.assertFalse(self.fake.state["on"])
@@ -458,9 +472,9 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
 
     def test_same_process_retry_overwrites_only_safe_uncommitted_scratch(self):
         with patch("service.adapters.wled_io.os.fsync", side_effect=OSError("synthetic fsync failure")):
-            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         self.assertFalse(self.adapter.recovery_status()["storage_failed"])
         self.assertFalse(self.fake.state["on"])
 
@@ -469,14 +483,14 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         target = self.path.with_name("untouched.json")
         target.write_bytes(b"untouched")
         scratch.symlink_to(target)
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertEqual(target.read_bytes(), b"untouched")
         self.assertTrue(scratch.is_symlink())
         self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
 
     def test_accepted_frames_retire_durably_before_success_and_restart_without_monitor(self):
         for _ in range(5):
-            self.adapter.apply_colours(self.frame())
+            fixture_call(self.adapter, 'apply_colours', self.frame())
             self.assertIsNone(self.journal.load()["pending"])
         self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), 5)
         self.assertIsNone(self.journal.load()["pending"])
@@ -486,24 +500,24 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         restored = self.make_adapter()
         self.assertFalse(restored.observe().ambiguous)
         self.assertIsNone(restored.read_frame()["frame"])
-        restored.refresh("health")
-        restored.set_power(False)
+        fixture_call(restored, 'refresh', "health")
+        fixture_call(restored, 'set_power', False)
         self.fake.state.update(on=True, bri=204)
         self.fake.state["seg"][0].update(on=True, bri=255)
         self.fake.clock.advance(10)
-        restored.refresh("health")
+        fixture_call(restored, 'refresh', "health")
         self.assertFalse(restored.observe().ambiguous)
         self.assertFalse(restored.recovery_status()["suspected_late_write"])
         self.assertEqual(self.journal.load()["monitor"], [])
-        restored.set_power(False)
+        fixture_call(restored, 'set_power', False)
 
     def test_clean_spatial_run_end_restarts_without_quarantine_or_startup_delay(self):
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         self.adapter.cancel()  # clean end without a closing look
         self.restart()
         self.assertIsNone(self.adapter.quarantine_status())
-        self.adapter.refresh("health")
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'refresh', "health")
+        fixture_call(self.adapter, 'set_power', False)
         self.assertFalse(self.fake.state["on"])
         self.assertLess(self.fake.clock().mono, 3)
 
@@ -513,7 +527,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             records.append(deepcopy(value))
             return save(value, **kwargs)
         with patch.object(self.journal, "save", side_effect=capture):
-            self.adapter.apply_colours(self.frame())
+            fixture_call(self.adapter, 'apply_colours', self.frame())
         accepted = records[0]
         accepted["pending"].update(outcome="accepted", components=["accepted"], cancelled=False)
         accepted["late"] = {str(accepted["sequence"]): "accepted"}
@@ -522,8 +536,8 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertIsNone(self.adapter.quarantine_status())
         self.assertEqual(self.adapter._journal_commands, [])
         self.assertEqual(self.adapter._monitors, [])
-        self.adapter.refresh("health")
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'refresh', "health")
+        fixture_call(self.adapter, 'set_power', False)
 
     def test_retirement_save_failure_reports_delivered_off_as_accepted_and_logs_issue(self):
         save = self.journal.save
@@ -533,17 +547,17 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             return save(value, **kwargs)
         with patch.object(self.journal, "save", side_effect=failed_retirement), self.assertLogs(
                 "service.adapters.wled", level="WARNING") as log:
-            self.adapter.set_power(False)
+            fixture_call(self.adapter, 'set_power', False)
         self.assertFalse(self.fake.state["on"])
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
         self.assertTrue(self.adapter.recovery_status()["storage_failed"])
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(log.output, ["WARNING:service.adapters.wled:wled-retirement-save-failed light=strip"])
-        self.adapter.set_power(True)
+        fixture_call(self.adapter, 'set_power', True)
         self.assertFalse(self.adapter.recovery_status()["storage_failed"])
         self.assertIsNone(self.journal.load()["pending"])
 
-    def test_retirement_timeout_does_not_report_delivered_off_as_deadline_exceeded(self):
+    def test_retirement_timeout_retains_delivered_off_classification_and_fences_reply(self):
         save = self.journal.save
         def slow_retirement(value, **kwargs):
             if value["pending"] is None:
@@ -551,13 +565,15 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             return save(value, **kwargs)
         with patch.object(self.journal, "save", side_effect=slow_retirement), self.assertLogs(
                 "service.adapters.wled", level="WARNING"):
-            self.adapter.set_power(False)
+            result = dispatch_call(self.adapter, "set_power", False)
+        self.assertEqual((result.outcome, result.error, result.cancelled, result.frame),
+                         ("accepted", "deadline-exceeded", True, None))
         self.assertFalse(self.fake.state["on"])
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
         self.assertTrue(self.adapter.recovery_status()["storage_failed"])
 
     def test_retirement_failure_preserves_accepted_native_effect_reply(self):
-        self.adapter.refresh("effect-list")
+        fixture_call(self.adapter, 'refresh', "effect-list")
         save = self.journal.save
         def failed_retirement(value, **kwargs):
             if value["pending"] is None:
@@ -565,24 +581,27 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             return save(value, **kwargs)
         with patch.object(self.journal, "save", side_effect=failed_retirement), self.assertLogs(
                 "service.adapters.wled", level="WARNING"):
-            frame = self.adapter.play_effect("wled:1", PlaySettings())
+            frame = fixture_call(self.adapter, 'play_effect', "wled:1", PlaySettings())
         self.assertEqual(frame["sent"]["effect"]["id"], "wled:1")
         self.assertEqual(self.fake.state["seg"][0]["fx"], 1)
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
 
-    def test_retirement_timeout_preserves_accepted_frame_and_effect_reply(self):
-        self.adapter.refresh("effect-list")
+    def test_retirement_timeout_retains_acceptance_and_fences_frame_and_effect_reply(self):
+        fixture_call(self.adapter, 'refresh', "effect-list")
         save = self.journal.save
         def slow_retirement(value, **kwargs):
             if value["pending"] is None:
                 self.fake.clock.advance(3)
             return save(value, **kwargs)
-        for operation in (lambda: self.adapter.apply_colours(self.frame()),
-                          lambda: self.adapter.play_effect("wled:1", PlaySettings())):
+        for operation in (lambda: dispatch_call(self.adapter, "apply_colours", self.frame()),
+                          lambda: dispatch_call(self.adapter, "play_effect", "wled:1", PlaySettings())):
             with self.subTest(operation=operation), patch.object(self.journal, "save", side_effect=slow_retirement), self.assertLogs(
                     "service.adapters.wled", level="WARNING"):
                 accepted = operation()
-            self.assertEqual(accepted, self.adapter.read_frame()["frame"])
+            self.assertEqual((accepted.outcome, accepted.error, accepted.cancelled, accepted.frame),
+                             ("accepted", "deadline-exceeded", True, None))
+            self.assertIsNone(self.adapter.read_frame()["frame"])
+            self.assertIsNone(self.adapter.snapshot().quarantine)
             self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
             self.assertTrue(self.adapter.recovery_status()["storage_failed"])
 
@@ -605,32 +624,32 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.fake.clock.advance(max(0, deadline-self.fake.clock().mono))
             raise WledPending(attempt)
         with patch.object(self.adapter.transport, "_request", side_effect=pending_read):
-            self.adapter.refresh("health", force=True)
+            fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertEqual(len(attempts), 1)
         self.assertEqual(attempts[0].aborts, 1)
         self.assertIsNone(self.adapter.transport._draining)
         self.assertNotIn(None, self.adapter.transport._recoveries)
-        self.adapter.refresh("health", force=True)
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
+        fixture_call(self.adapter, 'set_power', False)
         self.assertFalse(self.fake.state["on"])
         self.assertLess(self.fake.clock().mono, attempts[0].drain_until)
 
     def test_firmware_busy_read_skips_observation_without_ending_run(self):
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         before = (self.adapter.observe(), self.adapter.read_frame(), self.adapter._state_at)
         response = (b'HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n'
                     b'Retry-After: 1\r\nContent-Length: 11\r\n\r\n{"error":3}')
         binding = WledHttpBinding(mono=lambda: self.fake.clock().mono)
         with patch.object(self.adapter.transport, "_request", binding), patch(
                 "service.adapters.wled_io.socket.socket", return_value=SocketStub(response)):
-            self.adapter.refresh("health", force=True)
+            fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertEqual((self.adapter.observe(), self.adapter.read_frame(), self.adapter._state_at), before)
         self.assertTrue(self.adapter._poll_required)
         self.assertEqual(self.adapter.transport._retry_at, self.fake.clock().mono+1)
         self.fake.clock.advance(1)
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         self.assertFalse(self.adapter._poll_required)
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
 
     def test_ownership_guard_revalidated_after_durable_mark_before_handoff(self):
         save = self.journal.save
@@ -639,7 +658,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.adapter._obs = replace(self.adapter.observe(), guard_known=False)
             return result
         with patch.object(self.journal, "save", side_effect=guard_lost):
-            self.assertRefused("sync-unknown", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("sync-unknown", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
         self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
 
@@ -650,15 +669,15 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                 self.fake.clock.advance(delays.pop())
             return save(value, **kwargs)
         with patch.object(self.journal, "save", side_effect=delayed):
-            self.adapter.apply_colours(self.frame())
-            self.adapter.apply_colours(self.frame())
+            fixture_call(self.adapter, 'apply_colours', self.frame())
+            fixture_call(self.adapter, 'apply_colours', self.frame())
         writes = [r for r in self.fake.requests if r[1] == "POST"]
         self.assertGreaterEqual(writes[-1][0]-writes[-2][0], 1)
         self.assertTrue(all(b[0]-a[0] >= .5 for a, b in zip(self.fake.requests, self.fake.requests[1:])))
 
     def test_suspected_late_write_recovers_after_doubled_window_without_sending_a_look(self):
         self.monitor()
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         before = len([r for r in self.fake.requests if r[1] == "POST"])
         # This matches the old command, contradicts current off, and does not
         # claim whether a person or the old request actually caused it.
@@ -671,23 +690,23 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), before)
         started = self.fake.clock().mono
         self.fake.clock.advance(5.999)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.fake.clock.advance(.001)
         before_reads = len(self.fake.requests)
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(self.adapter.recovery_status()["k"], 1)
         self.assertEqual(self.adapter.recovery_status()["window"], 6)
         self.assertTrue(all(r[0] >= started+6 for r in self.fake.requests[before_reads:]))
         self.assertEqual(self.adapter.last_end(), "foreign")
         self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), before)
         self.assertIsNone(self.adapter.read_frame()["frame"])
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         self.assertFalse(self.fake.state["on"])
 
     def test_running_suspicion_ends_foreign_without_look_and_new_start_works_after_clearance(self):
         self.monitor()
         self.adapter.cancel()
-        self.adapter.apply_colours(self.frame(brightness=30))
+        fixture_call(self.adapter, 'apply_colours', self.frame(brightness=30))
         self.assertIsNotNone(self.adapter.read_frame()["frame"])
         before = len([r for r in self.fake.requests if r[1] == "POST"])
         with self.assertLogs("service.adapters.wled", level="WARNING") as log:
@@ -699,35 +718,35 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertIn("wled-suspected-late-write light=strip k=1 epoch=", log.output[0])
         self.finish_suspicion()
         self.assertEqual(self.adapter.last_end(), "foreign")
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("deadline-exceeded", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         self.adapter.cancel()  # explicit new Start
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
 
     def test_unchanged_clearance_baseline_is_not_a_new_transition(self):
         self.uncertain()  # fake already applied bri=204
         self.finish_relaxation()
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         self.fake.state.update(on=True, bri=204)
         self.fake.state["seg"][0].update(on=True, bri=255)
         # No observed transition since the matching clearance baseline.
         for _ in range(3):
             self.fake.clock.advance(10)
-            self.adapter.refresh("health", force=True)
+            fixture_call(self.adapter, 'refresh', "health", force=True)
             self.assertFalse(self.adapter.observe().ambiguous)
         self.fake.state["bri"] = 22
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.suspect()
         self.finish_suspicion()
         epoch = self.adapter.recovery_status()["epoch"]
         # The consumed command cannot fire again, unchanged or after another
         # observed away/back transition that contradicts a later off intent.
-        self.adapter.set_power(False)
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'set_power', False)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.fake.state.update(on=True, bri=204)
         self.fake.state["seg"][0].update(on=True, bri=255)
         for _ in range(3):
-            self.adapter.refresh("health", force=True)
+            fixture_call(self.adapter, 'refresh', "health", force=True)
             self.assertFalse(self.adapter.observe().ambiguous)
             self.assertEqual(self.adapter.recovery_status()["epoch"], epoch+1)  # only the accepted off mark
         self.assertEqual(self.adapter.recovery_status()["k"], 1)
@@ -743,15 +762,15 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.last_end(), "foreign")
         self.fake.clock.advance(5.999)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.fake.clock.advance(.001)
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(self.adapter.last_end(), "foreign")
         self.assertEqual(self.journal.load()["monitor"], [])
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
         self.fake.state.update(on=True, bri=204)
         self.fake.state["seg"][0].update(on=True, bri=255)
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.recovery_status()["k"], 1)
 
@@ -766,7 +785,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                 started = self.fake.clock().mono
                 self.assertAlmostEqual(self.adapter._suspicion_until, started+status["window"])
                 self.fake.clock.advance(status["window"]-.001)
-                self.assertFalse(self.adapter.reconcile())
+                self.assertFalse(fixture_call(self.adapter, 'reconcile'))
                 before = len(self.fake.requests)
                 self.finish_suspicion()
                 self.assertTrue(all(r[0] >= started+status["window"] for r in self.fake.requests[before:]))
@@ -782,7 +801,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.suspect()
         self.assertEqual(self.adapter.recovery_status()["window"], 900)
         self.fake.clock.advance(899.999)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.finish_suspicion()
 
     def test_backoff_resets_after_24_hours_of_monotonic_quiet_and_persists_reset(self):
@@ -790,10 +809,10 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.suspect()
         self.finish_suspicion()
         self.fake.clock.wall += 86400  # a wall jump cannot reset k
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertEqual(self.adapter.recovery_status()["k"], 1)
         self.fake.clock.advance(86400)
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertEqual(self.adapter.recovery_status()["k"], 0)
         self.assertEqual(self.journal.load()["backoff"], dict(k=0, last_wall=None, epoch=None))
         self.monitor()
@@ -806,7 +825,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         first = self.fake.clock().mono
         self.finish_suspicion()
         self.fake.clock.advance(first+7200-self.fake.clock().mono)
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         self.assertEqual(self.adapter.recovery_status()["k"], 1)  # a 1 h reset is too early
         # Establish a fresh signature near the boundary; monitors last 10 min.
         self.fake.clock.advance(first+86300-self.fake.clock().mono)
@@ -829,10 +848,10 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(self.adapter.recovery_status()["k"], 2)
         self.assertEqual(self.adapter.recovery_status()["window"], 12)
         before = len(self.fake.requests)
-        self.assertFalse(self.adapter.reconcile(epoch=older.epoch))
+        self.assertFalse(fixture_call(self.adapter, 'reconcile', epoch=older.epoch))
         self.assertEqual(len(self.fake.requests), before)
         self.fake.clock.advance(max(0, first_until-self.fake.clock().mono))
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(self.adapter.quarantine_status().epoch, newer.epoch)
         self.finish_suspicion()
 
@@ -844,7 +863,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.fake.state["bri"] = 153
         self.fake.clock.advance(10)
         with self.assertLogs("service.adapters.wled", level="WARNING"):
-            self.adapter.refresh("health")
+            fixture_call(self.adapter, 'refresh', "health")
         self.assertGreater(self.adapter.quarantine_status().epoch, older.epoch)
         self.assertEqual(self.adapter.recovery_status()["k"], 2)
         self.assertEqual(self.adapter.recovery_status()["window"], 80)
@@ -868,7 +887,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             return result
         with patch.object(self.journal, "save", side_effect=race), self.assertLogs(
                 "service.adapters.wled", level="WARNING"):
-            self.assertFalse(self.adapter.reconcile(epoch=older.epoch))
+            self.assertFalse(fixture_call(self.adapter, 'reconcile', epoch=older.epoch))
         newer = self.adapter.quarantine_status()
         self.assertGreater(newer.epoch, older.epoch)
         self.assertTrue(self.adapter.observe().ambiguous)
@@ -880,12 +899,12 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.monitor(80)
         self.adapter.cancel()
         self.binding.pending = True
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame(brightness=60)))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame(brightness=60)))
         outstanding = self.adapter.quarantine_status()
         commands = deepcopy(self.journal.load()["commands"])
         attempt = self.binding.last_attempt
         self.fake.clock.advance(attempt.drain_until-self.fake.clock().mono)
-        self.assertFalse(self.adapter.reconcile())  # abort the actual in-flight work first
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))  # abort the actual in-flight work first
         newer = self.suspect(204)
         self.assertGreater(newer.epoch, outstanding.epoch)
         self.assertEqual(newer.writes, outstanding.writes)
@@ -896,14 +915,14 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
 
     def test_accepted_preparation_component_is_excluded_from_late_write_monitors(self):
         self.fake.state["on"] = False
-        self.adapter.refresh("health", force=True)
+        fixture_call(self.adapter, 'refresh', "health", force=True)
         posts = []
         def second_pending(method, path, body):
             if method == "POST":
                 posts.append(True)
                 self.binding.pending = len(posts) == 2
         self.fake.hook = second_pending
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: fixture_call(self.adapter, 'apply_colours', self.frame()))
         pending = self.adapter.quarantine_status()
         self.assertEqual(pending.components, ("accepted", "uncertain"))
         self.fake.state["bri"] = 22
@@ -922,21 +941,21 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(self.adapter.recovery_status()["k"], 1)
         self.assertTrue(self.adapter.observe().ambiguous)
         self.fake.clock.advance(5.999)
-        self.assertFalse(self.adapter.reconcile())
+        self.assertFalse(fixture_call(self.adapter, 'reconcile'))
         self.fake.clock.advance(.001)
-        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.assertEqual(self.journal.load()["version"], 2)
         self.assertNotIn("disabled", self.journal.load())
-        self.adapter.set_power(False)
+        fixture_call(self.adapter, 'set_power', False)
 
     def test_pixels_are_unobservable_and_never_fabricate_receipt_or_late_write_match(self):
-        self.adapter.apply_colours(self.frame())
+        fixture_call(self.adapter, 'apply_colours', self.frame())
         self.uncertain()  # steady i-only frame
         self.assertEqual(self.journal.load()["commands"][0]["controls"], {"seg": [{"id": 0}]})
         self.finish_relaxation()
         self.fake.pixels[0] = (1, 2, 3)
         self.fake.clock.advance(10)
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         self.assertFalse(self.adapter.recovery_status()["suspected_late_write"])
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
@@ -946,7 +965,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.finish_relaxation()
         self.fake.clock.advance(600.001)
         self.fake.state["bri"] = 204
-        self.adapter.refresh("health")
+        fixture_call(self.adapter, 'refresh', "health")
         self.assertFalse(self.adapter.recovery_status()["suspected_late_write"])
 
     def test_unknown_profile_and_untrusted_or_missing_journal_fail_closed(self):
@@ -1214,7 +1233,7 @@ class DirectHttpTests(ErrorAssertions, unittest.TestCase):
             return original(attempt, sock)
         with patch.object(_HttpAttempt, "_response", checked):
             adapter = fake.adapter()
-            adapter.refresh("layout")
+            fixture_call(adapter, 'refresh', "layout")
         self.assertEqual(calls, [("GET", "/ledmap.json")])
         self.assertEqual(adapter.read_layout().status, "ready")
 
