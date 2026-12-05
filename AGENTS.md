@@ -12,8 +12,9 @@ fixtures and history suitable for public distribution.
   Real values and credentials belong to the owning deployment repository.
 - Keep HTTP headers, JSON keys and MQTT topic structure compatible. Contract
   changes go through the agreed contract review process before implementation;
-  preserve reader/fake rollout gates. `docs/contract-v2.md` is agreed v2, not yet
-  implemented, and does not authorize implementation or deployment.
+  preserve reader/fake rollout gates. `docs/contract-v2.md` is agreed v2;
+  playback/settings v2 is implemented in this branch, with library work pending.
+  The contract alone does not authorize further implementation or deployment.
 - Bind work to one authorized tracker ticket and record worker attribution
   before material changes. A coordinator may record it for an offline worker.
   Never publish private tracker URLs, account details or internal discussions.
