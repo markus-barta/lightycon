@@ -643,6 +643,8 @@ class HueHTTPS:
                 body = _decode(raw) if raw else None
             except AdapterError:
                 body = None  # malformed application semantics remain uncertain for a write
+            if isinstance(connection, _BridgeHTTPSConnection):
+                connection._complete_response(completed)
             exchange.reply = ClipReply(response.status, body, retry)
         except AdapterError as error:
             exchange.sent |= method == "PUT" and bool(getattr(connection, "bytes_started", False))
@@ -673,10 +675,21 @@ class HueHTTPS:
         verified = bool(getattr(connection, "abortive", False))
         opened = getattr(connection, "opened_socket", getattr(connection, "sock", None))
         response = response or getattr(connection, "response_wrapper", None)
+        if isinstance(connection, _BridgeHTTPSConnection):
+            if not completed:
+                connection._request_abort()
+            with connection._close_lock:
+                # Abort intent is sticky. A read awakened by SHUT_RD can return
+                # EOF or buffered data; neither can undo an earlier abort.
+                connection._response_completed = not connection._abort_requested
+                graceful = not connection._abort_requested
+        else:
+            graceful = completed
         try:
-            if completed and isinstance(connection, _BridgeHTTPSConnection):
+            if graceful and isinstance(connection, _BridgeHTTPSConnection):
                 # Crash/unfinished exchanges retain linger-0. Only a fully
-                # consumed HTTP response earns a graceful close.
+                # consumed HTTP response completed before abort earns a
+                # graceful close.
                 linger = struct.pack("ii", 0, 0)
                 opened.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
                 if opened.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, len(linger)) != linger:
@@ -689,11 +702,6 @@ class HueHTTPS:
                         opened.unwrap()
                     except (ssl.SSLWantReadError, ssl.SSLWantWriteError, OSError):
                         pass
-            elif isinstance(connection, _BridgeHTTPSConnection) and isinstance(opened, socket.socket):
-                try:
-                    socket.socket.shutdown(opened, socket.SHUT_RD)
-                except OSError:
-                    pass
         except Exception:
             verified = False
         # Close every owner even if another wrapper fails. The raw guard is
@@ -769,6 +777,26 @@ class _BridgeHTTPSConnection(http.client.HTTPSConnection):
         self.bytes_started = False
         self.abortive = False
         self.opened_socket = None
+        self._close_lock = threading.Lock()
+        self._abort_requested = False
+        self._response_completed = False
+
+    def _request_abort(self):
+        with self._close_lock:
+            if self._response_completed:
+                return
+            self._abort_requested = True
+            if isinstance(self.opened_socket, socket.socket):
+                try:
+                    socket.socket.shutdown(self.opened_socket, socket.SHUT_RD)
+                except OSError:
+                    pass
+
+    def _complete_response(self, completed):
+        with self._close_lock:
+            if self._abort_requested:
+                raise TimeoutError()
+            self._response_completed = completed
 
     def connect(self):
         # HTTPConnection.connect performs only TCP here: no proxy/tunnel exists.

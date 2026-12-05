@@ -18,7 +18,7 @@ from service.adapters.base import (
 )
 from service.adapters.hue import (
     ClipReply, HueAdapter, HueBinding, HueBridge, HueElement, HueHTTPS, HUE_ROOT_CA_PEM, _DeadlineReader,
-    _decode, _rounded, build_layout, tv_path,
+    _BridgeHTTPSConnection, _decode, _rounded, build_layout, tv_path,
 )
 from service.adapters.memory import ManualClock
 from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake, fixture, make_hue, ref, resource_id
@@ -1102,8 +1102,9 @@ class HueTransportTests(ErrorAssertions, unittest.TestCase):
                 return b'{"errors":[],"data":[]}'
             def getheader(self, name):
                 return None
-        class Connection:
+        class Connection(_BridgeHTTPSConnection):
             def __init__(self, host, port, **kwargs):
+                super().__init__(host, port, **kwargs)
                 checks.append(host == "127.0.0.1" and port == 443)
             def connect(self):
                 pass

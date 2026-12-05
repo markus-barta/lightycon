@@ -247,6 +247,70 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
 
 
 class HueTLSCloseTests(unittest.TestCase):
+    def test_abort_cannot_be_undone_by_eof_partial_body_valid_body_or_read_error(self):
+        replies = {
+            "eof": b"HTTP/1.1 200 OK\r\n\r\n",
+            "partial": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{",
+            "valid": b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            "error": b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        }
+        for result, raw in replies.items():
+            with self.subTest(read_result=result):
+                class Socket:
+                    closed = False
+                    def __init__(self):
+                        self.options = [struct.pack("ii", 1, 0)]
+                    def settimeout(self, value):
+                        pass
+                    def sendall(self, value):
+                        pass
+                    def makefile(self, mode):
+                        return io.BytesIO(raw)
+                    def setsockopt(self, level, option, value):
+                        self.options.append(value)
+                    def getsockopt(self, *args):
+                        return self.options[-1]
+                    def close(self):
+                        self.closed = True
+                    def fileno(self):
+                        return -1 if self.closed else 99
+                transport = HueHTTPS(bridge_id=HueTLSFake.bridge_id, bridge_mac=HueTLSFake.bridge_mac,
+                                    load_credentials=lambda: dict(application_key="synthetic-test-only", client_key="00" * 16))
+                connection, wire = transport._connection(2), Socket()
+                connection.response_class = http.client.HTTPResponse
+                connection.sock = connection.opened_socket = wire
+                connection.abortive = True
+                connection.connect = lambda: None
+                getresponse, responses, read_results = connection.getresponse, [], []
+                def aborted_response():
+                    response = getresponse()
+                    responses.append(response)
+                    # Model a pending read awakened by abort, including Linux's
+                    # EOF result, without depending on the host's socket API.
+                    connection._request_abort()
+                    read = response.read
+                    def read_after_abort(limit):
+                        if result == "error":
+                            read_results.append("error")
+                            raise ConnectionResetError()
+                        data = read(limit)
+                        read_results.append(data)
+                        return data
+                    response.read = read_after_abort
+                    return response
+                connection.getresponse = aborted_response
+                transport._connection = lambda timeout: connection
+                with self.assertRaises(AdapterError) as raised:
+                    transport.request("PUT", "/clip/v2/resource/light/" + resource_id(200), {"on": {"on": False}})
+                self.assertEqual(raised.exception.word, "ambiguous-command")
+                self.assertEqual(read_results, [{"eof": b"", "partial": b"{", "valid": b"{}", "error": "error"}[result]])
+                self.assertTrue(transport._exchange.done.is_set())
+                self.assertIsNone(transport._exchange.reply)
+                self.assertEqual(wire.options, [struct.pack("ii", 1, 0)])
+                self.assertTrue(transport._exchange.closed)
+                self.assertTrue(responses[0].isclosed())
+                self.assertEqual(wire.fileno(), -1)
+
     def test_eof_before_declared_body_length_retains_abortive_linger(self):
         # HTTPResponse.isclosed() is true even after an empty, truncated body.
         # Parse a real HTTP response so that this does not mistake file closure
@@ -281,7 +345,7 @@ class HueTLSCloseTests(unittest.TestCase):
         self.assertEqual(wire.options, [struct.pack("ii", 1, 0)])
         self.assertTrue(transport._exchange.closed)
 
-    def exchange(self, *, abort, connection_close=False, ipc=False):
+    def exchange(self, *, abort, connection_close=False, ipc=False, abort_after_completion=False):
         tls = HueTLSFake().__enter__()
         self.addCleanup(tls.__exit__, None, None, None)
         if ipc:
@@ -335,7 +399,10 @@ class HueTLSCloseTests(unittest.TestCase):
                         peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(payload)).encode()
                                      + b"\r\n" + close + b"\r\n" + payload)
                     try:
-                        peer_result.append("graceful" if peer.recv(1) == b"" else "unexpected-data")
+                        # TLS can map an abrupt transport EOF to b"". Observe
+                        # the TCP reset directly, with no post-abort TLS bytes.
+                        data = socket.socket.recv(peer, 1) if abort else peer.recv(1)
+                        peer_result.append("graceful" if data == b"" else "unexpected-data")
                     except ConnectionResetError:
                         peer_result.append("reset")
             except ConnectionResetError:
@@ -360,6 +427,12 @@ class HueTLSCloseTests(unittest.TestCase):
             connections.append(result)
             return result
         transport._connection = connection
+        if abort_after_completion:
+            close = transport._close_connection
+            def abort_then_close(connection, response, socket_guard, completed):
+                connection._request_abort()
+                return close(connection, response, socket_guard, completed)
+            transport._close_connection = abort_then_close
         def request():
             try:
                 reply = transport.request("PUT", "/clip/v2/resource/light/" + resource_id(200),
@@ -382,6 +455,8 @@ class HueTLSCloseTests(unittest.TestCase):
             finally:
                 release.set()
                 caller.join(3)
+                if transport._exchange is not None:
+                    self.assertTrue(transport._exchange.done.wait(3), "synthetic TLS worker close watchdog")
                 server.join(3)
         self.assertFalse(server.is_alive() or caller.is_alive())
         self.assertEqual(request_result, ["ambiguous-command"] if abort else [200])
@@ -407,6 +482,9 @@ class HueTLSCloseTests(unittest.TestCase):
 
     def test_completed_connection_close_retains_descriptor_until_linger_change_over_local_ipc(self):
         self.exchange(abort=False, connection_close=True, ipc=True)
+
+    def test_validated_response_before_abort_keeps_graceful_close_over_local_ipc(self):
+        self.exchange(abort=False, ipc=True, abort_after_completion=True)
 
 
 if __name__ == "__main__":
