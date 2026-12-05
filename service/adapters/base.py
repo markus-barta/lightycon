@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import re
+from decimal import Decimal, ROUND_HALF_EVEN
 from typing import Callable, Literal, Mapping, Protocol, TypeAlias, runtime_checkable
 
 JSON: TypeAlias = None | bool | int | float | str | list["JSON"] | dict[str, "JSON"]
@@ -116,6 +117,7 @@ class DispatchContext:
 DispatchOutcome = Literal[
     "not-sent", "accepted", "definitely-rejected", "known-partial", "uncertain",
 ]
+ADAPTER_ERRORS = frozenset(ERROR_STATUS) - {"stale", "persistence-failed"}
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,7 @@ class DispatchResult:
                 or type(self.cancelled) is not bool or not isinstance(self.components, tuple)
                 or self.quarantine_epoch is not None and (
                     type(self.quarantine_epoch) is not int or self.quarantine_epoch < 1)
-                or self.error is not None and self.error not in ERROR_STATUS
+                or self.error is not None and self.error not in ADAPTER_ERRORS
                 or self.outcome != "accepted" and self.error is None
                 or self.outcome == "accepted" and self.error not in (None, "deadline-exceeded", "internal")
                 or self.outcome == "uncertain" and (
@@ -180,6 +182,7 @@ class ReconciliationSnapshot:
     control_complete: bool
     ownership_complete: bool
     device_derived: bool  # an HA self-echo alone is False
+    cleared_by_relaxation: bool = False  # reserved; R2 remains disabled
 
     def qualifies(self, quarantine: QuarantineState) -> bool:
         return bool(quarantine.dispatches and type(self.epoch) is int and self.epoch == quarantine.epoch
@@ -194,11 +197,44 @@ class AdapterSnapshot:
     generation: int
     quarantine: QuarantineState | None
     reconciliation: ReconciliationSnapshot | None
+    dispatches: tuple["DispatchRecord", ...] = ()
+
+
+@dataclass(frozen=True)
+class DispatchRecord:
+    """Bounded post-return accounting; a late reply never publishes a frame."""
+    ordinal: int
+    epoch: int
+    outcome: DispatchOutcome
+    draining: bool = False
+    late_reply: bool = False
+    cleared_by_relaxation: bool = False  # R2 is OFF
 
 
 def fresh(observed: float | None, now: float, window: float) -> bool:
     """Validity includes the exact right boundary; wall jumps never renew it."""
     return observed is not None and 0 <= now - observed <= window
+
+
+def public_times(value):
+    """One public Time projection, shared by wire encoding and frame hashing.
+
+    Never round animation clocks, phases or colour samples. Hashes must see the
+    same published timestamps as the reader, including adapter-sourced times.
+    """
+    times = {"server_time", "checked_at", "observed_at", "started_at", "ends_at", "at"}
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if key in times and item is not None:
+                if type(item) not in (int, float) or not math.isfinite(item) or item < 0:
+                    raise AdapterError("internal")
+                item = float(Decimal(str(item)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+            result[key] = public_times(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [public_times(item) for item in value]
+    return value
 
 
 def canonical_bytes(value: JSON) -> bytes:
@@ -213,7 +249,7 @@ def canonical_bytes(value: JSON) -> bytes:
         if isinstance(item, (list, tuple)):
             return [normalize(val) for val in item]
         return item
-    return json.dumps(normalize(value), sort_keys=True, ensure_ascii=False,
+    return json.dumps(normalize(public_times(value)), sort_keys=True, ensure_ascii=False,
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
@@ -523,6 +559,16 @@ class Adapter(Protocol):
     """
     config: AdapterConfig
 
+    @abstractmethod
+    def connection_refusal(self, *, mode: Mode, fallback: bool) -> ErrorWord | None:
+        """Pure pre-commit decision, serialized with configure_connection.
+
+        Publication must not introduce a refusal after this decision passed.
+        """
+        ...
+    @property
+    @abstractmethod
+    def verified_direct(self) -> bool: ...
     @abstractmethod
     def observe(self) -> RouteObservation: ...
     @abstractmethod

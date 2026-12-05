@@ -214,7 +214,7 @@ class AdapterConformance(ErrorAssertions):
 
     def test_stop_and_acknowledgement_never_clear_quarantine(self):
         self.adapter.queue_dispatch("uncertain")
-        _call(self.adapter, 'set_power', True)
+        _call(self.adapter, 'set_power', False)
         epoch = self.adapter.snapshot().quarantine.epoch
         before = list(self.adapter.events)
         result = _call(self.adapter, 'set_power', False, stop=True)
@@ -689,16 +689,26 @@ class InterfaceV2Tests(ErrorAssertions, unittest.TestCase):
                     snapshot = adapter.snapshot()
                     stop = _call(adapter, 'set_power', False, stop=True)
                     return snapshot, stop
-                snapshot, stop = pool.submit(stop_and_snapshot).result(timeout=5)
+                cancelled = Event()
+                original_cancel = adapter._cancel_local
+                def cancel():
+                    original_cancel()
+                    cancelled.set()
+                adapter._cancel_local = cancel
+                stopping = pool.submit(stop_and_snapshot)
+                self.assertTrue(cancelled.wait(5))
+                snapshot = adapter.snapshot()
                 self.assertIsNone(snapshot.quarantine)
-                self.assertEqual((stop.outcome, stop.error, stop.cancelled),
-                                 ("not-sent", "deadline-exceeded", True))
+                release.set()
+                snapshot, stop = stopping.result(timeout=5)
+                self.assertEqual((stop.outcome, stop.error, stop.cancelled), ("accepted", None, True))
             finally:
                 release.set()
             result = output.result(timeout=5)
         self.assertEqual((result.outcome, result.error, result.cancelled),
                          ("accepted", "deadline-exceeded", True))
-        self.assertEqual(len(adapter.ha.calls), 1)
+        self.assertEqual([call.service for call in adapter.ha.calls], ["turn_on", "turn_off"])
+        self.assertFalse(adapter._actual_state["on"])
         self.assertIsNone(adapter.read_frame()["frame"])
 
     def test_late_uncertainty_retains_dispatched_route_after_preference_change(self):
@@ -726,12 +736,94 @@ class InterfaceV2Tests(ErrorAssertions, unittest.TestCase):
 
     def test_invalid_result_combinations_are_rejected(self):
         for kwargs in (dict(outcome="uncertain", error="ambiguous-command"),
+                       dict(outcome="uncertain", error="ambiguous-command", quarantine_epoch=1, cancelled=False),
+                       dict(outcome="not-sent", error="stale"),
+                       dict(outcome="not-sent", error="persistence-failed"),
                        dict(outcome="not-sent", error="device-unreachable", components=("accepted",)),
                        dict(outcome="definitely-rejected", error="device-unreachable", frame={}),
                        dict(outcome="accepted", components=("uncertain",)),
                        dict(outcome="known-partial", error="device-unreachable")):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 DispatchResult(**kwargs)
+
+    def test_wire_time_rounding_is_shared_with_frame_hash(self):
+        from service.adapters.base import public_times
+        self.adapter.clock.wall = 1000.12345
+        frame = _call(self.adapter, 'apply_colours', self.frame()).frame
+        wire = public_times(frame)
+        self.assertEqual(wire["sent"]["at"], 1000.1234)
+        digest = wire["sent"].pop("frame")
+        self.assertEqual(digest, revision(wire))
+
+    def test_nanoleaf_sources_orientation_and_unverified_default(self):
+        adapter = make_memory_adapter("nanoleaf")
+        _call(adapter, 'refresh', "health")
+        _call(adapter, 'refresh', "layout")
+        geometry = adapter.read_layout().geometry
+        self.assertEqual([(p["side_source"], p["side_length"]) for p in geometry["panels"]],
+                         [("device", 100), ("nominal", 100), ("placeholder", 1)])
+        self.assertEqual(geometry["panels"][-1]["shape"], "accessory")
+        before = list(adapter.events)
+        self.assertRefused("unsupported", lambda: _call(adapter, 'set_power', True, stop=True))
+        self.assertEqual(adapter.events, before)
+        adapter._layout = replace(adapter._layout, geometry=dict(geometry, global_orientation=45))
+        self.assertEqual(adapter.read_layout().reason, "orientation-unconfirmed")
+        self.assertFalse(adapter.capabilities().spatial)
+        geometry["panels"][-1]["shape"] = "unknown"
+        adapter._layout = replace(adapter._layout, geometry=geometry)
+        self.assertEqual(adapter.read_layout().geometry["panels"][-1]["shape"], "unknown")
+        self.assertFalse(adapter.capabilities().spatial)
+
+    def test_connection_precheck_and_public_sky_verification(self):
+        adapter = make_memory_adapter("lametric-sky", direct_authorized=False)
+        self.assertFalse(adapter.verified_direct)
+        self.assertFalse(adapter.observe().direct_paired)
+        before = adapter.snapshot(), adapter.config
+        self.assertEqual(adapter.connection_refusal(mode="direct", fallback=False), "unsupported")
+        self.assertEqual((adapter.snapshot(), adapter.config), before)
+        verified = make_memory_adapter("lametric-sky", mode="direct", verified_direct=True)
+        self.assertTrue(verified.verified_direct)
+        self.assertIsNone(verified.connection_refusal(mode="direct", fallback=False))
+        self.assertEqual(verified.configure_connection(mode="direct", fallback=False).outcome, "accepted")
+
+    def test_late_reply_reclassifies_without_clearing_or_publishing(self):
+        self.adapter.queue_dispatch("uncertain", draining=True)
+        epoch = _call(self.adapter, 'apply_colours', self.frame()).quarantine_epoch
+        before = self.adapter.snapshot()
+        record, = before.dispatches
+        self.assertTrue(record.draining)
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'refresh', "health"))
+        self.assertEqual(self.adapter.snapshot(), before)
+        result = self.adapter.late_reply(epoch=epoch, ordinal=record.ordinal, outcome="accepted")
+        self.assertIsNone(result.error)
+        after = self.adapter.snapshot()
+        self.assertEqual(after.quarantine, before.quarantine)
+        record, = after.dispatches
+        self.assertEqual((record.outcome, record.late_reply, record.draining), ("accepted", True, False))
+        self.assertFalse(record.cleared_by_relaxation)
+        self.assertIsNone(self.adapter.read_frame()["frame"])
+        _call(self.adapter, 'reconcile', epoch=epoch)
+        self.assertFalse(self.adapter.snapshot().reconciliation.cleared_by_relaxation)
+
+    def test_shared_reconciliation_predicate_refuses_a_different_epoch(self):
+        epoch = self.quarantine()
+        quarantine = self.adapter.snapshot().quarantine
+        _call(self.adapter, 'reconcile', epoch=epoch)
+        evidence = self.adapter.snapshot().reconciliation
+        self.assertTrue(evidence.qualifies(quarantine))
+        self.assertFalse(replace(evidence, epoch=epoch + 1).qualifies(quarantine))
+
+    def test_controller_fence_is_rechecked_after_write(self):
+        current = [True]
+        original = self.adapter._before_write
+        def write(*args, **kwargs):
+            original(*args, **kwargs)
+            current[0] = False
+        self.adapter._before_write = write
+        result = self.adapter.apply_colours(self.frame(), context=DispatchContext(3, lambda: current[0]))
+        self.assertEqual((result.outcome, result.error, result.cancelled), ("accepted", "deadline-exceeded", True))
+        self.assertIsNone(result.frame)
+        self.assertIsNone(self.adapter.read_frame()["frame"])
 
 
 def _config(light, adapter, number, *, listed=False, output=None):

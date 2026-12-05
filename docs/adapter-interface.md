@@ -38,6 +38,9 @@ sampling the clock independently can disagree at a freshness boundary.
 | Method | Contract |
 | --- | --- |
 | `observe()` | Latest immutable route observations. Successful monotonic observation times are distinct from public wall-clock `checked_at`, the latest attempt. Health never creates authorization; a definitive unauthorized result revokes it. |
+| `configure_connection(mode=...,fallback=...)` | Publish only committed preferences through this public interface, with no transport I/O. Preserve caches valid for the selected route. Preference-only writes and no-ops retain the accepted route; the controller cancels owned playback without a look before a selected-route change. Inactive route caches may be reused while still valid. No private observation/cache writes by the API. |
+| `effect_list_valid(at=...)` | Pure freshness check of the separately retained successful list observation, independently of current-state freshness. The API checks it before dispatch. |
+| `clear_frame()` / `publish_frame(frame)` | Clear an obsolete generation's frame, or publish a complete controller-mapped frame with its scene ID and recomputed canonical hash. No transport I/O. |
 | `refresh(surface)` | Scheduler-only bounded health/layout/effect-list/current refresh. Schedule asynchronously in production under shared budgets. A passive reader never initiates refresh. Completion callbacks must check route/generation/ownership. Only successful observations renew the corresponding cache. |
 | `truth()` | Pure ordered §2 projection through `connection_truth`; no implicit route switch. Authorization is for the selected route, otherwise configured mode; `direct_paired` is independent. Configured WLED direct is authorized even offline. |
 | `capabilities()` | Function ceilings reduced by verified firmware, ownership, route, cache bounds and listed-only policy through `Support`/`capabilities`. HA has no spatial output; offline support is distinct from dispatch eligibility. Production Hue spatial needs the claim proof; optional Sky direct starts disabled. |
@@ -65,6 +68,16 @@ vendor data. Cache only complete validated, bounded published data. Normalize
 numbers before `canonical_bytes`; it normalizes integral floats/negative zero,
 sorts keys, preserves arrays and uses compact UTF-8. It does not repair geometry
 or replace the HTTP parser's four-decimal/no-exponent validation.
+`public_times` is the shared nearest-even four-place Time projection for HTTP
+encoding and canonical frame hashing; animation clocks and colour precision
+remain internal. Adapter dispatch runs outside the controller's snapshot lock,
+and completion is fenced against a newer generation or selected route. A
+definite refusal leaves the prior playback and house membership intact.
+The controller calls `house.failed(intent, reason)` before invalidation to mark
+only a still-owned member failed after an uncertain or partial dispatched command.
+It preserves already detached/ended history. A matching-epoch, qualifying
+command-specific reconciliation observation clears quarantine. A power-command
+acknowledgement never clears it; default looks are refused during quarantine.
 
 ## Time, cache and safety boundaries
 
@@ -511,6 +524,7 @@ hardware or integration reconciliation evidence.
 Every `Adapter` mutator returns **`DispatchResult`**, including refresh,
 reconciliation, pairing and local snapshot commits. Expected refusals do not
 raise `AdapterError` or require reading a mutable `last_dispatch` side channel.
+`DispatchResult.error` excludes controller-only `stale` and `persistence-failed`.
 Pure validators/models still raise `AdapterError` for their documented fixed
 words; invalid `DispatchResult` combinations raise `ValueError` during internal
 construction. Pure `read_frame` raises `unsupported` for pendant. Transport
@@ -534,12 +548,16 @@ The pure, bounded `is_current` checks controller generation, accepted route/
 binding and ownership. Adapters also check their internal fences before every
 write and before publishing a completion. Supersession uses `deadline-exceeded`,
 never `stale` or `busy`. Missing contexts safely refuse `deadline-exceeded`;
-there are no success-shaped protocol defaults. Mutators are abstract methods.
+there are no success-shaped protocol defaults. Mutators are abstract methods. A waiting Stop cancels local work before waiting;
+looks have priority over newly queued frames. Permit waits occur outside snapshot
+locks, within the original deadline. A locally skipped background observation
+stays due for the next eligible tick; it never renews a success timestamp.
 
 | Calls | Lock, admission and completion contract |
 | --- | --- |
 | `observe`, `snapshot`, `truth`, `capabilities`, `read_layout`, `read_effects`, `read_frame`, `effect_list_valid(at=...)`, `pairing_status` | Bounded detached snapshots; no I/O, waits, implicit refresh or route arbitration. `snapshot()` atomically returns observation, generation, quarantine scope/route/opaque binding/uncertain dispatch ordinals, and the last normalized reconciliation observation. Keep its private binding internal. List validity uses its separate 900-second success clock, including the boundary. |
-| `configure_connection(mode=...,fallback=...)` | I/O-free publication of committed preferences, with listed-only/type/binding/support checks. Caller drains playback before a selected-route change; adapter fences local work as well. A no-op/fallback-only save retains the accepted route and valid caches. Route changes can reuse still-valid route-specific caches and never clear physical-output quarantine. |
+| `connection_refusal(mode=...,fallback=...)`, `verified_direct` | Pure pre-commit connection decision and public direct-Sky verification query. Serialize the decision and publication with connection/binding changes; a passed decision must not gain a new refusal after durability. No private attribute probing. |
+| `configure_connection(mode=...,fallback=...)` | I/O-free publication of committed preferences after the pre-commit listed-only/type/binding/support decision. Caller drains playback before a selected-route change; adapter fences local work as well. A no-op/fallback-only save retains the accepted route and valid caches. Route changes can reuse still-valid route-specific caches and never clear physical-output quarantine. |
 | `clear_frame`, `cancel` | I/O-free local invalidation; `cancel` additionally fences owned unsent work and reports `cancelled=true`. Neither sends a look, stops another owner, clears quarantine or discards sent accounting. Listed-only refuses before mutation. |
 | `publish_frame(frame,context=...)` | I/O-free, fenced remap of the current complete accepted receipt's scene program, with exact shape/sample preservation, recomputed canonical hash and size validation. Cannot fabricate a receipt from partial output, an old cleared generation or reconciliation. |
 | `apply_colours`, `play_effect`, `set_power`, `pairing_start`, `refresh`, `reconcile` | May perform bounded I/O; caller must release snapshot/cache locks first. Separate transport permits may span I/O. All require context; output retains listed-only and ordered truth precedence, complete validation, route/ownership/guard and budget gates. Ordinary failed reads never produce uncertain write outcomes; local skipped refreshes do not mark caches failed or renew freshness. |
@@ -566,6 +584,35 @@ null, including when observed state differs from intent. Old callbacks cannot
 clear new epochs. Memory test flags can exercise missing evidence; its default
 evidence comes only from the synchronous synthetic device state.
 
+`AdapterSnapshot.dispatches` is a bounded, value-free post-return accounting
+channel. Each `DispatchRecord` identifies its dispatch ordinal and epoch, current
+classification, drain state and whether a validated late reply reclassified it.
+A transport retains its permit for the R1 drain window (30 s direct, 60 s HA),
+then reports resolution/abort without replay. Reclassification alone never clears
+quarantine, publishes a frame or resumes playback. The synchronous memory model
+has no unresolved socket by default; `queue_dispatch(...,draining=True)` models
+one retained permit and `late_reply(epoch=...,ordinal=...,outcome=...)` resolves
+its accounting. Production drain/abort proofs belong to the transport workers.
+`cleared_by_relaxation` is reserved on dispatch and reconciliation records and
+stays false: R2 is OFF. Matching-epoch evidence remains required.
+
+Wire time projection (`base.public_times`) and canonical hashes use the same
+nearest-even four-place timestamps. Reference Nanoleaf geometry includes each
+required `side_source`; its third panel is classified as a known non-emitting
+accessory. An unclassified `unknown` panel disables spatial output. Unconfirmed
+orientation gives unavailable/orientation-unconfirmed. The memory direct
+Nanoleaf default look is `unsupported` until a temporary-display path is verified;
+Stop still cancels locally and off retains its ordinary safety rules.
+
+The controller binds the real `house.House` to live views of API-owned playback,
+phase and generation tables. It serializes play/house publication, checks every
+returned result, reports failures before invalidation, and calls house start,
+stop, participation and replan hooks. The house module owns run membership and
+plans only; it performs no adapter mutation. `ControllerLayouts` binds the real
+layout-overlay stage/composition functions to the committed library. Effective
+layout changes of owned members always go through replan, preserving run, phase
+and timers. The v3 library remains the existing protocol/stand-in in this slice.
+
 `base.HAClient` is the single HA worker protocol, retaining its exact binding,
 authority, request/deadline/current-fence, states/subscription/events, echo and
 epoch-reconciliation signatures. It is an injected private transport boundary;
@@ -573,9 +620,11 @@ epoch-reconciliation signatures. It is an injected private transport boundary;
 
 | Owning branch/module | Required migration before integration |
 | --- | --- |
-| Hue / `hue.py` | Replace `HueDispatch`/`HueCommandError` side-channel results with `DispatchResult`; map `rejected`/`partial` to `definitely-rejected`/`known-partial`, retain component accounting, ownership/lease/stream evidence and epoch fences. Accept `context` for output/pairing/refresh/reconcile; add the snapshot/local methods above. Permit recovery off/release only through the reviewed ordering procedure, never clear from its acknowledgement. |
-| Nanoleaf / `nanoleaf.py` | Replace `DispatchReport` and exception-attached metadata with returned results. Replace per-call `received_at`/`deadline`/`operation` admission with the shared receipt context and preserve component/barrier evidence. Add snapshot/local methods and epoch-addressed reconciliation. Keep validated bodyless 204 acceptance and installed-firmware bulk completion limits. |
-| WLED / `wled.py` | Replace `DispatchStatus`/`WledCallError` controller metadata with returned results; retain private segment/map/binding/write ledger and the shared outcome spellings. Add receipt context and snapshot/local methods; make reconciliation epoch-addressed, keeping pixel payloads unobservable without evidence and refusing ownership takeover. |
-| HA/Sky / `home_assistant.py`, `lametric_sky_ha.py` | Import only `base.HAClient`; migrate the provisional result spellings and mutable `last_dispatch`/exception metadata to returned `DispatchResult(error=...)`. Propagate the original context instead of starting `clock()+3`; add snapshot/local methods and epoch reconciliation. Preserve every bound entity's provenance/guard coverage; acknowledgements/self-echoes never clear quarantine. Sky inherits the HA migration with no direct recovery shortcut. |
-| House / `house.py` | Consume each returned outcome/error/cancellation explicitly; preserve aggregate `HouseAction` wire rules and detached/ended history. Cancel still-owned members on uncertainty/partial output as appropriate, retain sent accounting, and schedule reconciliation independently of run state. Never treat a null frame or error word alone as evidence of acceptance or uncertainty. |
-| Core / `api_v3.py` | Construct one context at complete receipt; drop locks for I/O, recheck fences before commit/response, inspect result fields, and unwrap `.frame`/`.pairing`. Use snapshot epochs instead of inferring dispatch uncertainty from `observe().ambiguous`; handle cancellation explicitly. Migrate frame clear/publish, list validity and committed connection calls; remove the Stop acknowledgement quarantine bypass. Leave prior accepted playback intact on definite pre-send refusal. |
+| Hue / `hue.py` | Replace `HueDispatch`/`HueCommandError` side-channel results with `DispatchResult`; its existing `definitely-rejected` spelling already agrees. Retain component accounting, ownership/lease/stream evidence and epoch fences. Replace `deadline=None` kwargs with the original context for output/pairing/refresh; migrate `reconcile(self)` to required `reconcile(*,epoch,context)`. Bound the authoritative guard window to min(receipt deadline, guard-window-start + 2 s), never restart the three-second receipt budget. Add all snapshot/local methods, connection precheck, late-reply accounting and shared time hashing. Off/release needs the reviewed ordering procedure. |
+| Nanoleaf / `nanoleaf.py` | Replace `DispatchReport` and exception-attached metadata with returned results. Replace per-call `received_at`/`deadline`/`operation` admission with the shared receipt context and preserve component/barrier evidence. Add snapshot/local methods, connection precheck, shared time hashing, side_source and epoch reconciliation. Keep validated bodyless 204 acceptance and installed-firmware bulk completion limits; default look stays unsupported until verified. |
+| WLED / `wled.py` | Replace `DispatchStatus`/`WledCallError` controller metadata with returned results, preserving private segment/map/binding/write ledger and existing outcome spellings. Replace all four call-time self.clock().mono + 3 deadlines (reviewed worker revision: wled.py lines 766, 832, 1141 and 1165) with the receipt context. Existing cancel/reconcile methods must return results and reconciliation must require epoch. Add snapshot/local methods, connection precheck, shared time hashing and late-reply accounting; pixel payloads remain unobservable without evidence. |
+| HA/Sky / `home_assistant.py`, `lametric_sky_ha.py` | Drop branch-local base.py HAClient/DispatchResult additions in favour of this shared base. Import only base.HAClient; migrate provisional result spellings and mutable last_dispatch/exception metadata to returned DispatchResult(error=...). Propagate the original context instead of clock()+3; add snapshot/local methods, connection precheck, shared time hashing and epoch/late-reply accounting. Preserve every bound entity's provenance/guard coverage; acknowledgements/self-echoes never clear quarantine. Sky has no direct recovery shortcut. |
+| Retired `v3-skyha` | Already contained by `v3-hafallback`; retire its separate integration path and request-only HAClient addition. Migrate once through the HA/Sky row above. |
+| House / `house.py` | Uses only pure adapter snapshots. API-owned live playback views provide the single generation table; controller consumes planned intents and returned transport results, reports failed(intent,reason), ended or detach before invalidation, and uses replan for owned repaints. Keep detached/ended history, aggregate HouseAction rules and independent reconciliation scheduling. |
+| Core / `api_v3.py` | Migrated in this change: original receipt context through I/O, explicit result/error/cancellation inspection and frame/pairing unwraps, snapshot epochs rather than ambiguity inference, pre-commit connection decision and committed publication, no Stop-acknowledgement bypass. Per-action serialization prevents late house-run overwrite; supersession returns deadline-exceeded, never stale. Definite pre-send refusal preserves prior playback. |
+| V3 fake / `tests/fakes/lights_fake_v3.py` | Migrated alongside core. Refresh, guard, timer, button, colour and pairing jobs carry bounded contexts and inspect results. FixtureAdapter uses recovery rather than safe and forwards context. Runtime uses real API, house and overlay modules over memory v2 adapters; skipped observations stay due. Quarantine clears only through explicit epoch reconciliation, never fault(ambiguous=False), current cache reads or power acknowledgements. Colour/Stop outcomes are unwrapped, and direct_authorized keeps initial Sky HA honest. |

@@ -1,4 +1,4 @@
-"""Deterministic reference adapters, with no sockets, files, sleeps or real keys.
+"""Deterministic reference adapters, with no sockets, files or real keys.
 
 These are conformance/fake building blocks, not production transports or a v3
 HTTP fake. Explicit refresh/button/fault calls stand in for background work.
@@ -10,11 +10,12 @@ from dataclasses import asdict, dataclass, replace
 from functools import wraps
 import math
 import re
-from threading import Lock, RLock
+from threading import Condition, RLock
+from time import monotonic
 
 from .base import (
     AdapterConfig, AdapterError, AdapterSnapshot, Capabilities, ColourFrame, CredentialStore,
-    DispatchContext, DispatchResult, QuarantineState, ReconciliationSnapshot,
+    DispatchContext, DispatchRecord, DispatchResult, QuarantineState, ReconciliationSnapshot,
     EffectCurrent, EffectRef, Effects, EffectsCache, Layout, LayoutCache, Moment,
     PairingReply, PlaySettings, RouteObservation, Sample, Support,
     MAX_FRAME_SAMPLES, PAIRING_SECONDS, capabilities, connection_truth,
@@ -94,19 +95,39 @@ def _mutation(*, passive=False):
                 return self._result("not-sent", error="internal", cancelled=cancelled)
         @wraps(method)
         def admitted(self, *args, context=None, **kwargs):
-            # The permit is distinct from the short snapshot lock. Contention
-            # is local admission refusal, never an attempted ambiguous write.
             if self.config.listed_only and not passive:
                 return self._result("not-sent", error="listed-only")
-            if not self._permit.acquire(blocking=False):
-                cancelled = method.__name__ == "set_power" and kwargs.get("stop") is True
-                if cancelled:
-                    self._cancel_local()
+            cancelled = method.__name__ == "set_power" and kwargs.get("stop") is True
+            if cancelled:
+                self._cancel_local()  # before waiting, even if admission expires
+            if not isinstance(context, DispatchContext):
                 return self._result("not-sent", error="deadline-exceeded", cancelled=cancelled)
+            remaining = max(0, context.deadline - self.clock().mono)
+            expires = monotonic() + remaining
+            # Stop/looks have bounded priority over newly queued frame work.
+            priority = method.__name__ == "set_power"
+            with self._admission:
+                if priority:
+                    self._look_waiters += 1
+                try:
+                    while self._transport_busy or self._look_waiters and not priority:
+                        if passive:  # skipped observations stay due in the scheduler
+                            return self._result("not-sent", error="deadline-exceeded", cancelled=cancelled)
+                        remaining = min(context.deadline - self.clock().mono, expires - monotonic())
+                        if remaining <= 0 or context.is_current() is not True:
+                            return self._result("not-sent", error="deadline-exceeded", cancelled=cancelled)
+                        self._admission.wait(min(remaining, .05))
+                    self._transport_busy = True
+                finally:
+                    if priority:
+                        self._look_waiters -= 1
             try:
                 return run(self, *args, context=context, **kwargs)
             finally:
-                self._permit.release()
+                with self._admission:
+                    if not self._draining:
+                        self._transport_busy = False
+                    self._admission.notify_all()
         return admitted
     return decorate
 
@@ -334,12 +355,15 @@ def _reference_layout(adapter):
                         segments=[dict(service=0, index=0, start=0, length=4)],
                         strip_order=[p["id"] for p in path["points"]])
     elif adapter == "nanoleaf":
-        # Two unit squares: emitting bounds are 1 wide by 2 high, not the
-        # point-center bounding box. Corners are included in normalization.
+        # Two 100-unit emitting Canvas squares and a classified non-emitting
+        # accessory with no nominal size (one-unit placeholder).
+        # Bounds include corners, rather than only the point-center box.
         path.update(aspect=.5, points=[point("panel:11", .5, .25, 0), point("panel:12", .5, .75, .5)])
+        raw_panels = ((11, 0, 2, 100, True), (12, 100, 2, 0, True), (13, 50, 65535, 0, False))
         geometry = dict(type="nanoleaf", global_orientation=0, panels=[
-            dict(id=i, x=0, y=y, orientation=0, side_length=1, shape="square", renderable=True)
-            for i, y in ((11, 0), (12, 1))])
+            dict(id=i, x=0, y=y, orientation=0, **panel_side_length(reported, shape_type),
+                 shape="square" if shape_type == 2 else "accessory", renderable=emitting)
+            for i, y, shape_type, reported, emitting in raw_panels])
     elif adapter == "lametric-sky":
         path.update(coordinate_space="sky-pixel-canvas", points=[
             point("pixel:0:0", .25, .25, .875), point("pixel:1:0", .75, .25, .125),
@@ -355,18 +379,40 @@ def _reference_layout(adapter):
     return geometry, path
 
 
+# Producer nominal table, in vendor layout units. Canvas shapeType 2: 100.
+# Source: Nanoleaf OpenAPI, §3.3 Layout Data, Shape Types and Side Lengths:
+# https://nanoleaf.atlassian.net/wiki/spaces/nlapid/pages/2789310530
+# The fixture's raw sizes are (11, type2, 100), (12, type2, 0),
+# (13, unclassified non-emitting fixture accessory type65535, 0).
+NOMINAL_PANEL_SIDES = {2: 100}
+
+
+def panel_side_length(reported, shape_type):
+    if not _number(reported, 0, 65535):
+        raise AdapterError("bad-request")
+    if reported > 0:
+        return dict(side_length=reported, side_source="device")
+    nominal = NOMINAL_PANEL_SIDES.get(shape_type)
+    return dict(side_length=nominal if nominal is not None else 1,
+                side_source="nominal" if nominal is not None else "placeholder")
+
+
 class MemoryAdapter:
     """One instance per logical light. Mutable test controls are not HTTP routes."""
 
     def __init__(self, config: AdapterConfig, *, clock=None, pairing=None,
-                 authorized=True, ha_bound=True, verified_direct=False, ha=None,
+                 authorized=True, direct_authorized=None, ha_bound=True, verified_direct=False, ha=None,
                  ordered_recovery=False):
-        self._lock, self._permit = RLock(), Lock()
+        self._lock = RLock()
+        self._admission = Condition()
+        self._transport_busy, self._look_waiters = False, 0
+        self._draining = False
+        self._dispatch_records = []
         self.config, self.clock = config, clock or ManualClock()
         self.pairing = pairing or MemoryPairing(self.clock)
         self.ha = ha or FakeHACore(("light.reference_up", "light.reference_down")
                                  if config.adapter == "pendant" else ("light.reference_0",))
-        self._obs = RouteObservation(selected=config.mode, direct_paired=authorized,
+        self._obs = RouteObservation(selected=config.mode, direct_paired=authorized if direct_authorized is None else direct_authorized,
                                      ha_authorized=authorized, ha_bound=ha_bound, ha_usable=True)
         optional_unverified = config.adapter == "lametric-sky" and config.mode == "direct" and not verified_direct
         self._obs = replace(self._obs, supported=not optional_unverified)
@@ -380,7 +426,6 @@ class MemoryAdapter:
         self._native_current = None
         self._verified_direct = verified_direct
         self._ordered_recovery = ordered_recovery  # synthetic synchronous barrier only
-        self._route_caches = {}
         self._generation = self._epoch = self._dispatch_sequence = 0
         self._quarantine = self._reconciliation = None
         self._next_dispatch = None
@@ -390,10 +435,15 @@ class MemoryAdapter:
         self._physical_outputs = tuple(f"output:{i}" for i, _ in enumerate(
             _reference_layout(config.adapter)[1]["points"]))
         self.events: list[Capture] = []
+        self._route_caches = {}
 
     @property
     def route(self):
         return self._obs.selected or self.config.mode
+
+    @property
+    def verified_direct(self):
+        return self._verified_direct
 
     @_snapshot
     def _result(self, outcome, **kwargs):
@@ -468,15 +518,22 @@ class MemoryAdapter:
             return self._result("not-sent", error=error.word)
 
     @_snapshot
-    def configure_connection(self, *, mode, fallback):
+    def connection_refusal(self, *, mode, fallback):
         if self.config.listed_only:
-            return self._result("not-sent", error="listed-only")
+            return "listed-only"
         if mode not in ("direct", "home-assistant") or type(fallback) is not bool:
-            return self._result("not-sent", error="bad-request")
+            return "bad-request"
         if (mode == "home-assistant" or fallback) and not self.observe().ha_bound:
-            return self._result("not-sent", error="ha-unbound")
+            return "ha-unbound"
         if mode == "direct" and self.config.adapter == "lametric-sky" and not self._verified_direct:
-            return self._result("not-sent", error="unsupported")
+            return "unsupported"
+        return None
+
+    @_snapshot
+    def configure_connection(self, *, mode, fallback):
+        refusal = self.connection_refusal(mode=mode, fallback=fallback)
+        if refusal:
+            return self._result("not-sent", error=refusal)
         previous = self.route
         selected = mode if mode != self.config.mode else previous
         self.config = replace(self.config, mode=mode, fallback=fallback)
@@ -501,7 +558,8 @@ class MemoryAdapter:
 
     @_snapshot
     def snapshot(self):
-        return deepcopy(AdapterSnapshot(self.observe(), self._generation, self._quarantine, self._reconciliation))
+        return deepcopy(AdapterSnapshot(self.observe(), self._generation, self._quarantine,
+                                        self._reconciliation, tuple(self._dispatch_records)))
 
     @_snapshot
     def _enter_quarantine(self, components, *, route=None):
@@ -511,9 +569,30 @@ class MemoryAdapter:
         self._cancel_local()
         self._quarantine = QuarantineState(self._epoch, route, self._physical_outputs,
                                           previous + (self._dispatch_sequence,), (self.config.light, route))
+        self._dispatch_records = (self._dispatch_records + [DispatchRecord(
+            self._dispatch_sequence, self._epoch, "uncertain", self._draining)])[-32:]
         return self._result("uncertain", error="ambiguous-command", cancelled=True, components=components)
 
-    def queue_dispatch(self, outcome, *, error=None, components=()):
+    def late_reply(self, *, epoch, ordinal, outcome):
+        """Synthetic validated late reply; no physical evidence or epoch clearance.
+
+        Production transports drain for D, retain their permit, and feed the
+        same accounting channel after endpoint-specific validation. A memory
+        fixture has no outstanding connection unless draining=True was queued.
+        """
+        if outcome not in ("accepted", "definitely-rejected", "known-partial"):
+            raise AdapterError("bad-request")
+        with self._admission, self._lock:
+            for i, record in enumerate(self._dispatch_records):
+                if (record.epoch, record.ordinal) == (epoch, ordinal) and record.outcome == "uncertain":
+                    self._dispatch_records[i] = replace(record, outcome=outcome, draining=False, late_reply=True)
+                    self._draining = False
+                    self._transport_busy = False
+                    self._admission.notify_all()
+                    return self._result("accepted")
+        return self._result("not-sent", error="ambiguous-command")
+
+    def queue_dispatch(self, outcome, *, error=None, components=(), draining=False):
         """Test-only endpoint outcome, injected after complete input validation."""
         defaults = {"not-sent": "device-unreachable", "definitely-rejected": "device-unreachable",
                     "known-partial": "device-unreachable", "uncertain": "ambiguous-command"}
@@ -522,6 +601,7 @@ class MemoryAdapter:
         DispatchResult(outcome, outcome == "uncertain", 1 if outcome == "uncertain" else None,
                        error or defaults.get(outcome), components)
         self._next_dispatch = (outcome, error or defaults.get(outcome), components)
+        self._next_draining = bool(draining)
 
     def _before_write(self, state, *, count=1):
         self._check(self._context, self._operation_generation, self._operation_route)
@@ -532,6 +612,7 @@ class MemoryAdapter:
         if outcome in ("accepted", "known-partial", "uncertain"):
             self._actual_state.update(deepcopy(state))  # synthetic device, never physical evidence
         if outcome == "uncertain":
+            self._draining = getattr(self, "_next_draining", False)
             raise _Outcome(self._enter_quarantine(components or ("uncertain",), route=self._operation_route))
         if outcome != "accepted":
             cancelled = outcome == "known-partial"
@@ -594,8 +675,11 @@ class MemoryAdapter:
     @_snapshot
     def capabilities(self, *, at=None) -> Capabilities:
         now = at or self.clock()
+        layout = self.read_layout(at=now)
+        classified = not (layout.geometry and layout.geometry.get("type") == "nanoleaf"
+                          and any(p["shape"] == "unknown" for p in layout.geometry["panels"]))
         return capabilities(self.config, self.truth(at=now), self._support,
-                            self.read_layout(at=now).status == "ready",
+                            layout.status == "ready" and classified,
                             self.effect_list_valid(at=now)
                             and self.read_effects(at=now).reason != "size-limit")
 
@@ -699,6 +783,9 @@ class MemoryAdapter:
             result = Layout("unavailable", reason="not-paired")
         elif self._layout:
             result = self._layout.read(now)
+            if (self.config.adapter == "nanoleaf" and result.geometry
+                    and result.geometry.get("global_orientation") not in (0, 90, 180, 270)):
+                result = Layout("unavailable", reason="orientation-unconfirmed")
         else:
             result = Layout("unavailable", reason="device-unreachable")
         return deepcopy(result)
@@ -762,9 +849,11 @@ class MemoryAdapter:
             layout = self.read_layout()
             if layout.reason == "size-limit":
                 raise AdapterError("layout-size-limit")
+            if layout.reason in ("invalid-layout", "orientation-unconfirmed"):
+                raise AdapterError("unsupported")
             if layout.status != "ready":
                 raise AdapterError("cache-stale")
-            if not self._support.spatial:
+            if not self.capabilities().spatial:
                 raise AdapterError("unsupported")
             expected = [p["id"] for p in layout.path["points"]]
             if self.config.adapter != "pendant" and frame.layout_revision != layout.revision:
@@ -814,6 +903,8 @@ class MemoryAdapter:
     @_mutation()
     def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False):
         self._allow(recovery=self._ordered_recovery and stop is True and on is False)
+        if on and self.config.adapter == "nanoleaf" and self.route == "direct":
+            raise AdapterError("unsupported")  # temporary-display path unverified
         if not self.capabilities().on_off:
             raise AdapterError("unsupported")
         if (type(on) is not bool or type(stop) is not bool or not _integer(brightness, 1, 254)

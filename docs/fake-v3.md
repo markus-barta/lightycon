@@ -1,0 +1,151 @@
+# V3 loopback fake
+
+Run `PYTHONDONTWRITEBYTECODE=1 python3 tests/fakes/lights_fake_v3.py --port 0`.
+The first stdout line is `{contract_version:3,port:<bound port>}`. Bind accepts
+IPv4 loopback literals only. The process refuses inherited service environments,
+blocks non-loopback socket operations and name lookups, and never opens device
+transports or credentials. Stop with Ctrl-C. Temporary state is fake-owned.
+
+The seven-light inventory is pendant, area, panels, panels-listed, sky, strip,
+strip-listed. Sky uses the closed in-memory HA core with `direct_paired:false`;
+the second panel and strip
+are enforced listed-only. Device references are synthetic. Initial authorities
+are validated; use unauthorized followed by pairing/start and button to exercise
+button jobs. Pairing has no job ID, token, or library transaction. Buttons on
+listed-only devices refuse without any mutation.
+
+All six GET and 21 POST application routes use `service/api_v3.py`. POST uses
+exact Host/Origin checks, `X-Farbspiel: 1`, `Content-Type: application/json`, one
+decimal Content-Length and no transfer encoding. New actions require
+`X-Farbspiel-Op: 0123456789abcdef.1` with an increasing counter per lane. Versioned
+presses use integer `contract_version:3`; library and house Start readers send
+the observed `expect`. Replies are compact JSON/no-store/nosniff. The unchanged
+`lights_fake.py` remains the independent v1.1 fake; no v2 fake is relabelled.
+
+QA routes have the same loopback/Host/Origin/action-header boundary:
+
+- `POST /__fake/control` accepts exactly `{action:"advance",seconds:0..86400}`,
+  `{action:"fault",light:<id>,kind:<fault>}`, `{action:"button",light:<id>}`, or
+  `{action:"reset"}` and returns `200 {ok:true}`. No operation header is required.
+- `GET /__fake/capture` returns exactly `{events:[{light,operation,at,points}]}`.
+  Operations are read/colour/effect/off/claim/release, time is monotonic seconds,
+  and points are local ordinals. It never includes raw payloads, headers,
+  private entity selectors, credential material, filesystem paths or exceptions.
+  Read observations expire after 60 virtual seconds. Non-read control events
+  remain since reset, within a 14 KiB encoded-event budget per light. Reads may
+  be evicted to make room; a control that cannot fit refuses `400 size-limit`
+  before dispatch. No control evidence is silently discarded. The exact wire
+  shape has no dropped-counter key; each adapter's in-process `events.dropped`
+  counts removed reads. The seven-light answer remains below 128 KiB.
+
+Faults: none, offline, unauthorized, throttle, external-sync, claim-race,
+timeout-before-write, timeout-after-write, disk-before-replace,
+disk-after-replace, disk-directory-fsync, layout-change, unknown-current,
+orientation-unconfirmed, sync-unknown, ha-unbound, layout-size-limit,
+cache-stale, deadline-exceeded, active-fallback, colour-frame, library-pending.
+These extra QA fault names are explicitly supported by this fixture; application
+schemas and production routes are unchanged.
+
+Transport faults add independently per light and kind. `none` clears only that
+light's transport/observation faults, without restoring revoked authority or
+resuming playback. A disk fault selects a global persistence-failure stage;
+injections compose per light and kind, with the most recently injected active
+stage selected globally. `none` on a light clears that light's disk injections,
+permitting a retry once no stages remain without discarding library state.
+Other lights' faults never clear those injections; reset clears them all. An idle fault
+does not manufacture playback history, and only a house member still owned by
+the run can become failed/ended. WLED unauthorized cannot revoke its no-auth
+direct authority. `timeout-after-write` initially quarantines the one light;
+the next qualifying synthetic actual-state reconciliation addresses that epoch
+and leaves playback stopped. Stop/default/off acknowledgements never clear it;
+quarantined default and ordinary off return 503 ambiguous-command after local
+cancellation. Health/current cache reads alone do not reconcile ambiguity.
+
+Additional reader fixtures:
+
+- `sync-unknown` removes the guard; Start refuses 503 sync-unknown.
+- `ha-unbound` removes the synthetic HA binding; an HA Start refuses 400
+  ha-unbound. `layout-size-limit` exposes unavailable/size-limit and refuses
+  spatial Start with 400 layout-size-limit, house with refused/size-limit.
+- `cache-stale` retains typed stale caches and refuses dependent Start with
+  503 cache-stale (house refused/cache-stale). `deadline-exceeded` simulates an
+  expired control request before acceptance, giving 503 deadline-exceeded.
+- After saving `mode:direct,fallback:true`, `active-fallback` selects the
+  synthetic eligible HA route before dispatch: active=home-assistant,
+  reason=direct-unavailable. It never retries an ambiguous command. Status
+  `connection.fallback` always reports the saved preference; a preference-only
+  write leaves an accepted run on its route.
+- `colour-frame` injects one complete fixed typed CT370 command/receipt through
+  the memory adapter, with ordered samples, a canonical frame hash, and
+  interval=1. Pendant gets both sent colours and online lamp receipts. This
+  is an explicit QA fixture, not curve evaluation or an animation scheduler.
+  It preserves the selected visible program, including when rainbow is hidden;
+  a hidden selection refuses rather than selecting a different program.
+  Listed-only lights refuse it before any control.
+- `library-pending` exposes pending=true over the last committed revision in
+  status, house and target detail until none or reset; it never exposes a candidate.
+- `orientation-unconfirmed` supplies an unconfirmed 45-degree direct panel
+  observation: unavailable/orientation-unconfirmed, null payload/time/revision,
+  spatial=false, spatial Start 400 unsupported, house refused/unsupported.
+  Effects and off retain their ordinary rules. The direct Nanoleaf default look
+  refuses 400 unsupported until a temporary-display path is verified. `none` returns
+  the confirmed zero-rotation fixture. HA and auth/size failures retain priority.
+
+The complete additional QA-only fault set under contract §11 A5 is the following
+nine kinds. Their combinations retain ordinary ordered truth precedence; this
+table describes each kind by itself on an applicable, paired fixture. None adds
+an application error word or production route.
+
+| QA-only kind | Reader-facing projection and refusal words |
+| --- | --- |
+| `orientation-unconfirmed` | Direct Nanoleaf layout unavailable/orientation-unconfirmed with null time, revision and payload; spatial=false. Spatial Start: 400 unsupported; house: refused/unsupported. Effects and off remain available; default: 400 unsupported. HA layout remains unsupported/home-assistant; unpaired/not-paired and size-limit retain precedence. |
+| `sync-unknown` | state offline, connection blocked/reason sync-unknown; Start/effect/Stop: 503 sync-unknown; house refused/sync-unknown. |
+| `ha-unbound` | On HA: state unpaired, active null, blocked/reason ha-unbound; control/pairing/connection: 400 ha-unbound; house refused/ha-unbound. Direct output remains under its ordinary truth. |
+| `layout-size-limit` | Layout unavailable/size-limit, null payload; spatial=false. Spatial Start: 400 layout-size-limit; house refused/size-limit. Effects and off keep ordinary rules. |
+| `cache-stale` | Typed stale layout/effects; required spatial/list Start: 503 cache-stale; house refused/cache-stale. Offline-independent settings/looks retain their rules. |
+| `deadline-exceeded` | Expired single-light Start/Stop/effect/pairing: 503 deadline-exceeded. Native house output returns per-member refused/device-unreachable; pure accepted scene intent need not dispatch immediately. No stale or busy word. |
+| `active-fallback` | Eligible saved fallback selects active=home-assistant, connection reason=direct-unavailable, transport=ha-rest, layout unsupported/home-assistant, spatial=false. No fault-specific error; ineligible/owned direct work stays on its route and follows ordinary device-unreachable refusal. |
+| `colour-frame` | A fixed CT370 complete receipt with ordered samples, hash and interval=1 on the selected visible program; pendant has up/down and online lamp receipts. Listed-only: 400 listed-only. Required invalid/orientation layout: 400 unsupported; unavailable/size-limit: 400 layout-size-limit; stale cache: 503 cache-stale; ordinary truth/dispatch guards still apply. Capture capacity: 400 size-limit. |
+| `library-pending` | library_pending=true in status/house/targets over the committed revision; no fault-specific error and no candidate publication. Cleared by none or reset. |
+
+Both synthetic panel controllers publish the required `side_source` on every
+panel: a device-reported 100-unit Canvas square, a zero-reporting Canvas square
+resolved to 100 through the producer's nominal table, and a zero-reporting
+classified, known non-emitting fixture accessory drawn with side 1 and
+source placeholder. The nominal source is the vendor's
+[OpenAPI layout table](https://nanoleaf.atlassian.net/wiki/spaces/nlapid/pages/2789310530).
+The known accessory is excluded from output membership. Geometry revisions
+hash these published values, including their source. No physical firmware
+orientation or footprint acceptance is claimed by this synthetic fixture.
+
+Advance runs deterministic health/current observations every ten seconds,
+layout/list observations every 300 seconds, and explicit synthetic Hue guard
+observations every second. All background calls carry a bounded context. A local
+permit skip stays due and is retried at the next eligible tick, without changing
+success timestamps or cache failure state; GET never refreshes.
+Reset clears fake runtime/capture/operation history only. Disk faults exercise
+real file-fsync/replace/directory-fsync in an isolated private temporary directory
+and repair the prior committed image after refusal.
+
+This is a core composition fixture, not a complete producer or a hardware pass.
+Scene Start records an accepted controller intent; it does not run an alternate
+colour evaluator or claim queued colour delivery. The shared v2 engine must be
+merged to drive evaluated colour frames and pendant receipts beyond the explicit
+fixed QA fixture. `APIv3.take_intents()` gives
+the latest unsent scene per light with generation, captured recipe/settings,
+unrounded phase, route and layout revision. The engine rechecks generation,
+route, caches and guards before dispatch and completion; consuming an intent
+is not a handoff. Native effects/default/off
+use the memory adapters now. The stand-in library has no production migration,
+background rebase, or restart claim. House routes, status, participation and repaint planning use the real
+service/house.py library, with APIv3 as the sole playback-generation owner.
+TV overlays use service/layout_overlay.py for staging and effective projection;
+owned layout changes replan at the current phase with the original timer. Throttle is a safe
+unreachable refusal; claim-race is a non-stealing syncing refusal. They do not
+prove production queue/backoff or busy-claim behavior. See the worker report for
+the remaining integration and acceptance gates. Production `APIv3` does not
+recognize either QA route.
+
+Run `bash scripts/test.sh`; it discovers every `tests/test_*.py` suite, including
+the v3 API and fake suites. The individual unittest discovery commands remain
+available for targeted diagnosis.
