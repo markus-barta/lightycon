@@ -191,4 +191,91 @@ compatible state for rollback. No deployment configuration or household topology
 belongs here. Bootstrap does not change release versions, historical metadata
 or deployment pins; calendar-version adoption needs its own approved migration.
 
+The v3 HA adapter's private binding review includes the providing integration,
+an exact [recovery profile](docs/ha-integration-profiles.json), a dedicated
+non-admin lightycon HA user, and an operator-provisioned recovery journal.
+`reviewed_profile("hue" | "nanoleaf" | "wled")` loads the shipped profiles
+for core 2026.11.3. Missing profile, dedicated user or reviewed entity binding
+means `ha-unbound`. Optional Sky-through-HA support needs an actual bound light
+entity and its providing integration's profile. HA core `lametric` has no light
+platform; this adapter does not establish Sky support in an installation.
+There is no shipped `lametric` or pendant `mqtt` profile.
+`LaMetricSkyHAAdapter` serves only an explicitly selected HA route, including
+reviewed fallback; construction for the Sky's initial direct route is refused.
+The direct Sky adapter owns that route and its device key under A8. HA pairing
+follows §8: `ha-unbound` without a complete binding, `needs-secret` for missing
+or rejected HA authority, and `device-unreachable` for failed passive validation.
+It requires no direct Sky key and never starts a token-creation job.
+
+These are named availability assumptions under A7, not ordering proofs or
+commissioning evidence. S is twice the complete admission, attempt, backoff,
+deferred-work and device allowance, rounded up to ten seconds without a cap.
+S uses the maximum actual transition recorded among the epoch's pending command
+bodies (zero when absent), plus a named 60-second scheduling allowance. With no
+transition, S is Hue 15,420 s, Nanoleaf 520 s and WLED 300 s. With a two-second
+look it is 15,420 s, 530 s and 310 s respectively. Values above 300 s need
+commissioning review and are used in full. Hue has no HA fetch margin. For
+Nanoleaf and WLED, after verified socket closure plus S, an authenticated GET
+supplies the HA HTTP Date anchor A. Individual evidence reads follow after
+A+1+F, with F of 80 s and 10 s respectively; each reply retains its own Date.
+Nanoleaf also requires each entity's
+`last_reported >= A+1+F`; `last_updated` is never a substitute. Provenance comes
+from the profile's classified state paths, never HA context.
+
+Hue requires a complete direct CLIP v2 light-state read of the bound bridge
+resources, started after close + S. The approved direct Hue read-only provider
+used for the sync guard supplies `read_light_state(epoch, binding, profile,
+after, deadline, is_current)` as keyword arguments and returns private typed
+`HADeviceEvidence`, with explicit resource-to-bound-entity mapping and actual
+read start/end moments. It owns direct pairing, membership, budgets and fences;
+an absent light-state provider leaves the HA route unbound; a temporarily
+unpaired provider retains quarantine until it can supply the read. HA state, subscription
+continuity and Zigbee availability cannot replace that read. There is no HA
+clock anchor or F for Hue. Missing bridge pairing already refuses Start with
+`sync-unknown`; unresolved uncertain writes retain quarantine. The shared ordered
+truth table keeps `sync-unknown` ahead of `ambiguous-command` when both apply.
+
+WLED uses the explicit assumption that continuously available, event-maintained
+state reflects the device after its delivery margin. HA schedules a full device
+read and resumes polling on every upstream WLED websocket loss, including short
+gaps. Its filtered subscription must remain continuous throughout the window and observation;
+a fresh timestamp alone cannot certify a cached metadata update or resync.
+After startup or a stream gap, a fresh available initial snapshot starts a
+new full S, conservatively later than the socket-close boundary. Startup is
+the bound for old sockets under a single-instance assumption, never immediate
+clearance. Every entity needs complete power, applicable brightness, active
+colour mode/value and effect evidence, with no assumed or restored state.
+Hue still needs its independent direct ownership guard. A bounded local event
+drain overflow resets continuity without classifying a correlated own run as
+foreign; pending attributes coalesce per entity, while off, unavailable and
+unsafe guard observations take effect immediately. The ten-minute
+suspected-late-write detector uses the same evidence rules. Each new matching
+transition re-quarantines once, consumes the matching cleared command, and
+becomes the baseline. Recovery repeats automatically from that suspicion after
+`max(S, min(2^k * S, 600 seconds))`; S is never shortened. The counter resets
+after 24 hours without suspicion. Schema-2 journals persist the epoch, counter,
+last suspicion, normal window and at most 32 value-free incident records.
+Validated schema-1 journals migrate atomically; an old disabled journal becomes
+a recoverable suspicion epoch. Failed migrations stay closed. Restart retains
+the counter and starts a fresh monotonic window, conservatively counting restart
+as the last suspicion. Recovery leaves playback stopped and sends no replay,
+restoration look or failover command. A controller maps a running output's
+foreign callback to `last_end` with reason `foreign` and look `none`; idle
+outputs keep their existing end record.
+
+An unresolved HA drain retains the shared transport permit for up to the
+3-second caller deadline plus 60 seconds; other HA health reads may be skipped
+during that interval. Abort wakes the request thread through raw TCP read
+shutdown; that thread releases response wrappers and closes with abortive
+linger. Every HTTP socket starts with abortive linger for crash safety; a fully
+consumed normal exchange disables linger immediately before its final close. TLS readiness waits occur outside OpenSSL, so cancellation emits no
+TLS alert before the reset. Recovery requires verified socket closure and no
+remaining response file references. Construction wires the approved guard provider's direct light-state read before
+binding or fallback selection. HTTP mode selection remains controller work.
+All adapter mutators return interface-v2 `DispatchResult` values and require the
+original receipt context for I/O. Snapshots expose bounded dispatch accounting
+and normalized reconciliation evidence; late replies never publish a frame or
+clear quarantine. The HA-only adapter refuses a direct-route handoff; that route
+belongs to the separate direct adapter.
+
 Licensed under [GNU AGPL version 3](LICENSE).
