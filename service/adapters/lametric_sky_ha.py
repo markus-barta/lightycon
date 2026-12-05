@@ -17,10 +17,7 @@ class LaMetricSkyHAAdapter(HomeAssistantAdapter):
     def __init__(self, config, *, ha: HAClient, entities=None, clock=_clock, **kwargs):
         if config.adapter != "lametric-sky" or not isinstance(ha, HAClient):
             raise AdapterError("bad-request")
-        # A8's initial direct route belongs to the direct Sky adapter. This
-        # class may be constructed only for an explicitly selected HA route.
-        if config.mode != "home-assistant" and not (config.fallback and kwargs.get("selected_fallback") is True):
-            raise AdapterError("unsupported")
+        # The shared parent enforces the explicitly selected HA route.
         if entities is not None and (not isinstance(entities, tuple) or entities != ha.binding.entities):
             raise AdapterError("bad-request")
         super().__init__(config, ha, clock=clock, **kwargs)

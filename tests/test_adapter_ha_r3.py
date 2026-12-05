@@ -8,7 +8,7 @@ import unittest
 from service.adapters.base import AdapterError
 from service.adapters.home_assistant import HTTPReply, HABinding, HomeAssistantClient
 from test_adapter_ha_shared import fixture, frame
-from test_adapter_interface import ErrorAssertions
+from ha_test_support import HAErrorAssertions as ErrorAssertions, call as ha_call, returned, components
 
 
 class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
@@ -24,7 +24,7 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
                 reply = original(method, path, body, timeout)
                 return HTTPReply(200, []) if method == "POST" else reply
             core.http = push
-            accepted = adapter.apply_colours(frame(adapter))
+            accepted = ha_call(adapter, 'apply_colours', frame(adapter))
             core.flush_push()
             state = deepcopy(core._states[client.binding.entities[0]])
             adapter.poll_events()
@@ -42,8 +42,8 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
                     state="on", attributes={}, context=dict(id="derived"))])
             return reply
         core.http = derived
-        adapter.apply_colours(frame(adapter))
-        self.assertEqual(adapter.last_dispatch.outcome, "accepted")
+        ha_call(adapter, 'apply_colours', frame(adapter))
+        self.assertEqual(returned(adapter).outcome, "accepted")
         self.assertFalse(adapter.observe().ambiguous)
         self.assertNotIn("light.derived_reference", client._states)
         self.assertFalse(any(entity == "light.derived_reference" for entity, _ in client._echoes))
@@ -52,20 +52,20 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
         for sky in (False, True):
             adapter, client, core, clock = fixture(sky=sky)
             core.after = lambda *args: adapter.cancel()
-            self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(frame(adapter)))
-            self.assertEqual(adapter.last_dispatch.outcome, "accepted")
-            self.assertTrue(adapter.last_dispatch.cancelled)
+            self.assertRefused("deadline-exceeded", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
+            self.assertEqual(returned(adapter).outcome, "accepted")
+            self.assertTrue(returned(adapter).cancelled)
             self.assertFalse(adapter.observe().ambiguous)
             self.assertIsNone(adapter.read_frame()["frame"])
             core.after = None
-            adapter.set_power(False)
+            ha_call(adapter, 'set_power', False)
             self.assertEqual(len(core.calls), 2)
 
     def test_power_contradiction_even_under_reused_exact_context_cancels(self):
         ended = []
         adapter, client, core, clock = fixture(ended=ended)
         client.subscribe()
-        adapter.apply_colours(frame(adapter))
+        ha_call(adapter, 'apply_colours', frame(adapter))
         adapter.poll_events()
         state = deepcopy(core._states[client.binding.entities[0]])
         state["state"] = "off"
@@ -90,13 +90,13 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
         for sky in (False, True):
             adapter, client, core, clock = fixture(sky=sky)
             core.status = 500
-            self.assertRefused("ambiguous-command", lambda: adapter.apply_colours(frame(adapter)))
-            self.assertEqual(adapter.last_dispatch.outcome, "uncertain")
+            self.assertRefused("ambiguous-command", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
+            self.assertEqual(returned(adapter).outcome, "uncertain")
             self.assertTrue(adapter.observe().ambiguous)
 
     def test_colour_mismatch_is_unclassified_without_conversion_review(self):
         adapter, client, core, clock = fixture()
-        adapter.apply_colours(frame(adapter))
+        ha_call(adapter, 'apply_colours', frame(adapter))
         entity = client.binding.entities[0]
         state = deepcopy(core._states[entity])
         state["attributes"]["hs_color"] = [240, 20]
@@ -107,44 +107,44 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
         adapter, client, core, clock = fixture()
         core.state(0, supported_color_modes=["color_temp"])
         clock.advance(5)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertFalse(adapter.capabilities().colour)
-        self.assertRefused("unsupported", lambda: adapter.apply_colours(frame(adapter)))
-        adapter.set_power(True, colour=dict(ct=370))
+        self.assertRefused("unsupported", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
+        ha_call(adapter, 'set_power', True, colour=dict(ct=370))
         self.assertIn("color_temp_kelvin", core.calls[-1].fields)
 
     def test_command_permit_alone_does_not_skip_health(self):
         adapter, client, core, clock = fixture()
         clock.advance(10)
         with adapter._command:
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
         self.assertEqual(adapter.observe().ha_health, clock().mono)
 
     def test_later_frame_preserves_power_and_brightness_ownership(self):
         adapter, client, core, clock = fixture()
-        adapter.apply_colours(frame(adapter))
-        adapter.apply_colours(frame(adapter, dict(hue=120, sat=100)))
+        ha_call(adapter, 'apply_colours', frame(adapter))
+        ha_call(adapter, 'apply_colours', frame(adapter, dict(hue=120, sat=100)))
         self.assertNotIn("brightness_pct", core.calls[-1].fields)
         changed = replace(frame(adapter), settings=replace(frame(adapter).settings, brightness=30))
-        adapter.apply_colours(changed)
+        ha_call(adapter, 'apply_colours', changed)
         self.assertEqual(core.calls[-1].fields["brightness_pct"], 30)
 
     def test_idle_hue_start_reads_direct_guard_and_ha_cannot_replace_it(self):
         adapter, client, core, clock = fixture(hue=True)
         clock.advance(6)
-        adapter.apply_colours(frame(adapter))
+        ha_call(adapter, 'apply_colours', frame(adapter))
         self.assertTrue(core.guard_reads)
         self.assertFalse(any(read[-1] == "guard" for read in core.reads))
         adapter._hue_guard = None
         clock.advance(5)
-        adapter.refresh("health")
-        self.assertRefused("sync-unknown", lambda: adapter.set_power(False))
+        ha_call(adapter, 'refresh', "health")
+        self.assertRefused("sync-unknown", lambda: ha_call(adapter, 'set_power', False))
         self.assertEqual(len(core.calls), 1)
 
     def test_unavailable_event_during_pending_command_cancels_immediately(self):
         adapter, client, core, clock = fixture()
         client.subscribe()
-        adapter.apply_colours(frame(adapter))
+        ha_call(adapter, 'apply_colours', frame(adapter))
         adapter.poll_events()
         observed = []
         def during(*args):
@@ -156,18 +156,18 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
             adapter.poll_events()
             observed.append(adapter.read_frame()["frame"])
         core.after = during
-        self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(frame(adapter)))
+        self.assertRefused("deadline-exceeded", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
         self.assertEqual(observed, [None])
         self.assertFalse(adapter.observe().ambiguous)
-        self.assertEqual(adapter.last_dispatch.outcome, "accepted")
+        self.assertEqual(returned(adapter).outcome, "accepted")
 
     def test_history_includes_all_converted_accepted_commands(self):
         adapter, client, core, clock = fixture()
-        adapter.apply_colours(frame(adapter))
+        ha_call(adapter, 'apply_colours', frame(adapter))
         old = deepcopy(core._states[client.binding.entities[0]])
         for hue in (120, 180, 240):
             clock.advance(1)
-            adapter.apply_colours(frame(adapter, dict(hue=hue, sat=100)))
+            ha_call(adapter, 'apply_colours', frame(adapter, dict(hue=hue, sat=100)))
         self.assertEqual(client.classify(client.binding.entities[0], old), "echo")
         # Null cannot acquire attribution even if accidentally present in cache.
         client._echoes.append((client.binding.entities[0], None))
@@ -176,9 +176,9 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
     def test_fake_changes_are_compressed_and_context_id_is_a_bare_string(self):
         adapter, client, core, clock = fixture()
         client.subscribe()
-        adapter.apply_colours(frame(adapter))
+        ha_call(adapter, 'apply_colours', frame(adapter))
         adapter.poll_events()
-        adapter.apply_colours(frame(adapter, dict(hue=120, sat=100)))
+        ha_call(adapter, 'apply_colours', frame(adapter, dict(hue=120, sat=100)))
         message = core._wire.messages[0]
         delta = message["event"]["c"][client.binding.entities[0]]["+"]
         self.assertIsInstance(delta["c"], str)
@@ -191,12 +191,12 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
         client.binding = replace(client.binding)
         self.assertFalse(captured())
         self.assertFalse(adapter.observe().ha_bound)
-        self.assertRefused("ha-unbound", lambda: adapter.set_power(False))
+        self.assertRefused("ha-unbound", lambda: ha_call(adapter, 'set_power', False))
         self.assertEqual(core.calls, [])
 
     def test_event_even_without_changed_fields_can_conservatively_cancel(self):
         adapter, client, core, clock = fixture()
-        adapter.apply_colours(frame(adapter))
+        ha_call(adapter, 'apply_colours', frame(adapter))
         entity = client.binding.entities[0]
         state = deepcopy(core._states[entity])
         state["context"] = dict(id="unattributed")
@@ -210,10 +210,10 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
         # Distinct converted capabilities force two explicit light requests.
         core.state(1, supported_color_modes=["rgb"])
         clock.advance(5)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         successful = set()
         for _ in range(90):
-            adapter.apply_colours(frame(adapter))
+            ha_call(adapter, 'apply_colours', frame(adapter))
             successful.add(adapter.observe().ha_health)
             self.assertLess(clock().mono - adapter.observe().ha_health, 30)
             self.assertEqual(adapter.truth().state, "ready")
@@ -241,11 +241,8 @@ class AmendmentRegressions(ErrorAssertions, unittest.TestCase):
             adapter._command = permit
             outcomes = []
             def submit(hue):
-                try:
-                    adapter.apply_colours(frame(adapter, dict(hue=hue, sat=100)))
-                    outcomes.append((hue, "accepted"))
-                except AdapterError as exc:
-                    outcomes.append((hue, exc.word))
+                result = ha_call(adapter, 'apply_colours', frame(adapter, dict(hue=hue, sat=100)))
+                outcomes.append((hue, result.error if hasattr(result, "error") else "accepted"))
             first = threading.Thread(target=submit, args=(60,))
             second = threading.Thread(target=submit, args=(120,))
             first.start()

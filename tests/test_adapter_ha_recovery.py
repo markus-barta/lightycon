@@ -20,7 +20,7 @@ from service.adapters.home_assistant import (
 )
 from fakes.ha_fake import FakeHA, FakeHAServer, MemoryRecoveryStore
 from test_adapter_ha_shared import fixture, frame
-from test_adapter_interface import ErrorAssertions
+from ha_test_support import HAErrorAssertions as ErrorAssertions, call as ha_call, returned, components, bounded_abort_tests, dispatch_batch
 
 
 def uncertain(adapter, client, core, clock, *, done=False, reply=None):
@@ -36,12 +36,8 @@ def uncertain(adapter, client, core, clock, *, done=False, reply=None):
         error.exchange = exchange
         raise error
     core.after = fail
-    try:
-        adapter.apply_colours(frame(adapter))
-    except AdapterError as exc:
-        if exc.word != "ambiguous-command":
-            raise
-    else:
+    result = ha_call(adapter, 'apply_colours', frame(adapter))
+    if result.error != "ambiguous-command" or result.outcome != "uncertain":
         raise AssertionError("uncertain fixture unexpectedly accepted")
     core.after = None
     return exchange
@@ -58,17 +54,17 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         uncertain(adapter, client, core, clock)
         self.assertEqual(len(seen[0]["pending"]), 1)
         self.assertEqual(len(core.recovery_store.value["pending"]), 1)
-        epoch = adapter.last_dispatch.quarantine_epoch
+        epoch = returned(adapter).quarantine_epoch
         # A new process's clock has no relationship to persisted old times.
         clock.advance(10000)
         restarted = HomeAssistantClient(client.binding, core, clock=clock,
             budget=client._budget, recovery_store=core.recovery_store, observe_recovery=core.observe_recovery, dedicated_user="reference_user")
         other = HomeAssistantAdapter(adapter.config, restarted, clock=clock)
         core.qualifying_reports = True
-        other.refresh("health")
+        ha_call(other, 'refresh', "health")
         self.assertTrue(other.observe().ambiguous)
         self.assertEqual(other._quarantine_epoch, epoch)
-        self.assertRefused("ambiguous-command", lambda: other.set_power(False))
+        self.assertRefused("ambiguous-command", lambda: ha_call(other, 'set_power', False))
         self.assertEqual(len(core.calls), 1)
 
     def test_marker_failure_never_transmits_and_retirement_failure_preserves_acceptance(self):
@@ -76,8 +72,8 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         def fail(value):
             raise OSError()
         core.recovery_store.save = fail
-        self.assertRefused("device-unreachable", lambda: adapter.apply_colours(frame(adapter)))
-        self.assertEqual(adapter.last_dispatch.outcome, "not-sent")
+        self.assertRefused("device-unreachable", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
+        self.assertEqual(returned(adapter).outcome, "not-sent")
         self.assertEqual(core.calls, [])
         adapter, client, core, clock = fixture()
         original = core.recovery_store.save
@@ -86,30 +82,30 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                 raise OSError()
             original(value)
         core.recovery_store.save = fail_retirement
-        self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(frame(adapter)))
-        self.assertEqual(adapter.last_dispatch.outcome, "accepted")
-        self.assertTrue(adapter.last_dispatch.cancelled)
+        self.assertRefused("deadline-exceeded", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
+        self.assertEqual(returned(adapter).outcome, "accepted")
+        self.assertTrue(returned(adapter).cancelled)
         self.assertEqual(len(core.recovery_store.value["pending"]), 1)
 
     def test_late_accepted_reclassifies_but_only_full_after_window_evidence_clears(self):
         for sky in (False, True):
             adapter, client, core, clock = fixture(sky=sky)
             exchange = uncertain(adapter, client, core, clock)
-            epoch = adapter.last_dispatch.quarantine_epoch
+            epoch = returned(adapter).quarantine_epoch
             clock.advance(60)
             exchange.reply = HTTPReply(200, [])
             exchange.closed_verified = True
             exchange.completed_mono = clock().mono
             exchange.done.set()
-            adapter.refresh("health")
-            self.assertEqual(adapter.last_dispatch.outcome, "accepted")
-            self.assertTrue(adapter.last_dispatch.cancelled)
+            ha_call(adapter, 'refresh', "health")
+            self.assertEqual(adapter.snapshot().dispatches[-1].outcome, "accepted")
+            self.assertTrue(adapter.snapshot().dispatches[-1].late_reply)
             self.assertTrue(adapter.observe().ambiguous)
             clock.advance(client.binding.profile.window)
-            adapter.refresh("health")  # cached/optimistic HA reads cannot clear
+            ha_call(adapter, 'refresh', "health")  # cached/optimistic HA reads cannot clear
             self.assertTrue(adapter.observe().ambiguous)
             core.qualifying_reports = True
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertFalse(adapter.observe().ambiguous)
             self.assertEqual(client.clearance_mode, "cleared by relaxation")
             self.assertEqual(core.recovery_store.value["cleared"]["epoch"], epoch)
@@ -126,10 +122,10 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             exchange.done.set()
             core.qualifying_reports = True
             clock.advance(client.binding.profile.window - .001)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertTrue(adapter.observe().ambiguous)
             clock.advance(.001)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertEqual(adapter.observe().ambiguous, not closed)
 
     def test_evidence_flags_identity_full_fields_epoch_and_time_fail_closed(self):
@@ -156,7 +152,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                 original = core.observe_recovery
                 client._observe_recovery = lambda **kwargs: mutate(original(**kwargs))
                 clock.advance(client.binding.profile.window)
-                adapter.refresh("health")
+                ha_call(adapter, 'refresh', "health")
                 self.assertTrue(adapter.observe().ambiguous)
                 self.assertEqual(len(core.calls), 1)
 
@@ -171,17 +167,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             return evidence
         client._observe_recovery = newer
         clock.advance(client.binding.profile.window)
-        adapter.refresh("health")
-        self.assertTrue(adapter.observe().ambiguous)
-        self.assertIsNone(core.recovery_store.value["cleared"])
-
-    def test_disabled_profile_does_not_clear_with_otherwise_qualifying_evidence(self):
-        adapter, client, core, clock = fixture()
-        uncertain(adapter, client, core, clock, done=True)
-        client.recovery.change(lambda value: value.update(disabled=True))
-        core.qualifying_reports = True
-        clock.advance(client.binding.profile.window)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
         self.assertIsNone(core.recovery_store.value["cleared"])
 
@@ -197,43 +183,44 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         core.after = second
         commands = [("turn_on", dict(entity_id=[entity], hs_color=[i * 60, 100]))
                     for i, entity in enumerate(client.binding.entities)]
-        self.assertRefused("ambiguous-command", lambda: adapter._dispatch(commands))
-        self.assertEqual([p.outcome for p in adapter.component_outcomes],
+        self.assertRefused("ambiguous-command", lambda: dispatch_batch(adapter, commands))
+        self.assertEqual([p.outcome for p in components(adapter)],
                          ["accepted", "uncertain", "not-sent", "not-sent"])
         exchange.reply = HTTPReply(200, [])
         exchange.closed_verified = True
         exchange.completed_mono = clock().mono
         exchange.done.set()
-        adapter.refresh("health")
-        self.assertEqual([p.outcome for p in adapter.component_outcomes],
-                         ["accepted", "accepted", "not-sent", "not-sent"])
-        self.assertEqual(adapter.last_dispatch.outcome, "partial")
-        self.assertTrue(adapter.last_dispatch.cancelled)
+        ha_call(adapter, 'refresh', "health")
+        self.assertEqual([r.outcome for r in adapter.snapshot().dispatches], ["accepted", "accepted"])
+        self.assertTrue(adapter.snapshot().dispatches[-1].late_reply)
+        # The returned batch is immutable and still accounts for the unsent tail.
+        self.assertEqual(returned(adapter).components, ("accepted", "uncertain", "not-sent", "not-sent"))
         self.assertTrue(adapter.observe().ambiguous)
         self.assertEqual(len(core.calls), 2)
 
-    def test_suspected_late_write_disables_relaxation_and_survives_restart(self):
+    def test_suspected_late_write_recovers_automatically_and_survives_restart(self):
         adapter, client, core, clock = fixture()
         uncertain(adapter, client, core, clock, done=True)
         core.availability(0, "off")  # baseline differs from the uncertain on
         core.qualifying_reports = True
         clock.advance(client.binding.profile.window)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertFalse(adapter.observe().ambiguous)
         core.availability(0, "on")  # command's exact converted colour/brightness
         clock.advance(5)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
-        self.assertTrue(core.recovery_store.value["disabled"])
+        self.assertEqual(core.recovery_store.value["backoff"]["k"], 1)
         self.assertTrue(core.recovery_store.value["quarantined"])
         self.assertEqual(len(core.calls), 1)
         other_client = HomeAssistantClient(client.binding, core, clock=clock, budget=client._budget,
             recovery_store=core.recovery_store, observe_recovery=core.observe_recovery, dedicated_user="reference_user")
         other = HomeAssistantAdapter(adapter.config, other_client, clock=clock)
         clock.advance(1000)
-        other.refresh("health")
-        self.assertTrue(other.observe().ambiguous)
-        self.assertTrue(other_client.recovery.value["disabled"])
+        ha_call(other, 'refresh', "health")
+        self.assertFalse(other.observe().ambiguous)
+        self.assertEqual(other_client.recovery.value["backoff"]["k"], 1)
+        self.assertIsNone(other.read_frame()["frame"])
 
     def test_missing_profile_or_observer_is_unbound_and_fallback_has_no_effect(self):
         adapter, client, core, clock = fixture()
@@ -245,8 +232,8 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                 recovery_store=MemoryRecoveryStore(), observe_recovery=core.observe_recovery, dedicated_user="reference_user")
             selected = HomeAssistantAdapter(adapter.config, unbound, clock=clock)
             self.assertEqual(selected.truth().connection["blocked"], "ha-unbound")
-            self.assertRefused("ha-unbound", selected.pairing_start)
-            self.assertRefused("ha-unbound", lambda: selected.set_power(False))
+            self.assertRefused("ha-unbound", lambda: ha_call(selected, 'pairing_start'))
+            self.assertRefused("ha-unbound", lambda: ha_call(selected, 'set_power', False))
             self.assertRefused("ha-unbound", unbound.validate_selection)
             direct = replace(adapter.config, mode="direct", fallback=True)
             observations = RouteObservation(selected="direct", direct_health=clock().mono)
@@ -280,6 +267,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.assertTrue(HARecoveryJournal(HARecoveryFile(path), "reference_binding").failed)
 
 
+@bounded_abort_tests
 class DrainTransportTests(ErrorAssertions, unittest.TestCase):
     def test_real_socket_linger_late_reply_and_no_reuse(self):
         self._wire_drain(abort=False)
@@ -344,7 +332,7 @@ class DrainTransportTests(ErrorAssertions, unittest.TestCase):
         exchange = uncertain(adapter, client, core, clock)
         self.assertIs(client._budget._drain, exchange)
         before = list(core.reads)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertEqual(core.reads, before)
         self.assertRefused("deadline-exceeded", lambda: client.request("GET", "/api/"))
         exchange.closed_verified = True

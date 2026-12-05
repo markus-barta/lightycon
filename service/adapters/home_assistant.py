@@ -15,6 +15,8 @@ from email.utils import parsedate_to_datetime
 from collections import deque
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from functools import wraps
+import logging
 import hashlib
 import http.client
 import json
@@ -30,14 +32,16 @@ import threading
 import time
 import uuid
 from typing import Protocol
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 from .ha_recovery import HARecoveryJournal, HADeviceEvidence
 from .ha_profiles import HARecoveryProfile
 
 from .base import (
-    AdapterConfig, AdapterError, ColourFrame, DispatchResult, EffectCurrent, EffectRef, Effects, HAClient,
+    AdapterConfig, AdapterError, AdapterSnapshot, ColourFrame, DispatchContext, DispatchRecord, DispatchResult,
+    QuarantineState, ReconciliationSnapshot, EffectCurrent, EffectRef, Effects, HAClient,
     EffectsCache, Layout, Moment, PairingReply, PlaySettings, RouteObservation,
-    Support, capabilities, connection_truth, fresh, require_fits, revision,
+    Support, capabilities, connection_truth, fresh, public_times, require_fits, revision,
     MAX_RESPONSE_BYTES, MAX_RAW_BYTES, MAX_FRAME_SAMPLES, GUARD_VALID_SECONDS, REQUEST_SECONDS,
 )
 
@@ -169,7 +173,7 @@ class _Exchange:
         self.reply = self.failure = None
         self.closed_verified = False
         self.completed_mono = None
-        self.connection = self.response = self.sock = None
+        self.connection = self.response = self.sock = self.socket_hold = None
         self.cancelled = threading.Event()
         self.worker_ident = None
         self.abort_fallback = False
@@ -202,27 +206,26 @@ class _Exchange:
             self.abort_fallback = True
         self._close()
 
-    def _close(self):
+    def _close(self, *, graceful=False):
         with self._close_lock:
             sock = self.sock
-            if self.cancelled.is_set() and isinstance(sock, ssl.SSLSocket):
-                # Discard TLS state without SSL_shutdown/unwrap before closing
-                # response wrappers; the TCP socket keeps abortive linger.
-                sock._sslobj = None
-            # HTTPConnection may detach its socket when getresponse sees
-            # Connection: close, while HTTPResponse.makefile still owns the fd.
-            if self.response:
-                self.response.close()
-            if self.connection:
-                self.connection.close()
-            if sock:
-                sock.close()
-            # Inspect the socket OBJECT and its makefile references: a numeric
-            # fd can already belong to an unrelated thread by this point.
+            try:
+                if graceful and sock is not None and not self.cancelled.is_set():
+                    # Serialize normal completion with abort. Only a fully
+                    # consumed exchange turns off its crash-abort policy.
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0))
+            finally:
+                if self.response:
+                    self.response.close()
+                if self.connection:
+                    self.connection.close()
+                if self.socket_hold:
+                    self.socket_hold.close()
+                if sock:
+                    sock.close()
+            # Object identity is authoritative even after numeric fd reuse.
             self.closed_verified = bool(sock is not None and self.socket_descriptor >= 0
-                and self.linger_verified and sock.fileno() == -1
-                and getattr(sock, "_io_refs", None) == 0
-                and (self.response is None or self.response.isclosed()))
+                and self.linger_verified and sock.fileno() == -1)
 
 
 class _AbortableSSLSocket(ssl.SSLSocket):
@@ -417,43 +420,49 @@ class HAHTTPTransport:
     def http(self, method, path, body, timeout):
         if method == "POST":
             return self._write(path, body, timeout)
-        connection = None
+        exchange = _Exchange()
+        exchange.worker_ident = threading.get_ident()
         timer = None
-        transmitting = False
         failure = None
+        complete = False
         try:
             token = self._token()
             connection = (http.client.HTTPSConnection if self._tls else http.client.HTTPConnection)(
                 self._host, self._port, timeout=timeout)
-            connection.set_debuglevel(0)  # never inherit global auth-header tracing
-            # A socket timeout alone is per recv; cap the entire exchange too,
-            # including a peer dripping headers/body below that timeout.
-            def abort():
-                sock = connection.sock
-                if sock:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-            timer = threading.Timer(timeout, abort)
+            exchange.connection = connection
+            connection.set_debuglevel(0)
+            connection._create_connection = self._open_abortive_socket
+            if self._tls:
+                connection._context.sslsocket_class = _AbortableSSLSocket
+            timer = threading.Timer(timeout, exchange.abort)
             timer.daemon = True
             timer.start()
+            connection.connect()
+            exchange.sock = connection.sock
+            if self._tls:
+                exchange.sock._exchange = exchange
+            exchange.socket_descriptor = exchange.sock.fileno()
+            exchange.linger_verified = exchange.sock.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8) == struct.pack("ii", 1, 0)
+            if not exchange.linger_verified or exchange.cancelled.is_set():
+                raise AdapterError("deadline-exceeded")
+            exchange.socket_hold = exchange.sock.makefile("rb")
             headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
             raw = None if body is None else json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
-            # Connect (including TLS) before the transmission boundary. A
-            # restart/refused connection cannot have changed a light.
-            connection.connect()
-            transmitting = True
             connection.request(method, path, body=raw, headers=headers)
             reply = connection.getresponse()
+            exchange.response = reply
             retry = reply.getheader("Retry-After")
             retry = float(retry) if retry and re.fullmatch(r"\d+(?:\.\d+)?", retry) else None
             data = reply.read(MAX_RAW_BYTES + 1)
+            if len(data) > MAX_RAW_BYTES or not reply.isclosed():
+                raise AdapterError("size-limit")
             try:
                 date = parsedate_to_datetime(reply.getheader("Date")).timestamp()
             except (TypeError, ValueError, OverflowError):
                 date = None
-            return HTTPReply(reply.status, _json(data) if reply.status == 200 else None, retry, ha_date=date)
+            result = HTTPReply(reply.status, _json(data) if reply.status == 200 else None, retry, ha_date=date)
+            complete = True
+            return result
         except AdapterError as exc:
             failure = exc.word
         except Exception:
@@ -461,10 +470,12 @@ class HAHTTPTransport:
         finally:
             if timer:
                 timer.cancel()
-            if connection:
-                connection.close()
-        outcome = "uncertain" if method == "POST" and transmitting else "not-sent"
-        raise HARequestError("ambiguous-command" if outcome == "uncertain" else failure, outcome)
+            try:
+                exchange._close(graceful=True) if complete else exchange.abort()
+            except Exception:
+                exchange.closed_verified = False
+            exchange.done.set()
+        raise HARequestError(failure, "not-sent")
 
     def _write(self, path, body, timeout):
         # Token and JSON validation precede thread creation/transmission. No
@@ -487,6 +498,10 @@ class HAHTTPTransport:
                 exchange.sock = connection.sock
                 if self._tls:
                     exchange.sock._exchange = exchange
+                # Keep an owning reference until final close, even when
+                # HTTPResponse consumes a Connection: close response and
+                # releases its own file before we can turn linger off.
+                exchange.socket_hold = exchange.sock.makefile("rb")
                 exchange.socket_descriptor = exchange.sock.fileno()
                 exchange.linger_verified = exchange.sock.getsockopt(
                     socket.SOL_SOCKET, socket.SO_LINGER, 8) == struct.pack("ii", 1, 0)
@@ -503,6 +518,8 @@ class HAHTTPTransport:
                 response = connection.getresponse()
                 exchange.response = response
                 data = response.read(MAX_RAW_BYTES + 1)
+                if len(data) > MAX_RAW_BYTES or not response.isclosed():
+                    raise AdapterError("size-limit")
                 retry = response.getheader("Retry-After")
                 retry = float(retry) if retry and re.fullmatch(r"\d+(?:\.\d+)?", retry) else None
                 exchange.reply = HTTPReply(response.status, _json(data) if response.status == 200 else None, retry)
@@ -512,7 +529,10 @@ class HAHTTPTransport:
                     "uncertain" if exchange.transmitted else "not-sent")
             finally:
                 try:
-                    exchange.abort()
+                    if exchange.reply is not None:
+                        exchange._close(graceful=True)
+                    else:
+                        exchange.abort()
                 except Exception:
                     exchange.closed_verified = False
                 exchange.completed_mono = time.monotonic()
@@ -680,7 +700,8 @@ class HomeAssistantClient:
                  budget=None, controller="reference", controller_spacing=.5,
                  verify_observation=None, dedicated_user=None, recovery_store=None,
                  observe_recovery=None):
-        if not isinstance(binding, HABinding) or not _number(controller_spacing, .5, 60):
+        if (not isinstance(binding, HABinding) or not _number(controller_spacing, .5, 60)
+                or not isinstance(light, str) or re.fullmatch(r"[a-z0-9-]{1,24}", light) is None):
             raise AdapterError("bad-request")
         self.binding, self._io, self._clock = binding, io, clock
         self._budget = budget if budget is not None else _SHARED_BUDGET
@@ -711,7 +732,15 @@ class HomeAssistantClient:
         self._request_active = False
         self.binding_signature = revision([binding.entities,
             asdict(binding.profile) if binding.bound else None, dedicated_user])
-        self.recovery = HARecoveryJournal(recovery_store, self.binding_signature)
+        self.recovery = HARecoveryJournal(recovery_store, self.binding_signature,
+            window_for=binding.profile.window_for if binding.bound else None)
+        if not self.recovery.failed and self.recovery.value["pending"] and not self.recovery.value["quarantined"]:
+            # A crash can happen after the durable pre-send marker and before
+            # the caller had a chance to create an uncertainty epoch.
+            try:
+                self.recovery.quarantine()
+            except AdapterError:
+                pass
         self._observe_recovery = observe_recovery
         self._drains = {}
         self._drain_epochs = {}
@@ -723,8 +752,20 @@ class HomeAssistantClient:
         self._intent = {}
         self._monitor_until = self._clock().mono + 600 if self.recovery.value["cleared"] else 0
         self.clearance_mode = None
-        self.last_dispatch = DispatchResult("not-sent")
-        self.last_identifier = None
+        self._completed_clearance = None
+        restored = tuple(self.recovery.value["pending"])
+        self._identifiers = {key: i for i, key in enumerate(restored, 1)}
+        self._dispatch_ordinal = len(restored)
+        self.dispatches = deque((DispatchRecord(i, self.recovery.value["epoch"], "uncertain")
+            for i in self._identifiers.values()), maxlen=128)
+        self._request_local = threading.local()
+        self._last_suspicion_mono = started if self.recovery.value["backoff"]["k"] or self.recovery.value["backoff"]["active"] else None
+        self._suspicion_origin = started
+        if self._last_suspicion_mono is not None:
+            try:
+                self.recovery.change(lambda value: value["backoff"].update(last_suspicion_wall=self._clock().wall))
+            except AdapterError:
+                pass
 
     @property
     def stream_healthy(self):
@@ -735,8 +776,9 @@ class HomeAssistantClient:
         user = self.dedicated_user
         return (not self.recovery.failed and user == self._bound_user and isinstance(user, str)
                 and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", user) is not None
-                and (callable(self._observe_recovery) or self.binding.bound
-                     and self.binding.profile.observation_rule in ("reported", "continuous-events", "direct-hue")))
+                and self.binding.bound
+                and (callable(self._hue_recovery) if self.binding.profile.observation_rule == "direct-hue" else
+                     callable(self._observe_recovery) or self.binding.profile.observation_rule in ("reported", "continuous-events")))
 
     def validate_selection(self):
         """Pure pre-commit route gate; failure changes no route or lease."""
@@ -807,13 +849,39 @@ class HomeAssistantClient:
         return True, None
 
     def request(self, method, path, body=None, *, deadline=None, is_current=lambda: True):
-        reply = self._request(method, path, body, deadline=deadline, is_current=is_current)
-        return reply.value if isinstance(reply, _ReadReply) else reply
+        if method != "POST":
+            reply = self._request(method, path, body, deadline=deadline, is_current=is_current)
+            return reply.value if isinstance(reply, _ReadReply) else reply
+        self._request_local.identifier = None
+        try:
+            result = self._request(method, path, body, deadline=deadline, is_current=is_current)
+        except AdapterError as exc:
+            outcome = getattr(exc, "outcome", "not-sent")
+            epoch = None
+            if outcome == "uncertain":
+                try:
+                    epoch = self.recovery.quarantine()
+                except AdapterError:
+                    epoch = max(1, self.recovery.value["epoch"] + 1)
+            result = DispatchResult(outcome, cancelled=outcome == "uncertain",
+                quarantine_epoch=epoch, error=exc.word)
+        identifier = self._request_local.identifier
+        with self._state_lock:
+            if identifier is not None:
+                self._dispatch_ordinal += 1
+                self._identifiers[identifier] = self._dispatch_ordinal
+                self.dispatches.append(DispatchRecord(self._dispatch_ordinal,
+                    result.quarantine_epoch or self.recovery.value["epoch"], result.outcome,
+                    draining=identifier in self._drains))
+                if identifier in self._drains:
+                    self._drain_epochs[identifier] = result.quarantine_epoch
+                # Bound settled private identifier accounting too.
+                retained = {r.ordinal for r in self.dispatches}
+                self._identifiers = {key: ordinal for key, ordinal in self._identifiers.items()
+                                     if ordinal in retained or key in self._drains}
+        return result
 
     def _request(self, method, path, body=None, *, deadline=None, is_current=lambda: True):
-        if method == "POST":
-            self.last_dispatch = DispatchResult("not-sent")
-            self.last_identifier = None
         if self._closed:
             raise AdapterError("device-unreachable")
         write, entity = self.validate_call(method, path, body)
@@ -830,7 +898,7 @@ class HomeAssistantClient:
             self.validate_call(method, path, body)
             if write:
                 identifier = uuid.uuid4().hex
-                self.last_identifier = identifier
+                self._request_local.identifier = identifier
                 try:
                     self.recovery.mark(identifier, path.rsplit("/", 1)[-1], body)
                 except AdapterError:
@@ -869,7 +937,7 @@ class HomeAssistantClient:
         except AdapterError as exc:
             if identifier and getattr(exc, "exchange", None) is not None:
                 self._drains[identifier] = exc.exchange
-            outcome = getattr(exc, "outcome", "rejected" if exc.word == "needs-secret"
+            outcome = getattr(exc, "outcome", "definitely-rejected" if exc.word == "needs-secret"
                               else "uncertain" if write and attempted else "not-sent")
             failure = "ambiguous-command" if outcome == "uncertain" else exc.word
         except Exception:
@@ -879,29 +947,25 @@ class HomeAssistantClient:
             if failure == "needs-secret":
                 self._revoke()
             if write:
-                self.last_dispatch = DispatchResult(outcome)
                 if identifier and outcome != "uncertain":
                     self._retire(identifier)
             raise HARequestError(failure, outcome)
         if reply.status in (401, 403):
             self._revoke()
-            self.last_dispatch = DispatchResult("rejected") if write else self.last_dispatch
             if identifier:
                 self._retire(identifier)
-            raise HARequestError("needs-secret", "rejected")
+            raise HARequestError("needs-secret", "definitely-rejected")
         if reply.status == 429:
             self._http_failures += 1
             retry = reply.retry_after
             self._blocked_until = self._clock().mono + (retry if _number(retry, 0, 60)
                 else (1, 2, 4, 8, 16, 30)[min(self._http_failures - 1, 5)])
-            self.last_dispatch = DispatchResult("rejected") if write else self.last_dispatch
             if identifier:
                 self._retire(identifier)
-            raise HARequestError("device-unreachable", "rejected")
+            raise HARequestError("device-unreachable", "definitely-rejected")
         if reply.status != 200:
             uncertain = write and reply.status not in (400, 404, 422)
-            outcome = "uncertain" if uncertain else "rejected"
-            self.last_dispatch = DispatchResult(outcome) if write else self.last_dispatch
+            outcome = "uncertain" if uncertain else "definitely-rejected"
             if identifier and not uncertain:
                 self._retire(identifier)
             raise HARequestError("ambiguous-command" if uncertain else "device-unreachable", outcome)
@@ -909,17 +973,16 @@ class HomeAssistantClient:
         self._http_failures = 0
         if write:
             if not isinstance(reply.value, list):
-                self.last_dispatch = DispatchResult("uncertain")
                 raise HARequestError("ambiguous-command", "uncertain")
-            self.last_dispatch = DispatchResult("accepted", cancelled=not current() or self._clock().mono >= deadline)
+            cancelled = not current() or self._clock().mono >= deadline
             if identifier:
                 self._retire(identifier)
-            if self.recovery.failed:
-                self.last_dispatch = DispatchResult("accepted", True)
-            if not self.last_dispatch.cancelled:
+            cancelled = cancelled or self.recovery.failed
+            if not cancelled:
                 for e in body["entity_id"]:
                     self._intent[e] = (path.rsplit("/", 1)[-1], deepcopy(body))
-            return []  # acceptance only; discard changed-state payloads
+            return DispatchResult("accepted", cancelled=cancelled,
+                error="deadline-exceeded" if cancelled else None)
         if self._clock().mono >= deadline or not current():
             raise HARequestError("deadline-exceeded", "not-sent")
         if entity:
@@ -953,13 +1016,15 @@ class HomeAssistantClient:
                         _changed_states(reply.value, self.binding.entities)
                         outcome = "accepted"
                     elif reply.status in (400, 401, 403, 404, 422, 429):
-                        outcome = "rejected"
+                        outcome = "definitely-rejected"
                 except Exception:
                     pass
             epoch = self._drain_epochs.pop(identifier, None)
             self.late_outcomes.append((identifier, outcome, epoch))
-            if epoch == self.recovery.value["epoch"]:
-                self.last_dispatch = DispatchResult(outcome, True, epoch)
+            ordinal = self._identifiers.get(identifier)
+            with self._state_lock:
+                self.dispatches = deque((replace(r, outcome=outcome, draining=False, late_reply=True)
+                    if r.ordinal == ordinal else r for r in self.dispatches), maxlen=128)
             if exchange.closed_verified and identifier in self.recovery.value["pending"]:
                 self._closed_dispatches[identifier] = exchange.completed_mono
             # A late reply reclassifies; it cannot retire quarantine or prove
@@ -1077,30 +1142,37 @@ class HomeAssistantClient:
             return None
         return HADeviceEvidence(epoch, binding, profile.version, started, self._clock(), states)
 
+    def _reset_backoff(self):
+        if self._last_suspicion_mono is not None and self._clock().mono - self._last_suspicion_mono >= 86400:
+            self.recovery.change(lambda value: value["backoff"].update(k=0))
+            self._last_suspicion_mono = None
+
     def relaxed_observation(self, epoch, *, deadline, is_current):
         self.drain_replies()
+        self._reset_backoff()
         value = self.recovery.value
-        pending = value["pending"]
-        if (self.recovery.failed or value["disabled"] or not pending or epoch != value["epoch"]
-                or set(pending) - self._closed_dispatches.keys()):
+        pending, backoff = value["pending"], value["backoff"]
+        if (self.recovery.failed or epoch != value["epoch"] or not is_current()
+                or not (pending or backoff["active"]) or set(pending) - self._closed_dispatches.keys()):
             return None
         try:
             transitions = [command["body"].get("transition", 0) for command in pending.values()]
             if any(not _number(t, 0, 3600) for t in transitions):
                 return None
-            transition = max(transitions)
-            window = self.binding.profile.window_for(transition)
+            normal = max(self.binding.profile.window_for(max(transitions, default=0)),
+                         backoff["normal_window"] if backoff["active"] else 0)
+            window = self.binding.profile.backed_off_window(normal, backoff["k"]) if backoff["active"] else normal
         except (TypeError, ValueError):
             return None
-        after = max(self._closed_dispatches[key] for key in pending) + window
+        after = self._suspicion_origin + window if backoff["active"] else 0
+        if pending:
+            after = max(after, max(self._closed_dispatches[key] for key in pending) + window)
         if self.binding.profile.observation_rule == "continuous-events" and not callable(self._observe_recovery):
             if self._continuous_since is None:
                 self.disconnect()
                 self.subscribe(deadline=deadline)
             if self._continuous_since is None:
                 return None
-            # A startup or stream gap may establish continuity only later than
-            # the socket closure. Restart the FULL S at that later boundary.
             after = max(after, self._continuous_since + window)
         if self._clock().mono < after:
             return None
@@ -1109,41 +1181,97 @@ class HomeAssistantClient:
     def record_clearance(self, epoch, states, *, mode):
         if self.recovery.failed or epoch != self.recovery.value["epoch"]:
             raise AdapterError("device-unreachable")
+        baseline = {e: s[0] for e, s in states.items()}
         def update(value):
             if value["epoch"] != epoch:
                 raise AdapterError("deadline-exceeded")
+            # A suspicion recovery retains only the commands not already used
+            # by a suspicion. No pending dispatch is needed for this epoch.
+            commands = list(value["pending"].values())
+            if value["backoff"]["active"] and value["cleared"]:
+                commands = (commands + value["cleared"]["commands"])[:128]
             value["cleared"] = dict(mode=mode, epoch=epoch, profile=self.binding.profile.version,
-                commands=list(value["pending"].values()), baseline=deepcopy(baseline),
-                diagnostic_until_wall=self._clock().wall + 600)
+                commands=commands, baseline=deepcopy(baseline), diagnostic_until_wall=self._clock().wall + 600)
             value["pending"] = {}
             value["quarantined"] = False
-        # Moments are stored as neutral state snapshots, not reused clocks.
-        baseline = {e: s[0] for e, s in states.items()}
-        self.recovery.change(lambda value: update(value))
+            value["backoff"]["active"] = False
+        self.recovery.change(update)
+        if self.recovery.value["epoch"] != epoch or self.recovery.value["quarantined"]:
+            raise AdapterError("deadline-exceeded")
+        self._completed_clearance = (epoch, deepcopy(states), mode)
+        # Qualifying actual evidence also refreshes the private dispatch
+        # validation cache, so a new Start after a long S can proceed.
+        self._states.update(deepcopy(states))
         self._closed_dispatches.clear()
-        # Store only JSON values (the in-memory fixtures obey the same schema).
         self.clearance_mode = mode
         self._monitor_until = self._clock().mono + 600
-        self._intent = {e: ("observed", deepcopy(s)) for e, s in baseline.items()}
+        self._intent = {e: ("observed", deepcopy(state)) for e, state in baseline.items()}
+        if mode == "cleared by relaxation":
+            with self._state_lock:
+                self.dispatches = deque((replace(r, cleared_by_relaxation=True)
+                    if r.epoch == epoch else r for r in self.dispatches), maxlen=128)
+
+    @staticmethod
+    def _control(state):
+        attrs = state.get("attributes", {})
+        keys = ("brightness", "effect", "color_mode", "hs_color", "xy_color", "rgb_color",
+                "rgbw_color", "rgbww_color", "color_temp_kelvin")
+        return state.get("state"), {k: attrs[k] for k in keys if k in attrs}
 
     def suspected_late_write(self, *, deadline, is_current):
+        self._reset_backoff()
         record = self.recovery.value["cleared"]
         if not record or record["mode"] != "cleared by relaxation" or self._clock().mono > self._monitor_until:
             return False
+        epoch = self.recovery.value["epoch"]
         after = self._recovery_anchor[0][3] if self._recovery_anchor else self._clock().mono
-        states = self._device_evidence(self.recovery.value["epoch"], after, deadline, is_current)
-        if states is None:
+        states = self._device_evidence(epoch, after, deadline, is_current)
+        if states is None or not is_current() or self.recovery.value["epoch"] != epoch:
             return False
-        for command in record["commands"]:
+        baseline = {e: s[0] for e, s in states.items()}
+        matched = []
+        for index, command in enumerate(record["commands"]):
             for entity in command["body"]["entity_id"]:
-                state = states[entity][0]
+                state = baseline[entity]
+                previous = record["baseline"].get(entity)
                 intent = self._intent.get(entity)
-                matches_intent = intent is not None and (state == intent[1] if intent[0] == "observed"
-                    else self._matches(intent[0], intent[1], state))
-                if self._matches(command["service"], command["body"], state) and not matches_intent:
-                    self.recovery.change(lambda value: value.update(disabled=True))
-                    return True
-        return False
+                matches_intent = intent is not None and (self._control(state) == self._control(intent[1])
+                    if intent[0] == "observed" else self._matches(intent[0], intent[1], state))
+                if (previous is not None and self._control(previous) != self._control(state)
+                        and self._matches(command["service"], command["body"], state) and not matches_intent):
+                    matched.append(index)
+                    break
+        if not matched:
+            if any(self._control(record["baseline"].get(e, {})) != self._control(state)
+                   for e, state in baseline.items()):
+                def remember(value):
+                    if value["epoch"] != epoch or not is_current():
+                        raise AdapterError("deadline-exceeded")
+                    value["cleared"]["baseline"] = deepcopy(baseline)
+                self.recovery.change(remember)
+            return False
+        now = self._clock()
+        def update(value):
+            if value["epoch"] != epoch or not is_current():
+                raise AdapterError("deadline-exceeded")
+            normal = max(self.binding.profile.window_for(record["commands"][i]["body"].get("transition", 0))
+                         for i in matched)
+            normal = max(normal, value["backoff"]["normal_window"] if value["backoff"]["active"] else 0)
+            k = min(value["backoff"]["k"] + 1, 2**63 - 1)
+            value["epoch"] += 1
+            value["quarantined"] = True
+            value["backoff"].update(k=k, last_suspicion_wall=now.wall, normal_window=normal, active=True)
+            value["cleared"]["baseline"] = deepcopy(baseline)
+            value["cleared"]["commands"] = [c for i, c in enumerate(record["commands"]) if i not in matched]
+            entry = dict(code="suspected-late-write", light=self._light, k=k, epoch=value["epoch"], at=now.wall)
+            value["incidents"] = (value["incidents"] + [entry])[-32:]
+        self.recovery.change(update)
+        self._last_suspicion_mono = self._suspicion_origin = now.mono
+        self._intent = {e: ("observed", deepcopy(state)) for e, state in baseline.items()}
+        self._recovery_anchor = None
+        logging.getLogger(__name__).warning("suspected-late-write light=%s k=%d epoch=%d",
+            self._light, self.recovery.value["backoff"]["k"], self.recovery.value["epoch"])
+        return True
 
     def states(self, *, deadline, is_current=lambda: True):
         result = {}
@@ -1349,7 +1477,7 @@ class HomeAssistantClient:
             with self._state_lock:
                 if self._pending:
                     for entity, observation in tuple(changes.items()):
-                        if (observation[0]["state"] in ("unknown", "unavailable")
+                        if (observation[0]["state"] in ("off", "unknown", "unavailable")
                                 or entity == self.binding.guard and observation[0]["state"] != "off"):
                             self._buffered.pop(entity, None)
                             continue  # safety signals never wait for correlation
@@ -1505,6 +1633,62 @@ def _rgb(colour, *, channels_only=False):
     return channels if channels_only else [round(255*c) for c in channels]
 
 
+def _snapshot(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return run
+
+
+def _mutation(*, passive=False):
+    def decorate(method):
+        @wraps(method)
+        def run(self, *args, context=None, **kwargs):
+            if self.config.listed_only and not passive:
+                return self._result("not-sent", error="listed-only")
+            cancelled = method.__name__ == "set_power" and kwargs.get("stop") is True
+            if cancelled:
+                self._cancel_local()
+            previous = getattr(self._operations, "current", None)
+            operation = SimpleNamespace(components=[], cancelled=cancelled, context=context, current=self._fence())
+            self._operations.current = operation
+            try:
+                self._check_context(context)
+                value = method(self, *args, **kwargs)
+                self._check_context(context)
+                if isinstance(value, DispatchResult):
+                    return value
+                return self._result("accepted", cancelled=operation.cancelled,
+                    components=tuple(operation.components),
+                    frame=deepcopy(value) if isinstance(value, dict) else None,
+                    pairing=value if isinstance(value, PairingReply) else None)
+            except AdapterError as exc:
+                parts = tuple(operation.components)
+                outcome = ("uncertain" if "uncertain" in parts else "accepted" if parts and all(
+                    c == "accepted" for c in parts) else "known-partial" if "accepted" in parts
+                    else "definitely-rejected" if "definitely-rejected" in parts else "not-sent")
+                if any(c in ("accepted", "uncertain") for c in parts):
+                    self._cancel_local()
+                    operation.cancelled = True
+                return self._result(outcome, error="ambiguous-command" if outcome == "uncertain" else exc.word,
+                    cancelled=operation.cancelled, components=parts)
+            except Exception:
+                parts = tuple(operation.components)
+                sent = any(c in ("accepted", "uncertain") for c in parts)
+                if sent:
+                    self._cancel_local()
+                outcome = ("uncertain" if "uncertain" in parts else "accepted" if parts and all(
+                    c == "accepted" for c in parts) else "known-partial" if "accepted" in parts
+                    else "definitely-rejected" if "definitely-rejected" in parts else "not-sent")
+                return self._result(outcome, error="ambiguous-command" if outcome == "uncertain" else "internal",
+                    cancelled=operation.cancelled or sent, components=parts)
+            finally:
+                self._operations.current = previous
+        return run
+    return decorate
+
+
 class HomeAssistantAdapter:
     """One logical light on an explicitly selected HA route.
 
@@ -1520,6 +1704,8 @@ class HomeAssistantAdapter:
         if (config.mode != "home-assistant" and not (config.fallback and selected_fallback)
                 or not isinstance(client, HAClient)):
             raise AdapterError("unsupported")
+        if config.adapter == "hue":
+            client._hue_recovery = getattr(hue_guard, "read_light_state", None)
         if selected_fallback:
             client.validate_selection()
         self.config, self.client, self.clock = config, client, clock
@@ -1543,23 +1729,24 @@ class HomeAssistantAdapter:
         self._refreshing, self._command = threading.Lock(), threading.Lock()
         self._quarantine_epoch = 0
         self._seen_states = {}
-        self.last_dispatch = DispatchResult("not-sent")
-        self.component_outcomes = ()
-        self._component_ids = []
+        self._reconciliation = None
         self._hue_guard = hue_guard
-        if config.adapter == "hue":
-            client._hue_recovery = getattr(hue_guard, "read_light_state", None)
         self._health_due = False
-        self._request_context = threading.local()
+        self._operations = threading.local()
         self._intent_serial = 0
         client._recovery_event_drain = self._drain_recovery_events
         recovery = getattr(client, "recovery", None)
-        if bound and recovery is not None:
+        if recovery is not None and not recovery.failed:
             self._quarantine_epoch = recovery.value["epoch"]
             if recovery.failed or recovery.value["pending"] or recovery.value["quarantined"]:
                 self._obs = replace(self._obs, ambiguous=True)
                 # Startup cannot reuse a previous process's close/timing state.
 
+    @property
+    def _request_context(self):
+        return getattr(self._operations, "current", None)
+
+    @_snapshot
     def observe(self):
         now = self.clock()
         guard_known, external = self._obs.guard_known, self._obs.external_sync
@@ -1573,6 +1760,7 @@ class HomeAssistantAdapter:
                        ha_usable=self._obs.ha_usable and not self.client.recovery.failed,
                        guard_known=guard_known, external_sync=external)
 
+    @_snapshot
     def truth(self, *, at=None):
         # Use the caller's single captured snapshot time for guard age too.
         now = at or self.clock()
@@ -1583,6 +1771,7 @@ class HomeAssistantAdapter:
             obs = replace(obs, guard_known=known, external_sync=bool(known and self._guard[0] == "on"))
         return connection_truth(self.config, obs, now)
 
+    @_snapshot
     def capabilities(self, *, at=None):
         now = at or self.clock()
         truth = self.truth(at=now)
@@ -1590,9 +1779,11 @@ class HomeAssistantAdapter:
         return capabilities(self.config, truth, supported, False,
             bool(self._effects and not self._effects_invalid and self._effects.list_valid(now)))
 
+    @_snapshot
     def read_layout(self, *, at=None):
         return Layout("unsupported", reason="home-assistant")
 
+    @_snapshot
     def read_effects(self, *, at=None):
         now = at or self.clock()
         if self._effects_invalid:
@@ -1608,6 +1799,7 @@ class HomeAssistantAdapter:
             return Effects("unavailable", reason="size-limit")
         return deepcopy(result)
 
+    @_snapshot
     def read_frame(self):
         if self.config.adapter == "pendant":
             raise AdapterError("unsupported")
@@ -1618,11 +1810,99 @@ class HomeAssistantAdapter:
         return lambda: (self._generation == generation and not self._obs.closing
                         and self.client.binding is self._binding and self._parent_current())
 
-    def cancel(self):
-        """Invalidate old callbacks/frames without a light command."""
+    def _cancel_local(self):
         with self._lock:
             self._generation += 1
             self._frame = None
+        if getattr(self, "_request_context", None) is not None:
+            self._request_context.cancelled = True
+
+    def _result(self, outcome, **kwargs):
+        kwargs.setdefault("quarantine_epoch", self._quarantine_epoch if self._obs.ambiguous else None)
+        return DispatchResult(outcome, **kwargs)
+
+    def _check_context(self, context):
+        if (not isinstance(context, DispatchContext) or not _number(context.deadline, 0, math.inf)
+                or self.clock().mono >= context.deadline or context.is_current() is not True):
+            raise AdapterError("deadline-exceeded")
+
+    @_snapshot
+    def cancel(self):
+        if self.config.listed_only:
+            return self._result("not-sent", error="listed-only")
+        self._cancel_local()
+        return self._result("accepted", cancelled=True)
+
+    @_snapshot
+    def clear_frame(self):
+        if self.config.listed_only:
+            return self._result("not-sent", error="listed-only")
+        self._frame = None
+        return self._result("accepted")
+
+    @property
+    def verified_direct(self):
+        return False
+
+    @_snapshot
+    def connection_refusal(self, *, mode, fallback):
+        if self.config.listed_only:
+            return "listed-only"
+        if mode not in ("direct", "home-assistant") or type(fallback) is not bool:
+            return "bad-request"
+        if (mode == "home-assistant" or fallback) and not self.observe().ha_bound:
+            return "ha-unbound"
+        if mode == "direct" and self.config.mode != "direct":
+            return "unsupported"  # Direct transport is a different adapter.
+        return None
+
+    @_snapshot
+    def configure_connection(self, *, mode, fallback):
+        refusal = self.connection_refusal(mode=mode, fallback=fallback)
+        if refusal:
+            return self._result("not-sent", error=refusal)
+        self.config = replace(self.config, mode=mode, fallback=fallback)
+        return self._result("accepted")
+
+    @_snapshot
+    def effect_list_valid(self, *, at):
+        return bool(self._effects and not self._effects_invalid and self._effects.list_valid(at))
+
+    @_snapshot
+    def snapshot(self):
+        with self.client._state_lock:
+            records = tuple(self.client.dispatches)
+        quarantine = None
+        if self._obs.ambiguous:
+            quarantine = QuarantineState(self._quarantine_epoch, "home-assistant",
+                tuple(f"entity:{i}" for i, _ in enumerate(self._binding.entities)),
+                tuple(r.ordinal for r in records if r.epoch <= self._quarantine_epoch), self.client.binding_signature)
+        return deepcopy(AdapterSnapshot(self.observe(), self._generation, quarantine, self._reconciliation, records))
+
+    @_mutation()
+    def publish_frame(self, frame):
+        with self._lock:
+            previous = deepcopy(self._frame)
+            candidate = deepcopy(frame)
+            if not previous or not isinstance(candidate, dict) or set(candidate) != {"sent", "samples"}:
+                raise AdapterError("bad-request")
+            if not isinstance(candidate["sent"], dict):
+                raise AdapterError("bad-request")
+            program = candidate["sent"].get("program")
+            if not isinstance(program, str) or not re.fullmatch(r"[a-z0-9-]{1,24}", program):
+                raise AdapterError("bad-request")
+            expected = deepcopy(previous)
+            expected["sent"]["program"] = program
+            sent = {k: v for k, v in expected["sent"].items() if k != "frame"}
+            expected["sent"]["frame"] = revision(dict(sent=sent, samples=expected["samples"]))
+            if candidate != expected:
+                raise AdapterError("bad-request")
+            require_fits(dict(contract_version=3, light=self.config.light, frame=candidate))
+            self._check_context(self._request_context.context)
+            if not self._request_context.current():
+                raise AdapterError("deadline-exceeded")
+            self._frame = candidate
+            return deepcopy(candidate)
 
     def update_guard(self, *, external_sync, known=True):
         """Private verified controller ownership signal; never an HA command."""
@@ -1630,11 +1910,11 @@ class HomeAssistantAdapter:
             raise AdapterError("bad-request")
         with self._lock:
             if external_sync or not known:
-                self.cancel()
+                self._cancel_local()
             self._obs = replace(self._obs, external_sync=external_sync, guard_known=known)
 
     def close(self):
-        self.cancel()
+        self._cancel_local()
         self._obs = replace(self._obs, closing=True, ha_usable=False)
         self.client.close()
 
@@ -1671,71 +1951,45 @@ class HomeAssistantAdapter:
             self._guard = None
             raise AdapterError("sync-unknown") from None
         if external:
-            self.cancel()
+            self._cancel_local()
             raise AdapterError("syncing")
 
+    @_mutation(passive=True)
     def refresh(self, surface):
         if surface not in ("health", "layout", "effect-list", "current"):
             raise AdapterError("bad-request")
-        if surface == "layout" or self._obs.closing or not self.observe().ha_bound:
+        if surface == "layout":
             return
+        if not self.observe().ha_bound:
+            raise AdapterError("ha-unbound")
+        if self._obs.closing:
+            raise AdapterError("device-unreachable")
         # A scheduler collision is a skipped observation, never an outage. The
         # transport permit is per request, so commands can run between reads.
         if getattr(self.client, "_request_active", False):
             if surface == "health":
                 self._health_due = True
-            return
+            raise AdapterError("deadline-exceeded")
         if not self._refreshing.acquire(blocking=False):
-            return
+            raise AdapterError("deadline-exceeded")
         try:
-            self._refresh(surface)
+            return self._refresh(surface)
         finally:
             self._refreshing.release()
 
     def _refresh(self, surface):
-        deadline, current = self.clock().mono + 10, self._fence()
+        context = self._request_context.context
+        deadline = context.deadline
+        current = lambda: self._request_context.current() and context.is_current() is True
         self.client.drain_replies()
-        self._late_components()
         self._drain_recovery_events()
         if self._obs.ambiguous:
-            epoch = self._quarantine_epoch
-            current = lambda: (self._quarantine_epoch == epoch and self._obs.ambiguous
-                               and not self._obs.closing and self.client.binding is self._binding)
-            try:
-                states = self.client.reconciliation(epoch, deadline=deadline, is_current=current)
-                mode = "proof"
-                if states is None:
-                    states = self.client.relaxed_observation(epoch, deadline=deadline, is_current=current)
-                    mode = "cleared by relaxation"
-                    self._late_components()
-                continuous = self.client._continuous_since
-                self._drain_recovery_events()
-                if (self.client.binding.profile.observation_rule == "continuous-events"
-                        and not callable(self.client._observe_recovery)
-                        and (continuous is None or continuous != self.client._continuous_since)):
-                    states = None
-                if states is not None and self.config.adapter == "hue":
-                    self._guard_read(deadline, current)
-            except AdapterError:
-                return
-            if states is not None:
-                with self._lock:
-                    if not current():
-                        return
-                    try:
-                        self.client.record_clearance(epoch, states, mode=mode)
-                    except AdapterError:
-                        return
-                    self._states = {e: states[e] for e in self.client.binding.entities}
-                    self._derive_support()
-                    self._seen_states = deepcopy(self._states)
-                    self._obs = replace(self._obs, ambiguous=False, ha_usable=True,
-                                        ha_health=self.clock().mono)
-                    self._frame = None
-            return
+            return self._reconcile(self._quarantine_epoch, context)
         if self.client.suspected_late_write(deadline=deadline, is_current=current):
-            self._quarantine()
-            self._on_foreign()
+            running = self._frame is not None
+            self._quarantine(epoch=self.client.recovery.value["epoch"])
+            if running:
+                self._on_foreign()
             return
         if surface == "health":
             self._obs = replace(self._obs, checked_at=self.clock().wall)
@@ -1764,21 +2018,82 @@ class HomeAssistantAdapter:
                 self._cache_effects(states, include_list=False)
             if not usable:
                 self._obs = replace(self._obs, ha_health=None, ha_usable=False)
-                self.cancel()
+                self._cancel_local()
         except AdapterError as exc:
             if not current():
-                return  # an obsolete refresh cannot clear a newer generation
+                raise AdapterError("deadline-exceeded") from None
             if exc.word == "deadline-exceeded":
-                return  # local permit/budget/fence refusal changes no freshness
+                raise  # local permit/budget/fence refusal changes no freshness
             if exc.word not in ("syncing", "sync-unknown") and (surface == "health" or exc.word == "needs-secret"):
                 self._obs = replace(self._obs, ha_health=None, ha_usable=False)
-                self.cancel()
+                self._cancel_local()
             if self._effects:
                 if surface == "effect-list":
                     self._list_failed = True
                 elif surface == "current":
                     self._current_failed = True
                 self._effects = replace(self._effects, failed=True)
+            raise
+
+    @_mutation(passive=True)
+    def reconcile(self, *, epoch):
+        if type(epoch) is not int or epoch != self._quarantine_epoch or not self._obs.ambiguous:
+            raise AdapterError("deadline-exceeded")
+        return self._reconcile(epoch, self._request_context.context)
+
+    def _reconcile(self, epoch, context):
+        deadline = context.deadline
+        current = lambda: (self._quarantine_epoch == epoch and self._obs.ambiguous
+            and self.client.binding is self._binding and context.is_current() is True
+            and self.clock().mono < deadline and not self._obs.closing)
+        completed = self.client._completed_clearance
+        committed = bool(completed and completed[0] == epoch and self.client.recovery.value["epoch"] == epoch
+                         and not self.client.recovery.value["quarantined"])
+        if committed:
+            _, states, mode = completed
+        else:
+            if self.client.suspected_late_write(deadline=deadline, is_current=current):
+                self._quarantine(epoch=self.client.recovery.value["epoch"])
+                return
+            states = self.client.reconciliation(epoch, deadline=deadline, is_current=current)
+            mode = "proof"
+            if states is None:
+                states = self.client.relaxed_observation(epoch, deadline=deadline, is_current=current)
+                mode = "cleared by relaxation"
+            continuous = self.client._continuous_since
+            self._drain_recovery_events()
+            if (self.client.binding.profile.observation_rule == "continuous-events"
+                    and not callable(self.client._observe_recovery)
+                    and (continuous is None or continuous != self.client._continuous_since)):
+                states = None
+        if states is None:
+            return
+        if self.config.adapter == "hue":
+            self._guard_read(deadline, current)
+        if not current():
+            raise AdapterError("deadline-exceeded")
+        if not committed:
+            # Journal durability may wait on disk. Never hold a snapshot lock
+            # across it. A completed journal change can be adopted next tick
+            # if this caller's deadline expires during persistence.
+            self.client.record_clearance(epoch, states, mode=mode)
+        with self._lock:
+            if (not current() or self.client.recovery.value["epoch"] != epoch
+                    or self.client.recovery.value["quarantined"]):
+                raise AdapterError("deadline-exceeded")
+            observed = max((state[1] for state in states.values()), key=lambda at: at.mono)
+            normalized = {f"entity:{i}": dict(state=states[e][0]["state"],
+                attributes=deepcopy(self.client._control(states[e][0])[1]))
+                for i, e in enumerate(self.client.binding.entities)}
+            self._reconciliation = ReconciliationSnapshot(epoch, observed,
+                max((r.ordinal for r in self.client.dispatches), default=0), normalized,
+                mode == "proof", True, True, True, mode == "cleared by relaxation")
+            self._states = {e: states[e] for e in self.client.binding.entities}
+            self._derive_support()
+            self._seen_states = deepcopy(self._states)
+            # A delayed durable commit does not fabricate a new observation.
+            self._obs = replace(self._obs, ambiguous=False, ha_usable=True, ha_health=observed.mono)
+            self._frame = None
 
     def _drain_recovery_events(self):
         if (self.client.binding.profile.observation_rule != "continuous-events"
@@ -1870,7 +2185,7 @@ class HomeAssistantAdapter:
         if was_healthy and not self.client.stream_healthy:
             self._guard = None
             if self._frame is not None:
-                self.cancel()
+                self._cancel_local()
                 self._on_foreign()
         guard = self.client.binding.guard
         for entity, observation in changes.items():
@@ -1879,7 +2194,7 @@ class HomeAssistantAdapter:
                 # HA may invalidate an independent guard; it never renews it.
                 if state["state"] != "off":
                     self._guard = None
-                    self.cancel()
+                    self._cancel_local()
                     self._on_foreign()
             elif entity in self.client.binding.entities:
                 self._states[entity] = observation
@@ -1911,7 +2226,7 @@ class HomeAssistantAdapter:
                     and (off or observation[0]["state"] in ("unknown", "unavailable")
                          or classification == "foreign"
                          or classification != "echo" and not (associated or exact))):
-                self.cancel()
+                self._cancel_local()
                 self._on_foreign()
 
     def _allow(self):
@@ -1953,142 +2268,82 @@ class HomeAssistantAdapter:
         return fields
 
     def _publish(self, samples, settings, effect=None):
-        sent = dict(at=round(self.clock().wall, 4), route="home-assistant", **asdict(settings),
+        sent = dict(at=self.clock().wall, route="home-assistant", **asdict(settings),
                     effect=asdict(effect) if effect else None, confirmation="response")
         if effect:
             sent["program"] = None
         public = [asdict(s) for s in samples]
+        sent = public_times(sent)
         result = dict(sent=dict(sent, frame=revision(dict(sent=sent, samples=public))), samples=public)
         require_fits(dict(contract_version=3, light=self.config.light, frame=result))
         return result
 
     def _dispatch(self, commands):
-        self.last_dispatch = DispatchResult("not-sent")
-        deadline = min(self.clock().mono + REQUEST_SECONDS,
-                       getattr(self._request_context, "deadline", math.inf))
-        origin = getattr(self._request_context, "current", self._fence())
+        context = self._request_context.context
+        deadline = context.deadline
+        origin = self._request_context.current
+        self._request_context.components = ["not-sent"] * len(commands)
         for service, body in commands:
             self.client.validate_call("POST", "/api/services/light/" + service, body)
         with self._lock:
             self._intent_serial += 1
             serial = self._intent_serial
-        current = lambda: origin() and self._intent_serial == serial
+        current = lambda: origin() and context.is_current() is True and self._intent_serial == serial and self.clock().mono < deadline
         if self._health_due or not fresh(self._obs.ha_health, self.clock().mono, 10):
-            self.refresh("health")  # reserve observations between logical frames
+            self._refresh("health")
         if not self._command.acquire(timeout=max(0, deadline - self.clock().mono)):
             raise AdapterError("deadline-exceeded")
         try:
             if not current():
                 raise AdapterError("deadline-exceeded")
-            current = self._dispatch_locked(commands, deadline, current)
+            self._dispatch_locked(commands, deadline, current)
         except BaseException:
             self._command.release()
             raise
-        # Keep the separate intent permit through snapshot publication. Releasing
-        # it between handoff and commit could let an older receipt replace a
-        # newer command's frame. No cache lock spans network I/O or rate waits.
         current.release = self._command.release
         return current
 
-    def _quarantine(self):
-        with self._lock:
-            self.cancel()
+    def _quarantine(self, *, epoch=None):
+        self._cancel_local()
+        if epoch is None:
             try:
-                self._quarantine_epoch = self.client.recovery.quarantine()
+                epoch = self.client.recovery.quarantine()
             except AdapterError:
-                self._quarantine_epoch += 1
-            for identifier in self.client._drains:
-                if identifier in self.client.recovery.value["pending"]:
-                    self.client._drain_epochs.setdefault(identifier, self._quarantine_epoch)
+                epoch = max(1, self._quarantine_epoch + 1)
+        with self._lock:
+            self._quarantine_epoch = max(self._quarantine_epoch, epoch)
             self._obs = replace(self._obs, ambiguous=True)
-            self.last_dispatch = DispatchResult("uncertain", True, self._quarantine_epoch)
 
-    def _dispatch_locked(self, commands, deadline, current=None):
-        """Prevalidate WHOLE batch, then fence and guard every REST handoff."""
-        current = current or self._fence()
-        self.component_outcomes = tuple(DispatchResult("not-sent") for _ in commands)
-        self._component_ids = [None] * len(commands)
-        # Protect all membership/fields before even a guard read or first write.
-        for service, body in commands:
-            self.client.validate_call("POST", "/api/services/light/" + service, body)
-        attempted = False
-        request_started = False
-        index = 0
-        try:
-            for index, (service, body) in enumerate(commands):
-                request_started = False
-                if not current():
-                    raise AdapterError("deadline-exceeded")
-                self._guard_read(deadline, current)
-                self._allow()
-                # Recheck ownership after rate-admission wait, immediately before
-                # the transport starts. No permission is reserved across a wait.
-                def fenced():
-                    return current() and self.truth().state == "ready"
-                request_started = True
-                self.client.request("POST", "/api/services/light/" + service, body,
-                                    deadline=deadline, is_current=fenced)
-                self._component(index, self.client.last_dispatch)
-                attempted = True
-                if (not current() or self.clock().mono >= deadline or self.truth().state != "ready"
-                        or self.client.last_dispatch.cancelled):
-                    self.last_dispatch = DispatchResult("accepted" if len(commands) == 1 else "partial", True)
-                    raise HARequestError("deadline-exceeded", self.last_dispatch.outcome)
-            return current
-        except AdapterError as exc:
-            if request_started:
-                self._component(index, self.client.last_dispatch)
-            self.component_outcomes = tuple(replace(c, cancelled=True) for c in self.component_outcomes)
-            if exc.word == "ambiguous-command":
+    def _dispatch_locked(self, commands, deadline, current):
+        for index, (service, body) in enumerate(commands):
+            if not current():
+                raise AdapterError("deadline-exceeded")
+            self._guard_read(deadline, current)
+            self._allow()
+            try:
+                result = self.client.request("POST", "/api/services/light/" + service, body,
+                    deadline=deadline, is_current=lambda: current() and self.truth().state == "ready")
+            except Exception:
+                self._request_context.components[index] = "uncertain"
                 self._quarantine()
-                word = "ambiguous-command"
-            else:
-                unavailable = exc.word == "device-unreachable" and getattr(exc, "outcome", None) == "not-sent"
-                if attempted or exc.word == "needs-secret" or unavailable:
-                    self.cancel()
-                if unavailable:
-                    self._obs = replace(self._obs, ha_health=None, ha_usable=False)
-                outcome = ("partial" if attempted and getattr(exc, "outcome", None) != "accepted"
-                           else getattr(exc, "outcome", "not-sent"))
-                self.last_dispatch = DispatchResult(outcome,
-                                                    cancelled=attempted or exc.word == "needs-secret" or unavailable)
-                word = exc.word
-        raise AdapterError(word)
-
-    def _component(self, index, result):
-        parts = list(self.component_outcomes)
-        parts[index] = result
-        self.component_outcomes = tuple(parts)
-        self._component_ids[index] = self.client.last_identifier
-
-    def _late_components(self):
-        changed = False
-        parts = list(self.component_outcomes)
-        for identifier, outcome, epoch in self.client.late_outcomes:
-            if epoch != self._quarantine_epoch or identifier not in self._component_ids:
-                continue
-            index = self._component_ids.index(identifier)
-            if parts[index].outcome != outcome:
-                parts[index] = DispatchResult(outcome, True, epoch)
-                changed = True
-        if not changed:
-            return
-        self.component_outcomes = tuple(parts)
-        outcomes = [p.outcome for p in parts]
-        aggregate = ("uncertain" if "uncertain" in outcomes else "accepted" if all(
-            o == "accepted" for o in outcomes) else "partial" if "accepted" in outcomes
-            else "rejected" if "rejected" in outcomes else "not-sent")
-        self.last_dispatch = DispatchResult(aggregate, True, self._quarantine_epoch)
+                raise AdapterError("ambiguous-command") from None
+            self._request_context.components[index] = result.outcome
+            if result.outcome == "uncertain":
+                self._quarantine(epoch=result.quarantine_epoch)
+            if result.error:
+                if result.error == "needs-secret":
+                    self._cancel_local()
+                raise AdapterError(result.error)
+            if not current() or self.truth().state != "ready" or result.cancelled:
+                raise AdapterError("deadline-exceeded")
 
     def _complete(self, candidate, current):
         try:
             with self._lock:
+                self._check_context(self._request_context.context)
                 if not current() or self.truth().state != "ready":
-                    self.last_dispatch = DispatchResult("accepted", True)
-                    self.component_outcomes = tuple(replace(c, cancelled=True) for c in self.component_outcomes)
                     raise AdapterError("deadline-exceeded")
                 self._frame = deepcopy(candidate)
-                self.last_dispatch = DispatchResult("accepted")
                 return deepcopy(candidate)
         finally:
             current.release()
@@ -2104,8 +2359,8 @@ class HomeAssistantAdapter:
                 groups.append((service, dict(entity_id=[entity], **values)))
         return groups
 
+    @_mutation()
     def apply_colours(self, frame: ColourFrame):
-        self.last_dispatch = DispatchResult("not-sent")
         self._preflight_guard()
         self._allow()
         if not self.capabilities().colour:
@@ -2130,8 +2385,8 @@ class HomeAssistantAdapter:
         current = self._dispatch(self._group(entities, fields))
         return self._complete(candidate, current)
 
+    @_mutation()
     def play_effect(self, effect, settings: PlaySettings):
-        self.last_dispatch = DispatchResult("not-sent")
         self._preflight_guard()
         self._allow()
         _settings(settings)
@@ -2148,11 +2403,11 @@ class HomeAssistantAdapter:
         current = self._dispatch(self._group(entities, fields))
         return self._complete(candidate, current)
 
-    def set_power(self, on, *, colour=None, brightness=200, transition=2):
-        self.last_dispatch = DispatchResult("not-sent")
+    @_mutation()
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False):
         if self.config.listed_only:
             raise AdapterError("listed-only")
-        if (type(on) is not bool or not _integer(brightness, 1, 254) or not _number(transition, 0, 3600)):
+        if (type(on) is not bool or type(stop) is not bool or not _integer(brightness, 1, 254) or not _number(transition, 0, 3600)):
             raise AdapterError("bad-request")
         if colour is not None:
             if (isinstance(colour, dict) and colour.keys() == {"hue", "sat"}
@@ -2161,7 +2416,7 @@ class HomeAssistantAdapter:
                 colour = dict(hue=round(colour["hue"], 1) % 360, sat=colour["sat"])
             elif not _valid_colour(colour):
                 raise AdapterError("bad-request")
-        self.cancel()  # Valid Stop/explicit looks cancel before guards or permits
+        self._cancel_local()  # Valid Stop/explicit looks cancel before guards or permits
         self._preflight_guard()
         self._allow()
         if not self.capabilities().on_off:
@@ -2182,14 +2437,17 @@ class HomeAssistantAdapter:
         # Pure truth may be sync-unknown after idle; authoritative dispatch is
         # allowed to refresh through the approved direct read-only interface.
         # Policy/authority/quarantine still precede any I/O.
-        self._request_context.deadline = self.clock().mono + REQUEST_SECONDS
-        self._request_context.current = self._fence()
+        context = self._request_context.context
+        self._check_context(context)
+        fence = self._fence()
+        self._request_context.current = lambda: fence() and context.is_current() is True
         obs = self.observe()
         if (self.config.adapter == "hue" and not self.config.listed_only
                 and obs.ha_bound and self.client.authorized and not obs.ambiguous
                 and not obs.closing):
-            self._guard_read(self.clock().mono + 2, self._fence())
+            self._guard_read(context.deadline, self._request_context.current)
 
+    @_mutation()
     def pairing_start(self):
         if self.config.listed_only:
             raise AdapterError("listed-only")
@@ -2201,5 +2459,6 @@ class HomeAssistantAdapter:
             raise AdapterError("device-unreachable")
         return PairingReply(200, True)
 
+    @_snapshot
     def pairing_status(self):
         return bool(self._obs.ha_bound and self.client.authorized)

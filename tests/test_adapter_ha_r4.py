@@ -27,7 +27,7 @@ from service.adapters.lametric_sky_ha import LaMetricSkyHAAdapter
 from fakes.ha_fake import FakeHAServer, MemoryRecoveryStore
 from test_adapter_ha_shared import fixture, frame
 from test_adapter_ha_recovery import uncertain
-from test_adapter_interface import ErrorAssertions
+from ha_test_support import HAErrorAssertions as ErrorAssertions, call as ha_call, returned, components, bounded_abort_tests, dispatch_batch
 
 
 def profiled(integration="nanoleaf", count=1, real_budget=False):
@@ -54,8 +54,6 @@ def profiled(integration="nanoleaf", count=1, real_budget=False):
     client = HomeAssistantClient(replace(old.binding, profile=profile), core, clock=clock,
         budget=old._budget, recovery_store=MemoryRecoveryStore(), dedicated_user="reference_user")
     config = AdapterConfig("reference", integration, "home-assistant")
-    adapter = HomeAssistantAdapter(config, client, clock=clock,
-        hue_guard=core if integration == "hue" else None)
     if integration == "hue":
         # A direct read-only guard, independent of HA entity state.
         core._guard = "binary_sensor.reference_guard"
@@ -67,8 +65,9 @@ def profiled(integration="nanoleaf", count=1, real_budget=False):
             return HADeviceEvidence(kwargs["epoch"], kwargs["binding"], kwargs["profile"].version,
                 clock(), clock(), deepcopy(core.direct_states))
         core.read_light_state = direct_read
-        client._hue_recovery = core.read_light_state
-    adapter.refresh("health")
+    adapter = HomeAssistantAdapter(config, client, clock=clock,
+        hue_guard=core if integration == "hue" else None)
+    ha_call(adapter, 'refresh', "health")
     return adapter, client, core, clock
 
 
@@ -78,7 +77,7 @@ def anchor(adapter, client, core, clock):
             raise AssertionError("filtered subscription failed")
     uncertain(adapter, client, core, clock, done=True)
     clock.advance(client.binding.profile.window)
-    adapter.refresh("health")
+    ha_call(adapter, 'refresh', "health")
     if client._recovery_anchor is None:
         raise AssertionError("HA-clock anchor not obtained")
     return client._recovery_anchor[1]
@@ -94,7 +93,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             other = HomeAssistantAdapter(adapter.config, client, clock=clock)
             self.assertRefused("ha-unbound", client.validate_selection)
             self.assertEqual(other.truth().connection["blocked"], "ha-unbound")
-            self.assertRefused("ha-unbound", lambda: other.set_power(False))
+            self.assertRefused("ha-unbound", lambda: ha_call(other, 'set_power', False))
             self.assertEqual(core.calls, [])
 
     def test_replacing_valid_user_cannot_reuse_bound_pending_journal(self):
@@ -113,24 +112,24 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         adapter, client, core, clock = fixture()
         config = AdapterConfig("sky", "lametric-sky", "home-assistant")
         sky = LaMetricSkyHAAdapter(config, ha=client, clock=clock)
-        sky.refresh("health")
-        self.assertTrue(sky.pairing_start().paired)
+        ha_call(sky, 'refresh', "health")
+        self.assertTrue(ha_call(sky, 'pairing_start').paired)
         client.authorized = False
-        self.assertRefused("needs-secret", sky.pairing_start)
+        self.assertRefused("needs-secret", lambda: ha_call(sky, 'pairing_start'))
         self.assertFalse(sky.pairing_status())
         client.authorized = True
         unbound = HomeAssistantClient(HABinding(profile=reviewed_profile("wled")), core,
             clock=clock, budget=client._budget, recovery_store=MemoryRecoveryStore(),
             dedicated_user="reference_user")
         missing = LaMetricSkyHAAdapter(config, ha=unbound, clock=clock)
-        self.assertRefused("ha-unbound", missing.pairing_start)
+        self.assertRefused("ha-unbound", lambda: ha_call(missing, 'pairing_start'))
         self.assertRefused("unsupported", lambda: LaMetricSkyHAAdapter(
             replace(config, mode="direct", fallback=True), ha=client, clock=clock))
         fallback = LaMetricSkyHAAdapter(replace(config, mode="direct", fallback=True),
             ha=client, selected_fallback=True, clock=clock)
-        fallback.refresh("health")
+        ha_call(fallback, 'refresh', "health")
         self.assertEqual(fallback.observe().selected, "home-assistant")
-        self.assertTrue(fallback.pairing_start().paired)
+        self.assertTrue(ha_call(fallback, 'pairing_start').paired)
         self.assertFalse(fallback.observe().direct_paired)
         self.assertEqual(core.calls, [])
 
@@ -141,11 +140,11 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         closed = max(client._closed_dispatches.values())
         reads = list(core.reads)
         clock.advance(closed + client.binding.profile.window - clock().mono - .001)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertEqual(core.direct_reads, [])
         self.assertTrue(adapter.observe().ambiguous)
         clock.advance(.001)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertFalse(adapter.observe().ambiguous)
         self.assertEqual(core.reads, reads)  # no HA evidence or anchor GETs
         self.assertFalse(client.stream_healthy)
@@ -155,26 +154,24 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         self.assertIsNone(adapter.read_frame()["frame"])
         self.assertEqual(len(core.calls), 1)
 
-    def test_hue_ha_continuity_cannot_substitute_for_missing_or_unpaired_direct_read(self):
-        for missing in (True, False):
-            adapter, client, core, clock = profiled("hue")
-            client.subscribe()
-            uncertain(adapter, client, core, clock, done=True)
-            if missing:
-                client._hue_recovery = None
-            else:
-                def unpaired(**kwargs): raise AdapterError("needs-secret")
-                client._hue_recovery = unpaired
-            # Even a generic observer claiming device evidence cannot bypass
-            # the direct Hue provider required by this profile.
-            client._observe_recovery = core.read_light_state
-            clock.advance(client.binding.profile.window + 50000)
-            adapter.refresh("health")
-            self.assertTrue(adapter.observe().ambiguous)
-            self.assertIsNone(client._recovery_anchor)
-            adapter._guard_read(clock().mono + 2, lambda: True)
-            self.assertEqual(adapter.truth().connection["blocked"], "ambiguous-command")
-            self.assertEqual(len(core.calls), 1)
+    def test_hue_unpaired_provider_keeps_recoverable_quarantine_until_repaired(self):
+        adapter, client, core, clock = profiled("hue")
+        client.subscribe()
+        uncertain(adapter, client, core, clock, done=True)
+        provider = client._hue_recovery
+        def unpaired(**kwargs): raise AdapterError("needs-secret")
+        client._hue_recovery = unpaired
+        client._observe_recovery = core.read_light_state
+        clock.advance(client.binding.profile.window + 50000)
+        ha_call(adapter, 'refresh', "health")
+        self.assertTrue(adapter.observe().ambiguous)
+        self.assertIsNone(client._recovery_anchor)
+        adapter._guard_read(clock().mono + 2, lambda: True)
+        self.assertEqual(adapter.truth().connection["blocked"], "ambiguous-command")
+        client._hue_recovery = provider
+        ha_call(adapter, 'refresh', "health")
+        self.assertFalse(adapter.observe().ambiguous)
+        self.assertEqual(len(core.calls), 1)
 
     def test_missing_hue_direct_guard_keeps_quarantine_and_shared_truth_precedence(self):
         adapter, client, core, clock = profiled("hue")
@@ -182,10 +179,10 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         adapter._hue_guard = None
         client._hue_recovery = None
         clock.advance(client.binding.profile.window + 50000)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
         self.assertEqual(adapter.truth().connection["blocked"], "sync-unknown")
-        self.assertRefused("sync-unknown", lambda: adapter.set_power(False))
+        self.assertRefused("sync-unknown", lambda: ha_call(adapter, 'set_power', False))
         self.assertEqual(len(core.calls), 1)
 
     def test_hue_direct_evidence_fields_and_start_are_validated(self):
@@ -205,7 +202,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
                 return replace(result, states=states)
             client._hue_recovery = direct
             clock.advance(client.binding.profile.window)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertTrue(adapter.observe().ambiguous)
 
     def test_hue_late_write_monitor_uses_same_direct_bridge_observer(self):
@@ -214,13 +211,13 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         entity = client.binding.entities[0]
         core.direct_states[entity]["state"] = "off"
         clock.advance(client.binding.profile.window)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertFalse(adapter.observe().ambiguous)
         core.direct_states[entity] = deepcopy(core._states[entity])
         clock.advance(5)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
-        self.assertTrue(client.recovery.value["disabled"])
+        self.assertEqual(client.recovery.value["backoff"]["k"], 1)
         self.assertEqual(len(core.calls), 1)
 
     def test_recovery_window_uses_max_recorded_transition_including_restart(self):
@@ -270,7 +267,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         # Concurrent read bypasses the wrapper, preserving the original method.
         public_request = lambda *a, **k: private_request(*a, **k)
         with patch.object(client, target, side_effect=overlapped):
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertEqual(client._recovery_anchor[1], int(clock().wall + core.ha_offset))
             clock.advance(client.binding.profile.fetch_seconds + 2)
             # Evidence reply's old Date must not be replaced by the future Date
@@ -280,7 +277,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
                 reply = original_http(*args)
                 return replace(reply, ha_date=client._recovery_anchor[1]) if args[1].startswith("/api/states/") else reply
             core.http = old_date
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertTrue(adapter.observe().ambiguous)
 
     def test_profile_observer_itself_rechecks_continuity_after_evidence_reads(self):
@@ -298,10 +295,10 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         ended = []
         adapter._on_foreign = lambda: ended.append(True)
         client.subscribe()
-        receipt = adapter.apply_colours(frame(adapter))
+        receipt = ha_call(adapter, 'apply_colours', frame(adapter))
         state = deepcopy(core._states[client.binding.entities[0]])
         for _ in range(200): core.emit(state=state)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertFalse(client.stream_healthy)
         self.assertIsNone(client._continuous_since)
         self.assertEqual(adapter.read_frame()["frame"], receipt)
@@ -358,7 +355,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             dedicated_user="reference_user")
         sky = LaMetricSkyHAAdapter(AdapterConfig("sky", "lametric-sky", "home-assistant"), ha=missing, clock=clock)
         self.assertEqual(sky.truth().connection["blocked"], "ha-unbound")
-        self.assertRefused("ha-unbound", lambda: sky.set_power(False))
+        self.assertRefused("ha-unbound", lambda: ha_call(sky, 'set_power', False))
         self.assertEqual(core.calls, [])
 
     def test_dedicated_user_required_at_selection_truth_and_dispatch(self):
@@ -367,7 +364,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             client.dedicated_user = user
             self.assertRefused("ha-unbound", client.validate_selection)
             self.assertEqual(adapter.truth().connection["blocked"], "ha-unbound")
-            self.assertRefused("ha-unbound", lambda: adapter.set_power(False))
+            self.assertRefused("ha-unbound", lambda: ha_call(adapter, 'set_power', False))
             self.assertRefused("ha-unbound", lambda: client.request("POST", "/api/services/light/turn_off",
                 dict(entity_id=list(client.binding.entities))))
             self.assertEqual(core.calls, [])
@@ -387,7 +384,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         other = HomeAssistantAdapter(adapter.config, missing, clock=clock)
         self.assertEqual(other.truth().connection["blocked"], "ha-unbound")
         self.assertRefused("ha-unbound", missing.validate_selection)
-        self.assertRefused("ha-unbound", lambda: other.set_power(False))
+        self.assertRefused("ha-unbound", lambda: ha_call(other, 'set_power', False))
         self.assertEqual(core.recovery_store.value, before)
 
     def test_attested_restart_waits_new_window_then_recovers(self):
@@ -400,10 +397,10 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             dedicated_user="reference_user")
         other = HomeAssistantAdapter(adapter.config, restarted, clock=clock)
         core.qualifying_reports = True
-        other.refresh("health")
+        ha_call(other, 'refresh', "health")
         self.assertTrue(other.observe().ambiguous)
         clock.advance(client.binding.profile.window)
-        other.refresh("health")
+        ha_call(other, 'refresh', "health")
         self.assertFalse(other.observe().ambiguous)
         self.assertIsNone(other.read_frame()["frame"])
         self.assertEqual(len(core.calls), 1)
@@ -411,14 +408,14 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
     def test_null_or_absent_effect_list_refuses_cached_effect_without_type_error(self):
         for absent in (False, True):
             adapter, client, core, clock = fixture()
-            adapter.refresh("effect-list")
+            ha_call(adapter, 'refresh', "effect-list")
             effect = adapter.read_effects().items[0].id
             attrs = client._states[client.binding.entities[0]][0]["attributes"]
             if absent:
                 attrs.pop("effect_list")
             else:
                 attrs["effect_list"] = None
-            self.assertRefused("unsupported", lambda: adapter.play_effect(effect, PlaySettings()))
+            self.assertRefused("unsupported", lambda: ha_call(adapter, 'play_effect', effect, PlaySettings()))
             self.assertEqual(core.calls, [])
             self.assertFalse(adapter.observe().ambiguous)
 
@@ -427,20 +424,20 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         uncertain(adapter, client, core, clock, done=True)
         before = list(core.reads)
         clock.advance(client.binding.profile.window - .001)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertEqual(core.reads, before)
         self.assertIsNone(client._recovery_anchor)
         clock.advance(.001)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         a = client._recovery_anchor[1]
         self.assertEqual(a, int(clock().wall + core.ha_offset))
         self.assertTrue(adapter.observe().ambiguous)
         clock.advance(client.binding.profile.fetch_seconds + .999)
         before = list(core.reads)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertEqual(core.reads, before)
         clock.advance(1.001)  # integer HA report reaches A+1+F
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertFalse(adapter.observe().ambiguous)
         self.assertEqual(client.clearance_mode, "cleared by relaxation")
         self.assertIsNone(adapter.read_frame()["frame"])
@@ -451,7 +448,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         core.omit_date = True
         uncertain(adapter, client, core, clock, done=True)
         clock.advance(client.binding.profile.window + 100)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertIsNone(client._recovery_anchor)
         self.assertTrue(adapter.observe().ambiguous)
 
@@ -461,7 +458,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             anchor(adapter, client, core, clock)
             core.reported = report
             clock.advance(client.binding.profile.fetch_seconds + 2)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertTrue(adapter.observe().ambiguous)
             self.assertEqual(len(core.calls), 1)
 
@@ -476,7 +473,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             return reply
         core.http = missing
         clock.advance(client.binding.profile.fetch_seconds + 2)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
 
     def test_one_old_entity_report_blocks_full_binding(self):
@@ -490,7 +487,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             return reply
         core.http = stale
         clock.advance(client.binding.profile.fetch_seconds + 2)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
 
     def test_ha_clock_backward_or_future_report_refuses_evidence(self):
@@ -502,7 +499,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
                 core.reported = "2099-01-01T00:00:00+00:00"
             else:
                 core.ha_offset -= 1000
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertTrue(adapter.observe().ambiguous)
 
     def test_every_entity_must_pass_timestamp_and_full_evidence(self):
@@ -513,7 +510,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
                 anchor(adapter, client, core, clock)
                 core.state(1, **attrs)
                 clock.advance(client.binding.profile.fetch_seconds + 2)
-                adapter.refresh("health")
+                ha_call(adapter, 'refresh', "health")
                 self.assertTrue(adapter.observe().ambiguous)
                 self.assertEqual(len(core.calls), 1)
 
@@ -523,7 +520,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         core.qualifying_reports = True
         core.state(0, assumed_state=True)
         clock.advance(client.binding.profile.window)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
 
     def test_push_continuity_allows_quiet_state_without_claiming_fresh_report(self):
@@ -532,7 +529,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             core.reported = "2000-01-01T00:00:00+00:00"
             anchor(adapter, client, core, clock)
             clock.advance(client.binding.profile.fetch_seconds + 2)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertFalse(adapter.observe().ambiguous)
             self.assertIsNone(adapter.read_frame()["frame"])
             self.assertEqual(len(core.calls), 1)
@@ -548,14 +545,14 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
                 core.emit(state=state)
             else:
                 client.disconnect()
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertIsNone(client._recovery_anchor)
             self.assertTrue(adapter.observe().ambiguous)
             clock.advance(client.binding.profile.window - 1)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertIsNone(client._recovery_anchor)
             clock.advance(1)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertIsNotNone(client._recovery_anchor)
 
     def test_pong_before_unavailable_or_loss_during_read_cannot_hide_gap(self):
@@ -578,7 +575,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
                 core.http = read
             else:
                 gap()
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertTrue(adapter.observe().ambiguous)
 
     def test_recovery_with_real_shared_budget_and_four_bound_entities(self):
@@ -586,7 +583,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             adapter, client, core, clock = profiled(integration, count=4, real_budget=True)
             anchor(adapter, client, core, clock)
             clock.advance(client.binding.profile.fetch_seconds + 2)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertFalse(adapter.observe().ambiguous)
             self.assertEqual(len(core.calls), 1)
             self.assertIsNone(adapter.read_frame()["frame"])
@@ -599,37 +596,40 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
             restarted = HomeAssistantClient(client.binding, core, clock=clock, budget=client._budget,
                 recovery_store=client.recovery._store, dedicated_user="reference_user")
             other = HomeAssistantAdapter(adapter.config, restarted, clock=clock)
-            other.refresh("health")
+            ha_call(other, 'refresh', "health")
             self.assertTrue(other.observe().ambiguous)
             self.assertTrue(all(t == clock().mono for t in restarted._closed_dispatches.values()))
             clock.advance(client.binding.profile.window)
-            other.refresh("health")
+            ha_call(other, 'refresh', "health")
             self.assertTrue(other.observe().ambiguous)
             clock.advance(client.binding.profile.fetch_seconds + 2)
-            other.refresh("health")
+            ha_call(other, 'refresh', "health")
             self.assertFalse(other.observe().ambiguous)
             self.assertIsNone(other.read_frame()["frame"])
             self.assertEqual(len(core.calls), 1)
 
-    def test_profile_detector_requarantines_disables_and_persists(self):
+    def test_profile_detector_requarantines_backs_off_and_persists(self):
         adapter, client, core, clock = profiled()
         anchor(adapter, client, core, clock)
         core.availability(0, "off")
         clock.advance(client.binding.profile.fetch_seconds + 2)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertFalse(adapter.observe().ambiguous)
         core.availability(0, "on")
         clock.advance(5)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
-        self.assertTrue(client.recovery.value["disabled"])
+        self.assertEqual(client.recovery.value["backoff"]["k"], 1)
         restarted = HomeAssistantClient(client.binding, core, clock=clock, budget=client._budget,
             recovery_store=client.recovery._store, dedicated_user="reference_user")
         other = HomeAssistantAdapter(adapter.config, restarted, clock=clock)
         clock.advance(client.binding.profile.window + 1000)
-        other.refresh("health")
+        ha_call(other, 'refresh', "health")
         self.assertTrue(other.observe().ambiguous)
-        self.assertTrue(restarted.recovery.value["disabled"])
+        self.assertEqual(restarted.recovery.value["backoff"]["k"], 1)
+        clock.advance(client.binding.profile.fetch_seconds + 2)
+        ha_call(other, 'refresh', "health")
+        self.assertFalse(other.observe().ambiguous)
         self.assertEqual(len(core.calls), 1)
 
     def test_context_never_grants_provenance(self):
@@ -638,7 +638,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         core.reported = "2000-01-01T00:00:00+00:00"
         core._states[client.binding.entities[0]]["context"] = dict(id="own", user_id="reference_user")
         clock.advance(client.binding.profile.fetch_seconds + 2)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
 
     def test_long_and_large_derived_entries_accept_with_raw_limit(self):
@@ -651,8 +651,8 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
                     state="on", attributes=dict(reference="x"*200000))])
             return reply
         core.http = derived
-        adapter.apply_colours(frame(adapter))
-        self.assertEqual(adapter.last_dispatch.outcome, "accepted")
+        ha_call(adapter, 'apply_colours', frame(adapter))
+        self.assertEqual(returned(adapter).outcome, "accepted")
         self.assertFalse(adapter.observe().ambiguous)
         for entity, size in (("light." + "x"*250, 1), ("light.reference", 1048576)):
             self.assertRefused("ambiguous-command", lambda: _changed_states(
@@ -661,7 +661,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
     def test_stop_cancels_frame_before_guard_or_permit(self):
         for guard in (False, True):
             adapter, client, core, clock = fixture(hue=guard)
-            adapter.apply_colours(frame(adapter))
+            ha_call(adapter, 'apply_colours', frame(adapter))
             checked = []
             def refuse(*args, **kwargs):
                 checked.append(True)
@@ -671,14 +671,14 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
                 adapter._hue_guard.read_guard = refuse
             else:
                 adapter._command = type("Permit", (), {"acquire": refuse})()
-            self.assertRefused("sync-unknown" if guard else "deadline-exceeded", lambda: adapter.set_power(False))
+            self.assertRefused("sync-unknown" if guard else "deadline-exceeded", lambda: ha_call(adapter, 'set_power', False))
             self.assertEqual(checked, [True])
             self.assertEqual(len(core.calls), 1)
 
     def test_earlier_off_in_history_cannot_mask_off_during_on_run(self):
         adapter, client, core, clock = fixture()
-        adapter.set_power(False)
-        adapter.apply_colours(frame(adapter))
+        ha_call(adapter, 'set_power', False)
+        ha_call(adapter, 'apply_colours', frame(adapter))
         state = deepcopy(core._states[client.binding.entities[0]])
         state["state"] = "off"
         state["context"] = dict(id="associated", user_id="reference_user")
@@ -687,6 +687,7 @@ class ProfileTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(len(core.calls), 2)
 
 
+@bounded_abort_tests
 class AbortTests(ErrorAssertions, unittest.TestCase):
     def test_closure_tracks_socket_object_even_if_old_fd_is_reused(self):
         sock, peer = socket.socketpair()
@@ -828,6 +829,12 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
     def test_real_tls_socketpair_complete_response_keeps_normal_result(self):
         self._loopback_abort(tls=True, loopback=False, abort=False)
 
+    def test_real_loopback_complete_response_peer_sees_graceful_eof(self):
+        self._loopback_abort(abort=False)
+
+    def test_real_tls_loopback_complete_response_peer_sees_graceful_eof(self):
+        self._loopback_abort(tls=True, abort=False)
+
     def test_real_tls_abort_wakes_backpressured_writer_without_fallback(self):
         server_context, client_context = self._tls_contexts()
         client_context.sslsocket_class = _AbortableSSLSocket
@@ -959,7 +966,9 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
                             if sock.recv(1) != b"":
                                 raise AssertionError("peer saw TLS bytes before closure")
                             return
-                        sock.recv(1)
+                        block = sock.recv(1)
+                        if not abort and block == b"":
+                            return
                     except ConnectionResetError:
                         resets.append(True)
                     else:
@@ -988,6 +997,12 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
         transport = HAHTTPTransport(token_file="unused", endpoint=f"{'https' if tls else 'http'}://127.0.0.1:{port}",
             socket_factory=None if loopback else lambda *args, **kwargs: local)
         response_read = http.client.HTTPResponse.read
+        linger_options = []
+        socket_option = socket.socket.setsockopt
+        def option(sock, level, name, value):
+            if level == socket.SOL_SOCKET and name == socket.SO_LINGER:
+                linger_options.append(struct.unpack("ii", value))
+            return socket_option(sock, level, name, value)
         connection_connect = http.client.HTTPConnection.connect
         def connect(connection):
             if loopback:
@@ -1000,7 +1015,7 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
             reading.set()
             return response_read(response, *args, **kwargs)
         try:
-            with patch.object(transport, "_token", return_value="synthetic-test-authority"), patch(
+            with patch("socket.socket.setsockopt", option), patch.object(transport, "_token", return_value="synthetic-test-authority"), patch(
                     "threading.Timer", Timer), patch.object(_Exchange, "wait_for_caller", caller_wait), patch(
                     "http.client.HTTPResponse.read", read), patch("http.client.ssl._create_default_https_context",
                     return_value=client_context if tls else None), patch("http.client.HTTPConnection.connect", connect), patch(
@@ -1026,7 +1041,8 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
             peer.join(4)
         self.assertFalse(peer.is_alive())
         self.assertEqual(errors, [])
-        self.assertEqual(resets, [True] if loopback else [])
+        self.assertEqual(resets, [True] if loopback and abort else [])
+        self.assertEqual(linger_options, [(1, 0)] if abort else [(1, 0), (0, 0)])
 
 
 if __name__ == "__main__":

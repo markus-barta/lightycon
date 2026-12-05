@@ -228,7 +228,8 @@ used for the sync guard supplies `read_light_state(epoch, binding, profile,
 after, deadline, is_current)` as keyword arguments and returns private typed
 `HADeviceEvidence`, with explicit resource-to-bound-entity mapping and actual
 read start/end moments. It owns direct pairing, membership, budgets and fences;
-an absent or unpaired provider cannot relax quarantine. HA state, subscription
+an absent light-state provider leaves the HA route unbound; a temporarily
+unpaired provider retains quarantine until it can supply the read. HA state, subscription
 continuity and Zigbee availability cannot replace that read. There is no HA
 clock anchor or F for Hue. Missing bridge pairing already refuses Start with
 `sync-unknown`; unresolved uncertain writes retain quarantine. The shared ordered
@@ -246,18 +247,35 @@ clearance. Every entity needs complete power, applicable brightness, active
 colour mode/value and effect evidence, with no assumed or restored state.
 Hue still needs its independent direct ownership guard. A bounded local event
 drain overflow resets continuity without classifying a correlated own run as
-foreign; pending events coalesce per entity. The ten-minute
-suspected-late-write detector uses the same evidence rules and disables
-relaxation on a violation. Recovery leaves playback stopped and sends no
-replay, restoration look or failover command.
+foreign; pending attributes coalesce per entity, while off, unavailable and
+unsafe guard observations take effect immediately. The ten-minute
+suspected-late-write detector uses the same evidence rules. Each new matching
+transition re-quarantines once, consumes the matching cleared command, and
+becomes the baseline. Recovery repeats automatically from that suspicion after
+`max(S, min(2^k * S, 600 seconds))`; S is never shortened. The counter resets
+after 24 hours without suspicion. Schema-2 journals persist the epoch, counter,
+last suspicion, normal window and at most 32 value-free incident records.
+Validated schema-1 journals migrate atomically; an old disabled journal becomes
+a recoverable suspicion epoch. Failed migrations stay closed. Restart retains
+the counter and starts a fresh monotonic window, conservatively counting restart
+as the last suspicion. Recovery leaves playback stopped and sends no replay,
+restoration look or failover command. A controller maps a running output's
+foreign callback to `last_end` with reason `foreign` and look `none`; idle
+outputs keep their existing end record.
 
 An unresolved HA drain retains the shared transport permit for up to the
 3-second caller deadline plus 60 seconds; other HA health reads may be skipped
 during that interval. Abort wakes the request thread through raw TCP read
 shutdown; that thread releases response wrappers and closes with abortive
-linger. TLS readiness waits occur outside OpenSSL, so cancellation emits no
+linger. Every HTTP socket starts with abortive linger for crash safety; a fully
+consumed normal exchange disables linger immediately before its final close. TLS readiness waits occur outside OpenSSL, so cancellation emits no
 TLS alert before the reset. Recovery requires verified socket closure and no
-remaining response file references. Production guard-provider wiring and HTTP
-mode-selection integration remain controller work, separate from these adapter gates.
+remaining response file references. Construction wires the approved guard provider's direct light-state read before
+binding or fallback selection. HTTP mode selection remains controller work.
+All adapter mutators return interface-v2 `DispatchResult` values and require the
+original receipt context for I/O. Snapshots expose bounded dispatch accounting
+and normalized reconciliation evidence; late replies never publish a frame or
+clear quarantine. The HA-only adapter refuses a direct-route handoff; that route
+belongs to the separate direct adapter.
 
 Licensed under [GNU AGPL version 3](LICENSE).

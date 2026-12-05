@@ -17,7 +17,22 @@ from .base import AdapterError, Moment
 
 
 def empty_journal():
-    return dict(schema=1, binding=None, epoch=0, pending={}, disabled=False, cleared=None, quarantined=False)
+    return dict(schema=2, binding=None, epoch=0, pending={}, cleared=None, quarantined=False,
+                backoff=dict(k=0, last_suspicion_wall=None, normal_window=0, active=False), incidents=[])
+
+
+def _finite(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _backoff(value):
+    return (isinstance(value, dict) and set(value) == {
+        "k", "last_suspicion_wall", "normal_window", "active"}
+        and type(value["k"]) is int and 0 <= value["k"] <= 2**63 - 1
+        and (value["last_suspicion_wall"] is None or _finite(value["last_suspicion_wall"]))
+        and (value["k"] == 0 or value["last_suspicion_wall"] is not None)
+        and _finite(value["normal_window"]) and type(value["active"]) is bool
+        and (not value["active"] or value["normal_window"] > 0))
 
 
 def _command(value):
@@ -108,24 +123,54 @@ class HARecoveryFile:
 
 
 class HARecoveryJournal:
-    def __init__(self, store, binding):
+    def __init__(self, store, binding, *, window_for=None):
         self._store, self._binding = store, binding
         self._lock = threading.RLock()
         self.failed = False
         try:
             value = store.load()
+            migrated = isinstance(value, dict) and value.get("schema") == 1
+            if migrated:
+                if (type(value["schema"]) is not int
+                        or set(value) != {"schema", "binding", "epoch", "pending", "disabled", "cleared", "quarantined"}
+                        or type(value["disabled"]) is not bool):
+                    raise ValueError()
+                value = deepcopy(value)
+                disabled = value.pop("disabled")
+                value.update(schema=2, backoff=empty_journal()["backoff"], incidents=[])
+                if disabled:
+                    commands = list(value["pending"].values()) or (value["cleared"] or {}).get("commands", [])
+                    if not commands or window_for is None:
+                        raise ValueError()
+                    normal = window_for(max(c["body"].get("transition", 0) for c in commands))
+                    value["backoff"].update(k=1, last_suspicion_wall=0, normal_window=normal, active=True)
+                    value["quarantined"] = True
+                    # V1 did not record which cleared command triggered the
+                    # incident. Consume that diagnostic set rather than count
+                    # the same pre-migration transition again.
+                    if value["cleared"]:
+                        value["cleared"]["commands"] = []
             if (not isinstance(value, dict) or set(value) != set(empty_journal())
-                    or type(value["schema"]) is not int or value["schema"] != 1
+                    or type(value["schema"]) is not int or value["schema"] != 2
                     or type(value["epoch"]) is not int or value["epoch"] < 0
                     or not isinstance(value["pending"], dict) or len(value["pending"]) > 256
                     or not all(isinstance(k, str) and _command(v) for k, v in value["pending"].items())
-                    or type(value["disabled"]) is not bool
+                    or not _backoff(value["backoff"])
+                    or not isinstance(value["incidents"], list) or len(value["incidents"]) > 32
+                    or any(not isinstance(i, dict) or set(i) != {"code", "light", "k", "epoch", "at"}
+                           or i["code"] != "suspected-late-write" or not isinstance(i["light"], str)
+                           or len(i["light"]) > 24 or type(i["k"]) is not int or i["k"] < 1
+                           or type(i["epoch"]) is not int or not 1 <= i["epoch"] <= value["epoch"]
+                           or not _finite(i["at"]) for i in value["incidents"])
                     or type(value["quarantined"]) is not bool
+                    or value["quarantined"] and value["epoch"] < 1
                     or not _clearance(value["cleared"], value["epoch"])
                     or value["binding"] not in (None, binding)):
                 raise ValueError()
             self.value = deepcopy(value)
             self.value["binding"] = binding
+            if migrated:
+                store.save(self.value)  # Atomic, durable migration; failure stays closed.
         except Exception:
             self.value = empty_journal()
             self.failed = True

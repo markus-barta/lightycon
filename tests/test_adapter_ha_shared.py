@@ -17,7 +17,7 @@ from service.adapters.home_assistant import (
 from service.adapters.lametric_sky_ha import LaMetricSkyHAAdapter
 from service.adapters.memory import ManualClock
 from fakes.ha_fake import FakeHA, ImmediateBudget
-from test_adapter_interface import ErrorAssertions
+from ha_test_support import HAErrorAssertions as ErrorAssertions, call as ha_call, returned, components
 
 
 def fixture(*, sky=False, hue=False, count=1, real_budget=False, verifier=None, ended=None):
@@ -34,7 +34,7 @@ def fixture(*, sky=False, hue=False, count=1, real_budget=False, verifier=None, 
                            "home-assistant")
     kwargs = dict(clock=clock, on_foreign=lambda: ended.append(True) if ended is not None else None, hue_guard=core if hue else None)
     adapter = LaMetricSkyHAAdapter(config, ha=client, **kwargs) if sky else HomeAssistantAdapter(config, client, **kwargs)
-    adapter.refresh("health")
+    ha_call(adapter, 'refresh', "health")
     return adapter, client, core, clock
 
 
@@ -52,8 +52,8 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             reply = client.request("GET", "/api/services")
             self.assertIn("hs_color", json.loads(json.dumps(reply))["turn_on"])
             self.assertTrue(adapter.capabilities().colour)
-            adapter.refresh("effect-list")
-            adapter.play_effect(adapter.read_effects().items[0].id, PlaySettings())
+            ha_call(adapter, 'refresh', "effect-list")
+            ha_call(adapter, 'play_effect', adapter.read_effects().items[0].id, PlaySettings())
             self.assertEqual(len(core.calls), 1)
 
     def test_non_admin_own_echo_never_foreign_even_when_payload_differs(self):
@@ -63,7 +63,7 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             self.assertFalse(core.admin)
             self.assertTrue(client.subscribe())
             self.assertEqual(core.ws_commands[0][0], "subscribe_entities")
-            accepted = adapter.apply_colours(frame(adapter))
+            accepted = ha_call(adapter, 'apply_colours', frame(adapter))
             adapter.poll_events()
             self.assertEqual(adapter.read_frame()["frame"], accepted)
             self.assertEqual(ended, [])
@@ -87,13 +87,13 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             ended = []
             adapter, client, core, clock = fixture(sky=sky, ended=ended)
             client.subscribe()
-            first = adapter.apply_colours(frame(adapter))
+            first = ha_call(adapter, 'apply_colours', frame(adapter))
             adapter.poll_events()
             def during(*args):
                 adapter.poll_events()
                 self.assertEqual(adapter.read_frame()["frame"], first)
             core.after = during
-            accepted = adapter.apply_colours(frame(adapter, dict(hue=120, sat=50)))
+            accepted = ha_call(adapter, 'apply_colours', frame(adapter, dict(hue=120, sat=50)))
             adapter.poll_events()
             self.assertEqual(adapter.read_frame()["frame"], accepted)
             self.assertEqual(ended, [])
@@ -101,7 +101,7 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
     def test_compressed_delta_context_merge_and_attribute_removal(self):
         adapter, client, core, clock = fixture()
         client.subscribe()
-        accepted = adapter.apply_colours(frame(adapter))
+        accepted = ha_call(adapter, 'apply_colours', frame(adapter))
         adapter.poll_events()
         entity = client.binding.entities[0]
         sid = client._subscription
@@ -126,13 +126,13 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
         for sky in (False, True):
             ended = []
             adapter, client, core, clock = fixture(sky=sky, ended=ended)
-            accepted = adapter.apply_colours(frame(adapter))
+            accepted = ha_call(adapter, 'apply_colours', frame(adapter))
             clock.advance(5)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertEqual(adapter.read_frame()["frame"], accepted)
             core._states[client.binding.entities[0]]["context"] = dict(id="foreign_rest")
             clock.advance(5)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertIsNone(adapter.read_frame()["frame"])
             self.assertEqual(ended, [True])
 
@@ -144,13 +144,13 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
                 adapter, client, core, clock = fixture(sky=sky)
                 core.state(0, supported_color_modes=modes)
                 clock.advance(5)
-                adapter.refresh("health")
+                ha_call(adapter, 'refresh', "health")
                 self.assertEqual(adapter.capabilities().colour, modes != ["color_temp"])
                 colour = dict(ct=370) if modes == ["color_temp"] else dict(hue=90, sat=100)
-                adapter.set_power(True, colour=colour) if modes == ["color_temp"] else adapter.apply_colours(frame(adapter, colour))
+                ha_call(adapter, 'set_power', True, colour=colour) if modes == ["color_temp"] else ha_call(adapter, 'apply_colours', frame(adapter, colour))
                 self.assertIn(selector, core.calls[-1].fields)
                 if modes == ["color_temp"]:
-                    self.assertRefused("unsupported", lambda: adapter.apply_colours(frame(adapter)))
+                    self.assertRefused("unsupported", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
 
     def test_ct_clamps_to_each_reviewed_entity_range(self):
         for sky in (False, True):
@@ -158,11 +158,11 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             core.state(0, min_color_temp_kelvin=2202, max_color_temp_kelvin=6535)
             core.state(1, min_color_temp_kelvin=3000, max_color_temp_kelvin=5000)
             clock.advance(5)
-            adapter.refresh("health")
-            adapter.set_power(True, colour=dict(ct=500))
+            ha_call(adapter, 'refresh', "health")
+            ha_call(adapter, 'set_power', True, colour=dict(ct=500))
             self.assertEqual([c.fields["color_temp_kelvin"] for c in core.calls], [2202, 3000])
             core.calls.clear()
-            adapter.apply_colours(frame(adapter, dict(ct=153)))
+            ha_call(adapter, 'apply_colours', frame(adapter, dict(ct=153)))
             self.assertEqual([c.fields["color_temp_kelvin"] for c in core.calls], [6535, 5000])
 
     def test_connect_failure_not_sent_post_transmit_failure_uncertain(self):
@@ -181,29 +181,29 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
                 with patch.object(transport, "_token", return_value=os.urandom(24).hex()), patch(
                         "http.client.HTTPConnection", return_value=connection):
                     word = "device-unreachable" if connect_failed else "ambiguous-command"
-                    self.assertRefused(word, lambda: adapter.apply_colours(frame(adapter)))
+                    self.assertRefused(word, lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
                 self.assertEqual(adapter.observe().ambiguous, not connect_failed)
-                self.assertEqual(adapter.last_dispatch.outcome, "not-sent" if connect_failed else "uncertain")
+                self.assertEqual(returned(adapter).outcome, "not-sent" if connect_failed else "uncertain")
                 if connect_failed:
                     connection.request.assert_not_called()
                     client._io = core
-                    adapter.refresh("health")
+                    ha_call(adapter, 'refresh', "health")
                     self.assertIsNone(adapter.read_frame()["frame"])
-                    adapter.apply_colours(frame(adapter))
+                    ha_call(adapter, 'apply_colours', frame(adapter))
                     self.assertEqual(len(core.calls), 1)
 
     def test_typed_post_send_error_is_uncertain_and_budget_refusal_is_not(self):
         for sky in (False, True):
             adapter, client, core, clock = fixture(sky=sky)
             core.after = lambda *args: (_ for _ in ()).throw(AdapterError("device-unreachable"))
-            self.assertRefused("ambiguous-command", lambda: adapter.apply_colours(frame(adapter)))
+            self.assertRefused("ambiguous-command", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
             self.assertTrue(adapter.observe().ambiguous)
             adapter, client, core, clock = fixture(sky=sky)
             class RefusingBudget:
                 def perform(self, *args, **kwargs):
                     raise AdapterError("deadline-exceeded")
             client._budget = RefusingBudget()
-            self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(frame(adapter)))
+            self.assertRefused("deadline-exceeded", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
             self.assertFalse(adapter.observe().ambiguous)
             self.assertEqual(core.calls, [])
 
@@ -211,9 +211,9 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
         for sky in (False, True):
             adapter, client, core, clock = fixture(sky=sky)
             core.after = lambda *args: (_ for _ in ()).throw(AdapterError("stale"))
-            self.assertRefused("ambiguous-command", lambda: adapter.apply_colours(frame(adapter)))
+            self.assertRefused("ambiguous-command", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
             self.assertTrue(adapter.observe().ambiguous)  # unknown post-send word
-            self.assertEqual(adapter.last_dispatch.outcome, "uncertain")
+            self.assertEqual(returned(adapter).outcome, "uncertain")
             self.assertEqual(len(core.calls), 1)
 
     def test_identity_guard_alone_and_selectors_outside_intersection(self):
@@ -221,14 +221,14 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             adapter, client, core, clock = fixture(sky=sky)
             core._states[client.binding.entities[0]]["entity_id"] = "light.unbound_reference"
             clock.advance(5)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertFalse(adapter.truth().reachable)
-            self.assertRefused("device-unreachable", lambda: adapter.set_power(False))
+            self.assertRefused("device-unreachable", lambda: ha_call(adapter, 'set_power', False))
             adapter, client, core, clock = fixture(sky=sky, count=2)
             core.state(0, effect_list=["Reference", "\u202eUnsafe"])
             core.state(1, effect_list=["Reference"])
             clock.advance(5)
-            adapter.refresh("effect-list")
+            ha_call(adapter, 'refresh', "effect-list")
             self.assertEqual(adapter.read_effects().reason, "size-limit")
             self.assertFalse(adapter.capabilities().effects)
 
@@ -241,7 +241,7 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             return original(method, path, body, timeout)
         core.http = record
         for _ in range(2):
-            adapter.apply_colours(frame(adapter))
+            ha_call(adapter, 'apply_colours', frame(adapter))
         writes = [at for method, path, at in starts if method == "POST"]
         guards = core.guard_reads
         self.assertFalse(any(path.endswith("reference_guard") for method, path, at in starts))
@@ -254,10 +254,10 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
     def test_overlapping_refresh_skips_without_offline_or_lost_playback(self):
         for sky in (False, True):
             adapter, client, core, clock = fixture(sky=sky, real_budget=True)
-            adapter.apply_colours(frame(adapter))
+            ha_call(adapter, 'apply_colours', frame(adapter))
             observed = adapter.observe()
-            core.before = lambda *args: adapter.refresh("health")
-            accepted = adapter.apply_colours(frame(adapter))
+            core.before = lambda *args: ha_call(adapter, 'refresh', "health")
+            accepted = ha_call(adapter, 'apply_colours', frame(adapter))
             self.assertEqual(adapter.observe(), observed)
             self.assertEqual(adapter.read_frame()["frame"], accepted)
             self.assertEqual(adapter.truth().state, "ready")
@@ -284,13 +284,13 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             core.http = blocking
             def refresh():
                 try:
-                    adapter.refresh("health")
+                    ha_call(adapter, 'refresh', "health")
                 except Exception as exc:
                     failures.append(type(exc).__name__)
             def command():
                 queued.set()
                 try:
-                    results.append(adapter.apply_colours(frame(adapter)))
+                    results.append(ha_call(adapter, 'apply_colours', frame(adapter)))
                 except Exception as exc:
                     failures.append(type(exc).__name__)
             reader = threading.Thread(target=refresh)
@@ -317,15 +317,15 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
         adapter, client, core, clock = fixture(count=2)
         core.state(1, supported_color_modes=["rgb"])
         clock.advance(5)
-        adapter.refresh("health")
+        ha_call(adapter, 'refresh', "health")
         def reject_second(method, path, body):
             if len(core.calls) == 1:
                 core.status = 400
         core.after = reject_second
-        self.assertRefused("device-unreachable", lambda: adapter.apply_colours(frame(adapter)))
+        self.assertRefused("device-unreachable", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
         self.assertEqual(len(core.calls), 1)
-        self.assertEqual(adapter.last_dispatch.outcome, "partial")
-        self.assertTrue(adapter.last_dispatch.cancelled)
+        self.assertEqual(returned(adapter).outcome, "known-partial")
+        self.assertTrue(returned(adapter).cancelled)
         self.assertFalse(adapter.observe().ambiguous)
         self.assertIsNone(adapter.read_frame()["frame"])
 
@@ -335,25 +335,25 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             adapter._quarantine()
             client.binding = HABinding(client.binding.entities, True)
             clock.advance(5)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertTrue(adapter.observe().ambiguous)
             self.assertFalse(adapter.observe().ha_bound)
-            self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
+            self.assertRefused("ambiguous-command", lambda: ha_call(adapter, 'set_power', False))
             self.assertEqual(core.calls, [])
 
     def test_local_refresh_budget_refusal_keeps_success_and_failure_markers(self):
         for sky in (False, True):
             adapter, client, core, clock = fixture(sky=sky)
-            adapter.refresh("effect-list")
-            accepted = adapter.apply_colours(frame(adapter))
+            ha_call(adapter, 'refresh', "effect-list")
+            accepted = ha_call(adapter, 'apply_colours', frame(adapter))
             health, effects = adapter.observe().ha_health, adapter.read_effects()
             class RefusingBudget:
                 def perform(self, *args, **kwargs):
                     raise AdapterError("deadline-exceeded")
             client._budget = RefusingBudget()
             clock.advance(5)
-            adapter.refresh("health")
-            adapter.refresh("current")
+            ha_call(adapter, 'refresh', "health")
+            ha_call(adapter, 'refresh', "current")
             self.assertEqual(adapter.observe().ha_health, health)
             self.assertEqual(adapter.read_effects(), effects)
             self.assertEqual(adapter.read_frame()["frame"], accepted)
@@ -365,12 +365,12 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             adapter, client, core, clock = fixture(sky=sky)
             for known, external in ((True, True), (False, False)):
                 adapter.update_guard(known=known, external_sync=external)
-                self.assertTrue(adapter.pairing_start().paired)
+                self.assertTrue(ha_call(adapter, 'pairing_start').paired)
             adapter.update_guard(known=True, external_sync=False)
             adapter._quarantine()
-            self.assertTrue(adapter.pairing_start().paired)
+            self.assertTrue(ha_call(adapter, 'pairing_start').paired)
             client.authorized = False
-            self.assertRefused("needs-secret", adapter.pairing_start)
+            self.assertRefused("needs-secret", lambda: ha_call(adapter, 'pairing_start'))
             self.assertEqual(core.calls, [])
 
     def test_quarantine_clears_only_with_ordered_device_evidence_for_same_epoch(self):
@@ -385,19 +385,19 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
                     for s in states.values()) else None
             adapter, client, core, clock = fixture(sky=sky, verifier=verify, count=2)
             core.after = lambda *args: (_ for _ in ()).throw(TimeoutError())
-            self.assertRefused("ambiguous-command", lambda: adapter.apply_colours(frame(adapter)))
-            epoch = adapter.last_dispatch.quarantine_epoch
-            self.assertTrue(adapter.last_dispatch.cancelled)
+            self.assertRefused("ambiguous-command", lambda: ha_call(adapter, 'apply_colours', frame(adapter)))
+            epoch = returned(adapter).quarantine_epoch
+            self.assertTrue(returned(adapter).cancelled)
             core.after = None
             clock.advance(5)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertTrue(adapter.observe().ambiguous)  # newer optimistic state is insufficient
-            self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
+            self.assertRefused("ambiguous-command", lambda: ha_call(adapter, 'set_power', False))
             for entity in client.binding.entities:
                 core._states[entity]["context"] = dict(id="device_reference")
             proof[0] = True
             clock.advance(5)
-            adapter.refresh("current")  # recovery works while offline/playback stopped
+            ha_call(adapter, 'refresh', "current")  # recovery works while offline/playback stopped
             self.assertFalse(adapter.observe().ambiguous)
             self.assertIsNone(adapter.read_frame()["frame"])
             self.assertEqual(adapter.truth().state, "ready")
@@ -410,9 +410,9 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
                 return epoch
             client._verify_observation = old
             clock.advance(5)
-            adapter.refresh("health")
+            ha_call(adapter, 'refresh', "health")
             self.assertTrue(adapter.observe().ambiguous)
-            self.assertEqual(adapter.last_dispatch.quarantine_epoch, epoch + 2)
+            self.assertEqual(adapter.snapshot().quarantine.epoch, epoch + 2)
 
 
 if __name__ == "__main__":

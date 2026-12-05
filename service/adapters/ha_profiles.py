@@ -56,6 +56,12 @@ class HARecoveryProfile:
     def commissioning_review(self):
         return self.window > 300
 
+    @staticmethod
+    def backed_off_window(normal, k):
+        # Saturate before exponentiation: an unbounded incident counter cannot
+        # allocate a huge integer. The cap never shortens a long normal window.
+        return max(normal, min((2 ** min(k, 10)) * normal, 600))
+
 
 def eligible_profile(profile):
     return isinstance(profile, HARecoveryProfile) and profile.eligible

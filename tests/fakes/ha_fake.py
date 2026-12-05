@@ -445,6 +445,14 @@ class FakeHAServer:
             except (OSError, ValueError):
                 pass
             finally:
+                # Keep the peer alive until the client closes its completed
+                # exchange. On macOS an already disconnected AF_UNIX socket
+                # rejects SO_LINGER changes; real TCP peers are covered too.
+                try:
+                    server.settimeout(3)
+                    server.recv(1)
+                except OSError:
+                    pass
                 server.close()
         thread = threading.Thread(target=handle, daemon=True)
         self._peers.append((server, thread))
