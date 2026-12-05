@@ -43,11 +43,11 @@ sampling the clock independently can disagree at a freshness boundary.
 | `capabilities()` | Function ceilings reduced by verified firmware, ownership, route, cache bounds and listed-only policy through `Support`/`capabilities`. HA has no spatial output; offline support is distinct from dispatch eligibility. Production Hue spatial needs the claim proof; optional Sky direct starts disabled. |
 | `read_layout()` | Detached `Layout`; `.envelope(light)` gives exactly `{contract_version:3,light,layout}`. Summary excludes geometry/path. Hash canonical published `{geometry,path}`, without timestamps. Geometry is already validated/rounded by the adapter/layout worker. |
 | `read_effects()` | Detached `Effects`; `.envelope(light)` gives exactly `{contract_version:3,light,effects}`. Summary has status/time/revision/count/reason only. Hash canonical `{items,current}`. Keep separate list and current success times. |
-| `apply_colours(frame)` | `ColourFrame` captures internal phase, `PlaySettings`, ordered complete normalized `Sample`s and direct spatial layout revision. Samples come from the single shared curve at that phase, with the published positions and vertical still weight. Adapter validates the complete bound/membership/revision before dispatch, rechecks guards and publishes only a complete same-generation batch. No partial frame becomes observable. |
+| `apply_colours(frame)` | `ColourFrame` captures internal phase, `PlaySettings`, ordered complete normalized `Sample`s and direct spatial layout revision. Samples come from the single shared curve at that phase, with the published positions and vertical still weight. Adapter validates the complete bound/membership/revision before dispatch, rechecks guards and publishes only a complete same-generation batch in `DispatchResult.frame`. No partial frame becomes observable. |
 | `play_effect(id,settings)` | ID only, exact private-selector lookup in a successfully observed list no older than 900 seconds. Unknown/stale current alone does not block a fresh-list selection. Select once; no persistent effect creation. Reference result is an independent effect (`program=null`); a controller's mapped-effect batch must retain its scene ID. |
 | `set_power(on,colour=...,brightness=200,transition=2)` | Captured end/default look; brightness uses 1..254 native units, translated once per transport. Default chosen colour/brightness200/two-second fade is controller-captured. No layout/list dependency. Refuse an unsafe look even when stopping local playback. |
 | `read_frame()` | Exactly `{contract_version:3,light,frame}`; pendant refuses `400 unsupported`. Non-pendant frame holds `sent,samples`. Its hash is canonical `{sent without frame,samples}`. Reference calls return response-confirmed intended commands; production MQTT/stream handoff must say `handoff`, never physical receipt. |
-| `pairing_start()` | `PairingReply`: immediate 200 true for already validated prerequisites or 202 false for a button job. All other outcomes follow the adapter/mode table in §8. No token, job ID or payload. |
+| `pairing_start()` | Accepted `DispatchResult.pairing` holds `PairingReply`: immediate 200 true for already validated prerequisites or 202 false for a button job. All other outcomes follow the adapter/mode table in §8. No token, job ID or payload. |
 | `pairing_status()` | Authorization boolean only. Status projections never create credentials or extend jobs. Production completion reflects only validated, durably saved authority. |
 
 Frame HS output has hue rounded nearest-even to one decimal then modulo360,
@@ -297,3 +297,83 @@ This section is binding for every adapter and for the controller code that dispa
 - Gradient count, topology, membership and sample completeness are structural constraints. Rebuild a complete valid frame through the shared evaluator, or refuse. Never truncate samples or invent destinations.
 - Capability validation reduces predictable rejections but cannot guarantee that a device never answers 400.
 - **Logging.** Log only bounded, predefined internal warning codes, obtained through an allowlisted mapping; an unrecognised warning maps to a fixed unknown code. Never log raw warning text, resource or entity names, identifiers, URLs or values. Record reconciliation through the existing bounded normalised models, without raw response capture.
+
+## Interface v2
+
+This amendment makes the binding shared rule above executable at the Python
+boundary. It changes no HTTP envelope, JSON key, header or MQTT topic. Adapter
+workers migrate their own modules; the controller must migrate before using
+these results. `MemoryAdapter` is the complete, synchronous reference, not
+hardware or integration reconciliation evidence.
+
+Every `Adapter` mutator returns **`DispatchResult`**, including refresh,
+reconciliation, pairing and local snapshot commits. Expected refusals do not
+raise `AdapterError` or require reading a mutable `last_dispatch` side channel.
+Pure validators/models still raise `AdapterError` for their documented fixed
+words; invalid `DispatchResult` combinations raise `ValueError` during internal
+construction. Pure `read_frame` raises `unsupported` for pendant. Transport
+failures must be classified and sanitized at the adapter boundary.
+
+| Result field | Meaning |
+| --- | --- |
+| `outcome` | Exactly `not-sent`, `accepted`, `definitely-rejected`, `known-partial`, or `uncertain`. Local accepted intent/cache commits are also `accepted`; this never asserts physical receipt. |
+| `error` | Fixed contract word, or null on success. A pre-send quarantine refusal is `not-sent / ambiguous-command`; only newly uncertain output is `uncertain / ambiguous-command`. A proven acceptance fenced before publication retains `accepted / deadline-exceeded` (or `internal` for a local publication fault), cancellation and sent accounting. |
+| `cancelled` | Owned generation and all unsent frames/retries/looks have been cancelled/fenced. Already-sent work stays accounted. Controller must cancel its corresponding scheduling and house ownership too. |
+| `quarantine_epoch` | Current affected-output epoch, or null. May remain non-null on an accepted ordered recovery command. It does not spread to independent areas sharing credentials/budgets. |
+| `components` | Ordered, value-free component classifications for the batch, including sent uncertain work and any skipped remainder. Any uncertain component makes the whole result uncertain; known partial output never publishes a complete frame. |
+| `frame`, `pairing` | Detached complete frame or `PairingReply` only on error-free acceptance, otherwise null. Unwrap these explicitly; the result itself is never serialized onto the wire. |
+
+`DispatchContext.from_receipt(received_moment, is_current)` captures the absolute
+monotonic three-second HTTP deadline. Pass the same context through all queue,
+permit, guard and lock waits and every component; never restart the deadline
+at the adapter call. Response completion still belongs to the controller's
+same deadline. Background jobs supply their own bounded absolute deadline.
+The pure, bounded `is_current` checks controller generation, accepted route/
+binding and ownership. Adapters also check their internal fences before every
+write and before publishing a completion. Supersession uses `deadline-exceeded`,
+never `stale` or `busy`. Missing contexts safely refuse `deadline-exceeded`;
+there are no success-shaped protocol defaults. Mutators are abstract methods.
+
+| Calls | Lock, admission and completion contract |
+| --- | --- |
+| `observe`, `snapshot`, `truth`, `capabilities`, `read_layout`, `read_effects`, `read_frame`, `effect_list_valid(at=...)`, `pairing_status` | Bounded detached snapshots; no I/O, waits, implicit refresh or route arbitration. `snapshot()` atomically returns observation, generation, quarantine scope/route/opaque binding/uncertain dispatch ordinals, and the last normalized reconciliation observation. Keep its private binding internal. List validity uses its separate 900-second success clock, including the boundary. |
+| `configure_connection(mode=...,fallback=...)` | I/O-free publication of committed preferences, with listed-only/type/binding/support checks. Caller drains playback before a selected-route change; adapter fences local work as well. A no-op/fallback-only save retains the accepted route and valid caches. Route changes can reuse still-valid route-specific caches and never clear physical-output quarantine. |
+| `clear_frame`, `cancel` | I/O-free local invalidation; `cancel` additionally fences owned unsent work and reports `cancelled=true`. Neither sends a look, stops another owner, clears quarantine or discards sent accounting. Listed-only refuses before mutation. |
+| `publish_frame(frame,context=...)` | I/O-free, fenced remap of the current complete accepted receipt's scene program, with exact shape/sample preservation, recomputed canonical hash and size validation. Cannot fabricate a receipt from partial output, an old cleared generation or reconciliation. |
+| `apply_colours`, `play_effect`, `set_power`, `pairing_start`, `refresh`, `reconcile` | May perform bounded I/O; caller must release snapshot/cache locks first. Separate transport permits may span I/O. All require context; output retains listed-only and ordered truth precedence, complete validation, route/ownership/guard and budget gates. Ordinary failed reads never produce uncertain write outcomes; local skipped refreshes do not mark caches failed or renew freshness. |
+
+`set_power(...,stop=True)` cancels local owned playback immediately before a
+look or deadline refusal, except listed-only. During quarantine it returns
+`not-sent / ambiguous-command / cancelled=true` (HTTP 503) unless that adapter's
+reviewed ordered off/release procedure applies. Default/on looks have no bypass.
+**An acknowledgement alone never clears quarantine.** The memory fixture's
+optional `ordered_recovery=True` enables only a synchronous synthetic off
+barrier; it provides no production permission or firmware proof.
+
+`reconcile(epoch=...,context=...)` runs asynchronously while stopped/offline,
+under shared budgets/backoff, independently of the cancelled playback
+generation. `ReconciliationSnapshot` records the actual normalized result,
+observation Moment and dispatch ordering bound. It qualifies only for the
+current epoch, ordered after all potentially effective old writes, with full
+relevant control/ownership coverage and proven device provenance. Adapters must
+derive these predicates from their reviewed command-to-observation matrix;
+they are not caller assertions. HA self-echoes, optimistic/restored/cache-only
+state, unrelated cache successes, route changes and time do not qualify. Clear
+atomically on the first qualifying observation; keep playback stopped and frame
+null, including when observed state differs from intent. Old callbacks cannot
+clear new epochs. Memory test flags can exercise missing evidence; its default
+evidence comes only from the synchronous synthetic device state.
+
+`base.HAClient` is the single HA worker protocol, retaining its exact binding,
+authority, request/deadline/current-fence, states/subscription/events, echo and
+epoch-reconciliation signatures. It is an injected private transport boundary;
+`FakeHACore` remains a closed in-memory service fixture, not a second protocol.
+
+| Owning branch/module | Required migration before integration |
+| --- | --- |
+| Hue / `hue.py` | Replace `HueDispatch`/`HueCommandError` side-channel results with `DispatchResult`; map `rejected`/`partial` to `definitely-rejected`/`known-partial`, retain component accounting, ownership/lease/stream evidence and epoch fences. Accept `context` for output/pairing/refresh/reconcile; add the snapshot/local methods above. Permit recovery off/release only through the reviewed ordering procedure, never clear from its acknowledgement. |
+| Nanoleaf / `nanoleaf.py` | Replace `DispatchReport` and exception-attached metadata with returned results. Replace per-call `received_at`/`deadline`/`operation` admission with the shared receipt context and preserve component/barrier evidence. Add snapshot/local methods and epoch-addressed reconciliation. Keep validated bodyless 204 acceptance and installed-firmware bulk completion limits. |
+| WLED / `wled.py` | Replace `DispatchStatus`/`WledCallError` controller metadata with returned results; retain private segment/map/binding/write ledger and the shared outcome spellings. Add receipt context and snapshot/local methods; make reconciliation epoch-addressed, keeping pixel payloads unobservable without evidence and refusing ownership takeover. |
+| HA/Sky / `home_assistant.py`, `lametric_sky_ha.py` | Import only `base.HAClient`; migrate the provisional result spellings and mutable `last_dispatch`/exception metadata to returned `DispatchResult(error=...)`. Propagate the original context instead of starting `clock()+3`; add snapshot/local methods and epoch reconciliation. Preserve every bound entity's provenance/guard coverage; acknowledgements/self-echoes never clear quarantine. Sky inherits the HA migration with no direct recovery shortcut. |
+| House / `house.py` | Consume each returned outcome/error/cancellation explicitly; preserve aggregate `HouseAction` wire rules and detached/ended history. Cancel still-owned members on uncertainty/partial output as appropriate, retain sent accounting, and schedule reconciliation independently of run state. Never treat a null frame or error word alone as evidence of acceptance or uncertainty. |
+| Core / `api_v3.py` | Construct one context at complete receipt; drop locks for I/O, recheck fences before commit/response, inspect result fields, and unwrap `.frame`/`.pairing`. Use snapshot epochs instead of inferring dispatch uncertainty from `observe().ambiguous`; handle cancellation explicitly. Migrate frame clear/publish, list validity and committed connection calls; remove the Stop acknowledgement quarantine bypass. Leave prior accepted playback intact on definite pre-send refusal. |

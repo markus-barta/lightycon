@@ -5,17 +5,110 @@ HTTP fake. Explicit refresh/button/fault calls stand in for background work.
 """
 
 from copy import deepcopy
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
+from functools import wraps
 import math
 import re
+from threading import Lock, RLock
 
 from .base import (
-    AdapterConfig, AdapterError, Capabilities, ColourFrame, CredentialStore,
+    AdapterConfig, AdapterError, AdapterSnapshot, Capabilities, ColourFrame, CredentialStore,
+    DispatchContext, DispatchResult, QuarantineState, ReconciliationSnapshot,
     EffectCurrent, EffectRef, Effects, EffectsCache, Layout, LayoutCache, Moment,
     PairingReply, PlaySettings, RouteObservation, Sample, Support,
     MAX_FRAME_SAMPLES, PAIRING_SECONDS, capabilities, connection_truth,
     require_fits, revision,
 )
+
+
+class _Outcome(Exception):
+    def __init__(self, result):
+        self.result = result
+
+
+def _snapshot(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return run
+
+
+def _mutation(*, passive=False):
+    """Memory-only synchronous admission; production workers use their permits."""
+    def decorate(method):
+        @wraps(method)
+        def run(self, *args, context=None, **kwargs):
+            if self.config.listed_only and not passive:
+                return self._result("not-sent", error="listed-only")
+            cancelled = False
+            if method.__name__ == "set_power" and kwargs.get("stop") is True:
+                self._cancel_local()  # Stop cancels even if its look/deadline fails
+                cancelled = True
+            generation, route = self._generation, self.route
+            self._components = []
+            self._may_have_sent = False
+            self._expected_components = 0
+            self._context = context
+            self._operation_generation, self._operation_route = generation, route
+            try:
+                self._check(context, generation, route)
+                value = method(self, *args, **kwargs)
+                if not passive:  # observations check at their own commit boundary
+                    self._check(context, generation, route)
+                with self._lock:
+                    self._check_fence(context, generation, route)
+                    frame = value if isinstance(value, dict) else None
+                    if frame is not None:
+                        self._frame = deepcopy(frame)
+                    return self._result("accepted", cancelled=cancelled,
+                                        components=tuple(self._components), frame=deepcopy(frame),
+                                        pairing=value if isinstance(value, PairingReply) else None)
+            except _Outcome as outcome:
+                return replace(outcome.result, cancelled=cancelled or outcome.result.cancelled)
+            except AdapterError as error:
+                components = tuple(self._components)
+                # FakeHACore refusals are proven pre-send. Earlier accepted
+                # components remain accounted; a late acceptance is not replayed.
+                outcome = "not-sent"
+                if components:
+                    if len(components) == self._expected_components and error.word == "deadline-exceeded":
+                        outcome = "accepted"
+                    else:
+                        outcome, components = "known-partial", components + ("not-sent",)
+                if components:
+                    self._cancel_local()
+                    cancelled = True
+                return self._result(outcome, error=error.word, cancelled=cancelled, components=components)
+            except Exception:
+                # Injected clients are still an exception/redaction boundary.
+                # After entering dispatch, unknown failure may have acted.
+                if self._may_have_sent:
+                    return self._enter_quarantine(tuple(self._components) + ("uncertain",), route=route)
+                if self._components:
+                    self._cancel_local()
+                    complete = len(self._components) == self._expected_components
+                    return self._result("accepted" if complete else "known-partial", error="internal",
+                                        cancelled=True, components=tuple(self._components) + (() if complete else ("not-sent",)))
+                return self._result("not-sent", error="internal", cancelled=cancelled)
+        @wraps(method)
+        def admitted(self, *args, context=None, **kwargs):
+            # The permit is distinct from the short snapshot lock. Contention
+            # is local admission refusal, never an attempted ambiguous write.
+            if self.config.listed_only and not passive:
+                return self._result("not-sent", error="listed-only")
+            if not self._permit.acquire(blocking=False):
+                cancelled = method.__name__ == "set_power" and kwargs.get("stop") is True
+                if cancelled:
+                    self._cancel_local()
+                return self._result("not-sent", error="deadline-exceeded", cancelled=cancelled)
+            try:
+                return run(self, *args, context=context, **kwargs)
+            finally:
+                self._permit.release()
+        return admitted
+    return decorate
 
 
 class ManualClock:
@@ -214,7 +307,8 @@ def _colour(colour):
 
 
 def _settings(settings):
-    if (not re.fullmatch(r"[a-z0-9-]{1,24}", settings.program)
+    if (not isinstance(settings, PlaySettings) or not isinstance(settings.program, str)
+            or not re.fullmatch(r"[a-z0-9-]{1,24}", settings.program)
             or not _integer(settings.brightness, 1, 100) or not _integer(settings.round, 2, 3600)
             or not _integer(settings.offset, 0, 359) or not _integer(settings.transition, 0, 100)
             or settings.plays not in ("loop", "pingpong") or settings.direction not in ("forward", "reverse")):
@@ -265,7 +359,9 @@ class MemoryAdapter:
     """One instance per logical light. Mutable test controls are not HTTP routes."""
 
     def __init__(self, config: AdapterConfig, *, clock=None, pairing=None,
-                 authorized=True, ha_bound=True, verified_direct=False, ha=None):
+                 authorized=True, ha_bound=True, verified_direct=False, ha=None,
+                 ordered_recovery=False):
+        self._lock, self._permit = RLock(), Lock()
         self.config, self.clock = config, clock or ManualClock()
         self.pairing = pairing or MemoryPairing(self.clock)
         self.ha = ha or FakeHACore(("light.reference_up", "light.reference_down")
@@ -282,43 +378,252 @@ class MemoryAdapter:
         self._selectors = {}
         self._offline = False
         self._native_current = None
+        self._verified_direct = verified_direct
+        self._ordered_recovery = ordered_recovery  # synthetic synchronous barrier only
+        self._route_caches = {}
+        self._generation = self._epoch = self._dispatch_sequence = 0
+        self._quarantine = self._reconciliation = None
+        self._next_dispatch = None
+        self._reconciliation_flags = dict(ordered=True, control_complete=True,
+                                          ownership_complete=True, device_derived=True)
+        self._actual_state = dict(on=None, colour=None, effect=None, owner="none")
+        self._physical_outputs = tuple(f"output:{i}" for i, _ in enumerate(
+            _reference_layout(config.adapter)[1]["points"]))
         self.events: list[Capture] = []
 
+    @property
+    def route(self):
+        return self._obs.selected or self.config.mode
+
+    @_snapshot
+    def _result(self, outcome, **kwargs):
+        return DispatchResult(outcome, quarantine_epoch=self._quarantine.epoch if self._quarantine else None,
+                              **kwargs)
+
+    def _check(self, context, generation=None, route=None):
+        if (not isinstance(context, DispatchContext) or not callable(context.is_current)
+                or not _number(context.deadline, 0, float("1e100"))):
+            raise AdapterError("deadline-exceeded")
+        current = context.is_current()
+        if current is not True:
+            raise AdapterError("deadline-exceeded")
+        self._check_fence(context, generation, route)
+
+    @_snapshot
+    def _check_fence(self, context, generation=None, route=None):
+        if (self.clock().mono >= context.deadline
+                or generation is not None and generation != self._generation
+                or route is not None and route != self.route):
+            raise AdapterError("deadline-exceeded")
+
+    @_snapshot
+    def _cancel_local(self):
+        self._generation += 1
+        self._frame = None
+
+    @_snapshot
+    def cancel(self):
+        if self.config.listed_only:
+            return self._result("not-sent", error="listed-only")
+        self._cancel_local()
+        return self._result("accepted", cancelled=True)
+
+    @_snapshot
+    def clear_frame(self):
+        if self.config.listed_only:
+            return self._result("not-sent", error="listed-only")
+        self._frame = None
+        return self._result("accepted")
+
+    def publish_frame(self, frame, *, context=None):
+        if self.config.listed_only:
+            return self._result("not-sent", error="listed-only")
+        try:
+            with self._lock:
+                generation, route, previous = self._generation, self.route, deepcopy(self._frame)
+            self._check(context, generation, route)
+            candidate = deepcopy(frame)
+            if not previous or not isinstance(candidate, dict) or candidate.keys() != {"sent", "samples"}:
+                raise AdapterError("bad-request")
+            expected = deepcopy(previous)
+            if not isinstance(candidate.get("sent"), dict):
+                raise AdapterError("bad-request")
+            program = candidate["sent"].get("program")
+            if not isinstance(program, str) or not re.fullmatch(r"[a-z0-9-]{1,24}", program):
+                raise AdapterError("bad-request")
+            expected["sent"]["program"] = program
+            sent = {k: v for k, v in expected["sent"].items() if k != "frame"}
+            expected["sent"]["frame"] = revision(dict(sent=sent, samples=expected["samples"]))
+            if candidate != expected:
+                raise AdapterError("bad-request")
+            require_fits(dict(contract_version=3, light=self.config.light, frame=candidate))
+            self._check(context, generation, route)
+            with self._lock:
+                self._check_fence(context, generation, route)
+                if self._frame != previous:
+                    raise AdapterError("deadline-exceeded")
+                self._frame = candidate
+                return self._result("accepted", frame=deepcopy(candidate))
+        except AdapterError as error:
+            return self._result("not-sent", error=error.word)
+
+    @_snapshot
+    def configure_connection(self, *, mode, fallback):
+        if self.config.listed_only:
+            return self._result("not-sent", error="listed-only")
+        if mode not in ("direct", "home-assistant") or type(fallback) is not bool:
+            return self._result("not-sent", error="bad-request")
+        if (mode == "home-assistant" or fallback) and not self.observe().ha_bound:
+            return self._result("not-sent", error="ha-unbound")
+        if mode == "direct" and self.config.adapter == "lametric-sky" and not self._verified_direct:
+            return self._result("not-sent", error="unsupported")
+        previous = self.route
+        selected = mode if mode != self.config.mode else previous
+        self.config = replace(self.config, mode=mode, fallback=fallback)
+        changed = selected != previous
+        if changed:
+            self._cancel_local()
+            self._route_caches[previous] = (self._layout, self._effects, self._effects_invalid, self._selectors)
+            self._layout, self._effects, self._effects_invalid, self._selectors = self._route_caches.get(
+                selected, (None, None, False, {}))
+            self._obs = replace(self._obs, selected=selected)
+            supported = not (selected == "direct" and self.config.adapter == "lametric-sky"
+                             and not self._verified_direct)
+            self._obs = replace(self._obs, supported=supported)
+            self._support = Support(supported, supported,
+                                    selected == "home-assistant" or self.config.adapter not in ("hue", "pendant"),
+                                    supported and self.config.adapter != "pendant")
+        return self._result("accepted", cancelled=changed)
+
+    @_snapshot
+    def effect_list_valid(self, *, at):
+        return bool(self._effects and not self._effects_invalid and self._effects.list_valid(at))
+
+    @_snapshot
+    def snapshot(self):
+        return deepcopy(AdapterSnapshot(self.observe(), self._generation, self._quarantine, self._reconciliation))
+
+    @_snapshot
+    def _enter_quarantine(self, components, *, route=None):
+        previous = self._quarantine.dispatches if self._quarantine else ()
+        route = route or self.route
+        self._epoch += 1
+        self._cancel_local()
+        self._quarantine = QuarantineState(self._epoch, route, self._physical_outputs,
+                                          previous + (self._dispatch_sequence,), (self.config.light, route))
+        return self._result("uncertain", error="ambiguous-command", cancelled=True, components=components)
+
+    def queue_dispatch(self, outcome, *, error=None, components=()):
+        """Test-only endpoint outcome, injected after complete input validation."""
+        defaults = {"not-sent": "device-unreachable", "definitely-rejected": "device-unreachable",
+                    "known-partial": "device-unreachable", "uncertain": "ambiguous-command"}
+        # Validate using the shared type; never let a fixture create new words.
+        components = tuple(components) or (() if outcome == "not-sent" else (outcome,))
+        DispatchResult(outcome, outcome == "uncertain", 1 if outcome == "uncertain" else None,
+                       error or defaults.get(outcome), components)
+        self._next_dispatch = (outcome, error or defaults.get(outcome), components)
+
+    def _before_write(self, state, *, count=1):
+        self._check(self._context, self._operation_generation, self._operation_route)
+        outcome, error, components = self._next_dispatch or ("accepted", None, ())
+        self._next_dispatch = None
+        if outcome != "not-sent":
+            self._dispatch_sequence += 1
+        if outcome in ("accepted", "known-partial", "uncertain"):
+            self._actual_state.update(deepcopy(state))  # synthetic device, never physical evidence
+        if outcome == "uncertain":
+            raise _Outcome(self._enter_quarantine(components or ("uncertain",), route=self._operation_route))
+        if outcome != "accepted":
+            cancelled = outcome == "known-partial"
+            if cancelled:
+                self._cancel_local()
+            raise _Outcome(self._result(outcome, error=error, cancelled=cancelled,
+                                        components=components or (() if outcome == "not-sent" else (outcome,))))
+        self._expected_components = count
+        self._components = [] if self.route == "home-assistant" else ["accepted"]
+
+    def _ha_call(self, service, fields):
+        self._check(self._context, self._operation_generation, self._operation_route)
+        try:
+            self.ha.call(service, fields)
+        except AdapterError:
+            raise  # FakeHACore proves its closed-table refusals happen pre-send
+        except Exception:
+            self._may_have_sent = True
+            raise
+        self._components.append("accepted")
+
+    @_mutation(passive=True)
+    def reconcile(self, *, epoch):
+        if type(epoch) is not int or epoch < 1:
+            raise AdapterError("bad-request")
+        quarantine = self._quarantine
+        if quarantine is None or epoch != quarantine.epoch:
+            raise AdapterError("ambiguous-command")
+        if self._offline:
+            raise AdapterError("device-unreachable")
+        observation = self.observe()
+        if not observation.guard_known:
+            raise AdapterError("sync-unknown")
+        truth = connection_truth(self.config, replace(observation, ambiguous=False), self.clock())
+        if not truth.paired:
+            raise AdapterError("needs-secret" if self.route == "home-assistant"
+                               or self.config.adapter == "lametric-sky" else "not-paired")
+        evidence = ReconciliationSnapshot(epoch, self.clock(), self._dispatch_sequence,
+                                          deepcopy(self._actual_state), **self._reconciliation_flags)
+        self._check(self._context, self._operation_generation, self._operation_route)
+        with self._lock:
+            self._check_fence(self._context, self._operation_generation, self._operation_route)
+            if self._quarantine == quarantine:
+                self._reconciliation = evidence
+                if evidence.qualifies(quarantine):
+                    self._quarantine = None  # no receipt or playback restart
+
+    @_snapshot
     def observe(self):
         # Completion is shared by credential owner and visible to every area's
         # status without a mutating pairing-status poll.
-        return replace(self._obs, direct_paired=self._obs.direct_paired
+        return replace(self._obs, ambiguous=self._quarantine is not None,
+                       direct_paired=self._obs.direct_paired
                        or self.pairing.validated(self.config.credential_owner))
 
+    @_snapshot
     def truth(self, *, at=None):
         return connection_truth(self.config, self.observe(), at or self.clock())
 
+    @_snapshot
     def capabilities(self, *, at=None) -> Capabilities:
         now = at or self.clock()
         return capabilities(self.config, self.truth(at=now), self._support,
                             self.read_layout(at=now).status == "ready",
-                            self._effects is not None and not self._effects_invalid
-                            and self._effects.list_valid(now)
+                            self.effect_list_valid(at=now)
                             and self.read_effects(at=now).reason != "size-limit")
 
+    @_snapshot
     def fault(self, *, offline=False, unauthorized=False, external_sync=False,
               guard_known=True, ambiguous=False):
         self._offline = offline
+        self._actual_state["owner"] = "external" if external_sync else "none"
         if unauthorized:
             self.pairing.revoke(self.config.credential_owner)
         self._obs = replace(self._obs, direct_health=None if offline else self._obs.direct_health,
                             ha_health=None if offline else self._obs.ha_health,
                             direct_paired=self._obs.direct_paired and not unauthorized,
                             ha_authorized=self._obs.ha_authorized and not unauthorized,
-                            external_sync=external_sync, guard_known=guard_known, ambiguous=ambiguous)
-        if offline:
-            self._frame = None
+                            external_sync=external_sync, guard_known=guard_known)
+        if ambiguous:
+            self._dispatch_sequence += 1
+            self._enter_quarantine(("uncertain",))
+        if offline or unauthorized or external_sync or not guard_known:
+            self._cancel_local()
 
+    @_mutation(passive=True)
     def refresh(self, surface):
         if surface not in ("health", "layout", "effect-list", "current"):
             raise AdapterError("bad-request")
         self.events.append(Capture(self.config.light, "read", self.clock().mono))
         if surface == "health":
+            self._check(self._context, self._operation_generation, self._operation_route)
             self._obs = replace(self._obs, checked_at=self.clock().wall,
                                 direct_health=None if self._offline else self.clock().mono,
                                 ha_health=None if self._offline else self.clock().mono)
@@ -331,19 +636,20 @@ class MemoryAdapter:
             return
         if not self.truth().paired:
             return
-        if surface == "layout" and self.config.mode == "direct":
+        if surface == "layout" and self.route == "direct":
             geometry, path = _reference_layout(self.config.adapter)
             self._layout = LayoutCache(geometry, path, self.clock())
         elif surface == "effect-list" and self._support.effects:
-            if self.config.mode == "home-assistant":
+            if self.route == "home-assistant":
                 selectors, _ = self.ha.effects()
+                self._check(self._context, self._operation_generation, self._operation_route)
                 if selectors is None:
                     self._support = replace(self._support, effects=False)
                     self._effects = None
                     return
             else:
                 selectors = ["Reference"]
-            prefix = "ha" if self.config.mode == "home-assistant" else {
+            prefix = "ha" if self.route == "home-assistant" else {
                 "nanoleaf": "nanoleaf", "lametric-sky": "sky", "wled": "wled"}[self.config.adapter]
             self._selectors = {(f"wled:{i}" if prefix == "wled" else f"{prefix}:" + revision([prefix, selector])): selector
                                for i, selector in enumerate(selectors)}
@@ -363,15 +669,16 @@ class MemoryAdapter:
                                         unknown_current=not bool(current))
         elif surface == "current" and self._effects:
             known, selected = True, self._native_current
-            if self.config.mode == "home-assistant":
+            if self.route == "home-assistant":
                 _, current = self.ha.effects()
+                self._check(self._context, self._operation_generation, self._operation_route)
                 known, selected = current if current else (False, None)
             match = next((ref for ref in self._effects.items if self._selectors[ref.id] == selected), None)
             if known and selected is not None and match is None:
                 # Observed-but-unlisted selectors stay visible, never selectable.
-                prefix = "ha" if self.config.mode == "home-assistant" else (
+                prefix = "ha" if self.route == "home-assistant" else (
                     "sky" if self.config.adapter == "lametric-sky" else "nanoleaf")
-                if self.config.adapter == "wled" and self.config.mode == "direct":
+                if self.config.adapter == "wled" and self.route == "direct":
                     known = False  # no validated numeric selector for this synthetic case
                 else:
                     try:
@@ -379,13 +686,14 @@ class MemoryAdapter:
                     except AdapterError:
                         self._effects_invalid, self._effects = True, None
                         return
-            scope = "segment:0" if self.config.adapter == "wled" and self.config.mode == "direct" else "all"
+            scope = "segment:0" if self.config.adapter == "wled" and self.route == "direct" else "all"
             self._effects = replace(self._effects, current=(EffectCurrent(scope, match),) if known else (),
                                     observed=self.clock(), failed=False, unknown_current=not known)
 
+    @_snapshot
     def read_layout(self, *, at=None) -> Layout:
         now = at or self.clock()
-        if self.config.mode == "home-assistant":
+        if self.route == "home-assistant":
             result = Layout("unsupported", reason="home-assistant")
         elif not self.truth(at=now).paired:
             result = Layout("unavailable", reason="not-paired")
@@ -395,6 +703,7 @@ class MemoryAdapter:
             result = Layout("unavailable", reason="device-unreachable")
         return deepcopy(result)
 
+    @_snapshot
     def read_effects(self, *, at=None) -> Effects:
         now = at or self.clock()
         if self._effects_invalid:
@@ -413,13 +722,17 @@ class MemoryAdapter:
             result = Effects("unavailable", reason="size-limit")
         return deepcopy(result)
 
-    def _allow(self):
+    def _allow(self, *, recovery=False):
         truth = self.truth()
+        if recovery and truth.connection["blocked"] == "ambiguous-command":
+            # Only the opted-in, synchronous fake off barrier. Other safety
+            # rows still win, and response acceptance leaves the epoch intact.
+            truth = connection_truth(self.config, replace(self.observe(), ambiguous=False), self.clock())
         if truth.state != "ready":
             raise AdapterError(truth.connection["blocked"] or "device-unreachable")
 
     def _publish(self, samples, settings, effect=None):
-        sent = dict(at=self.clock().wall, route=self.config.mode,
+        sent = dict(at=self.clock().wall, route=self.route,
                     **asdict(settings), effect=asdict(effect) if effect else None,
                     confirmation="response")
         if effect:
@@ -430,17 +743,22 @@ class MemoryAdapter:
         require_fits(dict(contract_version=3, light=self.config.light, frame=result))
         return result
 
+    @_mutation()
     def apply_colours(self, frame: ColourFrame):
         self._allow()  # listed-only/sync checks precede any mutation
+        if not isinstance(frame, ColourFrame):
+            raise AdapterError("bad-request")
         if not self.capabilities().colour:
             raise AdapterError("unsupported")
         _settings(frame.settings)
-        if (not _number(frame.phase, 0, 1) or frame.phase == 1 or not frame.samples
-                or len(frame.samples) > MAX_FRAME_SAMPLES or any(not _colour(s.colour) for s in frame.samples)):
+        if (not _number(frame.phase, 0, 1) or frame.phase == 1
+                or not isinstance(frame.samples, (tuple, list)) or not frame.samples
+                or len(frame.samples) > MAX_FRAME_SAMPLES
+                or any(not isinstance(s, Sample) or not _colour(s.colour) for s in frame.samples)):
             raise AdapterError("bad-request")
-        if self.config.mode == "direct" and self.config.adapter == "pendant":
+        if self.route == "direct" and self.config.adapter == "pendant":
             expected = ["up", "down"]
-        elif self.config.mode == "direct":
+        elif self.route == "direct":
             layout = self.read_layout()
             if layout.reason == "size-limit":
                 raise AdapterError("layout-size-limit")
@@ -455,21 +773,23 @@ class MemoryAdapter:
             expected = [f"entity:{i}" for i in range(len(self.ha._entities))]
         if [sample.point for sample in frame.samples] != expected:
             raise AdapterError("bad-request")
-        if (self.config.mode == "home-assistant" and self.config.adapter != "pendant"
+        if (self.route == "home-assistant" and self.config.adapter != "pendant"
                 and any(s.colour != frame.samples[0].colour for s in frame.samples)):
             raise AdapterError("bad-request")
         result = self._publish(frame.samples, frame.settings)
-        if self.config.mode == "home-assistant":
+        self._before_write(dict(on=True, colour=[asdict(s) for s in frame.samples], effect=None),
+                           count=len(frame.samples) if self.route == "home-assistant" else 1)
+        if self.route == "home-assistant":
             for entity, sample in zip(self.ha._entities, frame.samples):
                 colour = sample.colour
                 fields = (dict(hs_color=[colour["hue"], colour["sat"]]) if "hue" in colour
                           else dict(color_temp_kelvin=round(1000000 / colour["ct"])))
-                self.ha.call("turn_on", dict(entity_id=[entity], brightness_pct=frame.settings.brightness, **fields))
+                self._ha_call("turn_on", dict(entity_id=[entity], brightness_pct=frame.settings.brightness, **fields))
         self.events.append(Capture(self.config.light, "colour", self.clock().mono, tuple(expected)))
         self._native_current = None
-        self._frame = deepcopy(result)
         return deepcopy(result)
 
+    @_mutation()
     def play_effect(self, effect: str, settings: PlaySettings):
         self._allow()
         _settings(settings)
@@ -483,22 +803,26 @@ class MemoryAdapter:
         if ref is None:
             raise AdapterError("bad-request")
         result = self._publish((), settings, ref)
-        if self.config.mode == "home-assistant":
-            self.ha.call("turn_on", dict(entity_id=list(self.ha._entities), effect=self._selectors[effect],
+        self._before_write(dict(on=True, effect=asdict(ref), colour=None))
+        if self.route == "home-assistant":
+            self._ha_call("turn_on", dict(entity_id=list(self.ha._entities), effect=self._selectors[effect],
                                          brightness_pct=settings.brightness))
         self.events.append(Capture(self.config.light, "effect", self.clock().mono))
         self._native_current = self._selectors[effect]
-        self._frame = deepcopy(result)
         return deepcopy(result)
 
-    def set_power(self, on, *, colour=None, brightness=200, transition=2):
-        self._allow()
+    @_mutation()
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False):
+        self._allow(recovery=self._ordered_recovery and stop is True and on is False)
         if not self.capabilities().on_off:
             raise AdapterError("unsupported")
-        if (type(on) is not bool or not _integer(brightness, 1, 254)
-                or not _number(transition, 0, 3600) or colour is not None and not _colour(dict(colour))):
+        if (type(on) is not bool or type(stop) is not bool or not _integer(brightness, 1, 254)
+                or not _number(transition, 0, 3600)
+                or colour is not None and (not isinstance(colour, Mapping) or not _colour(dict(colour)))):
             raise AdapterError("bad-request")
-        if self.config.mode == "home-assistant":
+        self._before_write(dict(on=on, colour=dict(colour) if colour else None, effect=None,
+                                brightness=brightness))
+        if self.route == "home-assistant":
             fields = dict(entity_id=list(self.ha._entities), transition=transition)
             if on:
                 fields["brightness_pct"] = brightness / 254 * 100
@@ -507,19 +831,21 @@ class MemoryAdapter:
                         fields["hs_color"] = [colour["hue"], colour["sat"]]
                     else:
                         fields["color_temp_kelvin"] = round(1000000 / colour["ct"])
-            self.ha.call("turn_on" if on else "turn_off", fields)
+            self._ha_call("turn_on" if on else "turn_off", fields)
         self.events.append(Capture(self.config.light, "colour" if on else "off", self.clock().mono))
         self._frame = None
 
+    @_snapshot
     def read_frame(self):
         if self.config.adapter == "pendant":
             raise AdapterError("unsupported")
         return dict(contract_version=3, light=self.config.light, frame=deepcopy(self._frame))
 
+    @_mutation()
     def pairing_start(self):
         if self.config.listed_only:
             raise AdapterError("listed-only")
-        if self.config.mode == "home-assistant":
+        if self.route == "home-assistant":
             if not self._obs.ha_bound:
                 raise AdapterError("ha-unbound")
             if not self._obs.ha_authorized:
@@ -537,7 +863,7 @@ class MemoryAdapter:
 
     def pairing_status(self):
         obs = self.observe()
-        if self.config.mode == "home-assistant":
+        if self.route == "home-assistant":
             return bool(obs.ha_bound and obs.ha_authorized)
         return bool(self.config.adapter == "wled" or obs.direct_paired)
 
