@@ -13,7 +13,37 @@ from dataclasses import dataclass
 import json
 
 from service.adapters.base import AdapterError
-from service.adapters.nanoleaf import HTTPReply, TransportFailure
+from service.adapters.nanoleaf import AbortEvidence, HTTPReply, TransportFailure
+
+
+class MemoryJournal:
+    """Simulates a durable coordinator journal across adapter reconstruction."""
+    def __init__(self):
+        self.value = None
+
+    def load(self):
+        return deepcopy(self.value)
+
+    def save(self, value):
+        self.value = deepcopy(value)
+        return True
+
+
+class CompletedRequest:
+    def __init__(self, request):
+        self.reply, self.error = None, None
+        try:
+            self.reply = request()
+        except Exception as error:
+            self.error = error
+
+    def wait(self, timeout):
+        if self.error is not None:
+            raise self.error
+        return self.reply
+
+    def abort(self):
+        return AbortEvidence(True, True, True, True)
 
 
 def canvas_layout(*, irregular=False, zero=True):
@@ -35,6 +65,8 @@ class Command:
 
 
 class NanoleafFake:
+    recovery_capable = True
+
     def __init__(self, clock, *, authorized=True, irregular=False, zero=True):
         self.clock = clock
         self.layout = canvas_layout(irregular=irregular, zero=zero)
@@ -57,6 +89,10 @@ class NanoleafFake:
         self.max_in_flight = 0
         self.settled = True
         self.barriers = []
+        self.recovery_store = MemoryJournal()
+
+    def begin_request(self, method, resource, **kwargs):
+        return CompletedRequest(lambda: self.request(method, resource, **kwargs))
 
     def reconciliation_barrier(self, through, *, timeout, is_current):
         # Synthetic synchronous fixture only. No installed-firmware claim.

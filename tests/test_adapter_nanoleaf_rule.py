@@ -109,7 +109,7 @@ class WriteClassificationTests(ErrorAssertions, unittest.TestCase):
                          HTTPReply(204, b'{', controller_response=True),
                          HTTPReply(503, b'', controller_response=True),
                          HTTPReply(429, b'', controller_response=True),
-                         HTTPReply(400, b'upstream', controller_response=True), None):
+                         HTTPReply(400, b'upstream'), HTTPReply(422, b'', controller_response=False)):
             with self.subTest(response=response):
                 adapter, fake, _ = adapter_fixture()
                 warm(adapter)
@@ -239,8 +239,10 @@ class WriteClassificationTests(ErrorAssertions, unittest.TestCase):
         warm(adapter)
         adapter.apply_colours(frame(adapter))
         before = list(fake.commands)
-        self.assertRefused('unsupported', lambda: adapter.set_power(True, colour={'ct': 370}))
-        self.assertEqual(fake.commands, before)
+        adapter.set_power(True, colour={'ct': 370})
+        self.assertEqual(len(fake.commands), len(before) + 2)
+        self.assertEqual(fake.commands[-2].points, ('panel:11', 'panel:12'))
+        self.assertEqual(fake.commands[-2].fields[0][1:], fake.commands[-2].fields[1][1:])
         self.assertIsNone(adapter.read_frame()['frame'])
         self.assertTrue(adapter.dispatch_status().cancelled)
 
@@ -393,12 +395,13 @@ class QuarantineEpochTests(ErrorAssertions, unittest.TestCase):
         epoch = adapter.quarantine_status()
         restarted = NanoleafAdapter(adapter.config, transport=fake, clock=clock,
                                     wait=clock.advance, load_credential=fake.load,
-                                    reviewed_panels=(11, 12), restore_quarantine=epoch)
+                                    reviewed_panels=(11, 12), restore_quarantine=epoch,
+                                    recovery_store=fake.recovery_store)
         self.assertEqual(restarted.truth().connection['blocked'], 'ambiguous-command')
         fake.settled = False
         writes = list(fake.commands)
         restarted.tick()
-        self.assertIs(restarted.quarantine_status(), epoch)
+        self.assertGreaterEqual(restarted.quarantine_status().number, epoch.number)
         fake.settled = True
         clock.advance(5)
         restarted.tick()
@@ -606,7 +609,7 @@ class ObservationAndLockTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(adapter.dispatch_status().cancelled)
         adapter.set_power(False)
         self.assertTrue(seen)
-        self.assertLessEqual(max(seen), 1)
+        self.assertTrue(all(30 < timeout <= 33 for timeout in seen))
 
     def test_tick_runs_reconciliation_while_stopped_offline_and_has_poll_floor(self):
         adapter, fake, clock = adapter_fixture()

@@ -26,6 +26,7 @@ def adapter_fixture(*, clock=None, listed=False, authorized=True, verified=True,
     adapter = NanoleafAdapter(AdapterConfig("panels", "nanoleaf", listed_only=listed),
                               transport=fake, clock=clock, wait=clock.advance,
                               load_credential=fake.load if load else None, store=store,
+                              recovery_store=options.pop('recovery_store', fake.recovery_store),
                               reviewed_panels=ids, verified_canvas=verified, **options)
     return adapter, fake, clock
 
@@ -52,6 +53,7 @@ class NanoleafConformance(AdapterConformance, unittest.TestCase):
         fake = NanoleafFake(wire_clock)
         return NanoleafAdapter(AdapterConfig("panels", "nanoleaf", listed_only=listed_only),
                                transport=fake, clock=clock, load_credential=fake.load,
+                               recovery_store=fake.recovery_store,
                                lane=ControllerLane(wire_clock, wire_clock.advance),
                                reviewed_panels=(11, 12), verified_canvas=True)
 
@@ -483,7 +485,7 @@ class RoundTwoOutputTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(adapter.observe().ambiguous)  # state/current are not per-panel evidence
 
     def test_power_native_minimum_integer_fade_and_no_colour_writes(self):
-        adapter, fake, clock = adapter_fixture()
+        adapter, fake, clock = adapter_fixture(verified=False)
         warm(adapter)
         for colour in (dict(ct=370), dict(hue=270, sat=100)):
             before = list(fake.commands)
@@ -501,7 +503,7 @@ class RoundTwoOutputTests(ErrorAssertions, unittest.TestCase):
         adapter.set_power(False)
         before = len(fake.requests)
         good = frame(adapter)
-        adapter.apply_colours(good)
+        adapter.apply_colours(good, intent_on=True)
         self.assertEqual([r[:2] for r in fake.requests[before:]],
                          [("PUT", "/effects"), ("PUT", "/state")])
         before = len(fake.requests)
@@ -522,7 +524,7 @@ class RoundTwoOutputTests(ErrorAssertions, unittest.TestCase):
         good = frame(adapter, settings=PlaySettings(brightness=100))
         adapter.apply_colours(good)
         adapter.set_power(False)
-        adapter.apply_colours(good)
+        adapter.apply_colours(good, intent_on=True)  # explicit new Start, not a queued old frame
         self.assertTrue(fake.state["on"]["value"])
         self.assertEqual(fake.commands[-1].points, ())
         self.assertEqual(dict(dict(fake.commands[-1].fields)["on"]), dict(value=True))
@@ -577,6 +579,7 @@ class EffectsTests(ErrorAssertions, unittest.TestCase):
             if current == "Unlisted":
                 self.assertNotIn(detail.current[0].effect, detail.items)
                 self.assertRefused("bad-request", lambda: adapter.play_effect(detail.current[0].effect.id, PlaySettings()))
+        adapter.refresh('health')  # scheduler reservation remains independent of current/list
         adapter.play_effect(expected, PlaySettings())  # unknown current does not block list
 
     def test_unsafe_oversize_duplicate_lists_disable_effects_without_truncation(self):

@@ -118,6 +118,53 @@ repository bootstrap does not download dependencies or produce that bundle.
 
 ## Contract and deployment
 
+The v3 Nanoleaf adapter is an injected integration boundary, separate from the
+running v2 service. Writes require a durable recovery journal and a reviewed
+recoverable transport. `SocketHTTPTransport` uses one fresh direct socket per
+request, with zero-timeout `SO_LINGER` set before connect, no retries, redirects,
+proxy or connection reuse. Aborting shuts down the socket's read direction and
+waits up to one second outside the socket mutex for the request thread to close
+with zero-timeout linger still enabled. Keeping the descriptor open until that
+thread finishes also wakes a receive started just after shutdown. If the bound
+expires, the aborting thread closes instead and records the fallback in its
+closure evidence. A request thread aborting itself closes directly; repeated
+aborts leave the descriptor closed. Its bounded parser accepts Content-Length
+framing and bodyless 204 replies; other framing fails closed. `RecoveryJournal` fsyncs both
+the potentially effective dispatch marker and its directory before transmission.
+Keep its path private, separate per reviewed physical output binding, and retain
+it across restarts. A corrupt journal or unretired work starts quarantined.
+
+The externally scheduled `tick()` must run at least once per second, including
+while stopped or offline. A skipped poll stays due, and due health observations
+reserve lane capacity. A caller finishes within its original three-second
+budget; an unresolved write retains the lane for a further 30-second drain.
+Late validated replies update dispatch accounting without publishing a cancelled
+frame. Without a reviewed completion barrier, A7 permits recovery only after a
+verified abortive close, five seconds, and a complete command-specific evidence
+observation. Private recovery records label this **cleared by relaxation**;
+playback stays stopped. Bulk display also needs an installed-firmware provider
+that observes every reviewed panel. State/current-effect reads cannot supply
+pixel evidence. Restored work has no trusted socket-close evidence or old
+monotonic timers and stays quarantined until a reviewed barrier or commissioning
+procedure supplies evidence. Never delete its journal to bypass quarantine.
+
+For ten minutes after a relaxation clearance, complete diagnostic observations
+can identify a suspected late write: an old uncertain command matches while the
+current intent demonstrably differs. This cancels local output, re-quarantines
+the binding and durably disables its automatic relaxation pending commissioning
+review. The diagnostic window is not a bound on device execution lifetime.
+
+Uniform defaults use the verified temporary static display on every emitting
+Canvas square, including the control square. This needs authenticated reviewed
+membership and fresh layout evidence, but can bypass orientation confirmation.
+Otherwise the default refuses `unsupported` after stopping local work. During
+playback, observed power, brightness or current-effect divergence cancels without
+restoration. A queued frame cannot turn the panels back on after that cancellation;
+the controller supplies `intent_on=True` only for an explicitly accepted new
+Start. Frame refreshes never reassert power or brightness because an observation
+differs. These private hooks await migration to the shared adapter outcome type;
+they do not change HTTP/JSON/MQTT contracts or establish firmware commissioning.
+
 The service and default fake implement the library and playback portions of
 [the agreed v2 contract](docs/contract-v2.md): moving/still recipes with
 positioned stops; softness, loop/pingpong and direction; one shared engine;
