@@ -152,11 +152,31 @@ light/guard state reads and REST light.turn_on/turn_off. Each write requires a
 nonempty explicit bound entity array and closed supported fields: brightness_pct,
 transition and at most one hs_color/rgb_color/color_temp_kelvin/effect. It records
 only ordinal `entity:n` call points. Subscriptions require explicit bound entities
-and locally filter every event; production uses verified subscribe_trigger,
+and locally filter every event; production uses explicit `subscribe_entities`,
 never unfiltered events or WS service calls. Missing effect support, supported
 empty intersection, disagreement and known none remain distinct. Response
 acceptance does not fabricate a state event. Private entities never enter public
 layout/frame/effect/status shapes.
+
+Both HA routes use `base.HAClient` and `HomeAssistantClient`; Sky subclasses the
+shared adapter for effect-cache mapping and direct-mode refusal. There is no
+Sky-specific transport, authority flag, admission lane or second HA protocol.
+`request(..., deadline=..., is_current=...)` returns minimized JSON, including
+sorted service-field arrays after flattening HA's collapsed field sections.
+`DispatchResult` separately reports `not-sent`, `accepted`, `definitely-rejected`,
+`known-partial` or `uncertain` work, cancellation and the quarantine epoch.
+Contention before a handoff uses deadline-exceeded; a scheduler collision skips
+its observation.
+
+HA correlation, immediate safety observations and direct Hue guard reads follow
+[rule amendment R3](#r3-home-assistant-correlation).
+[Contract §11 A6/A7/A8/A9](contract-v3.md#11-amendments-after-agreement)
+governs filtered `subscribe_entities`, recovery relaxation, the optional Sky HA
+route and suspected-late-write backoff. The reviewed integration assumptions
+live in [ha-integration-profiles.json](ha-integration-profiles.json); the
+[README](../README.md#contract-and-deployment) describes their implementation
+and commissioning requirements. Association and self-echoes alone never clear
+quarantine; recovery leaves playback stopped and never repeats an old command.
 
 ## Registry and conformance handoff
 
