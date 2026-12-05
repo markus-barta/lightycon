@@ -1,0 +1,492 @@
+"""Isolated MQTT pendant transport fixtures; no broker, LAN or real authority."""
+
+from copy import deepcopy
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import struct
+import tempfile
+import time
+from threading import Event, Thread
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from service.adapters.base import (
+    AdapterConfig, AdapterError, ColourFrame, DispatchContext, DispatchResult,
+    PlaySettings, Sample, revision,
+)
+from service.adapters.memory import ManualClock
+from service.adapters.pendant import (
+    PendantAdapter, PendantBinding, PendantRecoveryFile, Z2MRecoveryProfile,
+    build_runtime_adapter,
+)
+from service.lights import DeviceRef, LightConfig
+from test_adapter_interface import AdapterConformance
+
+
+class Store:
+    def __init__(self):
+        self.value = {}
+        self.fail = False
+        self.hook = lambda: None
+
+    def load(self):
+        return deepcopy(self.value)
+
+    def save(self, value, *, deadline, is_current):
+        self.hook()
+        if self.fail or not is_current():
+            return False
+        self.value = deepcopy(value)
+        return True
+
+
+class Sock:
+    def __init__(self):
+        self.closed = False
+        self.options = []
+
+    def setsockopt(self, *args):
+        self.options.append(args)
+
+    def fileno(self):
+        return -1 if self.closed else 91
+
+    def close(self):
+        self.closed = True
+
+
+class Receipt:
+    def __init__(self, rc=0, published=True, hook=lambda: None):
+        self.rc, self.published, self.hook = rc, published, hook
+
+    def is_published(self):
+        self.hook()
+        return self.published
+
+
+class Client:
+    def __init__(self, module, **kwargs):
+        self.module, self.construction = module, kwargs
+        self.calls, self.subscriptions = [], []
+        self._socket = Sock()
+        self.connected = False
+        self.connecting = False
+        self.stopped = False
+        self.mid = 0
+        self.script = []
+        self.ack_health = True
+        self.on_publish_hook = lambda: None
+
+    def disable_logger(self):
+        self.logging_disabled = True
+
+    def max_queued_messages_set(self, count):
+        self.queue = count
+
+    def username_pw_set(self, username, password):
+        # Do not keep credential material even in fake diagnostic structures.
+        self.credentials_present = bool(username and password)
+
+    def reconnect_delay_set(self, **kwargs):
+        self.reconnect = kwargs
+
+    def connect_async(self, host, **kwargs):
+        self.connection = (host, kwargs)
+
+    def loop_start(self):
+        self.connect()
+
+    def connect(self, *, connack=0, suback=None):
+        self.connected = connack == 0
+        self.connecting = True
+        self.on_socket_open(self, None, self._socket)
+        self.on_connect(self, None, None, connack, SimpleNamespace())
+        self.connecting = False
+        if self.subscriptions:
+            self.on_subscribe(self, None, self.mid, suback if suback is not None else [0] * 6, None)
+
+    def subscribe(self, subscriptions):
+        self.subscriptions = subscriptions
+        self.mid += 1
+        if self.ack_health and not self.connecting:
+            self.on_subscribe(self, None, self.mid, [0] * 6, None)
+        return 0, self.mid
+
+    def is_connected(self):
+        return self.connected
+
+    def publish(self, topic, payload, **kwargs):
+        # The durable pre-send marker must exist before entering this method.
+        if topic.endswith("/set"):
+            assert self.module.store.value.get("pending")
+        self.calls.append((topic, json.loads(payload), kwargs))
+        self.on_publish_hook()
+        receipt = self.script.pop(0) if self.script else Receipt()
+        if isinstance(receipt, BaseException):
+            raise receipt
+        return receipt
+
+    def disconnect(self):
+        self.connected = False
+
+    def lose(self):
+        self.connected = False
+        self.on_disconnect(self, None, None, 128, None)
+
+    def socket(self):
+        return self._socket
+
+    def loop_stop(self):
+        self.stopped = True
+
+    def message(self, topic, value, *, retain=False):
+        payload = value if isinstance(value, bytes) else json.dumps(value).encode()
+        self.on_message(self, None, SimpleNamespace(topic=topic, payload=payload, retain=retain))
+
+
+class MQTT:
+    MQTTv5 = 5
+    CallbackAPIVersion = SimpleNamespace(VERSION2=2)
+
+    def __init__(self, store):
+        self.clients, self.store = [], store
+
+    def Client(self, **kwargs):
+        client = Client(self, **kwargs)
+        self.clients.append(client)
+        return client
+
+    @staticmethod
+    def SubscribeOptions(**kwargs):
+        return SimpleNamespace(**kwargs)
+
+
+def profile(**kwargs):
+    values = dict(version="z2m-direct-v1", broker_queue=1, admission_queue=2, attempts=2,
+                  attempt_timeout=3, retry_backoff=1, deferred=0, device_allowance=5,
+                  get_device_reads=True, colour_preserves_power=True, report_delay=1,
+                  hue_tolerance=.1, saturation_tolerance=.001, brightness_tolerance=1, mired_tolerance=1)
+    return Z2MRecoveryProfile(**dict(values, **kwargs))
+
+
+class Fixture:
+    def __init__(self, test, clock=None, listed_only=False, *, recovery_profile=True, store=None):
+        self.clock = clock or ManualClock()
+        directory = tempfile.TemporaryDirectory()
+        test.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name).resolve()
+        self.directory.chmod(0o700)
+        self.authority = self.directory / "authority"
+        self.authority.write_text("MQTT_USER=synthetic-fixture-user\nMQTT_PASS=synthetic-fixture-secret\n")
+        self.authority.chmod(0o600)
+        self.store = store or Store()
+        self.mqtt = MQTT(self.store)
+        self.foreign = 0
+        self.binding = PendantBinding((DeviceRef("ieee", "0x0200000000000001"),
+                                       DeviceRef("mac", "02:00:00:00:00:02")),
+                                      ("z2m/example/pendant-up", "z2m/example/pendant-down"), self.authority)
+        self.adapter = PendantAdapter(AdapterConfig("pendant", "pendant", listed_only=listed_only),
+            self.binding, clock=self.clock, mqtt_module=self.mqtt, recovery_store=self.store,
+            recovery_profile=profile() if recovery_profile else None, on_foreign=self.on_foreign)
+        test.addCleanup(self.adapter.close)
+
+    def on_foreign(self):
+        self.foreign += 1
+
+    def call(self, method, *args, **kwargs):
+        return getattr(self.adapter, method)(*args,
+            context=DispatchContext.from_receipt(self.clock(), lambda: True), **kwargs)
+
+    @property
+    def client(self):
+        return self.mqtt.clients[-1]
+
+    def ready(self):
+        result = self.call("refresh", "health")
+        assert result.error is None, result
+        return self
+
+    def uncertain(self):
+        self.client.script = [Receipt(published=False, hook=lambda: self.clock.advance(3))]
+        result = self.call("set_power", False)
+        assert result.outcome == "uncertain", result
+        return result
+
+    def drain(self):
+        self.clock.advance(33)
+        return self.call("tick")
+
+    def observation(self, lamp, *, on=True, hue=30, brightness=200, retain=False):
+        self.client.message(self.binding.topics[("up", "down").index(lamp)],
+            dict(state="ON" if on else "OFF", brightness=brightness, color_mode="hs",
+                 color=dict(hue=hue, saturation=100)), retain=retain)
+
+    def recover(self):
+        epoch = self.adapter.snapshot().quarantine.epoch
+        self.drain()
+        self.clock.advance(self.adapter._window())
+        self.call("tick")
+        self.call("reconcile", epoch=epoch)
+        self.observation("up")
+        self.observation("down")
+        return self.call("reconcile", epoch=epoch)
+
+
+class PendantConformance(AdapterConformance, unittest.TestCase):
+    def make_adapter(self, clock, listed_only):
+        return Fixture(self, clock, listed_only).adapter
+
+
+class PendantTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture(self).ready()
+
+    def test_inert_import_and_construction_no_credentials_or_threads(self):
+        with patch("service.adapters.pendant._private_read", side_effect=AssertionError()):
+            f = Fixture(self)
+            self.assertEqual(f.mqtt.clients, [])
+            self.assertFalse(f.adapter.pairing_status())
+            f.adapter.snapshot()
+            f.adapter.truth()
+            self.assertEqual(f.mqtt.clients, [])
+
+    def test_mqtt_v5_qos_nolocal_exact_destinations_and_custody(self):
+        f, client = self.f, self.f.client
+        self.assertEqual(client.construction, dict(callback_api_version=2, protocol=5, reconnect_on_failure=True))
+        self.assertEqual(client.queue, 2)
+        self.assertEqual(client.reconnect, dict(min_delay=1, max_delay=2))
+        self.assertTrue(client.logging_disabled and client.suppress_exceptions and client.credentials_present)
+        self.assertEqual(client.connection, ("127.0.0.1", dict(port=1883, keepalive=30, clean_start=True)))
+        expected = [base + suffix for base in f.binding.topics for suffix in ("/set/#", "/availability")]
+        expected += list(f.binding.topics)
+        self.assertEqual([t for t, _ in client.subscriptions], expected)
+        self.assertTrue(all(o.qos == 0 and o.noLocal for _, o in client.subscriptions))
+        f.call("set_power", True, colour=dict(ct=370))
+        self.assertEqual([t for t, _, _ in client.calls], [b + "/set" for b in f.binding.topics])
+        self.assertTrue(all(kw == dict(qos=0, retain=False) for _, _, kw in client.calls))
+        self.assertIn((socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)), client.socket().options)
+
+    def test_authority_requires_connect_and_complete_suback_reconnect_revalidates(self):
+        f = self.f
+        f.client.connect(suback=[0, 0, 0, 0, 0, 128])
+        self.assertFalse(f.adapter.pairing_status())
+        self.assertEqual(f.call("pairing_start").error, "not-paired")
+        f.client.connect()
+        self.assertTrue(f.adapter.pairing_status())
+        f.client.lose()
+        self.assertTrue(f.adapter.pairing_status())
+        self.assertEqual(f.call("set_power", False).error, "mqtt-disconnected")
+        f.client.connect()
+        self.assertEqual(f.adapter.truth().state, "ready")
+        f.client.connect(connack=0x87)
+        self.assertFalse(f.adapter.pairing_status())
+
+    def test_stop_during_quarantine_returns_not_sent_ambiguous_cancelled_without_write(self):
+        f = self.f
+        result = f.uncertain()
+        before = len(f.client.calls)
+        stopped = f.call("set_power", False, stop=True)
+        self.assertEqual((stopped.outcome, stopped.error, stopped.cancelled),
+                         ("not-sent", "ambiguous-command", True))
+        self.assertEqual(stopped.quarantine_epoch, result.quarantine_epoch)
+        self.assertEqual(len(f.client.calls), before)
+
+    def test_pairing_and_refresh_never_clear_quarantine(self):
+        f = self.f
+        f.uncertain()
+        epoch = f.adapter.snapshot().quarantine.epoch
+        self.assertEqual(f.call("pairing_start").outcome, "accepted")
+        for surface in ("health", "layout", "effect-list", "current"):
+            f.call("refresh", surface)
+        self.assertEqual(f.adapter.snapshot().quarantine.epoch, epoch)
+        self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
+
+    def test_disconnect_mid_publish_uncertain_retires_client_never_replays(self):
+        f, old = self.f, self.f.client
+        old.script = [Receipt(published=False, hook=old.lose)]
+        result = f.call("set_power", False)
+        self.assertEqual((result.outcome, result.components), ("uncertain", ("uncertain", "not-sent")))
+        self.assertTrue(old.socket().closed)
+        f.drain()
+        self.assertTrue(old.stopped)
+        f.call("tick")
+        self.assertIsNot(old, f.client)
+        self.assertEqual(f.client.calls, [])
+        self.assertEqual(len(old.calls), 1)
+        old.connect()  # stale callbacks cannot re-authorize/reuse the retired client
+        self.assertFalse(old.connected)
+        self.assertIsNotNone(f.adapter.snapshot().quarantine)
+
+    def test_late_receipt_reclassifies_without_clearing_or_publishing(self):
+        f = self.f
+        receipt = Receipt(published=False, hook=lambda: f.clock.advance(3))
+        f.client.script = [receipt]
+        f.call("set_power", False)
+        receipt.hook, receipt.published = lambda: None, True
+        f.call("tick")
+        record = f.adapter.snapshot().dispatches[-1]
+        self.assertEqual((record.outcome, record.draining, record.late_reply), ("accepted", False, True))
+        self.assertIsNotNone(f.adapter.snapshot().quarantine)
+        self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
+
+    def test_relaxation_requires_drain_window_full_fresh_device_reports_and_matching_epoch(self):
+        f = self.f
+        f.uncertain()
+        epoch = f.adapter.snapshot().quarantine.epoch
+        self.assertEqual(f.call("reconcile", epoch=epoch).error, "ambiguous-command")
+        f.drain()
+        self.assertEqual(f.call("reconcile", epoch=epoch).error, "ambiguous-command")
+        f.clock.advance(f.adapter._window())
+        f.call("tick")
+        self.assertEqual(f.call("reconcile", epoch=epoch - 1).error, "deadline-exceeded")
+        self.assertIsNone(f.call("reconcile", epoch=epoch).error)
+        f.observation("up", retain=True)
+        f.observation("down")
+        self.assertEqual(f.call("reconcile", epoch=epoch).error, "device-unreachable")
+        f.observation("up")
+        self.assertIsNone(f.call("reconcile", epoch=epoch).error)
+        snapshot = f.adapter.snapshot()
+        self.assertIsNone(snapshot.quarantine)
+        self.assertTrue(snapshot.reconciliation.cleared_by_relaxation)
+        self.assertFalse(snapshot.reconciliation.ordered)
+        self.assertEqual(set(snapshot.reconciliation.state), {"up", "down"})
+        self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
+        self.assertFalse(f.store.value["pending"])
+
+    def test_missing_profile_and_optimistic_or_incomplete_reports_cannot_clear(self):
+        f = Fixture(self, recovery_profile=False).ready()
+        f.uncertain()
+        f.drain()
+        f.clock.advance(10000)
+        self.assertEqual(f.call("reconcile", epoch=f.adapter.snapshot().quarantine.epoch).error, "ambiguous-command")
+        with self.assertRaises(AdapterError):
+            profile(optimistic=True)
+        with self.assertRaises(AdapterError):
+            profile(get_device_reads=False)
+        with self.assertRaises(ValueError):
+            PendantAdapter._report(b'{"state":"ON","brightness":200}')
+
+    def test_foreign_set_retained_filter_and_availability_cancel_without_look(self):
+        f = self.f
+        f.client.message(f.binding.topics[0] + "/set", dict(state="OFF"), retain=True)
+        f.client.message("z2m/example/unbound/set", dict(state="OFF"))
+        self.assertEqual(f.foreign, 0)
+        f.client.message(f.binding.topics[0] + "/set/color", b"opaque")
+        self.assertEqual(f.foreign, 1)
+        f.client.message(f.binding.topics[1] + "/availability", dict(state="offline"), retain=True)
+        self.assertEqual(f.foreign, 2)
+        self.assertEqual(f.adapter.truth().state, "offline")
+        self.assertEqual(f.adapter.pendant_snapshot()["lamps"]["down"], "offline")
+        self.assertEqual(f.client.calls, [])
+
+    def test_partial_pair_fenced_after_upper_never_publishes_complete_sent(self):
+        f = self.f
+        f.client.on_publish_hook = lambda: f.client.message(f.binding.topics[0] + "/set", dict(state="OFF"))
+        result = f.call("apply_colours", ColourFrame(0, PlaySettings(),
+            (Sample("up", dict(ct=370)), Sample("down", dict(ct=370)))))
+        self.assertEqual((result.outcome, result.components, result.cancelled),
+                         ("known-partial", ("accepted", "not-sent"), True))
+        self.assertIsNone(result.frame)
+        self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
+        self.assertEqual(len(f.client.calls), 1)
+
+    def test_nothing_reasserts_person_power_or_brightness_and_no_effect_fallback(self):
+        f = self.f
+        frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))
+        self.assertIsNone(f.call("apply_colours", frame).error)
+        f.clock.advance(1)
+        self.assertIsNone(f.call("apply_colours", frame).error)
+        self.assertTrue(all("state" not in p and "brightness" not in p for _, p, _ in f.client.calls[2:]))
+        f.observation("up", on=False)
+        self.assertEqual(f.foreign, 1)
+        self.assertEqual(f.client.calls[-1][1]["color_temp"], 370)
+        before = f.adapter.config
+        self.assertEqual(f.adapter.configure_connection(mode="home-assistant", fallback=False).error, "ha-unbound")
+        self.assertEqual(f.adapter.config, before)
+
+    def test_apply_step_reuses_exact_producer_horizons_and_pendant_sent(self):
+        from service.farbspiel import step_payloads
+        f = self.f
+        settings = PlaySettings(program="rainbow", brightness=37, round=24, offset=180)
+        result = f.call("apply_step", settings, 0)
+        self.assertIsNone(result.error)
+        expected = step_payloads(vars(settings), 0)
+        self.assertEqual([p for _, p, _ in f.client.calls], [expected[p] for p in ("up", "down")])
+        sent = f.adapter.pendant_snapshot()["sent"]
+        self.assertEqual(set(sent), {"up", "down", "program", "round", "brightness", "offset", "transition", "plays", "direction"})
+        self.assertEqual(sent["up"], dict(hue=15, sat=100))
+        self.assertEqual(result.frame["sent"]["confirmation"], "handoff")
+
+    def test_prevalidation_and_credential_errors_are_fixed_and_no_secret_repr(self):
+        f = Fixture(self)
+        f.authority.chmod(0o644)
+        result = f.call("refresh", "health")
+        self.assertEqual((result.outcome, result.error), ("not-sent", "not-paired"))
+        self.assertEqual(f.mqtt.clients, [])
+        for value in (repr(f.adapter), repr(f.binding), repr(f.adapter.snapshot()), repr(result)):
+            self.assertNotIn("synthetic-fixture", value)
+            self.assertNotIn(str(f.authority), value)
+        f.authority.chmod(0o600)
+        f.call("refresh", "health")
+        for colour in ({"hue": 360, "sat": 100}, {"ct": True}):
+            self.assertEqual(f.call("set_power", True, colour=colour).error, "bad-request")
+        self.assertEqual(f.client.calls, [])
+
+    def test_store_failure_before_publish_is_not_sent_and_restart_quarantines_pending(self):
+        f = self.f
+        f.store.fail = True
+        result = f.call("set_power", False)
+        self.assertEqual((result.outcome, result.error), ("not-sent", "internal"))
+        self.assertEqual(f.client.calls, [])
+        f.store.fail = False
+        # Explicit unretired pre-send marker models a crash before classification.
+        f.adapter._pending["1"] = dict(payloads=[dict(state="OFF", transition=2)] * 2, monitor=True)
+        f.store.value = f.adapter._journal()
+        new = Fixture(self, store=f.store).ready()
+        self.assertIsNotNone(new.adapter.snapshot().quarantine)
+        self.assertEqual(new.adapter.pendant_snapshot()["sent"], None)
+
+    def test_recovery_file_custody_atomic_writes_owner_mode_and_symlinks(self):
+        f = self.f
+        path = f.directory / "recovery"
+        path.write_text("{}")
+        path.chmod(0o600)
+        store = PendantRecoveryFile(path)
+        self.assertTrue(store.save(dict(example=True), deadline=time.monotonic() + 3, is_current=lambda: True))
+        self.assertEqual(store.load(), dict(example=True))
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            store.load()
+        path.chmod(0o600)
+        link = f.directory / "link"
+        link.symlink_to(path)
+        with self.assertRaises(ValueError):
+            PendantRecoveryFile(link).load()
+        with patch("service.adapters.pendant.os.geteuid", return_value=os.geteuid() + 1):
+            with self.assertRaises(ValueError):
+                store.load()
+
+    def test_builder_matches_runtime_row_shape_is_inert_and_strict(self):
+        f = self.f
+        public = LightConfig(f.adapter.config, "Pendant", "pendant", f.binding.devices, ("output:0", "output:1"))
+        row = SimpleNamespace(public=public, endpoint=SimpleNamespace(address="127.0.0.1", port=1883),
+            credential=SimpleNamespace(path=f.authority), options=dict(pendant_topics=list(f.binding.topics),
+                pendant_recovery_file=str(f.directory / "recovery"), pendant_recovery_profile=vars(profile())))
+        with patch("service.adapters.pendant._private_read", side_effect=AssertionError()):
+            adapter = build_runtime_adapter(row)
+            self.assertFalse(adapter.pairing_status())
+            self.assertIsNone(adapter._client)
+        self.assertEqual(adapter.config, public.adapter)
+        row.options["pendant_topics"] = ["z2m/example/+", "z2m/example/other"]
+        with self.assertRaises(AdapterError):
+            build_runtime_adapter(row)
+
+
+if __name__ == "__main__":
+    unittest.main()
