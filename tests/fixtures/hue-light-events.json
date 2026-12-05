@@ -1,0 +1,47 @@
+{
+  "stop": {
+    "id": "00000000-0000-0000-0000-0000000000c8",
+    "id_v1": "/lights/1",
+    "on": {"on": false},
+    "owner": {"rid": "00000000-0000-0000-0000-00000000012c", "rtype": "device"},
+    "type": "light"
+  },
+  "ct": {
+    "id": "00000000-0000-0000-0000-0000000000c8",
+    "id_v1": "/lights/1",
+    "metadata": {"name": "Test light", "archetype": "classic_bulb"},
+    "on": {"on": true},
+    "owner": {"rid": "00000000-0000-0000-0000-00000000012c", "rtype": "device"},
+    "type": "light",
+    "dimming": {"brightness": 78.74, "min_dim_level": 0.2},
+    "color_temperature": {
+      "mirek": 370,
+      "mirek_valid": true,
+      "mirek_schema": {"mirek_minimum": 153, "mirek_maximum": 500}
+    },
+    "color": {
+      "xy": {"x": 0.4596, "y": 0.4105},
+      "gamut": {
+        "red": {"x": 0.6915, "y": 0.3083},
+        "green": {"x": 0.17, "y": 0.7},
+        "blue": {"x": 0.1532, "y": 0.0475}
+      },
+      "gamut_type": "C"
+    },
+    "dynamics": {"status": "none", "status_values": ["none", "dynamic_palette"], "speed": 0.0, "speed_valid": false},
+    "effects": {"status": "no_effect", "status_values": ["no_effect", "candle"], "effect_values": ["no_effect", "candle"]},
+    "effects_v2": {"action": {"effect_values": ["no_effect", "candle"]}, "status": {"effect": "no_effect", "effect_values": ["no_effect", "candle"]}}
+  },
+  "xy": {
+    "id": "00000000-0000-0000-0000-0000000000c8",
+    "id_v1": "/lights/1",
+    "on": {"on": true},
+    "owner": {"rid": "00000000-0000-0000-0000-00000000012c", "rtype": "device"},
+    "type": "light",
+    "dimming": {"brightness": 78.74},
+    "color": {"xy": {"x": 0.31, "y": 0.32}},
+    "color_temperature": {"mirek": null, "mirek_valid": false},
+    "dynamics": {"status": "none"},
+    "effects": {"status": "no_effect"}
+  }
+}
