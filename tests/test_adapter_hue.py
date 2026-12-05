@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
 import io
+import http.client
 import json
 import math
 import ssl
@@ -11,13 +12,16 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from service.adapters.base import AdapterConfig, AdapterError, ColourFrame, PlaySettings, Sample, canonical_bytes, revision
+from service.adapters.base import (
+    AdapterConfig, AdapterError, ColourFrame, PlaySettings, RouteObservation,
+    Sample, canonical_bytes, connection_truth, revision,
+)
 from service.adapters.hue import (
-    ClipReply, HueAdapter, HueBinding, HueBridge, HueElement, HueHTTPS, _DeadlineReader,
+    ClipReply, HueAdapter, HueBinding, HueBridge, HueElement, HueHTTPS, HUE_ROOT_CA_PEM, _DeadlineReader,
     _decode, _rounded, build_layout, tv_path,
 )
 from service.adapters.memory import ManualClock
-from fakes.hue_bridge_fake import HueBridgeFake, fixture, make_hue, ref, resource_id
+from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake, fixture, make_hue, ref, resource_id
 from test_adapter_interface import AdapterConformance, ErrorAssertions
 
 
@@ -288,11 +292,17 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(len(self.fake.frames), before)
         self.assertFalse(any(c.kind == "release" for c in self.fake.calls))
 
-    def test_event_loss_cancels_and_does_not_release_stream(self):
+    def test_event_loss_suspends_dispatch_without_cancelling_owned_stream(self):
         self.start()
+        before = self.adapter.read_frame()
+        generation = self.adapter._generation
         self.bridge.event_lost()
         self.assertRefused("sync-unknown", self.start)
-        self.assertIsNone(self.adapter.read_frame()["frame"])
+        self.assertEqual(self.adapter.read_frame(), before)
+        self.assertEqual(self.adapter._generation, generation)
+        self.assertIs(self.bridge._leases[self.adapter.binding.area], self.adapter)
+        self.adapter.refresh("current")
+        self.assertEqual(self.adapter.truth().state, "ready")
         self.assertFalse(any(c.kind == "release" for c in self.fake.calls))
 
     def test_event_duplicate_and_sparse_update_do_not_fabricate_freshness(self):
@@ -427,8 +437,12 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.fake.timeout_after_write = True
         self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(False))
         self.assertEqual(len(self.fake.commands), 1)
-        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(False))
+        self.assertRefused("ambiguous-command", self.start)
         self.assertEqual(len(self.fake.commands), 1)
+        self.fake.timeout_after_write = False
+        self.adapter.set_power(False)
+        self.assertEqual(len(self.fake.commands), 4)
+        self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_passive_projections_and_listed_policy_have_zero_mutations(self):
         adapter, fake, bridge = make_hue(listed_only=True, authorized=False)
@@ -493,6 +507,450 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.assertFalse(self.fake._synthetic_app in public or self.fake._synthetic_client in public)
 
 
+class HueRevisionTests(ErrorAssertions, unittest.TestCase):
+    def setUp(self):
+        self.adapter, self.fake, self.bridge = make_hue()
+        self.clock = self.fake.clock
+        self.adapter.refresh("health")
+        self.adapter.refresh("layout")
+
+    def second(self):
+        binding = self.fake.add_disjoint_area()
+        second = HueAdapter(AdapterConfig("second-area", "hue"), bridge=self.bridge, binding=binding)
+        second.refresh("health")
+        second.refresh("layout")
+        return second
+
+    def test_ambiguous_write_only_quarantines_addressed_area_and_observation_reconciles(self):
+        second = self.second()
+        self.fake.timeout_after_write = True
+        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(True, colour=dict(ct=370)))
+        self.assertTrue(self.adapter.observe().ambiguous)
+        self.assertFalse(second.observe().ambiguous)
+        self.fake.timeout_after_write = False
+        before = len(self.fake.commands)
+        second.set_power(False)  # second area must actually be writable
+        self.assertEqual(len(self.fake.commands), before + 3)
+        # Guard-only reads are not an observation of the written lamps.
+        self.bridge._read_areas(self.clock().mono + 2)
+        self.assertTrue(self.adapter.observe().ambiguous)
+        second.refresh("current")  # its collection observes the first area's lamps too
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertEqual(self.adapter.observed_state[0]["ct"], 370)
+        self.assertEqual(self.adapter.observed_state[0]["brightness"], 78.7402)
+        self.assertIsNone(self.adapter.read_frame()["frame"])
+        self.assertEqual(self.fake.frames, [])  # reconciliation never restarts output
+        state = self.adapter.observed_state
+        state[0]["on"] = False
+        self.assertTrue(self.adapter.observed_state[0]["on"])
+
+    def test_definitive_device_replies_and_connect_failure_never_quarantine(self):
+        for fault in (400, 404, 503, 429, "connect"):
+            with self.subTest(fault=fault):
+                adapter, fake, _ = make_hue()
+                adapter.refresh("health")
+                adapter.refresh("layout")
+                if fault == "connect":
+                    fake.timeout_before_write = True
+                else:
+                    fake.write_reply = ClipReply(fault, dict(errors=[dict(description="synthetic-private")], data=[]), 0)
+                with self.assertRaises(AdapterError) as caught:
+                    adapter.set_power(False)
+                self.assertNotEqual(caught.exception.word, "ambiguous-command")
+                self.assertFalse(adapter.observe().ambiguous)
+                self.assertEqual(fake.commands, [])
+                fake.timeout_before_write, fake.write_reply = False, None
+                adapter.set_power(False)
+                self.assertEqual(len(fake.commands), 3)
+
+    def test_success_with_warnings_is_applied_and_logs_only_fixed_name(self):
+        self.fake.write_reply = ClipReply(200, dict(errors=[dict(description="synthetic-private-warning")], data=[]))
+        with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
+            self.adapter.set_power(True, colour=dict(ct=370))
+        self.assertEqual(len(self.fake.commands), 3)
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertEqual(len(logs.output), 3)
+        self.assertTrue(all(line.endswith(":clip-warning") for line in logs.output))
+        self.assertNotIn("synthetic-private", str(logs.output))
+
+    def test_off_and_explicit_stop_clear_quarantine_after_confirmation(self):
+        for on, stop in ((False, False), (True, True)):
+            with self.subTest(on=on, stop=stop):
+                adapter, fake, _ = make_hue()
+                adapter.refresh("health")
+                fake.timeout_after_write = True
+                self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
+                fake.timeout_after_write = False
+                self.assertRefused("ambiguous-command", lambda: adapter.set_power(True))
+                adapter.set_power(on, stop=stop)
+                self.assertFalse(adapter.observe().ambiguous)
+
+    def test_observation_started_before_ambiguous_command_cannot_clear_it(self):
+        self.adapter._ambiguous = True
+        def intervene(method, path):
+            if path.endswith("/light"):
+                self.bridge._cancel(self.adapter, ambiguous=True)
+        self.fake.after_request = intervene
+        self.adapter.refresh("current")
+        self.assertTrue(self.adapter.observe().ambiguous)
+        self.fake.after_request = None
+        self.adapter.refresh("current")
+        self.assertFalse(self.adapter.observe().ambiguous)
+
+    def test_failed_background_observation_requires_two_real_failures_and_never_cancels(self):
+        self.adapter.apply_colours(frame_for(self.adapter))
+        generation, before = self.adapter._generation, self.adapter.read_frame()
+        self.fake.offline = True
+        self.adapter.refresh("health")
+        self.assertIsNotNone(self.bridge._health)
+        self.assertEqual(self.adapter._generation, generation)
+        self.assertEqual(self.adapter.read_frame(), before)
+        self.adapter.refresh("health")
+        self.assertIsNone(self.bridge._health)
+        self.assertEqual(self.adapter._generation, generation)
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.fake.offline = False
+        self.adapter.refresh("health")
+        self.assertIsNotNone(self.bridge._health)
+
+    def test_local_lane_refusal_keeps_committed_health_layout_and_playback(self):
+        self.adapter.apply_colours(frame_for(self.adapter))
+        before = (self.adapter.read_layout(), self.adapter.read_frame(), self.adapter._generation, self.bridge._health)
+        with self.bridge._io_lock:
+            for surface in ("health", "layout", "current"):
+                self.adapter.refresh(surface)
+        after = (self.adapter.read_layout(), self.adapter.read_frame(), self.adapter._generation, self.bridge._health)
+        self.assertEqual(after, before)
+        self.assertFalse(self.adapter.observe().ambiguous)
+
+    def test_passive_projections_complete_while_background_network_is_still_blocked(self):
+        second = self.second()
+        entered, finish, read_done = threading.Event(), threading.Event(), threading.Event()
+        failures = []
+        def block(method, path):
+            entered.set()
+            if not finish.wait(5):
+                raise AssertionError("network test watchdog")
+        self.fake.before_request = block
+        worker = threading.Thread(target=lambda: self.adapter.refresh("layout"))
+        def read():
+            try:
+                for adapter in (self.adapter, second):
+                    for projection in (adapter.observe, adapter.truth, adapter.capabilities,
+                                       adapter.read_layout, adapter.read_effects, adapter.read_frame,
+                                       adapter.pairing_status, adapter.pairing_start):
+                        projection()
+                self.bridge.guard_for(second.binding)
+                self.bridge.direct_paired
+            except Exception as error:
+                failures.append(type(error).__name__)
+            finally:
+                read_done.set()
+        reader = threading.Thread(target=read)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            reader.start()
+            self.assertTrue(read_done.wait(2), "passive projections waited for network release")
+            self.assertFalse(finish.is_set())  # ordering proof, not a speed threshold
+        finally:
+            finish.set()
+            worker.join(2)
+            reader.join(2)
+        self.assertEqual(failures, [])
+        self.assertFalse(worker.is_alive() or reader.is_alive())
+
+    def test_control_io_on_first_area_does_not_park_second_area_guard_poll(self):
+        second = self.second()
+        entered, finish, polled = threading.Event(), threading.Event(), threading.Event()
+        errors = []
+        def block(method, path):
+            if method == "PUT":
+                entered.set()
+                if not finish.wait(5):
+                    raise AssertionError("control test watchdog")
+        self.fake.before_request = block
+        def control():
+            try:
+                self.adapter.set_power(False)
+            except AdapterError as error:
+                errors.append(error.word)
+        worker = threading.Thread(target=control)
+        poll = threading.Thread(target=lambda: (second.refresh("health"), polled.set()))
+        health = self.bridge._health
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            poll.start()
+            self.assertTrue(polled.wait(2), "background guard was queued behind another area")
+            self.assertEqual(self.bridge._health, health)
+            self.assertEqual(second.read_layout().status, "ready")
+        finally:
+            finish.set()
+            worker.join(2)
+            poll.join(2)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.fake.max_inflight, 1)
+        self.fake.before_request = None
+        second.refresh("health")
+        self.assertTrue(second.observe().guard_known)
+
+    def test_controller_fence_is_never_called_under_projection_lock(self):
+        calls = []
+        def fence():
+            # RLock's owner probe is used only by this lock-order regression.
+            calls.append(self.bridge._lock._is_owned())
+            return True
+        self.adapter._is_current = fence
+        self.adapter.set_power(False)
+        self.assertTrue(calls)
+        self.assertFalse(any(calls))
+
+    def test_request_deadlines_include_arrival_and_are_never_extended(self):
+        arrival = self.clock().mono
+        self.bridge._next_rest = arrival + .3
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False, deadline=arrival + .2))
+        self.assertLess(self.clock().mono, arrival + .2)
+        self.bridge._next_rest = arrival
+        self.bridge._next_claim = arrival + .3
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter), deadline=arrival + .2))
+        self.assertLess(self.clock().mono, arrival + .2)
+        self.assertEqual(self.fake.commands, [])
+        self.assertEqual(self.fake.frames, [])
+
+    def test_default_three_second_deadline_on_power_and_frame(self):
+        arrival = self.clock().mono
+        self.bridge._next_rest = arrival + 3.01
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False))
+        self.bridge._next_rest = arrival
+        self.bridge._next_claim = arrival + 3.01
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
+        self.assertLess(self.clock().mono, arrival + 3)
+        self.assertEqual(self.fake.commands, [])
+        self.assertEqual(self.fake.frames, [])
+
+    def test_authoritative_guard_window_includes_slot_wait_and_is_two_seconds(self):
+        arrival = self.clock().mono
+        self.bridge._next_rest = arrival + .5
+        self.fake.latency = 1.6
+        self.assertRefused("sync-unknown", lambda: self.bridge.authoritative(
+            self.adapter, arrival + 3, self.adapter._generation))
+        self.assertLessEqual(self.clock().mono, arrival + 2)
+        self.assertLessEqual(self.fake.timeouts[-1], 1.5)
+        arrival = self.clock().mono
+        self.bridge._next_rest = arrival + .5
+        self.assertFalse(self.bridge.refresh_guard())
+        self.assertLessEqual(self.clock().mono, arrival + 2)
+        self.assertLessEqual(self.fake.timeouts[-1], 1.5)
+
+    def test_authoritative_guard_precedes_owned_lease_release(self):
+        self.adapter.apply_colours(frame_for(self.adapter))
+        self.clock.advance(2)
+        self.adapter.refresh("health")
+        release_attempts = []
+        original = self.fake.release_if_owned
+        def release(*args, **kwargs):
+            release_attempts.append(True)
+            return original(*args, **kwargs)
+        self.fake.release_if_owned = release
+        def foreign(method, path):
+            if method == "GET" and path.endswith("entertainment_configuration"):
+                self.fake.external(2)
+        self.fake.before_request = foreign
+        self.assertRefused("syncing", lambda: self.adapter.set_power(False))
+        self.assertEqual(release_attempts, [])
+        self.assertEqual(self.fake.commands, [])
+
+    def test_each_member_gets_a_guard_after_a_prior_member_write(self):
+        def foreign(method, path):
+            if method == "PUT":
+                self.fake.external(2)
+        self.fake.after_request = foreign
+        self.assertRefused("syncing", lambda: self.adapter.set_power(False))
+        self.assertEqual(len(self.fake.commands), 1)
+
+    def test_inactive_area_with_streamer_is_unknown_not_idle(self):
+        self.fake.area()["active_streamer"] = ref("auth_v1", 701)
+        self.adapter.refresh("health")
+        self.assertFalse(self.adapter.observe().guard_known)
+        self.assertRefused("sync-unknown", lambda: self.adapter.set_power(False))
+        self.assertEqual(self.fake.commands, [])
+
+    def test_light_bucket_is_independently_enforced_without_guard_spacing(self):
+        start = len(self.fake.calls)
+        for _ in range(3):
+            self.bridge._request("PUT", "/clip/v2/resource/light/" + self.fake.binding.elements[0].light,
+                                 body=dict(on=dict(on=False)), deadline=self.clock().mono + 3,
+                                 kind="light", adapter=self.adapter)
+        times = [call.at for call in self.fake.calls[start:]]
+        self.assertTrue(all(b - a >= 1 / 6 - 1e-10 for a, b in zip(times, times[1:])))
+
+    def test_asymmetric_screen_y_and_bottom_path_direction(self):
+        geometry = self.adapter.read_layout().geometry
+        geometry["channels"][4].update(x=.25, z=-.9)
+        geometry["channels"][5].update(x=1.5, z=-.2)
+        points = {p["id"]: p for p in tv_path(geometry)["points"]}
+        self.assertEqual(points["channel:0"]["y"], 1)
+        self.assertEqual(points["channel:1"]["y"], 0)
+        self.assertEqual(points["channel:4"]["y"], .9)
+        self.assertEqual(points["channel:4"]["position"], .9375)
+        self.assertEqual(points["channel:5"]["y"], .2)
+        self.assertEqual(points["channel:5"]["position"], .55)
+
+    def test_reversed_or_rotated_strip_order_is_refused(self):
+        geometry = self.adapter.read_layout().geometry
+        for order in (list(reversed(geometry["strip_order"])), geometry["strip_order"][1:] + geometry["strip_order"][:1]):
+            with self.subTest(order=order):
+                changed = dict(geometry, strip_order=order)
+                self.assertRefused("bad-request", lambda: tv_path(changed))
+
+    def test_colour_and_state_events_never_invalidate_geometry(self):
+        before = self.adapter.read_layout()
+        for kind, identity, fields in (
+                ("light", self.fake.binding.elements[0].light, dict(gradient=dict(points=[dict(color=dict(xy=dict(x=.4, y=.4)))]))),
+                ("light", self.fake.binding.elements[1].light, dict(on=dict(on=False),
+                    owner=dict(rtype="device", rid=self.fake.binding.elements[1].device))),
+                ("device", self.fake.binding.elements[0].device, dict(metadata=dict(name="Synthetic name"))),
+                ("entertainment", self.fake.binding.elements[0].service, dict(status="idle")),
+                ("entertainment_configuration", self.fake.binding.area, dict(status="inactive"))):
+            self.fake.event(self.bridge, dict(id=identity, type=kind, **fields))
+            self.assertEqual(self.adapter.read_layout(), before)
+        # A full state event can repeat/reorder the unchanged channel table.
+        self.fake.event(self.bridge, dict(id=self.fake.binding.area, type="entertainment_configuration",
+            status="inactive", channels=deepcopy(self.fake.area()["channels"][::-1])))
+        self.assertEqual(self.adapter.read_layout(), before)
+        for light in self.fake.resources["light"]:
+            light.update(on=dict(on=False), color=dict(xy=dict(x=.6, y=.2)))
+        self.adapter.refresh("layout")
+        self.assertEqual(self.adapter.read_layout().revision, before.revision)
+
+    def test_topology_event_invalidates_layout_and_cannot_be_overwritten_by_old_poll(self):
+        def topology(method, path):
+            if path.endswith("/device"):
+                self.fake.event(self.bridge, dict(id=self.fake.binding.elements[0].light,
+                                                 type="light", gradient=dict(points_capable=4)))
+        self.fake.after_request = topology
+        self.adapter.refresh("layout")
+        self.assertEqual(self.adapter.read_layout().status, "unavailable")
+        self.fake.after_request = None
+        self.adapter.refresh("layout")
+        self.assertEqual(self.adapter.read_layout().status, "ready")
+
+    def test_unknown_active_area_without_channels_invalidates_guard(self):
+        self.fake.event(self.bridge, dict(id=resource_id(7000), type="entertainment_configuration", status="active"))
+        self.assertFalse(self.adapter.observe().guard_known)
+        self.assertRefused("sync-unknown", lambda: self.adapter.set_power(False))
+        self.assertEqual(self.fake.commands, [])
+
+    def test_ha_mode_uses_public_direct_pairing_and_guard_without_io(self):
+        fake = HueBridgeFake(authorized=False)
+        bridge = HueBridge(fake, clock=fake.clock, wait=fake.clock.advance)
+        # No HueAdapter is constructed: all output for this area belongs to HA.
+        config = AdapterConfig("ha-area", "hue", mode="home-assistant")
+        def truth():
+            known, external = bridge.guard_for(fake.binding, at=fake.clock())
+            return connection_truth(config, RouteObservation(
+                selected="home-assistant", direct_paired=bridge.direct_paired,
+                ha_bound=True, ha_authorized=True, ha_usable=True, ha_health=fake.clock().mono,
+                guard_known=known, external_sync=external), fake.clock())
+        before = list(fake.calls)
+        row = truth()
+        self.assertTrue(row.paired)
+        self.assertFalse(row.connection["direct_paired"])
+        self.assertEqual(row.connection["blocked"], "sync-unknown")
+        self.assertEqual(fake.calls, before)
+        self.assertFalse(bridge.refresh_guard())
+        self.assertFalse(bridge.direct_paired)
+        fake.authorized = True
+        self.assertTrue(bridge.refresh_guard())
+        self.assertTrue(truth().connection["direct_paired"])
+        self.assertEqual(truth().state, "ready")
+        fake.external(2)
+        fake.event(bridge, dict(fake.area(2)))
+        self.assertEqual(truth().state, "syncing")  # an HA-only guard also sees SSE
+        fake.clock.advance(3)
+        self.assertEqual(truth().state, "syncing")  # foreign evidence outranks stale guard
+        self.assertEqual(fake.commands, [])
+        self.assertIsNone(bridge._job)
+
+    def test_null_ct_uses_observed_mirek_schema_and_brightness_minimum(self):
+        for light in self.fake.resources["light"]:
+            light["color_temperature"] = dict(mirek=None, mirek_schema=dict(mirek_minimum=200, mirek_maximum=454))
+            light["dimming"]["min_dim_level"] = 2
+        self.adapter.refresh("health")
+        self.adapter.set_power(True, colour=dict(ct=500), brightness=1)
+        self.assertTrue(all(command.fields["color_temperature"] == dict(mirek=454) for command in self.fake.commands))
+        self.assertTrue(all(command.fields["dimming"]["brightness"] == 2 for command in self.fake.commands))
+        self.adapter.set_power(True, colour=dict(ct=153))
+        self.assertTrue(all(command.fields["color_temperature"] == dict(mirek=200) for command in self.fake.commands[-3:]))
+
+    def test_sse_batches_reuse_connection_and_eof_reconciles_without_cancel(self):
+        self.adapter.apply_colours(frame_for(self.adapter))
+        before, generation = self.adapter.read_frame(), self.adapter._generation
+        connections = []
+        def events(**kwargs):
+            connections.append(True)
+            yield "batch-1", []
+            yield "batch-2", []
+        self.fake.events.source = events
+        self.bridge.pump_events(limit=1)
+        self.assertTrue(self.bridge._events_healthy)
+        self.bridge.pump_events(limit=1)
+        self.assertEqual(len(connections), 1)
+        self.bridge.pump_events(limit=1)  # EOF -> REST collection read
+        self.assertTrue(self.adapter.observe().guard_known)
+        self.assertFalse(self.bridge._events_healthy)
+        self.assertEqual(self.adapter.read_frame(), before)
+        self.assertEqual(self.adapter._generation, generation)
+        self.assertIs(self.bridge._leases[self.fake.binding.area], self.adapter)
+        self.assertFalse(any(call.kind == "release" for call in self.fake.calls))
+        class BrokenReader:
+            def __iter__(self):
+                return self
+            def __next__(self):
+                raise StopIteration()
+            def close(self):
+                raise RuntimeError("synthetic close failure")
+        self.fake.events.source = lambda **kwargs: BrokenReader()
+        self.bridge.pump_events(limit=1)
+        self.assertTrue(self.adapter.observe().guard_known)
+        self.assertEqual(self.adapter._generation, generation)
+        self.assertEqual(self.adapter.read_frame(), before)
+
+    def test_duplicate_bridge_objects_cannot_split_ownership_or_budgets(self):
+        self.assertRefused("bad-request", lambda: HueBridge(self.fake))
+        options = dict(bridge_id=HueTLSFake.bridge_id, bridge_mac=HueTLSFake.bridge_mac)
+        first = HueBridge(HueHTTPS(**options))
+        self.assertRefused("bad-request", lambda: HueBridge(HueHTTPS("https://192.0.2.1", **options)))
+        self.assertFalse(first.direct_paired)
+
+    def test_impossible_large_look_is_rejected_before_first_member_write(self):
+        # Twelve members cost >=25 REST slots (>3s), even with zero latency.
+        fake = HueBridgeFake()
+        # Extend with genuinely distinct reviewed outputs, not duplicate aliases.
+        first = fake.binding.elements[0]
+        elements = list(fake.binding.elements)
+        channels = deepcopy(fake.area()["channels"])
+        for i in range(3, 12):
+            element = replace(first, id=i, service=resource_id(4000+i),
+                              light=resource_id(5000+i), device=resource_id(6000+i))
+            elements.append(element)
+            wire = 40 + i
+            channels.append(dict(channel_id=wire, position=dict(x=.5,y=0,z=-1),
+                                 members=[dict(service=dict(rtype="entertainment",rid=element.service), index=0)]))
+            light = deepcopy(fake.resources["light"][0])
+            light.update(id=element.light, owner=dict(rtype="device",rid=element.device))
+            fake.resources["light"].append(light)
+        fake.area()["channels"] = channels
+        mapping = fake.binding.channels + tuple((40+i, i+3) for i in range(3,12))
+        binding = HueBinding(fake.binding.area, tuple(elements), mapping, fake.binding.strip_order)
+        bridge = HueBridge(fake, clock=fake.clock, wait=fake.clock.advance)
+        adapter = HueAdapter(AdapterConfig("large-area", "hue"), bridge=bridge, binding=binding)
+        adapter.refresh("health")
+        self.assertRefused("deadline-exceeded", lambda: adapter.set_power(False))
+        self.assertEqual(fake.commands, [])
+
+
 class HuePairingTests(ErrorAssertions, unittest.TestCase):
     def test_button_job_validation_custody_and_public_reply(self):
         adapter, fake, bridge = make_hue(authorized=False)
@@ -537,7 +995,10 @@ class HuePairingTests(ErrorAssertions, unittest.TestCase):
             adapter.pairing_status()
             bridge.poll_pairing()
         self.assertEqual(len(fake.calls), 1)
-        fake.clock.advance(2)
+        fake.clock.advance(1)
+        bridge.poll_pairing()
+        self.assertEqual(len(fake.calls), 1)
+        fake.clock.advance(1)
         bridge.poll_pairing()
         self.assertEqual([c.at for c in fake.calls], [0, 2])
 
@@ -631,14 +1092,16 @@ class HueTransportTests(ErrorAssertions, unittest.TestCase):
         class Connection:
             def __init__(self, host, port, **kwargs):
                 checks.append(host == "127.0.0.1" and port == 443)
+            def connect(self):
+                pass
             def request(self, method, path, body, headers):
                 checks.append(headers.get("hue-application-key") == synthetic["application_key"])
             def getresponse(self):
                 return Response()
             def close(self):
                 pass
-        with patch("service.adapters.hue.http.client.HTTPSConnection", Connection):
-            transport = HueHTTPS(load_credentials=lambda: synthetic)
+        with patch("service.adapters.hue._BridgeHTTPSConnection", Connection):
+            transport = HueHTTPS(load_credentials=lambda: synthetic, bridge_id="020000fffe000001", bridge_mac="02:00:00:00:00:01")
             self.assertEqual(transport.request("GET", "/clip/v2/resource/light").status, 200)
         self.assertTrue(all(checks))
         self.assertTrue(HueHTTPS._allowed("POST", "/api", dict(devicetype="lightycon#local", generateclientkey=True)))
@@ -660,6 +1123,8 @@ class HueTransportTests(ErrorAssertions, unittest.TestCase):
             def getheader(self, name, default=""):
                 return "text/event-stream; charset=utf-8"
         class Connection:
+            def connect(self):
+                pass
             def request(self, method, path, *, headers):
                 checks.append(method == "GET" and path == "/eventstream/clip/v2"
                               and headers.get("Accept") == "text/event-stream"
@@ -676,7 +1141,7 @@ class HueTransportTests(ErrorAssertions, unittest.TestCase):
         adapter, fake, bridge = make_hue()
         adapter.refresh("health")
         bridge.pump_events()
-        self.assertFalse(adapter.observe().guard_known)
+        self.assertTrue(adapter.observe().guard_known)  # EOF triggers an authoritative read
 
     def test_absolute_deadline_stops_slow_drip_read(self):
         now = [0]
@@ -692,6 +1157,156 @@ class HueTransportTests(ErrorAssertions, unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 reader.read(20)
         self.assertLess(now[0], 3)
+
+
+class HueTLSAndFramingTests(ErrorAssertions, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = HueTLSFake().__enter__()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fake.__exit__()
+
+    def transport(self, **overrides):
+        options = dict(bridge_id=self.fake.bridge_id, bridge_mac=self.fake.bridge_mac,
+                       context=self.fake.context,
+                       load_credentials=lambda: dict(application_key="synthetic-test-only", client_key="00" * 16))
+        options.update(overrides)
+        return self.fake.attach(HueHTTPS(self.fake.endpoint, **options))
+
+    def setUp(self):
+        self.fake.payload = b'{"errors":[],"data":[]}'
+        self.fake.content_type, self.fake.chunked = "application/json", False
+
+    def test_ip_connection_verifies_cn_bridge_id_and_ca_for_plain_and_chunked_json(self):
+        for chunked in (False, True):
+            self.fake.chunked = chunked
+            self.assertEqual(self.transport().request("GET", "/clip/v2/resource/light").body,
+                             dict(errors=[], data=[]))
+        self.assertTrue(self.fake.server_names)
+        self.assertEqual(self.fake.server_names[-1], self.fake.bridge_id)
+
+    def test_wrong_identity_or_untrusted_ca_fails_before_write_without_ambiguity(self):
+        body = dict(on=dict(on=False))
+        wrong = self.transport(bridge_id="020000fffe000002", bridge_mac="02:00:00:00:00:02")
+        self.assertRefused("device-unreachable", lambda: wrong.request("PUT", "/clip/v2/resource/light/" + resource_id(200), body))
+        untrusted = self.transport(context=None)  # shipped vendor roots do not trust our fake
+        self.assertRefused("device-unreachable", lambda: untrusted.request("PUT", "/clip/v2/resource/light/" + resource_id(200), body))
+
+    def test_shipped_roots_are_loadable_and_identity_matches_configured_mac(self):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cadata=HUE_ROOT_CA_PEM)
+        self.assertEqual(len(context.get_ca_certs()), 2)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertRefused("bad-request", lambda: HueHTTPS(bridge_id=self.fake.bridge_id,
+                                                           bridge_mac="02:00:00:00:00:02"))
+        self.assertRefused("bad-request", lambda: HueHTTPS(bridge_id=self.fake.bridge_id.upper(),
+                                                           bridge_mac=self.fake.bridge_mac))
+
+    def test_chunked_sse_crossing_line_and_chunk_boundaries(self):
+        self.fake.chunked, self.fake.content_type = True, "text/event-stream"
+        self.fake.payload = b': heartbeat\n\nid: opaque-tls-1\ndata: [{"type":"update",\ndata: "data":[]}]\n\n'
+        self.assertEqual(list(self.transport().events()), [("opaque-tls-1", [dict(type="update", data=[])])])
+
+    def test_sse_body_uses_rolling_idle_timeout_beyond_header_deadline(self):
+        now, timeouts = [0], []
+        raw = io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n')
+        class Raw:
+            def read1(self, size):
+                return raw.read(size)
+            def close(self):
+                pass
+        class Socket:
+            def makefile(self, *args):
+                return Raw()
+            def settimeout(self, value):
+                timeouts.append(value)
+        with patch("service.adapters.hue.time.monotonic", side_effect=lambda: now[0]):
+            sock = Socket()
+            response = http.client.HTTPResponse(sock)
+            response.fp = _DeadlineReader(response.fp, sock, 2)
+            response.begin()
+            response.fp.stream_mode(60)
+            # Later heartbeats and a data event arrive well beyond two seconds.
+            now[0] = 45
+            payload = b': heartbeat\n\nid: later\ndata: []\n\n'
+            raw = io.BytesIO(f"{len(payload):x}\r\n".encode() + payload + b'\r\n0\r\n\r\n')
+            self.assertEqual(response.readline(), b': heartbeat\n')
+            self.assertEqual(response.readline(), b'\n')
+            self.assertEqual(response.readline(), b'id: later\n')
+            self.assertEqual(response.readline(), b'data: []\n')
+            self.assertEqual(response.readline(), b'\n')
+            self.assertEqual(response.readline(), b'')
+        self.assertEqual(timeouts[-1], 60)
+        self.fake.chunked, self.fake.content_type = True, "text/event-stream"
+        self.fake.payload = b": heartbeat\n\nid: later\ndata: []\n\n"
+        transport = self.transport()
+        create = transport._connection
+        now[0] = 0
+        def connection(timeout):
+            result = create(timeout)
+            getresponse = result.getresponse
+            def headers_then_late_body():
+                response = getresponse()
+                now[0] = 45
+                return response
+            result.getresponse = headers_then_late_body
+            return result
+        transport._connection = connection
+        with patch("service.adapters.hue.time.monotonic", side_effect=lambda: now[0]):
+            self.assertEqual(list(transport.events()), [("later", [])])
+
+    def test_transport_distinguishes_connect_failure_from_post_send_timeout(self):
+        class Connection:
+            def connect(self):
+                pass
+            def request(self, *args):
+                pass
+            def getresponse(self):
+                raise TimeoutError()
+            def close(self):
+                pass
+        transport = self.transport()
+        with patch.object(transport, "_connection", return_value=Connection()):
+            self.assertRefused("ambiguous-command", lambda: transport.request(
+                "PUT", "/clip/v2/resource/light/" + resource_id(200), dict(on=dict(on=False))))
+        with patch.object(transport, "_connection", side_effect=ssl.SSLCertVerificationError()):
+            self.assertRefused("device-unreachable", lambda: transport.request(
+                "PUT", "/clip/v2/resource/light/" + resource_id(200), dict(on=dict(on=False))))
+
+    def test_tcp_and_tls_share_one_absolute_handshake_deadline(self):
+        now, timeouts = [0], []
+        class Socket:
+            def settimeout(self, value):
+                timeouts.append(value)
+            def close(self):
+                pass
+        class Context:
+            def wrap_socket(self, sock, *, server_hostname):
+                now[0] += 1.3
+                return sock
+        def tcp(connection):
+            now[0] += .8
+            connection.sock = Socket()
+        with patch("service.adapters.hue.time.monotonic", side_effect=lambda: now[0]):
+            connection = HueHTTPS(self.fake.endpoint, bridge_id=self.fake.bridge_id,
+                                  bridge_mac=self.fake.bridge_mac, context=self.fake.context)._connection(2)
+            connection._context = Context()
+            with patch("service.adapters.hue.http.client.HTTPConnection.connect", tcp):
+                with self.assertRaises(TimeoutError):
+                    connection.connect()
+        self.assertAlmostEqual(timeouts[0], 1.2)
+        self.assertAlmostEqual(now[0], 2.1)
+        with patch("service.adapters.hue.time.monotonic", side_effect=lambda: now[0]):
+            connection = HueHTTPS(self.fake.endpoint, bridge_id=self.fake.bridge_id,
+                                  bridge_mac=self.fake.bridge_mac, context=self.fake.context)._connection(2)
+            now[0] += 3
+            with patch("service.adapters.hue.http.client.HTTPConnection.connect") as connect:
+                with self.assertRaises(TimeoutError):
+                    connection.connect()
+                connect.assert_not_called()  # expired work never starts TCP
 
 
 if __name__ == "__main__":
