@@ -235,7 +235,7 @@ class Library(Protocol):
                  clock: Callable[[], Moment], transaction) -> None: ...
     def commit(self, candidate: dict, *, expect: int | None, deadline: float,
                clock: Callable[[], Moment]) -> None: ...
-    def save_background(self, *, blocking=False): ...
+    def save_background(self, *, blocking=False, timeout=None): ...
     def repair(self, *, blocking=False): ...
 
 
@@ -357,8 +357,10 @@ class MemoryLibrary:
         finally:
             self.serial.release()
 
-    def save_background(self, *, blocking=False):
-        if not self.serial.acquire(blocking=blocking):
+    def save_background(self, *, blocking=False, timeout=None):
+        acquired = (self.serial.acquire(timeout=max(0, timeout)) if timeout is not None
+                    else self.serial.acquire(blocking=blocking))
+        if not acquired:
             return False, None
         try:
             with self.lock:
@@ -548,7 +550,14 @@ class APIv3:
             adapter = registry.get(lid).adapter
             if not adapter.config.listed_only and (adapter.config.mode != value.get("mode", adapter.config.mode)
                     or adapter.config.fallback != value.get("fallback", adapter.config.fallback)):
-                self.local_result(adapter.configure_connection(mode=value["mode"], fallback=value["fallback"]))
+                try:
+                    self.local_result(adapter.configure_connection(mode=value["mode"], fallback=value["fallback"]))
+                except AdapterError:
+                    # Preserve both the stored preference and the adapter's
+                    # configured route. Its truth table owns refusal precedence;
+                    # restoring idle state never selects a replacement route.
+                    log = getattr(library, "log", lambda _: None)
+                    log("lightycon: saved connection preference refused")
         self.house = House(registry, {lid: ControllerPlayback(self, lid) for lid in self.playbacks},
             self.house_library, clock=clock, lock=self.lock, read_guard=read_guard,
             read_layout=lambda light, *, at: self._layout(light, at))
@@ -560,6 +569,7 @@ class APIv3:
         self._runtime_saved(self._runtime_capture())
         self._maintenance_stop = Event()
         self._maintenance_thread = None
+        self._closed = False
         if getattr(library, "maintenance_enabled", False):
             self._maintenance_thread = Thread(target=self._maintain, daemon=True)
             self._maintenance_thread.start()
@@ -588,6 +598,8 @@ class APIv3:
         with self.lock:
             dirty = self._persisted_runtime(self._runtime_capture()) != self._saved_runtime
             repair = getattr(self.library, "repair_pending", False)
+            if (dirty or repair) and getattr(self.library, "retry_at", 0) > getattr(self.library, "monotonic", monotonic)():
+                return False
         if repair:
             return self.library.repair(blocking=False)
         if dirty:
@@ -598,11 +610,27 @@ class APIv3:
         while not self._maintenance_stop.wait(.1):
             self.maintain()
 
-    def close(self):
-        """Stop maintenance; native blocked storage cannot delay shutdown."""
+    def close(self, *, timeout=2.):
+        """Stop maintenance and attempt one final save within a shared budget.
+
+        Native filesystem calls may not be cancellable. A daemon owns that
+        final attempt so neither storage nor writer contention can hold close.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        expires = monotonic() + max(0, timeout)
         self._maintenance_stop.set()
         if self._maintenance_thread is not None:
-            self._maintenance_thread.join(.2)
+            self._maintenance_thread.join(min(.2, max(0, expires - monotonic())))
+        with self.lock:
+            dirty = self._persisted_runtime(self._runtime_capture()) != self._saved_runtime
+            repair = getattr(self.library, "repair_pending", False)
+        if dirty or repair:
+            saver = Thread(target=lambda: self.library.save_background(
+                blocking=True, timeout=max(0, expires - monotonic())), daemon=True)
+            saver.start()
+            saver.join(max(0, expires - monotonic()))
 
     def _view(self):
         return self.library.view()

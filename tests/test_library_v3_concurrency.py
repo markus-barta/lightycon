@@ -367,7 +367,14 @@ class ConcurrencyTests(fixture.Base):
                 actual.release()
         writer = Writer()
         self.store.writer = writer
-        self.library.log = lambda _: finished.set() if threading.current_thread() is writer.late else None
+        worker = self.library._commit_worker
+        def tracked(*args, **kwargs):
+            try:
+                return worker(*args, **kwargs)
+            finally:
+                if threading.current_thread() is writer.late:
+                    finished.set()
+        self.library._commit_worker = tracked
         result, done, thread = self.start(lambda: fixture.commit(self.library, seconds=.1))
         self.assertTrue(entered.wait(2))
         self.assertTrue(done.wait(2))

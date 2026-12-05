@@ -23,6 +23,25 @@ targets may be retained verbatim or removed. Candidates cannot invent or change
 unconfigured state, targets or overlays. Listed-only policy masks the effective
 house preference in runtime/status; library commits preserve its stored value.
 
+Connection defaults follow each adapter's configured route, including an
+explicitly configured optional Sky HA adapter; the reference Sky configuration
+still selects direct. A refused restored mode/fallback logs only the fixed
+`lightycon: saved connection preference refused` diagnostic. Startup continues
+idle, retaining the stored preference and the adapter's configured route without
+selecting a replacement. Status uses the adapter's ordered §2 route truth:
+an unbound selected HA route reports `ha-unbound` unless an earlier safety guard
+takes precedence; a refused fallback does not block a healthy direct route.
+A later valid connection write or healthy restart can apply the preference.
+
+Maintenance repairs first, even when settings/end are clean. Persistence failure
+backs off for 1, 2, 4, 8, 16, 32, then 60 seconds, retaining the 60-second cap.
+Only failure onset and recovery emit fixed diagnostics, without exception text;
+success resets the delay. Busy writers keep pending work without starting a
+failure streak. Explicit library writes still attempt once. `close()` stops
+maintenance and attempts a final committed settings/end save or repair, bypassing
+backoff, within a shared two-second budget. Native blocked I/O may outlive that
+budget on its daemon writer; shutdown does not promise durability in that case.
+
 ### V2 rollback and roll-forward
 
 Stop the v3 process before rollback. **Set the live v3 `settings.json` aside** in
@@ -38,13 +57,25 @@ current v2 live snapshot. Its first write keeps the initial create-only
 `settings-v2.json` untouched. If v2 changed the live bytes during rollback, v3
 also creates `settings-v2.<sha256>.json` using the full lowercase SHA-256 of those
 exact bytes and emits the fixed one-line diagnostic
-`lightycon: v2 roll-forward backup preserved`. Both paths use private regular
+`lightycon: v2 roll-forward backup preserved` once, after the backup exists and
+its directory fsync succeeds. Both paths use private regular
 files, file fsync, a create-only link, and directory fsync before replacing the
 live snapshot. An identical content-named backup is verified and synced on retry;
 a hostile object, different content or concurrent creator is refused without
 overwrite. Commits and background saves continue normally after migration,
 including after restart. An earlier rollback snapshot remains available under
-its original name; select the backup corresponding to the desired rollback state.
+its original name. When several backups exist, select the newest content-named
+backup by modification time (mtime) that matches the intended rollback period;
+verify that its full SHA-256 matches the filename and the recorded rollback
+evidence. Content hashes do not encode order. The original `settings-v2.json`
+is the initial import, not necessarily the latest rollback state. If times are
+ambiguous or evidence does not match, establish the desired snapshot before
+restoring it rather than guessing from the filename.
+
+Library revisions can repeat with different content across rollback and
+roll-forward. Readers must discard cached state and perform a full refresh after
+a producer rollback/roll-forward; a cached revision alone cannot identify the
+restored content. The protected v3 snapshot is separate evidence, not merged state.
 
 Contract-v3 §11 A9 adapter recovery state is **outside library scope**. Each
 adapter owns its separate recovery journal, including backoff, suspicion, epoch

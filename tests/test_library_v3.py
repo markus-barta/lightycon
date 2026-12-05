@@ -120,9 +120,10 @@ class StorageTests(Base):
         for bad in (True, 1., -1, "1", lib.MAX_REVISION + 1):
             self.error("bad-request", lambda: commit(self.library, expect=bad))
 
-    def test_defaults_sky_direct_configured_modes_false_fallback_listed_mask(self):
+    def test_defaults_follow_configured_routes_false_fallback_listed_mask(self):
         runtime = self.library.runtime()
-        self.assertEqual(runtime["sky"]["mode"], "direct")
+        self.assertEqual(runtime["sky"]["mode"], "home-assistant")
+        self.assertEqual(self.library._default_light("unconfigured")["mode"], "direct")
         self.assertTrue(all(not p["fallback"] for p in runtime.values()))
         self.assertFalse(runtime["panels-listed"]["house_enabled"])
         self.assertEqual(runtime["area"]["settings"], dict(v2.DEFAULT_SETTINGS, light="area"))
@@ -632,6 +633,49 @@ class MigrationTests(Base):
                     elif hostile == "content":
                         self.assertEqual(backup.read_bytes(), b"other evidence")
                     backup.unlink()
+
+    def test_rollforward_logs_once_only_after_backup_is_durable(self):
+        self.legacy()
+        raw = (self.directory / "settings.json").read_bytes()
+        original = self.directory / "settings-v2.json"
+        original.write_bytes(b"first rollback state")
+        original.chmod(0o600)
+        backup = self.directory / ("settings-v2." + hashlib.sha256(raw).hexdigest() + ".json")
+        loaded = self.open()
+        messages, synced = [], []
+        def log(message):
+            if message == lib.V2_ROLLFORWARD:
+                self.assertEqual(backup.read_bytes(), raw)
+                self.assertTrue(synced, "diagnostic preceded backup directory fsync")
+            messages.append(message)
+        loaded.log = loaded.store.log = log
+        def fail(stage):
+            if stage == "before-backup-link":
+                raise OSError()
+        loaded.store.checkpoint = fail
+        for _ in range(3):
+            self.assertFalse(loaded.save_background()[0])
+        self.assertNotIn(lib.V2_ROLLFORWARD, messages)
+        self.assertFalse(backup.exists())
+        def before_sync(stage):
+            if stage == "before-backup-directory-fsync":
+                raise OSError()
+        loaded.store.checkpoint = before_sync
+        self.assertFalse(loaded.save_background()[0])
+        self.assertEqual(backup.read_bytes(), raw)
+        self.assertNotIn(lib.V2_ROLLFORWARD, messages)
+        def fail_candidate(stage):
+            if stage == "after-backup-directory-fsync":
+                synced.append(True)
+            if stage == "before-file-fsync":
+                raise OSError()  # a later candidate failure must not repeat the diagnostic
+        loaded.store.checkpoint = fail_candidate
+        self.assertFalse(loaded.save_background()[0])
+        self.assertEqual(messages.count(lib.V2_ROLLFORWARD), 1)
+        loaded.store.checkpoint = lambda _: None
+        self.assertTrue(loaded.save_background()[0])
+        self.assertEqual(messages.count(lib.V2_ROLLFORWARD), 1)
+        self.assertEqual(original.read_bytes(), b"first rollback state")
 
     def test_v2_crash_backup_links_are_cleaned_before_v3_import(self):
         settings = {k: v2.DEFAULT_SETTINGS[k] for k in ("program", "round", "brightness", "offset", "duration", "end")}

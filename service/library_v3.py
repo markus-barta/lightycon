@@ -43,6 +43,7 @@ LIGHT_KEYS = CONNECTION_KEYS | {"settings", "last_end", "favourites", "chosen"}
 ENTRY_KEYS = v2.ENTRY_KEYS - {"targets"}
 INVALID_STATE = "lightycon: saved state invalid; using safe defaults"
 PERSISTENCE_FAILURE = "lightycon: state persistence failed"
+PERSISTENCE_RECOVERED = "lightycon: state persistence recovered"
 V2_ROLLFORWARD = "lightycon: v2 roll-forward backup preserved"
 
 
@@ -156,6 +157,7 @@ class SnapshotStore:
     def _backups(self, directory, fence):
         for version, raw in list(self.legacy.items()):
             name = "settings-v%d.json" % version
+            rollforward = False
             try:
                 existing = self._read_file(directory, name, sync=True)
             except FileNotFoundError:
@@ -164,7 +166,7 @@ class SnapshotStore:
                 # v2 can have saved newer bytes during an intentional rollback.
                 # Keep the original backup and preserve this exact input too.
                 name = "settings-v2." + hashlib.sha256(raw).hexdigest() + ".json"
-                self.log(V2_ROLLFORWARD)
+                rollforward = True
                 try:
                     existing = self._read_file(directory, name, sync=True)
                 except FileNotFoundError:
@@ -188,6 +190,8 @@ class SnapshotStore:
             self.checkpoint("after-backup-directory-fsync")
             fence()
             del self.legacy[version]
+            if rollforward:
+                self.log(V2_ROLLFORWARD)
 
     def write(self, snapshot, *, fence=lambda: None):
         """Caller owns writer. A failed/late write may have replaced disk bytes."""
@@ -262,10 +266,14 @@ class Library:
     a rejected mutation. Untrusted/corrupt startup state blocks all future saves.
     """
     def __init__(self, store, factory, *, configs=(), lock=None, capture=None,
-                 project=None, apply=None, clock=time.time, log=lambda _: None):
+                 project=None, apply=None, clock=time.time, log=lambda _: None,
+                 monotonic=time.monotonic):
         self.store = store
         self.factory = factory if callable(factory) else lambda _: deepcopy(factory)
         self.clock, self.log = clock, log
+        self.monotonic = monotonic
+        self.retry_at, self.retry_delay = 0., 1.
+        self.failure_streak = False
         self.store.log = log
         self.lock = lock if lock is not None else threading.RLock()
         self.capture, self.project, self.apply = capture, project, apply
@@ -284,6 +292,20 @@ class Library:
         self.factory_ids = tuple(p["id"] for p in self._factory)
         self.state = self._defaults()
         self._load()
+
+    def _persistence_result(self, success):
+        """Writer and state lock held; only maintenance obeys the retry time."""
+        if success:
+            if self.failure_streak:
+                self.log(PERSISTENCE_RECOVERED)
+            self.retry_at, self.retry_delay = 0., 1.
+            self.failure_streak = False
+        else:
+            if not self.failure_streak:
+                self.log(PERSISTENCE_FAILURE)
+            self.failure_streak = True
+            self.retry_at = self.monotonic() + self.retry_delay
+            self.retry_delay = min(60., self.retry_delay * 2)
 
     def bind(self, *, lock, capture, saved):
         """Install the idle controller boundary before serving any requests."""
@@ -304,7 +326,7 @@ class Library:
 
     def _default_light(self, lid):
         config = self.configs.get(lid)
-        prefs = dict(mode="direct" if config is None or config.adapter == "lametric-sky" else config.mode,
+        prefs = dict(mode="direct" if config is None else config.mode,
                      fallback=False, house_enabled=bool(config and config.house_enabled))
         if lid != "pendant":
             prefs.update(settings=dict(v2.DEFAULT_SETTINGS, light=lid), last_end=None,
@@ -702,6 +724,7 @@ class Library:
                         self.apply(deepcopy(effects))
                     self.pending = False
                     self._active = None
+                    self._persistence_result(True)
                     fence.done.set()
                     return
             raise AdapterError("persistence-failed")
@@ -720,7 +743,7 @@ class Library:
                 repair = self.repair_pending
                 fence.error = word
                 fence.done.set()
-            self.log(PERSISTENCE_FAILURE)
+                self._persistence_result(False)
             if acquired and repair:
                 self._repair_owned()
         finally:
@@ -740,9 +763,11 @@ class Library:
                 self.repair_pending = False
                 if self.saved:
                     self.saved(captured)
+                self._persistence_result(True)
             return True, captured
         except Exception:
-            self.log(PERSISTENCE_FAILURE)
+            with self.lock:
+                self._persistence_result(False)
             return False, None
 
     def save_background(self, *, blocking=True, timeout=None):
