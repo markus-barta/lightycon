@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -1062,6 +1064,265 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
         self.assertEqual(fake.requests, before)
 
 
+class RoundEightRegressions(ErrorAssertions, unittest.TestCase):
+    pending = RecoveryTests.pending
+    clear_by_relaxation = RecoveryTests.clear_by_relaxation
+
+    def test_idle_tick_retires_acknowledged_marker_once(self):
+        adapter, fake, _ = adapter_fixture()
+        warm(adapter)
+        adapter.set_power(False)
+        self.assertTrue(fake.recovery_store.value['work'])
+        with patch.object(fake.recovery_store, 'save', wraps=fake.recovery_store.save) as save:
+            adapter.tick()
+            self.assertEqual(fake.recovery_store.value['work'], [])
+            self.assertEqual(save.call_count, 1)
+            adapter.tick()
+            self.assertEqual(save.call_count, 1)
+
+    def test_retirement_failure_keeps_durable_marker_and_blocks_output(self):
+        for flush in ('tick', 'close'):
+            with self.subTest(flush=flush):
+                adapter, fake, _ = adapter_fixture()
+                warm(adapter)
+                adapter.set_power(False)
+                marker = deepcopy(fake.recovery_store.value)
+                fake.recovery_store.save = lambda _: False
+                self.assertRefused('ambiguous-command', getattr(adapter, flush))
+                self.assertEqual(fake.recovery_store.value, marker)
+                self.assertTrue(adapter.observe().ambiguous)
+                self.assertEqual(len(fake.commands), 1)
+
+    def test_close_flushes_acknowledged_marker_and_fences_controls(self):
+        adapter, fake, _ = adapter_fixture()
+        warm(adapter)
+        adapter.set_power(False)
+        self.assertTrue(fake.recovery_store.value['work'])
+        adapter.close()
+        self.assertEqual(fake.recovery_store.value['work'], [])
+        self.assertIsNone(fake.recovery_store.value['monitor'])
+        self.assertRefused('deadline-exceeded', lambda: adapter.set_power(True))
+        self.assertEqual(len(fake.commands), 1)
+
+    def test_idle_flush_never_discards_an_inflight_dispatch(self):
+        adapter, fake, clock, pending, _, _ = self.pending()
+        marker = deepcopy(fake.recovery_store.value['work'])
+        clock.advance(1)
+        adapter.tick()
+        self.assertEqual(fake.recovery_store.value['work'], marker)
+        self.assertEqual(pending.aborts, [])
+        self.assertTrue(adapter.observe().ambiguous)
+
+    def test_late_acknowledgement_retires_without_seeding_monitor(self):
+        adapter, fake, clock, pending, _, _ = self.pending(
+            evidence=AbortEvidence(False, True, True, True))
+        pending.reply = HTTPReply(204, controller_response=True)
+        adapter.tick()
+        self.assertEqual(adapter.dispatch_status().outcome, 'accepted')
+        self.assertEqual(fake.recovery_store.value['work'], [])
+        self.assertTrue(adapter.observe().ambiguous)
+        clock.advance(5)
+        adapter.reconcile()
+        self.assertFalse(adapter.observe().ambiguous)
+        self.assertEqual(adapter._monitor['targets'], [])
+
+    def test_late_known_reply_still_requires_verified_closure(self):
+        for field in ('wrappers_closed', 'descriptor_closed', 'never_reused'):
+            with self.subTest(field=field):
+                evidence = replace(AbortEvidence(False, True, True, True), **{field: False})
+                adapter, fake, clock, pending, _, _ = self.pending(evidence=evidence)
+                pending.reply = HTTPReply(204, controller_response=True)
+                adapter.tick()
+                self.assertEqual(fake.recovery_store.value['work'], [])
+                self.assertIsNone(adapter._relax_after)
+                self.assertEqual(adapter._close_through, 0)
+                clock.advance(600)
+                adapter.reconcile()
+                self.assertTrue(adapter.observe().ambiguous)
+
+    def test_real_journal_clean_close_and_idle_flush_survive_process_exit(self):
+        script = '''
+import os, sys
+sys.path.insert(0, 'tests')
+from service.adapters.base import AdapterError
+from service.adapters.nanoleaf import RecoveryJournal
+from test_adapter_nanoleaf import adapter_fixture, warm
+a, fake, clock = adapter_fixture(recovery_store=RecoveryJournal(sys.argv[1]))
+warm(a)
+if sys.argv[2] == 'uncertain':
+    fake.fault = 'timeout-after-write'
+try:
+    a.set_power(False)
+except AdapterError:
+    if sys.argv[2] != 'uncertain':
+        raise
+if sys.argv[2] == 'close':
+    a.close()
+elif sys.argv[2] == 'idle':
+    a.tick()
+os._exit(0)  # no Python cleanup can make retirement durable for this test
+'''
+        for mode in ('close', 'idle', 'unretired', 'uncertain'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'recovery.json'
+                result = subprocess.run([sys.executable, '-B', '-c', script, str(path), mode],
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                journal = RecoveryJournal(path)
+                adapter, fake, clock = adapter_fixture(recovery_store=journal)
+                fake.reconciliation_barrier = None
+                if mode in ('unretired', 'uncertain'):
+                    self.assertTrue(journal.load()['work'])
+                    self.assertTrue(adapter.observe().ambiguous)
+                    self.assertEqual(adapter._close_through, adapter._ordinal)
+                    continue
+                self.assertEqual(journal.load()['work'], [])
+                self.assertIsNone(adapter._epoch)
+                self.assertIsNone(adapter._monitor)
+                warm(adapter)
+                adapter.play_effect(adapter.read_effects().items[0].id, PlaySettings())
+                fake.state['on']['value'] = False
+                for _ in range(12):
+                    clock.advance(1)
+                    adapter.tick()
+                self.assertEqual(adapter._suspicions, 0)
+                self.assertEqual(adapter._recovery_events, [])
+                self.assertIsNone(adapter._monitor)
+                self.assertFalse(adapter.observe().ambiguous)
+
+    def test_journal_lock_survives_replacement_and_object_collection_until_exit(self):
+        script = '''
+import gc, sys
+from service.adapters.nanoleaf import RecoveryJournal
+journal = RecoveryJournal(sys.argv[1])
+journal.save({'test': 'first replacement'})
+journal.save({'test': 'second replacement'})
+del journal
+gc.collect()
+print('ready', flush=True)
+sys.stdin.read()
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'recovery.json'
+            owner = subprocess.Popen([sys.executable, '-B', '-c', script, str(path)],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            ready, lines = threading.Event(), []
+            def read_ready():
+                lines.append(owner.stdout.readline())
+                ready.set()
+            reader = threading.Thread(target=read_ready, daemon=True)
+            reader.start()
+            try:
+                self.assertTrue(ready.wait(5), 'owner readiness stalled')
+                self.assertEqual(lines, [b'ready\n'])
+                self.assertRefused('ambiguous-command', lambda: RecoveryJournal(path))
+                owner.communicate(timeout=5)
+                self.assertEqual(owner.returncode, 0)
+                journal = RecoveryJournal(path)
+                self.assertEqual(journal.load(), {'test': 'second replacement'})
+                self.assertRefused('ambiguous-command', lambda: RecoveryJournal(path))
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                    owner.communicate(timeout=5)
+                reader.join(5)
+
+    def test_different_process_rejects_journal_binding_before_restart_closure(self):
+        adapter, fake, clock, _, _, _ = self.pending()
+        fake.recovery_store.value['binding'] = 'another-reviewed-binding'
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=clock,
+                                    load_credential=fake.load, wait=clock.advance,
+                                    reviewed_panels=(11, 12), recovery_store=fake.recovery_store,
+                                    process_instance='simulated-new-process')
+        self.assertTrue(restarted.observe().ambiguous)
+        self.assertIsNone(restarted._relax_after)
+        self.assertEqual(restarted._close_through, 0)
+        clock.advance(600)
+        restarted.tick()
+        self.assertTrue(restarted.observe().ambiguous)
+        self.assertEqual(restarted._work, {})
+
+    def test_tick_diagnostics_detect_transition_despite_staggered_routine_polls(self):
+        adapter, fake, clock = self.clear_by_relaxation()
+        entries = []
+        adapter._recovery_sink = entries.append
+        clock.advance(2)
+        adapter.refresh('current')
+        self.assertNotEqual(adapter._attempted['current'], adapter._attempted['health'])
+        start = clock().mono
+        # Drive only the public scheduler, with a genuine uncertain off marker.
+        while clock().mono < start + 287:
+            clock.advance(1)
+            adapter.tick()
+        fake.state['on']['value'] = False
+        for _ in range(6):
+            clock.advance(1)
+            adapter.tick()
+        self.assertEqual(adapter._suspicions, 1)
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(adapter.observe().ambiguous)
+        self.assertEqual(adapter._reconciled['violation'], 'suspected late-write violation')
+
+    def test_baseline_match_is_not_a_new_transition_with_unconsumed_target(self):
+        adapter, fake, clock = self.clear_by_relaxation()
+        adapter._monitor['targets'] = [{'on': True}]
+        adapter._intent = {'on': False}
+        self.assertTrue(adapter._monitor['baseline']['on'])
+        self.assertTrue(fake.state['on']['value'])
+        clock.advance(5)
+        adapter.tick()
+        self.assertEqual(adapter._suspicions, 0)
+        self.assertEqual(adapter._monitor['targets'], [{'on': True}])
+        self.assertFalse(adapter.observe().ambiguous)
+
+    def test_pixel_only_suspicion_ends_running_playback_without_r4_takeover(self):
+        adapter, fake, clock = self.clear_by_relaxation()
+        fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
+        adapter.apply_colours(frame(adapter))
+        # Power, brightness and selector still match the running light. Only
+        # the reviewed per-panel provider sees the old pixels return.
+        target = [[11, 0, 0, 255], [12, 0, 0, 255]]
+        adapter._monitor['targets'] = [{'pixels': target}]
+        adapter._monitor['baseline'] = deepcopy(adapter._intent)
+        samples = tuple(Sample(f'panel:{row[0]}', {'hue': 240, 'sat': 100}) for row in target)
+        adapter._bulk_reconciler = lambda *a, **k: samples
+        ends = []
+        def ended(generation, end):
+            self.assertFalse(adapter._lock._mutex._is_owned())
+            ends.append(end)
+        adapter._end_playback = ended
+        writes = list(fake.commands)
+        clock.advance(5)
+        adapter.tick()
+        self.assertEqual(adapter._suspicions, 1)
+        self.assertTrue(adapter.observe().ambiguous)
+        self.assertEqual(len(ends), 1)
+        self.assertEqual((ends[0]['reason'], ends[0]['look']), ('foreign', 'none'))
+        self.assertIsNone(adapter._run_brightness)
+        self.assertEqual(fake.commands, writes)
+
+    def test_monitor_duration_is_exactly_600_seconds_on_clearance_and_restore(self):
+        adapter, fake, clock = self.clear_by_relaxation()
+        self.assertEqual(adapter._monitor['until'] - clock().mono, 600)
+        fresh = ManualClock(mono=0)
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=fresh,
+                                    reviewed_panels=(11, 12), recovery_store=fake.recovery_store)
+        self.assertEqual(restarted._monitor['until'], 600)
+        clock.advance(599)
+        adapter.tick()
+        self.assertIsNotNone(adapter._monitor)
+        clock.advance(1.001)
+        adapter.tick()
+        self.assertIsNone(adapter._monitor)
+
+    def test_uniform_capability_does_not_require_spatial_orientation(self):
+        adapter, _, _ = adapter_fixture(irregular=True)
+        warm(adapter)
+        self.assertEqual(adapter.read_layout().reason, 'orientation-unconfirmed')
+        self.assertFalse(adapter.capabilities().spatial)
+        self.assertTrue(adapter.capabilities().colour)
+
+
 class SocketTransportTests(unittest.TestCase):
     class Wire:
         def __init__(self, response=b'HTTP/1.1 204 No Content\r\n\r\n', *, block_at_eof=False):
@@ -1112,14 +1373,18 @@ class SocketTransportTests(unittest.TestCase):
                 pending = self.begin(transport)
                 self.assertEqual(pending.wait(2).status, 204)
                 evidence = pending.abort()
-                self.assertTrue(evidence.verified)
+                self.assertFalse(evidence.linger_zero)
+                self.assertFalse(evidence.verified)  # normal FIN is not abort evidence
+                self.assertTrue(evidence.descriptor_closed)
+                self.assertTrue(evidence.wrappers_closed)
+                self.assertTrue(evidence.never_reused)
                 self.assertFalse(evidence.fallback_close)
                 names = [row[0] for row in wire.calls]
-                self.assertEqual(names, ['linger', 'timeout', 'connect', 'send', 'shutdown', 'close'])
+                self.assertEqual(names, ['linger', 'timeout', 'connect', 'send', 'linger', 'close'])
                 self.assertEqual(wire.calls[0][1:], (socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)))
-                self.assertEqual(wire.calls[-2:], [('shutdown', socket.SHUT_RD), ('close',)])
-                self.assertEqual(wire.call_threads, [('shutdown', pending._thread),
-                                                     ('close', pending._thread)])
+                self.assertEqual(wire.calls[-2:], [('linger', socket.SOL_SOCKET, socket.SO_LINGER,
+                                                   struct.pack('ii', 0, 0)), ('close',)])
+                self.assertEqual(wire.call_threads, [('close', pending._thread)])
             self.assertEqual(factory.call_count, 2)
 
     def test_abort_closes_descriptor_while_response_is_outstanding(self):
@@ -1141,6 +1406,49 @@ class SocketTransportTests(unittest.TestCase):
                                                          ('close', pending._thread)])
                     self.assertEqual([row[0] for row in wire.calls].count('shutdown'), 1)
                     self.assertEqual([row[0] for row in wire.calls].count('close'), 1)
+
+    def test_abort_winning_valid_reply_race_keeps_zero_linger(self):
+        wire = self.Wire()
+        validating, resume, outcomes = threading.Event(), threading.Event(), []
+        classify = NanoleafAdapter._classify
+        def delayed_validation(*args):
+            validating.set()
+            if not resume.wait(2):
+                raise AssertionError('test barrier')
+            return classify(*args)
+        with patch('service.adapters.nanoleaf.socket.socket', return_value=wire), \
+                patch.object(NanoleafAdapter, '_classify', side_effect=delayed_validation):
+            pending = self.begin(SocketHTTPTransport())
+            self.assertTrue(validating.wait(2))
+            aborter = threading.Thread(target=lambda: outcomes.append(pending.abort()))
+            aborter.start()
+            try:
+                self.assertTrue(wire.shutdown_done.wait(2))
+            finally:
+                resume.set()
+                aborter.join(2)
+                pending._thread.join(2)
+            self.assertFalse(aborter.is_alive())
+            self.assertFalse(pending._thread.is_alive())
+            self.assertEqual(len(outcomes), 1)
+            self.assertTrue(outcomes[0].verified)
+            self.assertEqual([r for r in wire.calls if r[0] == 'linger'],
+                             [('linger', socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))])
+
+    def test_complete_but_uncertain_write_replies_keep_abortive_close(self):
+        for response in (
+            b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n',
+            b'HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n',
+            b'HTTP/1.1 429 Rate Limited\r\nContent-Length: 0\r\n\r\n',
+        ):
+            with self.subTest(response=response):
+                wire = self.Wire(response)
+                with patch('service.adapters.nanoleaf.socket.socket', return_value=wire):
+                    pending = self.begin(SocketHTTPTransport())
+                    self.assertIsNotNone(pending.wait(2))
+                    self.assertTrue(pending.abort().verified)
+                    self.assertEqual([r for r in wire.calls if r[0] == 'linger'],
+                                     [('linger', socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))])
 
     def test_abort_before_recv_keeps_descriptor_open_until_request_thread_closes(self):
         wire = self.Wire(None)
@@ -1242,11 +1550,12 @@ class SocketTransportTests(unittest.TestCase):
             self.assertEqual(wire.call_threads, [('shutdown', pending._thread), ('close', pending._thread)])
 
     def test_evidence_does_not_verify_a_descriptor_that_close_left_open(self):
-        wire = self.Wire()
+        wire = self.Wire(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{')
         with patch('service.adapters.nanoleaf.socket.socket', return_value=wire), \
                 patch.object(wire, 'close') as close:
             pending = self.begin(SocketHTTPTransport())
-            self.assertEqual(pending.wait(2).status, 204)
+            with self.assertRaises(TransportFailure):
+                pending.wait(2)
             evidence = pending.abort()
             self.assertTrue(pending._done.is_set())
             self.assertEqual(close.call_count, 1)
@@ -1305,7 +1614,7 @@ class SocketTransportTests(unittest.TestCase):
 
 
 class RealAbortiveSocketTests(unittest.TestCase):
-    def test_zero_linger_and_abortive_close_on_real_loopback_socket(self):
+    def open_exchange(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(listener.close)
         try:
@@ -1332,6 +1641,10 @@ class RealAbortiveSocketTests(unittest.TestCase):
                           if row.startswith(b'Content-Length:')))
         while len(body) < length:
             body += peer.recv(4096)
+        return pending, peer
+
+    def test_zero_linger_and_abortive_close_on_real_loopback_socket(self):
+        pending, peer = self.open_exchange()
         self.assertEqual(struct.unpack('ii', pending._socket.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8)), (1, 0))
         self.assertIsNone(pending.wait(0))
         self.assertTrue(pending.abort().verified)
@@ -1341,5 +1654,22 @@ class RealAbortiveSocketTests(unittest.TestCase):
         self.assertTrue(pending._done.wait(2))
         # Shutdown must retain the final abortive close, rather than leave a
         # graceful FIN-only connection behind.
+        with self.assertRaises(ConnectionResetError):
+            peer.recv(1)
+
+    def test_complete_valid_reply_closes_with_clean_eof_on_real_loopback_socket(self):
+        pending, peer = self.open_exchange()
+        self.assertEqual(struct.unpack('ii', pending._socket.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8)), (1, 0))
+        peer.sendall(b'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n')
+        self.assertEqual(pending.wait(2).status, 204)
+        self.assertEqual(pending._socket.fileno(), -1)
+        self.assertFalse(pending.abort().linger_zero)
+        self.assertEqual(peer.recv(1), b'')
+
+    def test_uncertain_reply_still_resets_real_loopback_socket(self):
+        pending, peer = self.open_exchange()
+        peer.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n')
+        self.assertEqual(pending.wait(2).status, 200)
+        self.assertTrue(pending.abort().verified)
         with self.assertRaises(ConnectionResetError):
             peer.recv(1)

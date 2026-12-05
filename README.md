@@ -122,8 +122,11 @@ The v3 Nanoleaf adapter is an injected integration boundary, separate from the
 running v2 service. Writes require a durable recovery journal and a reviewed
 recoverable transport. `SocketHTTPTransport` uses one fresh direct socket per
 request, with zero-timeout `SO_LINGER` set before connect, no retries, redirects,
-proxy or connection reuse. Aborting shuts down the socket's read direction and
-waits up to one second outside the socket mutex for the request thread to close
+proxy or connection reuse. A complete validated reply disables linger immediately
+before the request thread closes, producing a graceful FIN. Uncertain writes,
+malformed replies, timeouts, connect/send failures and aborts retain zero linger.
+Aborting shuts down the socket's read direction and waits up to one second
+outside the socket mutex for the request thread to close
 with zero-timeout linger still enabled. Keeping the descriptor open until that
 thread finishes also wakes a receive started just after shutdown. If the bound
 expires, the aborting thread closes instead and records the fallback in its
@@ -132,11 +135,18 @@ aborts leave the descriptor closed. Its bounded parser accepts Content-Length
 framing and bodyless 204 replies; other framing fails closed. `RecoveryJournal` fsyncs both
 the potentially effective dispatch marker and its directory before transmission.
 Keep its path private, separate per reviewed physical output binding, and retain
-it across restarts. A corrupt journal or unretired work starts quarantined.
-An acknowledged write retires its marker in memory; the next pre-send save or
-recovery clearance replaces the disk marker. This uses one durable transaction
-per acknowledged write (file and directory fsync), at the cost of conservative
-quarantine after a crash even if that write was acknowledged.
+it across restarts. `RecoveryJournal` holds an exclusive nonblocking OS lock on
+a stable `.lock` sidecar for the process lifetime, including adapter replacement;
+overlapping processes cannot open the same journal. Use one journal owner per
+physical binding. Never remove/replace the sidecar while an owner is alive.
+A corrupt journal or unretired work starts quarantined. An acknowledged write
+retires its marker in memory; the next pre-send save, idle `tick()`, or `close()`
+durably replaces the disk marker (file and directory fsync). Quiesce controls,
+call `close()` before clean exit, then let the process exit to release its lock.
+Retirement failure blocks output and preserves the previous crash marker.
+A crash before retirement is durable may conservatively quarantine an
+acknowledged write. A completed idle flush or clean close prevents its revival
+as pending work or a diagnostic target on restart.
 
 The externally scheduled `tick()` must run at least once per second, including
 while stopped or offline. A skipped poll stays due, and due health observations
@@ -147,8 +157,10 @@ before transmission, including time spent waiting and saving the journal;
 otherwise they refuse `deadline-exceeded` with a `not-sent` dispatch. Off can
 take a free lane even if a scheduler poll is overdue; health still expires at
 30 seconds, with the normal route refusal. Scheduler cadence remains required.
-Late validated replies update dispatch accounting without publishing a cancelled
-frame. Without a reviewed completion barrier, A7 permits recovery only after a
+Late validated replies retire known outcomes and update dispatch accounting
+without publishing a cancelled frame; a verified graceful close is sufficient
+for a fully acknowledged or definitely rejected request. For unresolved work,
+without a reviewed completion barrier, A7 permits recovery only after a
 verified abortive close, five seconds, and a complete command-specific evidence
 observation. Private recovery records label this **cleared by relaxation**;
 playback stays stopped. Bulk display also needs an installed-firmware provider
@@ -164,9 +176,11 @@ journal; normal restart recovery needs no manual journal removal.
 
 For ten minutes after a relaxation clearance, complete diagnostic observations
 can identify a suspected late write: a new observed transition matches an old
-uncertain command while the current intent demonstrably differs. Each cleared
-command can trigger once, and the observation becomes the new baseline. A running
-light ends with `last_end` foreign/none and no look. A new epoch waits
+uncertain command while the current intent demonstrably differs. The monitor
+uses its own five-second schedule, so staggered health/current polls
+cannot starve its observations. Diagnostic reads also renew routine poll starts.
+Each cleared command can trigger once, and the observation becomes the new
+baseline. A running light ends with `last_end` foreign/none and no look. A new epoch waits
 `max(5, min(2^k * 5, 600))` seconds from the suspicion, then requires full evidence
 again. Recovery stays enabled and playback stays stopped until a new Start.
 The journal preserves k, last-suspicion time, epoch, consumed commands and bounded

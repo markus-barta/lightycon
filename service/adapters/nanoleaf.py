@@ -23,6 +23,7 @@ import colorsys
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
+import fcntl
 import json
 import ipaddress
 import math
@@ -47,6 +48,9 @@ from .base import (
 MIN_RESPONSE_ALLOWANCE = 1.0
 RELAXATION_WINDOW = 5.0
 _PROCESS_INSTANCE = uuid.uuid4().hex
+# Keep journal leases until process exit, including across adapter replacement.
+# Lock a stable sidecar inode: the journal itself is atomically replaced.
+_JOURNAL_LOCKS = []
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,13 @@ class RecoveryJournal:
 
     def __init__(self, path):
         self.path = os.fspath(path)
+        descriptor = os.open(self.path + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except Exception:
+            os.close(descriptor)
+            raise AdapterError('ambiguous-command') from None
+        _JOURNAL_LOCKS.append(descriptor)
 
     def load(self):
         try:
@@ -276,6 +287,17 @@ class _SocketRequest:
                 retry = fields.get(b'retry-after', b'')
                 retry = float(retry) if re.fullmatch(rb'[0-9]{1,9}', retry) else None
                 self._reply = HTTPReply(status, payload, retry, controller_response=True)
+                # Only a complete, validated exchange gets FIN. An uncertain
+                # write still needs abortive closure for later relaxation.
+                normal = method != 'PUT' or NanoleafAdapter._classify(self._reply, resource) != 'uncertain'
+                if method in ('GET', 'POST') and status in (200, 201):
+                    _json(payload)
+                if normal:
+                    with self._mutex:
+                        if not self._aborted:
+                            wire.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 0, 0))
+                            self._linger = False
+                            wire.close()
             except AdapterError as error:
                 self._failure = AdapterError(error.word)
             except Exception:
@@ -767,6 +789,7 @@ class NanoleafAdapter:
         self._attempted = {}
         self._recovery_store = recovery_store
         self._persistence_lock = threading.Lock()
+        self._retirements = self._saved_retirements = 0
         self._work = {}
         self._draining = None
         self._relax_after = None
@@ -928,6 +951,7 @@ class NanoleafAdapter:
             with self._persistence_lock:
                 with self._lock:
                     epoch = self._epoch
+                    retirements = self._retirements
                     value = dict(version=2, binding=self._recovery_binding(), ordinal=self._ordinal,
                                  epoch_number=self._epoch_number, process=self._process_instance,
                                  closed_through=self._close_through, suspicions=self._suspicions,
@@ -941,6 +965,8 @@ class NanoleafAdapter:
                                       baseline=deepcopy(self._monitor['baseline'])))
                 if self._recovery_store.save(value) is not True:
                     raise ValueError()
+                with self._lock:
+                    self._saved_retirements = retirements
         except Exception:
             # A failed durable marker blocks further output, including after a
             # failed retirement. Never hide a potentially effective dispatch.
@@ -1294,11 +1320,36 @@ class NanoleafAdapter:
         return 'uncertain'
 
     def _retire(self, ordinal):
-        # One durable replacement before each write. Leave the last disk marker
-        # dirty until the next pre-send save or recovery clearance. A crash may
-        # conservatively quarantine an acknowledged write, never lose one.
+        # Coalesce retirement into the next write, idle tick or clean close.
+        # Until that fsync succeeds, a crash conservatively retains the marker.
         with self._lock:
-            self._work.pop(ordinal, None)
+            if self._work.pop(ordinal, None) is not None:
+                self._retirements += 1
+            closing = self._obs.closing
+        if closing:
+            self._persist()
+
+    def _flush_retirements(self):
+        with self._lock:
+            dirty = self._retirements != self._saved_retirements
+        if dirty:
+            self._persist()
+
+    def close(self):
+        """Fence controls and durably retire known outcomes before clean exit.
+
+        The controller quiesces calls first. Uncertain work is preserved; the
+        journal's exclusive lease remains held until this process exits.
+        """
+        with self._lock:
+            self._obs = replace(self._obs, closing=True)
+            self.invalidate()
+        if self._draining is not None:
+            self._closed_for_relaxation(self._draining['request'], self.clock().mono,
+                                        self._draining['operation']['components'][self._draining['component']][0])
+            self._drain()
+        if self._recovery_store is not None:
+            self._persist()
 
     @staticmethod
     def _target(resource, body, bulk):
@@ -1310,10 +1361,15 @@ class NanoleafAdapter:
         return dict(on=True, effect='*Static*',
                     pixels=[words[i:i+1] + words[i+2:i+5] for i in range(1, len(words), 7)])
 
-    def _closed_for_relaxation(self, pending, after, through):
+    def _closed_for_relaxation(self, pending, after, through, *, acknowledged=False):
         try:
             evidence = pending.abort()
-            if isinstance(evidence, AbortEvidence) and evidence.verified:
+            # A complete known outcome has no unresolved request left to abort.
+            # Its verified graceful close is sufficient; uncertain requests
+            # still require every abortive-close property, including linger.
+            if (isinstance(evidence, AbortEvidence)
+                    and (evidence.verified or acknowledged and evidence.wrappers_closed is True
+                         and evidence.descriptor_closed is True and evidence.never_reused is True)):
                 self._relax_after = max(self._relax_after or float('-inf'),
                                         self.clock().mono + RELAXATION_WINDOW, after + RELAXATION_WINDOW)
                 self._close_through = max(self._close_through, through)
@@ -1331,10 +1387,14 @@ class NanoleafAdapter:
             terminal = True
         if reply is None and not terminal and self.clock().mono < drain['until']:
             return
+        acknowledged = False
         if reply is not None:
             operation, component = drain['operation'], drain['component']
             ordinal = operation['components'][component][0]
             operation['components'][component] = (ordinal, self._classify(reply, drain['resource']))
+            acknowledged = operation['components'][component][1] != 'uncertain'
+            if acknowledged:
+                self._retire(ordinal)
             operation['cancelled'] = True
             with self._lock:
                 self._dispatch_report = self._report(operation)
@@ -1342,7 +1402,8 @@ class NanoleafAdapter:
                     and reply.status in (401, 403) and drain['binding'] == self._binding()):
                 self._revoke()
         through = drain['operation']['components'][drain['component']][0]
-        self._closed_for_relaxation(drain['request'], self.clock().mono, through)
+        self._closed_for_relaxation(drain['request'], self.clock().mono, through,
+                                    acknowledged=acknowledged)
         self._draining = None
         self._lane.release_drain(drain)
         try:
@@ -1494,7 +1555,9 @@ class NanoleafAdapter:
             self._monitor = None
             self._persist()
             return
-        last = max(self._attempted.get(name, float('-inf')) for name in ('diagnostic', 'health', 'current'))
+        # Own cadence: staggered routine polls cannot postpone this complete
+        # evidence row indefinitely. Its reads also renew routine poll starts.
+        last = self._attempted.get('diagnostic', monitor['until'] - 600)
         if self.clock().mono - last < 5:
             return
         with self._lock:
@@ -1734,6 +1797,10 @@ class NanoleafAdapter:
         explicit refresh is reserved for invalidation and deterministic fixtures.
         """
         self._drain()
+        if self._draining is None and not self._lane._lock.locked():
+            self._flush_retirements()
+        if self._obs.closing:
+            return
         with self._lock:
             previous = self._suspicions
             self._reset_suspicions()
