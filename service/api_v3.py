@@ -895,6 +895,13 @@ class APIv3:
                         return
 
     def handle(self, request):
+        """Return the action's committed snapshot, before queued engine work.
+
+        A POST status reflects controller/library publication by that action;
+        it does not promise a receipt for output queued for the engine. Hosts
+        must preserve this response even if they run the engine before sending
+        it. A later GET can observe that subsequent dispatch.
+        """
         path, method = request.get("path", ""), request.get("method", "")
         try:
             code, value = self._handle(request)
@@ -1045,6 +1052,8 @@ class APIv3:
                 self.clear(light, self.clock(), "user", "default" if value["look"] == "warm" else value["look"])
         # Never wait for controller/transport admission with the state lock held.
         with self._actions(path, value, deadline):
+            # Build the response under the action's state lock, before a host
+            # can drain queued work. Do not rebuild status after releasing it.
             return self._execute_post(path, value, at, deadline)
 
     def _execute_post(self, path, value, at, deadline):

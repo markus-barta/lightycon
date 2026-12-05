@@ -29,6 +29,34 @@ def request(path="/api/status", value=None, *, method=None, counter=1, client="0
     return dict(method=method, path=path, peer="127.0.0.1", headers=headers, body=body)
 
 
+class NonCoalescingAdapter:
+    """Reuse cached reads; every output call succeeds without queueing/fencing.
+
+    No output reaches MemoryAdapter's admission or supersession machinery.
+    This deliberately weak double isolates the controller's press ordering.
+    """
+    def __init__(self, cached, effect_frame):
+        self.cached, self.effect_frame = cached, effect_frame
+        self.calls = []
+
+    def __getattr__(self, name):
+        return getattr(self.cached, name)
+
+    def cancel(self):
+        return DispatchResult("accepted", cancelled=True)
+
+    def clear_frame(self):
+        return DispatchResult("accepted")
+
+    def set_power(self, on, **kwargs):
+        self.calls.append("default" if on else "off")
+        return DispatchResult("accepted", cancelled=kwargs.get("stop", False))
+
+    def play_effect(self, effect, settings, **kwargs):
+        self.calls.append(effect)
+        return DispatchResult("accepted", frame=deepcopy(self.effect_frame))
+
+
 class CoreTests(unittest.TestCase):
     def setUp(self):
         self.runtime = fake.Runtime()
@@ -404,6 +432,24 @@ class CoreTests(unittest.TestCase):
         self.runtime.library.fault = "disk-before-replace"
         self.error("/api/lights/participation", "persistence-failed", 500, light="strip", enabled=True)
         self.assertFalse(self.api.playbacks["strip"]["running"])
+
+    def test_post_reply_keeps_commit_status_after_later_engine_dispatch(self):
+        self.post("/api/scenes/target", id="rainbow", light="panels", target={"source": "self"})
+        self.assertEqual(self.post("/api/house/start", program="rainbow")[0], 200)
+        effect = self.adapter("panels").read_effects().items[0].id
+        code, reply = self.post("/api/scenes/target", id="rainbow", light="panels",
+                                target={"source": "effect", "effect": effect})
+        self.assertEqual(code, 200)
+        panels = next(light for light in reply["lights"] if light["id"] == "panels")
+        self.assertIsNone(panels["playback"]["now"]["sent"])
+        self.assertTrue(any(intent.light == "panels" for intent in self.api.house.intents))
+        committed = encode_response(reply)
+        self.runtime.drain_intents()
+        self.assertEqual(encode_response(reply), committed)
+        status = self.get()[1]
+        current = next(light for light in status["lights"] if light["id"] == "panels")
+        self.assertEqual(current["playback"]["now"]["sent"]["effect"]["id"], effect)
+        self.assertEqual(status["library_revision"], reply["library_revision"])
 
     def test_hide_repairs_all_lights_and_house_without_look(self):
         self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
@@ -1091,9 +1137,16 @@ class CoreTests(unittest.TestCase):
         self.assertEqual([e.operation for e in adapter.events if e.operation != "read"], ["effect", "effect"])
 
     def test_controller_latest_look_precedes_newer_queued_effect(self):
-        adapter = self.adapter("strip")
+        # Obtain a valid fixed receipt before installing the non-coalescing
+        # double. None of the concurrent presses below reaches memory output.
+        self.assertEqual(self.post("/api/effects/play", light="strip", effect="wled:0")[0], 200)
+        cached = self.adapter("strip")
+        adapter = NonCoalescingAdapter(cached, cached.read_frame()["frame"])
+        entry = self.runtime.registry.get("strip")
+        self.runtime.registry._lights["strip"] = replace(entry, adapter=adapter)
         owner = adapter.config.credential_owner
         permit = self.api.controller_permits[owner]
+        sequence = self.api.waiter_sequence
         permit.acquire()
         results, workers = {}, []
         def press(name, path, value, client):
@@ -1108,7 +1161,7 @@ class CoreTests(unittest.TestCase):
                 worker.start()
                 with self.api.waiter_changed:
                     self.assertTrue(self.api.waiter_changed.wait_for(
-                        lambda: self.api.controller_waiters.get(owner, {}).get("output", 0) >= index, timeout=5))
+                        lambda: self.api.controller_waiters.get(owner, {}).get("output", 0) >= sequence + index, timeout=5))
         finally:
             permit.release()
             for worker in workers:
@@ -1116,7 +1169,7 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(any(worker.is_alive() for worker in workers))
         self.assertEqual(results["old-look"], (503, {"error": "deadline-exceeded"}))
         self.assertEqual([results[name][0] for name in ("latest-look", "effect")], [200, 200])
-        self.assertEqual([e.operation for e in adapter.events if e.operation != "read"], ["colour", "effect"])
+        self.assertEqual(adapter.calls, ["default", "wled:0"])
 
     def test_slow_controller_does_not_block_other_light_or_library(self):
         entered, release = threading.Event(), threading.Event()
