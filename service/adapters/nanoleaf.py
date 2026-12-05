@@ -5,11 +5,21 @@ closed relative resources below to its reviewed controller, inserts credentials
 without logging URLs, bounds reads to MAX_RAW_BYTES and honors timeout/fences.
 Only an explicitly verified Canvas fixture enables temporary per-panel output.
 The scheduler calls refresh()/pairing_tick(); all public projections are passive.
+
+Controller integration must pass received_at (monotonic complete-request receipt)
+to controls, carry AdapterError.dispatch / dispatch_status() into its operation
+accounting, and cancel queued frames/retries/looks via cancel_pending. Every
+transport callback must honor is_current. tick() is externally scheduled even
+while stopped/offline; no background thread or alternate route is started here.
+The controller retains quarantine_status() across lifecycle/route changes and
+passes it as restore_quarantine on reconstruction; a restart is never evidence.
+See reconcile() for the additional private ordering and bulk-evidence providers.
 """
 
 import colorsys
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
+from functools import wraps
 import json
 import math
 import re
@@ -30,6 +40,68 @@ class HTTPReply:
     status: int
     body: bytes = field(default=b"", repr=False)
     retry_after: float | None = None
+    # Private transport attestation: complete response from the bound controller,
+    # never a proxy/intermediary. Status alone is deliberately insufficient.
+    controller_response: bool = False
+    warnings: tuple = field(default=(), repr=False)
+
+
+@dataclass(frozen=True)
+class DispatchReport:
+    """Adapter/controller extension; never part of a public wire envelope."""
+    outcome: str = "not-sent"
+    cancelled: bool = False
+    # Monotonic ordinal and outcome for each attempted component. No payloads.
+    components: tuple = ()
+    epoch: int | None = None
+
+
+@dataclass(frozen=True)
+class QuarantineEpoch:
+    number: int
+    through: int
+    kinds: frozenset
+    outputs: frozenset
+    binding: tuple = field(repr=False)
+
+
+def _control(method):
+    """Carry complete-receipt time and explicit outcome across every refusal."""
+    @wraps(method)
+    def run(self, *args, received_at=None, **kwargs):
+        receipt = self.clock().mono if received_at is None else received_at
+        operation = dict(components=[], kinds=set(), cancelled=False, generation=self._generation)
+        try:
+            if self.config.listed_only:
+                raise AdapterError("listed-only")
+            if not _number(receipt, 0, self.clock().mono):
+                raise AdapterError("bad-request")
+            if method.__name__ == "set_power":
+                self.invalidate()
+                operation["cancelled"] = True
+                operation["generation"] = self._generation
+            finish_current = self._fence()
+            self._accept(finish_current, receipt + 3)
+            result = method(self, *args, deadline=receipt + 3, operation=operation, **kwargs)
+            self._accept(finish_current, receipt + 3)
+            return result
+        except AdapterError as error:
+            if error.word == "deadline-exceeded" and any(state == "accepted" for _, state in operation["components"]):
+                self.invalidate()
+            error.dispatch = self._report(operation)
+            raise
+        finally:
+            with self._lock:
+                self._dispatch_report = self._report(operation)
+    return run
+
+
+def _snapshot(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return read
 
 
 class TransportFailure(Exception):
@@ -48,6 +120,12 @@ class _DeferredRequest(AdapterError):
     """A definite throttle/server reply; it is not evidence of lost transport."""
 
 
+# These closed v1 endpoints document no non-fatal warning identifiers. Keep the
+# allowlist empty until a documented identifier/code pair receives review.
+_WARNING_CODES = {}
+_UNKNOWN_WARNING = "nanoleaf-warning-unknown"
+
+
 class HTTPTransport(Protocol):
     def request(self, method, resource, *, credential, body, timeout,
                 is_current) -> HTTPReply:
@@ -61,12 +139,24 @@ class HTTPTransport(Protocol):
         Refuse canceled work before I/O with AdapterError. For a proven connect
         failure before sending raise TransportFailure(may_have_sent=False).
         Other transport exceptions conservatively mean a write may have acted.
+        Set HTTPReply.controller_response only for a complete application reply
+        from the reviewed bound controller; intermediaries cannot attest it.
+        """
+        ...
+
+    def reconciliation_barrier(self, through, *, timeout, is_current) -> bool:
+        """Private verified completion barrier for all writes through an ordinal.
+
+        Return True only with installed-transport/firmware ordering proof. A
+        drained HTTP socket, elapsed time or later GET alone is insufficient.
+        This is a transport integration hook, never a new Nanoleaf endpoint.
         """
         ...
 
 
 def _number(value, low, high):
-    return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+    return (type(value) in (int, float) and low <= value <= high
+            and (type(value) is int or math.isfinite(value)))
 
 
 def _integer(value, low, high):
@@ -112,8 +202,14 @@ class ControllerLane:
         self._lock = threading.Lock()
         self._http = self._bulk = self._blocked = float("-inf")
         self._failures = 0
+        self._observation_waiting = threading.Event()
 
-    def call(self, operation, *, deadline, is_current, bulk=False):
+    def call(self, operation, *, deadline, is_current, bulk=False, observation=False,
+             write=False):
+        if observation:
+            self._observation_waiting.set()
+        elif write and self._observation_waiting.is_set():
+            raise AdapterError("deadline-exceeded")
         if not self._lock.acquire(blocking=False):
             raise AdapterError("deadline-exceeded")
         try:
@@ -129,7 +225,11 @@ class ControllerLane:
             self._http = now + .5
             if bulk:
                 self._bulk = now + 1
-            return operation(deadline - now)
+            if observation:
+                self._observation_waiting.clear()
+            # A write cannot monopolise the physical permit for a whole request
+            # deadline. Lost replies still quarantine; this is no retry license.
+            return operation(min(1, deadline - now) if write else deadline - now)
         finally:
             self._lock.release()
 
@@ -145,20 +245,21 @@ class ControllerLane:
 
 # Manufacturer values. Canvas masters AND passive control squares emit light.
 # Shapes with unverified footprints remain represented but cannot enable Canvas
-# spatial output. No manufacturer side-length table overrides the contract's
-# explicit zero -> 1 layout-unit placeholder rule.
+# spatial output.
 SHAPES = {0: "triangle", 1: "accessory", 2: "square", 3: "square", 4: "square",
           7: "hexagon", 8: "triangle", 9: "mini-triangle", 12: "accessory",
           14: "hexagon", 16: "point", 17: "line", 18: "line",
           19: "accessory", 20: "accessory"}
 
-# Vendor OpenAPI v1 shapeType -> side length (layout units), reference ONLY.
-# A contract amendment is proposed to use these for firmware >=5's zero field.
-# Until approved, output still uses the binding zero -> 1 placeholder. None is
-# vendor N/A; type 15 has two documented sides. This table is deliberately unused.
+# Vendor OpenAPI v1 §3.3, Layout Data (shapeType / Side Length):
+# https://nanoleaf.atlassian.net/wiki/spaces/nlapid/pages/2789310530
+# Firmware >=5 reports zero; use the documented nominal in native layout units.
+# N/A accessories (1,12) have no scalar nominal. Type15 uses its documented
+# short edge (33.5; long edge58); its asymmetric footprint stays unknown and
+# non-renderable, so the scalar never fabricates a regular polygon.
 VENDOR_SIDE_LENGTHS = {
-    0: 150, 1: None, 2: 100, 3: 100, 4: 100, 7: 67, 8: 134, 9: 67,
-    12: None, 14: 134, 15: (33.5, 58), 16: 11, 17: 154, 18: 77,
+    0: 150, 2: 100, 3: 100, 4: 100, 7: 67, 8: 134, 9: 67,
+    14: 134, 15: 33.5, 16: 11, 17: 154, 18: 77,
     19: 11, 20: 11, 29: 50, 30: 180, 31: 180, 32: 180,
 }
 
@@ -192,8 +293,7 @@ def panel_layout(raw, global_orientation):
         raise _InvalidLayout()
     native_size = raw.get("sideLength")
     size = number(native_size, 0)
-    size = 1 if native_size == 0 else size
-    if size < .0001:
+    if native_size != 0 and size < .0001:
         raise _InvalidLayout()
     # Global rotation is clockwise on screen; panel o is independently CCW.
     angle = _rounded(number(global_orientation.get("value")) % 360) % 360
@@ -205,11 +305,14 @@ def panel_layout(raw, global_orientation):
             raise _InvalidLayout()
         ids.add(row["panelId"])
         shape = SHAPES.get(row["shapeType"], "unknown")
+        nominal = VENDOR_SIDE_LENGTHS.get(row["shapeType"])
+        side = size if native_size > 0 else nominal if nominal is not None else 1
+        source = "device" if native_size > 0 else "nominal" if nominal is not None else "placeholder"
         emitting = shape not in ("accessory", "unknown")
         safe = safe and shape in ("square", "triangle", "mini-triangle", "hexagon", "accessory")
         panels.append(dict(id=row["panelId"], x=number(row.get("x")), y=-number(row.get("y")),
                            orientation=_rounded(-number(row.get("o")) % 360) % 360,
-                           side_length=size, shape=shape, renderable=emitting))
+                           side_length=side, side_source=source, shape=shape, renderable=emitting))
     panels.sort(key=lambda panel: panel["id"])
     emitting = [panel for panel in panels if panel["renderable"]]
     if not emitting:
@@ -317,13 +420,19 @@ class NanoleafAdapter:
     def __init__(self, config: AdapterConfig, *, transport: HTTPTransport, clock,
                  load_credential=None, store=None, lane=None, wait=time.sleep,
                  reviewed_panels=(), verified_canvas=False, is_current=lambda: True,
-                 passive_allowed=True):
+                 passive_allowed=True, orientation_confirmed=False,
+                 cancel_pending=lambda generation, epoch: None,
+                 bulk_reconciler=None, warning_sink=lambda code: None,
+                 restore_quarantine=None):
         if (config.adapter != "nanoleaf" or config.mode != "direct"
                 or type(verified_canvas) is not bool or type(passive_allowed) is not bool
+                or type(orientation_confirmed) is not bool
+                or restore_quarantine is not None and not isinstance(restore_quarantine, QuarantineEpoch)
                 or len(reviewed_panels) > 256 or len(set(reviewed_panels)) != len(reviewed_panels)
                 or any(not _integer(pid, 0, 65535) for pid in reviewed_panels)):
             raise AdapterError("bad-request")
         self.config, self.clock = config, clock
+        self._lock = threading.RLock()
         self._transport, self._load, self._store = transport, load_credential, store
         self._lane = lane or ControllerLane(clock, wait)
         self._credential = None
@@ -337,21 +446,73 @@ class NanoleafAdapter:
         self._reviewed = frozenset(reviewed_panels)
         self._verified_canvas, self._passive = verified_canvas, passive_allowed
         self._job = None
-        self._io_failures = 0
         self._state = self._state_observed = None
+        self._orientation_confirmed = orientation_confirmed
+        self._cancel_pending, self._bulk_reconciler = cancel_pending, bulk_reconciler
+        self._warning_sink = warning_sink
+        self._dispatch_report = DispatchReport()
+        self._ordinal = self._epoch_number = 0
+        self._epoch = self._reconciled = None
+        self._attempted = {}
+        if restore_quarantine is not None:
+            if (restore_quarantine.outputs != self._reviewed
+                    or not _integer(restore_quarantine.number, 1, 2**63 - 1)
+                    or not _integer(restore_quarantine.through, 1, 2**63 - 1)
+                    or not restore_quarantine.kinds
+                    or not restore_quarantine.kinds <= {"power", "effect", "bulk"}):
+                raise AdapterError("bad-request")
+            self._epoch = restore_quarantine
+            self._epoch_number, self._ordinal = restore_quarantine.number, restore_quarantine.through
+            self._obs = replace(self._obs, ambiguous=True)
+
+    def _binding(self):
+        return self.config, self._obs.selected, self._reviewed
+
+    @_snapshot
+    def dispatch_status(self):
+        return self._dispatch_report
+
+    @_snapshot
+    def quarantine_status(self):
+        """Private lifecycle handoff; the controller owns durable preservation."""
+        return self._epoch
+
+    def _report(self, operation):
+        components = tuple(operation["components"])
+        states = [item[1] for item in components]
+        outcome = ("uncertain" if "uncertain" in states else
+                   "accepted" if states and len(states) == operation.get("expected")
+                   and all(s == "accepted" for s in states) else
+                   "known-partial-result" if "accepted" in states else
+                   "definitely-rejected" if "definitely-rejected" in states else "not-sent")
+        cancelled = operation["cancelled"] or operation.get("generation", self._generation) != self._generation
+        return DispatchReport(outcome, cancelled, components,
+                              operation.get("epoch", self._epoch.number if self._epoch else None))
 
     def invalidate(self):
         """Controller cancels a generation/lease; never auto-resume queued work."""
-        self._generation += 1
-        self._job = None
-        self._frame = None
-        self._state = self._state_observed = None
+        with self._lock:
+            self._generation += 1
+            self._job = None
+            self._frame = None
+            self._state = self._state_observed = None
+            generation = self._generation
+            epoch = self._epoch.number if self._epoch else None
+        # Controller hook is bounded, local cancellation only; no transport I/O.
+        try:
+            self._cancel_pending(generation, epoch)
+        except Exception:
+            pass  # the generation fence remains authoritative; no raw diagnostics
 
     def _fence(self):
-        generation = self._generation
+        with self._lock:
+            generation, binding = self._generation, self._binding()
         def current():
             try:
-                return generation == self._generation and self._lease() is True and not self._obs.closing
+                with self._lock:
+                    return (generation == self._generation and binding == self._binding()
+                            and self._obs.selected == "direct" and self._lease() is True
+                            and not self._obs.closing)
             except Exception:
                 return False
         return current
@@ -360,12 +521,15 @@ class NanoleafAdapter:
         if not current() or self.clock().mono >= deadline:
             raise AdapterError("deadline-exceeded")
 
+    @_snapshot
     def observe(self):
         return self._obs
 
+    @_snapshot
     def truth(self, *, at=None):
         return connection_truth(self.config, self.observe(), at or self.clock())
 
+    @_snapshot
     def capabilities(self, *, at=None):
         now = at or self.clock()
         # No independent whole-light colour command exists in the closed surface.
@@ -378,19 +542,27 @@ class NanoleafAdapter:
                             self._effects is not None and self._effects.list_valid(now)
                             and self._effects_reason != "size-limit")
 
+    @_snapshot
     def read_layout(self, *, at=None):
         if not self._passive and self.config.listed_only:
             result = Layout("unavailable", reason="listed-only")
+        elif self._obs.selected == "home-assistant":
+            result = Layout("unsupported", reason="home-assistant")
+        elif not self._obs.supported:
+            result = Layout("unsupported", reason="not-supported")
         elif not self._obs.direct_paired:
             result = Layout("unavailable", reason="not-paired")
         elif self._layout_reason:
             result = Layout("unavailable", reason=self._layout_reason)
         elif self._layout:
             result = self._layout.read(at or self.clock())
+            if self._layout.geometry["global_orientation"] != 0 and not self._orientation_confirmed:
+                result = Layout("unavailable", reason="orientation-unconfirmed")
         else:
             result = Layout("unavailable", reason="device-unreachable")
         return deepcopy(result)
 
+    @_snapshot
     def read_effects(self, *, at=None):
         if not self._passive and self.config.listed_only:
             result = Effects("unavailable", reason="listed-only")
@@ -404,20 +576,23 @@ class NanoleafAdapter:
             result = Effects("unavailable", reason="device-unreachable")
         return deepcopy(result)
 
+    @_snapshot
     def read_frame(self):
         return dict(contract_version=3, light=self.config.light, frame=deepcopy(self._frame))
 
+    @_snapshot
     def _revoke(self):
         self.invalidate()
         self._credential = None
-        self._obs = replace(self._obs, direct_paired=False, direct_health=None)
+        self._obs = replace(self._obs, direct_paired=False, direct_health=None,
+                            checked_at=_rounded(self.clock().wall))
         self._layout = self._effects = None
         self._selectors = {}
         self._spatial_safe = False
 
     def _request(self, method, resource, *, body=None, deadline, current,
-                 credential=None, bulk=False, pairing=False, safe_off=False,
-                 validate=lambda: None):
+                 credential=None, bulk=False, pairing=False,
+                 validate=lambda: None, operation=None):
         allowed = {("GET", "/state"), ("GET", "/panelLayout"), ("GET", "/effects"),
                    ("GET", "/effects/select"), ("PUT", "/state"), ("PUT", "/effects")}
         if (method, resource) not in allowed and not (pairing and (method, resource) == ("POST", "/api/v1/new")):
@@ -425,44 +600,86 @@ class NanoleafAdapter:
         mutation = method != "GET" and not pairing
         if (mutation or pairing) and self.config.listed_only:
             raise AdapterError("listed-only")
+        operation = operation if operation is not None else dict(components=[], kinds=set(), cancelled=False)
+        component = None
+        kind = "bulk" if bulk else "power" if resource == "/state" else "effect"
+        def send(timeout):
+            with self._lock:
+                self._accept(current, deadline)
+                if mutation:
+                    self._allow()
+                    validate()
+                    self._ordinal += 1
+                    component = len(operation["components"])
+                    operation["components"].append((self._ordinal, "uncertain"))
+                    operation["kinds"].add(kind)
+                else:
+                    component = None
+            # The permit spans outcome classification as well as bounded I/O.
+            # No next writer can slip between an uncertain reply and quarantine.
+            return self._exchange(method, resource, credential=credential, body=body,
+                                  timeout=timeout, current=current, deadline=deadline,
+                                  pairing=pairing, mutation=mutation,
+                                  operation=operation, component=component)
+        return self._lane.call(send, deadline=deadline, is_current=current, bulk=bulk,
+                               observation=method == "GET", write=mutation)
+
+    def _exchange(self, method, resource, *, credential, body, timeout, current,
+                  deadline, pairing, mutation, operation, component):
         failure = None
         try:
-            def send(timeout):
-                if mutation:
-                    self._allow(safe_off=safe_off)
-                    validate()
-                return self._transport.request(method, resource, credential=credential,
-                                               body=body, timeout=timeout, is_current=current)
-            reply = self._lane.call(send, deadline=deadline, is_current=current, bulk=bulk)
+            reply = self._transport.request(method, resource, credential=credential,
+                                            body=body, timeout=timeout,
+                                            is_current=lambda: current() and self.clock().mono < deadline)
         except AdapterError:
+            # Transport AdapterError is ONLY a proven refusal before any I/O.
+            if component is not None:
+                ordinal = operation["components"][component][0]
+                operation["components"][component] = (ordinal, "not-sent")
             raise
         except TransportFailure as error:
             failure = error.may_have_sent
         except Exception:
             failure = True
-        # Raise outside the handler: raw transport exception/context and its URL
-        # must not remain attached to the fixed public error.
         if failure is not None:
             self._lane.failed()
             if pairing and method == "POST" and failure:
-                self._job = None  # creation may have acted; never mint again automatically
-            if mutation and failure:
-                self._quarantine()
-                raise AdapterError("ambiguous-command")
+                self._job = None
+            if mutation and component is not None:
+                ordinal = operation["components"][component][0]
+                operation["components"][component] = (ordinal, "uncertain" if failure else "not-sent")
+                if failure:
+                    self._quarantine(operation)
+                    raise AdapterError(self.truth().connection["blocked"] or "ambiguous-command")
             raise _IOFailure("device-unreachable")
-        if not isinstance(reply, HTTPReply) or not _integer(reply.status, 100, 599):
+        valid = (isinstance(reply, HTTPReply) and _integer(reply.status, 100, 599)
+                 and reply.controller_response is True and isinstance(reply.body, bytes)
+                 and (not mutation or len(reply.body) <= MAX_RAW_BYTES))
+        if mutation:
+            # OpenAPI v1 state/select/display writes acknowledge with empty 204.
+            # Known controller 400/401/403/404 replies reject these endpoints.
+            # A 2xx with junk, generic 429/5xx or intermediary is not an outcome.
+            accepted = valid and reply.status == 204 and reply.body == b""
+            rejected = valid and reply.status in (400, 401, 403, 404) and reply.body == b""
+            outcome = "accepted" if accepted else "definitely-rejected" if rejected else "uncertain"
+            ordinal = operation["components"][component][0]
+            operation["components"][component] = (ordinal, outcome)
+            if outcome == "uncertain":
+                self._lane.failed(reply.retry_after if valid else None)
+                self._quarantine(operation)
+                raise AdapterError(self.truth().connection["blocked"] or "ambiguous-command")
+        if not valid:
             if pairing and method == "POST":
                 self._job = None
-            if mutation:
-                self._quarantine()
-            raise AdapterError("ambiguous-command" if mutation else "device-unreachable")
+            raise _IOFailure("device-unreachable")
         if reply.status in (401, 403):
             if not pairing:
-                self._revoke()
+                with self._lock:
+                    if current():
+                        self._revoke()
             raise AdapterError("not-paired")
-        # A definite reply cannot make a command ambiguous, even if canceled or
-        # late. It still cannot publish a frame or authorize another command.
         if not current() or self.clock().mono >= deadline:
+            operation["cancelled"] = mutation
             raise AdapterError("deadline-exceeded")
         if reply.status == 429 or reply.status >= 500:
             self._lane.failed(reply.retry_after)
@@ -472,21 +689,106 @@ class NanoleafAdapter:
         if reply.status not in (200, 201, 204):
             raise AdapterError("bad-request" if reply.status == 400 else "unsupported")
         self._lane.succeeded()
-        self._io_failures = 0
+        # No documented warning vocabulary exists for these closed v1 endpoints.
+        # Unknown warnings map to one predefined code; never interpolate input.
+        if isinstance(reply.warnings, tuple):
+            for warning in reply.warnings[:8]:
+                key = warning if type(warning) is str and len(warning) <= 32 else None
+                code = _WARNING_CODES.get(key, _UNKNOWN_WARNING)
+                try:
+                    self._warning_sink(code)
+                except Exception:
+                    pass  # logging cannot change acknowledged application success
         return _json(reply.body) if method == "GET" or pairing else None
 
-    def _quarantine(self):
-        self.invalidate()
-        self._obs = replace(self._obs, ambiguous=True)
+    def _quarantine(self, operation):
+        with self._lock:
+            self._epoch_number += 1
+            kinds = operation["kinds"] | (self._epoch.kinds if self._epoch else set())
+            self._epoch = QuarantineEpoch(self._epoch_number, self._ordinal, frozenset(kinds),
+                                          self._reviewed, self._binding())
+            self._obs = replace(self._obs, ambiguous=True)
+            operation["epoch"] = self._epoch.number
+            operation["cancelled"] = True
+            self.invalidate()
+
+    def reconcile(self):
+        """Scheduler-only recovery, independent of the cancelled playback fence.
+
+        The private transport's reconciliation_barrier(through, ...) must prove
+        ALL writes through that ordinal can no longer act after subsequent reads.
+        HTTP request serialization or a timeout is not such proof. Absent proof,
+        stay quarantined. No undocumented device endpoint is invented here.
+        """
+        with self._lock:
+            epoch, credential = self._epoch, self._credential
+        if epoch is None or credential is None or self.config.listed_only and not self._passive:
+            return
+        def current():
+            with self._lock:
+                return (self._epoch is epoch and self._binding() == epoch.binding
+                        and self._obs.selected == "direct" and not self._obs.closing
+                        and self._lease() is True)
+        deadline = self.clock().mono + 3
+        barrier = getattr(self._transport, "reconciliation_barrier", None)
+        if barrier is None or not current():
+            return
+        try:
+            ordered = self._lane.call(
+                lambda timeout: barrier(epoch.through, timeout=timeout, is_current=current),
+                deadline=deadline, is_current=current, observation=True)
+            if ordered is not True:
+                return
+            state = self._request("GET", "/state", credential=credential, deadline=deadline, current=current)
+            normalized = self._validate_state(state)
+            effect = self._request("GET", "/effects/select", credential=credential,
+                                   deadline=deadline, current=current)
+            if (not valid_text(effect, byte_limit=96)
+                    or effect.startswith("*") and effect not in ("*Solid*", "*Static*")):
+                return
+            # Whole-controller state NEVER reports the individual panel pixels.
+            # Only an installed-firmware-specific completion/observation provider
+            # can supply complete normalized samples. No default provider exists.
+            samples = ()
+            if "bulk" in epoch.kinds:
+                if self._bulk_reconciler is None:
+                    return
+                samples = self._lane.call(
+                    lambda timeout: self._bulk_reconciler(epoch, timeout=timeout, is_current=current),
+                    deadline=deadline, is_current=current, observation=True)
+                if (not isinstance(samples, tuple) or len(samples) != len(epoch.outputs)
+                        or any(not isinstance(s, Sample) or not _colour(s.colour) for s in samples)
+                        or {s.point for s in samples} != {f"panel:{pid}" for pid in epoch.outputs}):
+                    return
+            now = self.clock()
+            with self._lock:
+                self._accept(current, deadline)
+                self._state, self._state_observed = normalized[:2], now
+                ref = None if effect in ("*Solid*", "*Static*") else self._effect(effect)
+                self._reconciled = dict(state=normalized, current=EffectCurrent("all", ref), samples=deepcopy(samples))
+                if self._effects:
+                    self._effects = self._current(self._effects, effect, now)
+                self._obs = replace(self._obs, ambiguous=False, direct_paired=True,
+                                    direct_health=now.mono, checked_at=_rounded(now.wall))
+                self._attempted.update(health=now.mono, current=now.mono)
+                self._epoch = None
+                # No frame receipt, replay, fallback or automatic resume.
+        except AdapterError as error:
+            if error.word == "not-paired":
+                return
+        except Exception:
+            pass  # no raw transport, callback or device data reaches diagnostics
 
     def refresh(self, surface):
         """Scheduler poll; local refusal/throttle preserves the committed cache.
 
-        Two consecutive real failed observations mark health offline; background
-        failures never cancel playback. A fresh /state observation reconciles an
-        uncertain write, recording actual on/brightness and clearing quarantine.
-        Recovery only permits a new intent; it never schedules output itself.
+        Local scheduling refusals preserve observations. Actual failures affect
+        their own surface; definitive unavailability cancels local output at once.
+        Quarantine recovery uses a separate epoch and complete ordered evidence.
         """
+        if surface == "reconcile":
+            self.reconcile()
+            return
         if surface not in ("health", "layout", "effect-list", "current"):
             raise AdapterError("bad-request")
         if self.config.listed_only and not self._passive:
@@ -500,87 +802,136 @@ class NanoleafAdapter:
                     candidate = self._load() if self._load else None
                 except Exception:
                     return  # retry a transient private-store read on the next poll
-                self._loaded = True
-                if isinstance(candidate, bytes) and re.fullmatch(rb"[A-Za-z0-9_-]{1,256}", candidate):
-                    self._credential = candidate
+                with self._lock:
+                    self._accept(current, deadline)
+                    self._loaded = True
+                    if isinstance(candidate, bytes) and re.fullmatch(rb"[A-Za-z0-9_-]{1,256}", candidate):
+                        self._credential = candidate
             if self._credential is None:
+                return
+            if surface == "health" and self._epoch is not None:
+                self.reconcile()
                 return
             if surface != "health" and not self._obs.direct_paired:
                 return
             resource = {"health": "/state", "layout": "/panelLayout",
                         "effect-list": "/effects", "current": "/effects/select"}[surface]
+            self._attempted[surface] = self.clock().mono
             value = self._request("GET", resource, credential=self._credential,
                                   deadline=deadline, current=current)
             now = self.clock()
             now = Moment(_rounded(now.wall), now.mono)
             if surface == "health":
-                self._validate_state(value)
-                self._accept(current, deadline)
-                self._state = (value["on"]["value"], value["brightness"]["value"])
-                self._state_observed = now
-                self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
-                                    checked_at=now.wall, supported=True, ambiguous=False)
+                state = self._validate_state(value)
+                with self._lock:
+                    self._accept(current, deadline)
+                    self._state, self._state_observed = state[:2], now
+                    self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
+                                        checked_at=now.wall, supported=True)
             elif surface == "layout":
                 if not isinstance(value, dict):
                     raise _InvalidLayout()
                 geometry, path, safe = panel_layout(value.get("layout"), value.get("globalOrientation"))
                 cache = LayoutCache(geometry, path, now)
                 require_fits(cache.read(now).envelope(self.config.light))
-                self._accept(current, deadline)
-                if self._layout and self._layout.read(now).revision != cache.read(now).revision:
-                    self.invalidate()
-                self._layout, self._layout_reason = cache, None
-                emitting = frozenset(panel["id"] for panel in geometry["panels"] if panel["renderable"])
-                self._spatial_safe = (safe and self._verified_canvas and emitting == self._reviewed
-                                      and all(p["shape"] in ("square", "accessory") for p in geometry["panels"]))
+                with self._lock:
+                    self._accept(current, deadline)
+                    if self._layout and self._layout.read(now).revision != cache.read(now).revision:
+                        self.invalidate()
+                    self._layout, self._layout_reason = cache, None
+                    emitting = frozenset(panel["id"] for panel in geometry["panels"] if panel["renderable"])
+                    self._spatial_safe = (safe and self._verified_canvas and emitting == self._reviewed
+                                          and all(p["shape"] in ("square", "accessory") for p in geometry["panels"]))
             elif surface == "effect-list":
                 if not isinstance(value, dict) or "effectsList" not in value or "select" not in value:
                     raise AdapterError("bad-request")
                 candidate, selectors = self._list(value["effectsList"], now)
                 candidate = self._current(candidate, value["select"], now)
                 # Publish only a completely bounded list/current pair.
-                self._accept(current, deadline)
-                self._effects, self._effects_reason, self._selectors = candidate, None, selectors
+                with self._lock:
+                    self._accept(current, deadline)
+                    self._effects, self._effects_reason, self._selectors = candidate, None, selectors
             elif self._effects is not None:
                 candidate = self._current(self._effects, value, now)
-                self._accept(current, deadline)
-                self._effects = candidate
+                with self._lock:
+                    self._accept(current, deadline)
+                    self._effects = candidate
         except _InvalidLayout:
-            self.invalidate()
-            self._layout, self._layout_reason, self._spatial_safe = None, "invalid-layout", False
-        except AdapterError as error:
-            if isinstance(error, _DeferredRequest):
-                if surface == "health":
-                    self._obs = replace(self._obs, checked_at=_rounded(self.clock().wall))
-                return  # definite throttle/server reply preserves successful observations
-            if error.word == "deadline-exceeded":
-                return  # lane busy or expired preflight: no device observation
-            if isinstance(error, _IOFailure):
-                self._io_failures += 1
-                self._obs = replace(self._obs, checked_at=_rounded(self.clock().wall),
-                                    direct_health=None if self._io_failures >= 2 else self._obs.direct_health)
-            if surface == "health":
-                self._obs = replace(self._obs, checked_at=_rounded(self.clock().wall),
-                                    supported=False if error.word == "unsupported" else self._obs.supported)
-            elif error.word == "size-limit" or error.word == "bad-request":
-                if surface == "layout":
+            with self._lock:
+                if current():
                     self.invalidate()
-                    self._layout, self._spatial_safe = None, False
-                    self._layout_reason = "size-limit" if error.word == "size-limit" else "invalid-layout"
-                else:
-                    self._effects, self._effects_reason, self._selectors = None, "size-limit", {}
-            elif surface == "layout" and self._layout:
-                self._layout = replace(self._layout, failed=True)
-            elif surface != "layout" and self._effects:
-                self._effects = replace(self._effects, failed=True)
+                    self._layout, self._layout_reason, self._spatial_safe = None, "invalid-layout", False
+        except AdapterError as error:
+            with self._lock:
+                if not current():
+                    return
+                if error.word == "deadline-exceeded":
+                    return  # skipped, with no fabricated attempt/failure/success timestamp
+                if isinstance(error, _DeferredRequest):
+                    if surface == "health":
+                        self._obs = replace(self._obs, checked_at=_rounded(self.clock().wall))
+                    elif surface == "layout" and self._layout:
+                        self._layout = replace(self._layout, failed=True)
+                    elif self._effects:
+                        self._effects = replace(self._effects, failed=True)
+                    return
+                if surface == "health":
+                    self.invalidate()
+                    self._obs = replace(self._obs, direct_health=None, checked_at=_rounded(self.clock().wall),
+                                        supported=False if error.word == "unsupported" else self._obs.supported)
+                elif error.word in ("size-limit", "bad-request"):
+                    if surface == "layout":
+                        self.invalidate()
+                        self._layout, self._spatial_safe = None, False
+                        self._layout_reason = "size-limit" if error.word == "size-limit" else "invalid-layout"
+                    else:
+                        self._effects, self._effects_reason, self._selectors = None, "size-limit", {}
+                elif surface == "layout" and self._layout:
+                    self._layout = replace(self._layout, failed=True)
+                elif self._effects:
+                    self._effects = replace(self._effects, failed=True)
+
+    def tick(self):
+        """External scheduler drives this while stopped/offline as well as running.
+
+        Routine polls have a five-second floor. Deadlines/backoff remain shared;
+        explicit refresh is reserved for invalidation and deterministic fixtures.
+        """
+        now = self.clock().mono
+        if self._epoch is not None:
+            if now - self._attempted.get("reconcile", float("-inf")) >= 5:
+                self._attempted["reconcile"] = now
+                self.refresh("health")  # also loads preserved private authority after restart
+            return
+        # With scheduler entry <=1s apart and bounded 3s I/O, leave four
+        # seconds of margin inside the 10s/300s observation intervals.
+        for surface, interval in (("health", 6), ("current", 6),
+                                  ("layout", 296), ("effect-list", 296)):
+            now = self.clock().mono
+            if now - self._attempted.get(surface, float("-inf")) >= interval:
+                self.refresh(surface)
 
     @staticmethod
     def _validate_state(value):
         if (not isinstance(value, dict) or not isinstance(value.get("on"), dict)
                 or type(value["on"].get("value")) is not bool
                 or not isinstance(value.get("brightness"), dict)
-                or not _integer(value["brightness"].get("value"), 0, 100)):
+                or not _integer(value["brightness"].get("value"), 0, 100)
+                or value.get("colorMode") not in ("hs", "ct", "effect")):
             raise AdapterError("bad-request")
+        mode = value["colorMode"]
+        colour = None
+        if mode == "hs":
+            if (not isinstance(value.get("hue"), dict) or not isinstance(value.get("sat"), dict)
+                    or not _number(value["hue"].get("value"), 0, 360)
+                    or not _number(value["sat"].get("value"), 0, 100)):
+                raise AdapterError("bad-request")
+            colour = (value["hue"]["value"], value["sat"]["value"])
+        elif mode == "ct":
+            if not isinstance(value.get("ct"), dict) or not _integer(value["ct"].get("value"), 1200, 6500):
+                raise AdapterError("bad-request")
+            colour = value["ct"]["value"]
+        return value["on"]["value"], value["brightness"]["value"], mode, colour
 
     @staticmethod
     def _effect(selector):
@@ -621,14 +972,11 @@ class NanoleafAdapter:
         require_fits(candidate.read(now).envelope(self.config.light))
         return candidate
 
-    def _allow(self, *, safe_off=False):
-        obs, now = self._obs, self.clock()
-        if safe_off and obs.ambiguous:
-            # Safe repeat while quarantined, still subject to authorization,
-            # listed-only, ownership, shutdown and the shared rate/deadline lane.
-            obs = replace(obs, ambiguous=False, direct_health=now.mono)
-        truth = connection_truth(self.config, obs, now)
+    def _allow(self):
+        truth = self.truth()
         if truth.state != "ready":
+            if truth.connection["blocked"] in ("syncing", "sync-unknown", "device-unreachable", "not-paired"):
+                self.invalidate()
             raise AdapterError(truth.connection["blocked"] or "device-unreachable")
         if not self._fence()():
             raise AdapterError("deadline-exceeded")
@@ -643,30 +991,32 @@ class NanoleafAdapter:
         require_fits(dict(contract_version=3, light=self.config.light, frame=result))
         return result
 
-    def _dispatch(self, commands, result, *, deadline, current=None, safe_off=False,
+    def _dispatch(self, commands, result, *, deadline, operation, current=None,
                   power_state=None, validate=lambda: None):
         current = current or self._fence()
+        operation["expected"] = len(commands)
         wrote = False
         try:
             for resource, body, bulk in commands:
                 self._request("PUT", resource, body=body, credential=self._credential,
                               deadline=deadline, current=current, bulk=bulk,
-                              safe_off=safe_off, validate=validate)
+                              operation=operation, validate=validate)
                 wrote = True
         except AdapterError:
-            if wrote:
+            with self._lock:
                 # A partial *definite* batch is not an uncertain command. Do
                 # not publish it, invent quarantine, or cancel for a local busy
                 # lane. Only an uncertain transport write quarantines above.
-                self._frame = None
-            self._state = self._state_observed = None
+                if wrote:
+                    self._frame = None
+                self._state = self._state_observed = None
+                operation["cancelled"] |= not current()
             raise
-        self._accept(current, deadline)
-        if power_state is not None:
-            self._state, self._state_observed = power_state, self.clock()
-        if safe_off:
-            self._obs = replace(self._obs, ambiguous=False)
-        self._frame = deepcopy(result)
+        with self._lock:
+            self._accept(current, deadline)
+            if power_state is not None:
+                self._state, self._state_observed = power_state, self.clock()
+            self._frame = deepcopy(result)
         return deepcopy(result)
 
     def _power_commands(self, brightness):
@@ -675,8 +1025,8 @@ class NanoleafAdapter:
             return ()
         return (("/state", dict(on=dict(value=True), brightness=dict(value=brightness)), False),)
 
-    def apply_colours(self, frame: ColourFrame):
-        deadline = self.clock().mono + 3
+    @_control
+    def apply_colours(self, frame: ColourFrame, *, deadline, operation):
         self._allow()
         current = self._fence()
         if not isinstance(frame, ColourFrame):
@@ -691,6 +1041,8 @@ class NanoleafAdapter:
         layout = self.read_layout()
         if layout.reason == "size-limit":
             raise AdapterError("layout-size-limit")
+        if layout.reason == "orientation-unconfirmed":
+            raise AdapterError("unsupported")
         if layout.status != "ready" or frame.layout_revision != layout.revision:
             raise AdapterError("cache-stale")
         if not self._spatial_safe:
@@ -716,10 +1068,10 @@ class NanoleafAdapter:
         # leaving aggregate HTTP capacity for required health/current polls.
         commands = (("/effects", body, True),) + self._power_commands(frame.settings.brightness)
         return self._dispatch(commands, result, deadline=deadline, current=current,
-                              power_state=(True, frame.settings.brightness), validate=validate)
+                              operation=operation, power_state=(True, frame.settings.brightness), validate=validate)
 
-    def play_effect(self, effect, settings: PlaySettings):
-        deadline = self.clock().mono + 3
+    @_control
+    def play_effect(self, effect, settings: PlaySettings, *, deadline, operation):
         self._allow()
         current = self._fence()
         _settings(settings)
@@ -738,14 +1090,18 @@ class NanoleafAdapter:
                 raise AdapterError("bad-request")
         commands = self._power_commands(settings.brightness) + (("/effects", dict(select=self._selectors[effect]), False),)
         return self._dispatch(commands, result, deadline=deadline, current=current,
-                              power_state=(True, settings.brightness), validate=validate)
+                              operation=operation, power_state=(True, settings.brightness), validate=validate)
 
-    def set_power(self, on, *, colour=None, brightness=200, transition=2):
-        deadline = self.clock().mono + 3
-        self._allow(safe_off=on is False)
+    @_control
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, deadline, operation):
+        self._allow()
         if (type(on) is not bool or not _integer(brightness, 1, 254)
                 or not _number(transition, 0, 3600) or colour is not None and not _colour(colour)):
             raise AdapterError("bad-request")
+        if on and colour is not None:
+            # No verified whole-controller colour function is enabled. Never
+            # acknowledge a requested default colour while silently discarding it.
+            raise AdapterError("unsupported")
         body = dict(on=dict(value=on))
         if on:
             body["brightness"] = dict(value=max(1, round(brightness / 254 * 100)), duration=round(transition))
@@ -754,12 +1110,14 @@ class NanoleafAdapter:
         state = ((True, body["brightness"]["value"]) if on
                  else (False, self._state[1] if self._state else None))
         self._dispatch((("/state", body, False),), None, deadline=deadline,
-                       safe_off=on is False, power_state=state)
+                       operation=operation, power_state=state)
 
+    @_snapshot
     def pairing_status(self):
         return self._obs.direct_paired
 
-    def pairing_start(self):
+    @_control
+    def pairing_start(self, *, deadline, operation):
         if self.config.listed_only:
             raise AdapterError("listed-only")
         if not self._obs.supported:
@@ -808,12 +1166,14 @@ class NanoleafAdapter:
             self._validate_state(state)
             if current() and self._store(self.config.credential_owner, candidate,
                                          deadline=deadline, is_current=current) is True and current():
-                self._credential, self._loaded = candidate, True
-                now = self.clock()
-                self._state = (state["on"]["value"], state["brightness"]["value"])
-                self._state_observed = now
-                self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
-                                    checked_at=_rounded(now.wall), ambiguous=False)
+                with self._lock:
+                    self._accept(current, deadline)
+                    self._credential, self._loaded = candidate, True
+                    now = self.clock()
+                    self._state = (state["on"]["value"], state["brightness"]["value"])
+                    self._state_observed = now
+                    self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
+                                        checked_at=_rounded(now.wall))
             self._job = None
         except AdapterError as error:
             if minted or error.word not in ("not-paired", "device-unreachable") or self.clock().mono >= deadline:

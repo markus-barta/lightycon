@@ -38,7 +38,8 @@ class NanoleafFake:
     def __init__(self, clock, *, authorized=True, irregular=False, zero=True):
         self.clock = clock
         self.layout = canvas_layout(irregular=irregular, zero=zero)
-        self.state = dict(on=dict(value=True), brightness=dict(value=100), colorMode="hs")
+        self.state = dict(on=dict(value=True), brightness=dict(value=100), colorMode="hs",
+                          hue=dict(value=0), sat=dict(value=100), ct=dict(value=3000))
         self.effects = ["Reference", "Second"]
         self.current = "*Solid*"
         self._credential = b"synthetic-fixture-only"
@@ -54,6 +55,13 @@ class NanoleafFake:
         self.retry_after = None
         self._active = False
         self.max_in_flight = 0
+        self.settled = True
+        self.barriers = []
+
+    def reconciliation_barrier(self, through, *, timeout, is_current):
+        # Synthetic synchronous fixture only. No installed-firmware claim.
+        self.barriers.append(through)
+        return self.settled and is_current()
 
     def load(self):
         return self._credential if self._authorized else None
@@ -62,7 +70,9 @@ class NanoleafFake:
         self._button_until = self.clock().mono + 30
 
     def _reply(self, value=None, status=200):
-        return HTTPReply(status, json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        body = b"" if status in (400, 401, 403, 404) else json.dumps(
+            value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return HTTPReply(status, body, controller_response=True)
 
     def request(self, method, resource, *, credential, body, timeout, is_current):
         if self._active:
@@ -98,9 +108,9 @@ class NanoleafFake:
                 if self.fault == "unauthorized" or not self._authorized or credential != self._credential:
                     return self._reply(status=401)
                 if self.reply_status:
-                    return HTTPReply(self.reply_status, b"null", self.retry_after)
+                    return HTTPReply(self.reply_status, b"", self.retry_after, controller_response=True)
                 if self.raw_reply is not None:
-                    return HTTPReply(200, self.raw_reply)
+                    return HTTPReply(200, self.raw_reply, controller_response=True)
                 if method == "GET":
                     if body is not None:
                         raise AssertionError("GET body")
@@ -110,10 +120,10 @@ class NanoleafFake:
                     reply = self._reply(deepcopy(value))
                 elif resource == "/state":
                     self._state(body)
-                    reply = HTTPReply(204)
+                    reply = HTTPReply(204, controller_response=True)
                 else:
                     self._effect(body)
-                    reply = HTTPReply(204)
+                    reply = HTTPReply(204, controller_response=True)
             if self.after:
                 callback, self.after = self.after, None
                 callback(method, resource)
