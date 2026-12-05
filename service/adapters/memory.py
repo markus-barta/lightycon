@@ -102,15 +102,32 @@ def _mutation(*, passive=False):
                 self._cancel_local()  # before waiting, even if admission expires
             if not isinstance(context, DispatchContext):
                 return self._result("not-sent", error="deadline-exceeded", cancelled=cancelled)
+            try:
+                self._check(context)
+            except AdapterError as error:
+                return self._result("not-sent", error=error.word, cancelled=cancelled)
+            except Exception:
+                return self._result("not-sent", error="internal", cancelled=cancelled)
             remaining = max(0, context.deadline - self.clock().mono)
             expires = monotonic() + remaining
             # Stop/looks have bounded priority over newly queued frame work.
             priority = method.__name__ == "set_power"
+            output = method.__name__ in ("set_power", "apply_colours", "play_effect")
             with self._admission:
+                self._waiter_sequence += 1
+                ticket = self._waiter_sequence
+                if output:
+                    self._latest_output = ticket
                 if priority:
-                    self._look_waiters += 1
+                    self._latest_look = self._look_waiters = ticket
+                self._admission.notify_all()
                 try:
-                    while self._transport_busy or self._look_waiters and not priority:
+                    while True:
+                        obsolete = output and ticket != (self._latest_look if priority else self._latest_output)
+                        if obsolete:
+                            return self._result("not-sent", error="deadline-exceeded", cancelled=cancelled)
+                        if not self._transport_busy and not (self._look_waiters and not priority):
+                            break
                         if passive:  # skipped observations stay due in the scheduler
                             return self._result("not-sent", error="deadline-exceeded", cancelled=cancelled)
                         remaining = min(context.deadline - self.clock().mono, expires - monotonic())
@@ -119,8 +136,9 @@ def _mutation(*, passive=False):
                         self._admission.wait(min(remaining, .05))
                     self._transport_busy = True
                 finally:
-                    if priority:
-                        self._look_waiters -= 1
+                    if priority and self._look_waiters == ticket:
+                        self._look_waiters = 0
+                    self._admission.notify_all()
             try:
                 return run(self, *args, context=context, **kwargs)
             finally:
@@ -528,6 +546,7 @@ class MemoryAdapter:
         self._lock = RLock()
         self._admission = Condition()
         self._transport_busy, self._look_waiters = False, 0
+        self._waiter_sequence = self._latest_output = self._latest_look = 0
         self._draining = False
         self._dispatch_records = []
         self.config, self.clock = config, clock or ManualClock()
@@ -539,7 +558,7 @@ class MemoryAdapter:
         optional_unverified = config.adapter == "lametric-sky" and config.mode == "direct" and not verified_direct
         self._obs = replace(self._obs, supported=not optional_unverified)
         self._support = Support(not optional_unverified, not optional_unverified,
-                                config.adapter not in ("hue", "pendant") or config.mode == "home-assistant",
+                                config.mode == "home-assistant" or config.adapter not in ("hue", "pendant", "lametric-sky"),
                                 not optional_unverified and config.adapter != "pendant")
         self._layout = self._effects = self._frame = None
         self._effects_invalid = False
@@ -548,6 +567,12 @@ class MemoryAdapter:
         self._native_current = None
         self._verified_direct = verified_direct
         self.temporary_display_verified = temporary_display_verified
+        # Synthetic validated display read; never a physical power-off claim.
+        self.sky_display_verified = True
+        self._sky_display = dict(brightness=80, brightness_mode="auto",
+                                brightness_range=dict(min=1, max=100),
+                                brightness_limit=dict(min=2, max=100))
+        self._sky_restore = None
         self.orientation_confirmed = orientation_confirmed
         self._ordered_recovery = ordered_recovery  # synthetic synchronous barrier only
         self._generation = self._epoch = self._dispatch_sequence = 0
@@ -674,6 +699,8 @@ class MemoryAdapter:
             self._support = Support(supported, supported,
                                     selected == "home-assistant" or self.config.adapter not in ("hue", "pendant"),
                                     supported and self.config.adapter != "pendant")
+            if selected == "direct" and self.config.adapter == "lametric-sky":
+                self._support = replace(self._support, effects=False)
         return self._result("accepted", cancelled=changed)
 
     @_snapshot
@@ -805,6 +832,8 @@ class MemoryAdapter:
         support = self._support
         if self.config.adapter == "nanoleaf" and self.route == "direct" and not self.temporary_display_verified:
             support = replace(support, colour=False, spatial=False)
+        if self.config.adapter == "lametric-sky" and self.route == "direct":
+            support = replace(support, effects=False, on_off=support.on_off and self.sky_display_verified)
         return capabilities(self.config, self.truth(at=now), support,
                             layout.status == "ready" and classified,
                             self.effect_list_valid(at=now)
@@ -960,6 +989,8 @@ class MemoryAdapter:
     @_mutation()
     def apply_colours(self, frame: ColourFrame):
         self._allow()  # listed-only/sync checks precede any mutation
+        if self.route == "direct" and self._sky_restore is not None and not self.sky_display_verified:
+            raise AdapterError("unsupported")
         if not isinstance(frame, ColourFrame):
             raise AdapterError("bad-request")
         if not self.capabilities().colour:
@@ -995,6 +1026,7 @@ class MemoryAdapter:
         result = self._publish(frame.samples, frame.settings)
         self._before_write(dict(on=True, colour=[asdict(s) for s in frame.samples], effect=None),
                            count=len(frame.samples) if self.route == "home-assistant" else 1)
+        self._sky_start()
         if self.route == "home-assistant":
             for entity, sample in zip(self.ha._entities, frame.samples):
                 colour = sample.colour
@@ -1040,6 +1072,21 @@ class MemoryAdapter:
             raise AdapterError("bad-request")
         self._before_write(dict(on=on, colour=dict(colour) if colour else None, effect=None,
                                 brightness=brightness))
+        if self.config.adapter == "lametric-sky" and self.route == "direct":
+            if on:
+                self._sky_start()
+            else:
+                if self._sky_restore is None:
+                    self._sky_restore = deepcopy(self._sky_display)
+                minimum = self._sky_display.get("brightness_limit", self._sky_display["brightness_range"])["min"]
+                self._actual_state["stream"] = "stopped"
+                self.events.append(Capture(self.config.light, "release", self.clock().mono))
+                self._sky_display.update(brightness=minimum, brightness_mode="manual")
+                self._actual_state.update(brightness=minimum, brightness_mode="manual")
+                # This in-memory readback is the fixture's display proof.
+                self.events.append(Capture(self.config.light, "read", self.clock().mono))
+                if self._sky_display["brightness"] != minimum or self._sky_display["brightness_mode"] != "manual":
+                    raise AdapterError("device-unreachable")
         if self.route == "home-assistant":
             fields = dict(entity_id=list(self.ha._entities), transition=transition)
             if on:
@@ -1052,6 +1099,27 @@ class MemoryAdapter:
             self._ha_call("turn_on" if on else "turn_off", fields)
         self.events.append(Capture(self.config.light, "colour" if on else "off", self.clock().mono))
         self._frame = None
+
+    def _sky_start(self):
+        if self.config.adapter == "lametric-sky" and self.route == "direct":
+            if self._sky_restore is not None:
+                if not self.sky_display_verified:
+                    raise AdapterError("unsupported")
+                self._sky_display = self._sky_restore
+                self._sky_restore = None
+                self._actual_state.update(brightness=self._sky_display["brightness"],
+                                          brightness_mode=self._sky_display["brightness_mode"])
+            self._actual_state["stream"] = "receiving"
+
+    @_mutation()
+    def resume_display(self):
+        """QA engine's synthetic Sky Start action; no new application route."""
+        self._allow()
+        if not self.capabilities().on_off:
+            raise AdapterError("unsupported")
+        self._before_write(dict(on=True))
+        self._sky_start()
+        self.events.append(Capture(self.config.light, "colour", self.clock().mono))
 
     @_snapshot
     def read_frame(self):
@@ -1087,7 +1155,11 @@ class MemoryAdapter:
 
 
 def make_memory_adapter(adapter, *, light=None, mode=None, clock=None, listed_only=False, **kwargs):
-    """Sky defaults to HA, all others direct; no implicit network activation."""
+    """Direct-first fixtures; Sky needs explicitly provisioned owner authority."""
+    if adapter == "lametric-sky":
+        kwargs.setdefault("verified_direct", True)
+        kwargs.setdefault("direct_authorized", False)
+        kwargs.setdefault("ha_bound", False)
     config = AdapterConfig(light or ("pendant" if adapter == "pendant" else "reference-" + adapter), adapter,
-                           mode or ("home-assistant" if adapter == "lametric-sky" else "direct"), listed_only)
+                           mode or "direct", listed_only)
     return MemoryAdapter(config, clock=clock, **kwargs)

@@ -17,7 +17,8 @@ import json
 import math
 import re
 import secrets
-from threading import Lock, RLock
+from threading import Condition, Lock, RLock
+from time import monotonic
 from typing import Callable, Protocol
 
 from .adapters.base import (AdapterError, DispatchContext, DispatchResult, EffectRef, Effects, Layout, Moment, PlaySettings,
@@ -323,6 +324,10 @@ class APIv3:
         self.operation_lock = Lock()
         self.house_permit = Lock()
         self.controller_permits = {entry.config.adapter.credential_owner: Lock() for entry in registry}
+        self.waiter_lock = Lock()
+        self.waiter_changed = Condition()
+        self.waiter_sequence = 0
+        self.controller_waiters = {}
         self.dispatching = set()
         self.playbacks, self.phase_at = {}, {}
         self.generations = {}
@@ -693,10 +698,14 @@ class APIv3:
         if self.playbacks[light]["running"]:
             self.clear(light, self.clock(), "user", detach=False)
 
-    def collect_house_intents(self, *, deadline=None):
+    def collect_house_intents(self, *, deadline=None, light=None):
         deadline = self.clock().mono + 2 if deadline is None else deadline
         failures = {}
-        for intent in self.house.take_intents():
+        intents = self.house.take_intents()
+        if light is not None:
+            self.house.intents.extend(intent for intent in intents if intent.light != light)
+            intents = [intent for intent in intents if intent.light == light]
+        for intent in intents:
             light = intent.light
             if self.generations[light] != intent.generation:
                 continue
@@ -814,6 +823,56 @@ class APIv3:
         return {self.registry.get(lid).config.adapter.credential_owner for lid in lights}
 
     @contextmanager
+    def _controller_permit(self, owner, deadline, *, look=False):
+        """Coalesce unsent single-light presses; latest look keeps priority."""
+        permit = self.controller_permits[owner]
+        with self.waiter_lock:
+            self.waiter_sequence += 1
+            ticket = self.waiter_sequence
+            state = self.controller_waiters.setdefault(owner, dict(output=0, look=0, pending_look=0))
+            state["output"] = ticket
+            if look:
+                state["look"] = state["pending_look"] = ticket
+        with self.waiter_changed:
+            self.waiter_changed.notify_all()
+        acquired = False
+        expires = monotonic() + max(0, deadline - self.clock().mono)
+        try:
+            while not acquired:
+                self._check_deadline(deadline)
+                if monotonic() >= expires:
+                    raise AdapterError("deadline-exceeded")
+                with self.waiter_lock:
+                    if ticket != state["look" if look else "output"]:
+                        raise AdapterError("deadline-exceeded")
+                    priority = look or not state["pending_look"]
+                if priority:
+                    acquired = permit.acquire(timeout=max(0, min(.05, expires - monotonic(), deadline - self.clock().mono)))
+                    if acquired:
+                        with self.waiter_lock:
+                            if not look and state["pending_look"]:
+                                permit.release()
+                                acquired = False
+                else:
+                    # The pending look owns the next opportunity. A bounded
+                    # wait on its completion does not hold a snapshot lock.
+                    with self.waiter_changed:
+                        self.waiter_changed.wait(.05)
+            with self.waiter_lock:
+                if ticket != state["look" if look else "output"]:
+                    raise AdapterError("deadline-exceeded")
+            self._check_deadline(deadline)
+            yield
+        finally:
+            with self.waiter_lock:
+                if look and state["pending_look"] == ticket:
+                    state["pending_look"] = 0
+            if acquired:
+                permit.release()
+            with self.waiter_changed:
+                self.waiter_changed.notify_all()
+
+    @contextmanager
     def _actions(self, path, value, deadline):
         # House run publication is ordered, but only its eligible controllers
         # are held during dispatch. A library transaction never takes these.
@@ -825,7 +884,10 @@ class APIv3:
                     owners = self._action_owners(path, value)
                 with ExitStack() as controllers:
                     for owner in sorted(owners):
-                        controllers.enter_context(self._permit(self.controller_permits[owner], deadline))
+                        if path in ("/api/start", "/api/stop", "/api/effects/play"):
+                            controllers.enter_context(self._controller_permit(owner, deadline, look=path == "/api/stop"))
+                        else:
+                            controllers.enter_context(self._permit(self.controller_permits[owner], deadline))
                     with self._permit(self.lock, deadline, library=path in LIBRARY_ROUTES):
                         if not self._action_owners(path, value) <= owners:
                             continue  # committed participation/targets changed while waiting
@@ -956,6 +1018,19 @@ class APIv3:
                 self._legacy(path, value)
             elif type(value["contract_version"]) is not int or value["contract_version"] != 3:
                 raise AdapterError("bad-request")
+            if path in ("/api/start", "/api/effects/play"):
+                # Only a valid, eligible intent can supersede an unsent waiter.
+                # Repeat these pure checks after admission before dispatch.
+                light = value.get("light", "pendant")
+                self.registry.require_control(light)
+                if path == "/api/effects/play":
+                    self._keys(value, {"light", "effect"}, {"light", "effect"})
+                    self._effect_id(value["effect"])
+                else:
+                    self._keys(value, {"light"})
+                scene = self.playbacks[light]["settings"]["program"]
+                self.scene(scene, visible=True)
+                self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None)
             if path == "/api/stop":
                 legacy_stop = "contract_version" not in value
                 if legacy_stop:

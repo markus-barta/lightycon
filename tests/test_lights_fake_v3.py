@@ -28,6 +28,191 @@ class FakeControlsTests(unittest.TestCase):
     def control(self, value):
         return self.runtime.handle(request("/__fake/control", value, counter=None))
 
+    def post(self, path, **value):
+        self.counter = getattr(self, "counter", 0) + 1
+        return self.runtime.handle(request(path, dict(contract_version=3, **value), counter=self.counter))
+
+    def sky(self):
+        return next(l for l in self.runtime.api.status()["lights"] if l["id"] == "sky")
+
+    def test_sky_direct_initial_truth_and_owner_key_lifecycle(self):
+        sky = self.sky()
+        self.assertEqual((sky["mode"], sky["state"], sky["paired"], sky["connection"]["active"],
+                          sky["connection"]["blocked"], sky["connection"]["direct_paired"]),
+                         ("direct", "needs-secret", False, None, "needs-secret", False))
+        self.assertEqual((sky["capabilities"]["pairing"], sky["capabilities"]["transport"]), ("owner-secret", None))
+        self.assertEqual((sky["layout"]["status"], sky["layout"]["reason"]), ("unavailable", "not-paired"))
+        self.assertEqual((sky["effects"]["status"], sky["effects"]["reason"]), ("unsupported", "not-supported"))
+        self.assertEqual(self.post("/api/pairing/start", light="sky"), (503, {"error": "needs-secret"}))
+        self.assertEqual(self.control(dict(action="button", light="sky")), (400, {"error": "bad-request"}))
+        self.assertEqual(self.control(dict(action="fault", light="sky", kind="owner-key-provisioned")), (200, {"ok": True}))
+        sky = self.sky()
+        self.assertEqual((sky["state"], sky["paired"], sky["connection"]["active"], sky["capabilities"]["transport"]),
+                         ("ready", True, "direct", "lmsp"))
+        self.assertEqual(self.post("/api/pairing/start", light="sky"), (200, dict(contract_version=3, paired=True)))
+        self.control(dict(action="fault", light="sky", kind="unauthorized"))
+        self.assertEqual((self.sky()["state"], self.sky()["paired"]), ("needs-secret", False))
+        self.control(dict(action="fault", light="sky", kind="none"))
+        self.assertFalse(self.sky()["paired"])
+        self.control(dict(action="fault", light="sky", kind="owner-key-provisioned"))
+        self.assertTrue(self.sky()["paired"])
+        for kind in ("owner-key-provisioned", "sky-display-unverified", "ha-sky-bound"):
+            self.assertEqual(self.control(dict(action="fault", light="strip-listed", kind=kind)), (400, {"error": "listed-only"}))
+            self.assertEqual(self.control(dict(action="fault", light="strip", kind=kind)), (400, {"error": "bad-request"}))
+
+    def test_sky_verified_pixel_canvas_and_no_direct_effects(self):
+        self.control(dict(action="fault", light="sky", kind="owner-key-provisioned"))
+        sky = self.sky()
+        self.assertTrue(sky["capabilities"]["colour"])
+        self.assertTrue(sky["capabilities"]["spatial"])
+        self.assertFalse(sky["capabilities"]["effects"])
+        layout = self.runtime.handle(request("/api/lights/sky/layout"))[1]["layout"]
+        self.assertEqual((layout["status"], layout["path"]["coordinate_space"]), ("ready", "sky-pixel-canvas"))
+        self.assertEqual(layout["geometry"]["fidelity"], "canvas")
+        self.assertIsNone(layout["geometry"]["tiles"])
+        self.assertEqual({p["id"] for p in layout["path"]["points"]},
+                         {"pixel:0:0", "pixel:1:0", "pixel:0:1", "pixel:1:1"})
+        self.assertEqual(self.control(dict(action="fault", light="sky", kind="colour-frame"))[0], 200)
+        frame = self.runtime.handle(request("/api/lights/sky/frame"))[1]["frame"]
+        self.assertEqual([s["point"] for s in frame["samples"]], [p["id"] for p in layout["path"]["points"]])
+        self.assertEqual(frame["sent"]["route"], "direct")
+        before = self.runtime.capture()
+        for effect in ("sky:" + "a" * 64, "ha:" + "a" * 64):
+            self.assertEqual(self.post("/api/effects/play", light="sky", effect=effect), (400, {"error": "unsupported"}))
+        self.assertEqual(self.runtime.capture(), before)
+
+    def test_sky_approximate_off_readback_and_restore_on_start_or_default(self):
+        self.control(dict(action="fault", light="sky", kind="owner-key-provisioned"))
+        adapter = self.runtime.registry.get("sky").adapter
+        for restore in ("start", "default", "start"):
+            display = deepcopy(adapter._sky_display)
+            self.assertEqual(self.post("/api/stop", light="sky", look="off")[0], 200)
+            minimum = display.get("brightness_limit", display["brightness_range"])["min"]
+            self.assertEqual((adapter._actual_state["stream"], adapter._sky_display["brightness"],
+                              adapter._sky_display["brightness_mode"]), ("stopped", minimum, "manual"))
+            operations = [e.operation for e in adapter.events][-3:]
+            self.assertEqual(operations, ["release", "read", "off"])
+            self.assertEqual(self.post("/api/stop", light="sky", look="off")[0], 200)
+            self.assertEqual(adapter._sky_restore, display)  # repeated off must not lose restore
+            code, _ = (self.post("/api/start", light="sky") if restore == "start"
+                       else self.post("/api/stop", light="sky", look="default"))
+            self.assertEqual(code, 200)
+            self.assertEqual(adapter._sky_display, display)
+            self.assertIsNone(adapter._sky_restore)
+            adapter._sky_display.pop("brightness_limit", None)  # range minimum fallback
+
+    def test_sky_unvalidated_display_refuses_off_without_control(self):
+        self.control(dict(action="fault", light="sky", kind="owner-key-provisioned"))
+        self.control(dict(action="fault", light="sky", kind="sky-display-unverified"))
+        self.assertFalse(self.sky()["capabilities"]["on_off"])
+        self.assertTrue(self.sky()["capabilities"]["colour"])
+        before = self.runtime.capture()
+        self.assertEqual(self.post("/api/stop", light="sky", look="off"), (400, {"error": "unsupported"}))
+        self.assertEqual(self.runtime.capture(), before)
+        self.assertFalse(self.sky()["playback"]["running"])
+        self.control(dict(action="fault", light="sky", kind="none"))
+        self.assertTrue(self.sky()["capabilities"]["on_off"])
+
+    def test_sky_off_capture_capacity_refuses_before_mutation(self):
+        self.control(dict(action="fault", light="sky", kind="owner-key-provisioned"))
+        adapter = self.runtime.registry.get("sky").adapter
+        while True:
+            try:
+                adapter.events.append(fake.Capture("sky", "effect", self.runtime.clock().mono))
+            except AdapterError as error:
+                self.assertEqual(error.word, "size-limit")
+                break
+        before = deepcopy((adapter._actual_state, adapter._sky_display, adapter._sky_restore, self.runtime.capture()))
+        self.assertEqual(self.post("/api/stop", light="sky", look="off"), (400, {"error": "size-limit"}))
+        self.assertEqual((adapter._actual_state, adapter._sky_display, adapter._sky_restore, self.runtime.capture()), before)
+
+    def test_sky_optional_ha_binding_is_explicit_and_route_specific(self):
+        before = deepcopy((self.runtime.library.view(), self.runtime.api.generations, self.runtime.capture()))
+        for mode, fallback in (("home-assistant", False), ("direct", True)):
+            self.assertEqual(self.post("/api/lights/connection", light="sky", mode=mode, fallback=fallback),
+                             (400, {"error": "ha-unbound"}))
+        self.assertEqual((self.runtime.library.view(), self.runtime.api.generations, self.runtime.capture()), before)
+        self.control(dict(action="fault", light="sky", kind="ha-sky-bound"))
+        self.assertEqual(self.sky()["state"], "needs-secret")  # binding never switches route
+        self.assertEqual(self.post("/api/lights/connection", light="sky", mode="home-assistant")[0], 200)
+        self.assertEqual((self.sky()["state"], self.sky()["capabilities"]["transport"]), ("ready", "ha-rest"))
+        self.assertFalse(self.sky()["connection"]["direct_paired"])
+        adapter = self.runtime.registry.get("sky").adapter
+        for surface in ("effect-list", "current"):
+            self.runtime._refresh(adapter, surface)
+        effect = adapter.read_effects().items[0].id
+        self.assertTrue(effect.startswith("ha:"))
+        self.assertEqual(self.post("/api/effects/play", light="sky", effect=effect)[0], 200)
+        self.control(dict(action="fault", light="sky", kind="ha-unbound"))
+        self.assertEqual((self.sky()["state"], self.sky()["connection"]["blocked"]), ("unsupported", "ha-unbound"))
+        self.control(dict(action="fault", light="sky", kind="none"))
+        self.assertFalse(self.sky()["connection"]["ha_bound"])
+        self.control(dict(action="fault", light="sky", kind="owner-key-provisioned"))
+        self.assertEqual(self.post("/api/lights/connection", light="sky", mode="direct")[0], 200)
+        self.assertEqual(self.sky()["effects"]["reason"], "not-supported")
+
+    def test_participation_dispatches_then_look_and_effect_join_after_post(self):
+        self.post("/api/settings", light="strip", end="off")
+        self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
+        effect = self.runtime.registry.get("panels").adapter.read_effects().items[0].id
+        self.post("/api/scenes/target", id="rainbow", light="panels", target={"source": "effect", "effect": effect})
+        self.post("/api/lights/participation", light="panels", enabled=False)
+        self.assertEqual(self.post("/api/house/start", program="rainbow")[0], 200)
+        self.assertEqual(self.post("/api/lights/participation", light="strip", enabled=False)[0], 200)
+        self.assertTrue(any(e["light"] == "strip" and e["operation"] == "off" for e in self.runtime.capture()["events"]))
+        code, reply = self.post("/api/lights/participation", light="panels", enabled=True)
+        self.assertEqual(code, 200)
+        panels = next(l for l in reply["lights"] if l["id"] == "panels")
+        self.assertEqual(panels["playback"]["now"]["sent"]["effect"]["id"], effect)
+        self.assertTrue(any(e["light"] == "panels" and e["operation"] == "effect" for e in self.runtime.capture()["events"]))
+        self.assertEqual(self.runtime.api.house.intents, [])
+
+    def test_participation_busy_owner_defers_to_tick_without_library_wait(self):
+        self.post("/api/settings", light="strip", end="off")
+        self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
+        self.post("/api/house/start", program="rainbow")
+        owner = self.runtime.registry.get("strip").adapter.config.credential_owner
+        permit = self.runtime.api.controller_permits[owner]
+        permit.acquire()
+        try:
+            self.assertEqual(self.post("/api/lights/participation", light="strip", enabled=False)[0], 200)
+            self.assertTrue(any(i.light == "strip" for i in self.runtime.api.house.intents))
+            self.assertFalse(any(e["light"] == "strip" and e["operation"] == "off" for e in self.runtime.capture()["events"]))
+            self.assertEqual(self.post("/api/chosen", light="strip", chosen="1")[0], 200)
+        finally:
+            permit.release()
+        self.runtime.advance(1)
+        self.assertTrue(any(e["light"] == "strip" and e["operation"] == "off" for e in self.runtime.capture()["events"]))
+        self.assertEqual(self.runtime.api.house.intents, [])
+
+    def test_effect_target_edit_drains_replan_after_durable_post(self):
+        self.post("/api/scenes/target", id="rainbow", light="panels", target={"source": "self"})
+        self.assertEqual(self.post("/api/house/start", program="rainbow")[0], 200)
+        effect = self.runtime.registry.get("panels").adapter.read_effects().items[0].id
+        code, reply = self.post("/api/scenes/target", id="rainbow", light="panels", target={"source": "effect", "effect": effect})
+        self.assertEqual(code, 200)
+        panels = next(l for l in reply["lights"] if l["id"] == "panels")
+        self.assertEqual(panels["playback"]["now"]["sent"]["effect"]["id"], effect)
+        self.assertTrue(any(e["light"] == "panels" and e["operation"] == "effect" for e in self.runtime.capture()["events"]))
+
+    def test_quarantine_tick_clears_by_synthetic_proof_without_relaxation_or_resume(self):
+        self.post("/api/start", light="strip")
+        self.control(dict(action="fault", light="strip", kind="timeout-after-write"))
+        adapter = self.runtime.registry.get("strip").adapter
+        epoch = adapter.snapshot().quarantine.epoch
+        self.assertEqual(adapter.truth().connection["blocked"], "ambiguous-command")
+        self.assertEqual(self.post("/api/stop", light="strip", look="off"), (503, {"error": "ambiguous-command"}))
+        self.runtime.advance(9)
+        self.assertEqual(adapter.snapshot().quarantine.epoch, epoch)
+        self.runtime.advance(1)
+        snapshot = adapter.snapshot()
+        self.assertIsNone(snapshot.quarantine)
+        self.assertEqual(snapshot.reconciliation.epoch, epoch)
+        self.assertFalse(snapshot.reconciliation.cleared_by_relaxation)
+        self.assertEqual(adapter.truth().state, "ready")
+        self.assertFalse(self.runtime.api.playbacks["strip"]["running"])
+        self.assertIsNone(adapter.read_frame()["frame"])
+
     def test_control_closed_shapes_and_capture_minimization(self):
         before = self.runtime.capture()
         for value in ({"action": "advance", "seconds": -1}, {"action": "advance", "seconds": True},
@@ -119,7 +304,7 @@ class FakeControlsTests(unittest.TestCase):
         api = self.runtime.api
         for light in api.status()["lights"]:
             if light["id"] == "sky":
-                self.assertEqual(light["layout"]["status"], "unsupported")
+                self.assertEqual((light["layout"]["status"], light["layout"]["reason"]), ("unavailable", "not-paired"))
             else:
                 self.assertEqual(light["layout"]["status"], "ready")
         before = self.runtime.capture()
@@ -343,8 +528,8 @@ class FakeControlsTests(unittest.TestCase):
 
     def test_pending_fixture_and_sky_initial_no_direct_key(self):
         sky = next(l for l in self.runtime.api.status()["lights"] if l["id"] == "sky")
-        self.assertEqual((sky["mode"], sky["connection"]["active"]), ("home-assistant", "home-assistant"))
-        self.assertTrue(sky["paired"])
+        self.assertEqual((sky["mode"], sky["state"], sky["connection"]["active"]), ("direct", "needs-secret", None))
+        self.assertFalse(sky["paired"])
         self.assertFalse(sky["connection"]["direct_paired"])
         self.control(dict(action="fault", light="strip", kind="library-pending"))
         for path in ("/api/status", "/api/house/status", "/api/scenes/rainbow/targets"):
@@ -355,6 +540,7 @@ class FakeControlsTests(unittest.TestCase):
 
     def test_reader_colour_pendant_receipts_interval_and_listed_safety(self):
         from service.adapters.base import revision
+        self.control(dict(action="fault", light="sky", kind="owner-key-provisioned"))
         for light in ("strip", "pendant", "sky"):
             self.assertEqual(self.control(dict(action="fault", light=light, kind="colour-frame"))[0], 200)
             playback = next(l for l in self.runtime.api.status()["lights"] if l["id"] == light)["playback"]
@@ -378,6 +564,10 @@ class FakeControlsTests(unittest.TestCase):
                                   ("deadline-exceeded", "deadline-exceeded", 503)):
             self.control(dict(action="reset"))
             light = "sky" if kind == "ha-unbound" else "strip"
+            if kind == "ha-unbound":
+                self.control(dict(action="fault", light="sky", kind="ha-sky-bound"))
+                self.assertEqual(self.runtime.handle(request("/api/lights/connection",
+                    dict(contract_version=3, light="sky", mode="home-assistant")))[0], 200)
             self.control(dict(action="fault", light=light, kind=kind))
             self.assertEqual(self.runtime.handle(request("/api/start", dict(contract_version=3, light=light))), (code, {"error": word}))
             if kind in ("layout-size-limit", "cache-stale"):
@@ -521,6 +711,7 @@ class WireTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "application/json")
 
     def test_presses_pairing_effect_and_capture_over_http(self):
+        self.assertEqual(self.call("POST", "/__fake/control", dict(action="fault", light="sky", kind="owner-key-provisioned"))[0], 200)
         for i, light in enumerate(("pendant", "area", "panels", "sky", "strip"), 1):
             code, value, _ = self.call("POST", "/api/pairing/start", dict(contract_version=3, light=light), {"X-Farbspiel-Op": f"0123456789abcdef.{i}"})
             self.assertEqual((code, value), (200, dict(contract_version=3, paired=True)))

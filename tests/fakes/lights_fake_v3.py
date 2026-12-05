@@ -40,7 +40,8 @@ FAULTS = frozenset(("none", "offline", "unauthorized", "throttle", "external-syn
     "timeout-before-write", "timeout-after-write", "disk-before-replace", "disk-after-replace",
     "disk-directory-fsync", "layout-change", "unknown-current", "orientation-unconfirmed",
     "sync-unknown", "ha-unbound", "layout-size-limit", "cache-stale", "deadline-exceeded",
-    "active-fallback", "colour-frame", "library-pending", "temporary-display-unverified"))
+    "active-fallback", "colour-frame", "library-pending", "temporary-display-unverified",
+    "owner-key-provisioned", "sky-display-unverified", "ha-sky-bound"))
 _FACTORY_SOURCE = None
 
 
@@ -64,10 +65,10 @@ class CaptureRing(list):
                 self.bytes -= self.size(self.pop(index))
                 self.dropped += 1
 
-    def check(self, event):
+    def check(self, *events):
         self.prune()
         controls = sum(self.size(item) for item in self if item.operation != "read")
-        if controls + self.size(event) > 14336:
+        if controls + sum(self.size(event) for event in events) > 14336:
             raise AdapterError("size-limit")
 
     def append(self, event):
@@ -102,7 +103,8 @@ class FixtureAdapter(MemoryAdapter):
         if result.error:
             return result
         if surface == "health":
-            self._obs = replace(self._obs, ha_bound=self._initial_ha_bound and "ha-unbound" not in self.faults)
+            bound = self._initial_ha_bound or (self.config.adapter == "lametric-sky" and "ha-sky-bound" in self.faults)
+            self._obs = replace(self._obs, ha_bound=bound and "ha-unbound" not in self.faults)
             if "active-fallback" in self.faults:
                 # This is a pre-dispatch synthetic route selection. No command
                 # is repeated on another transport after an ambiguous write.
@@ -143,7 +145,10 @@ class FixtureAdapter(MemoryAdapter):
     def _before_write(self, state, *, count=1):
         operation = "off" if state.get("on") is False else "effect" if state.get("effect") else "colour"
         points = tuple(sample["point"] for sample in state.get("colour") or [] if isinstance(sample, dict) and "point" in sample)
-        self.events.check(Capture(self.config.light, operation, self.clock().mono, points))
+        events = [Capture(self.config.light, operation, self.clock().mono, points)]
+        if self.config.adapter == "lametric-sky" and self.route == "direct" and operation == "off":
+            events.append(Capture(self.config.light, "release", self.clock().mono))
+        self.events.check(*events)
         return super()._before_write(state, count=count)
 
     def read_layout(self, *, at=None):
@@ -310,13 +315,14 @@ class Runtime:
             refs = (DeviceRef("mac", f"02:00:00:00:00:{i:02x}"),)
             if light == "pendant":
                 refs += (DeviceRef("mac", "02:00:00:00:01:01"),)
-            config = AdapterConfig(light, adapter, "home-assistant" if adapter == "lametric-sky" else "direct",
+            config = AdapterConfig(light, adapter, "direct",
                                    listed_only=listed, house_enabled=True, credential_owner="reference-" + light)
             configs.append(LightConfig(config, "Reference " + light, {"pendant": "pendant", "hue": "hue-area", "wled": "wled"}.get(adapter, "effects"), refs, (light,)))
         def factory(config):
             adapter = FixtureAdapter(config, clock=self.clock, pairing=self.pairing,
                                      direct_authorized=config.adapter != "lametric-sky",
-                                     ha_bound=config.adapter != "pendant", temporary_display_verified=True)
+                                     ha_bound=config.adapter not in ("pendant", "lametric-sky"),
+                                     verified_direct=True, temporary_display_verified=True)
             for surface in ("health", "layout", "effect-list", "current"):
                 result = adapter.refresh(surface, context=DispatchContext(self.clock().mono + 2, lambda: True))
                 if result.error:
@@ -423,6 +429,7 @@ class Runtime:
         self.timers()
 
     def timers(self):
+        self.drain_intents()
         with self.api.lock:
             for lid, p in self.api.playbacks.items():
                 if p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]:
@@ -436,6 +443,37 @@ class Runtime:
                             if look == "default" else None, stop=True, context=context))
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
+
+    def drain_intents(self):
+        """Synthetic engine: guarded looks/effect joins after POST and each tick.
+
+        No curve evaluator: colour scenes stay as accepted engine intents. Busy
+        owners stay due without making a library request wait for transport.
+        """
+        for entry in self.registry:
+            adapter = entry.adapter
+            permit = self.api.controller_permits[adapter.config.credential_owner]
+            if not permit.acquire(blocking=False):
+                continue
+            try:
+                with adapter._admission:
+                    if adapter._transport_busy or adapter._look_waiters:
+                        continue
+                if not self.api.lock.acquire(blocking=False):
+                    continue
+                try:
+                    lid = adapter.config.light
+                    self.api.collect_house_intents(light=lid)
+                    if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"
+                            and self.api.playbacks[lid]["running"] and adapter._sky_restore is not None):
+                        try:
+                            self.api.dispatch(lid, lambda context: adapter.resume_display(context=context))
+                        except AdapterError as error:
+                            self.api.fail_playback(lid, error.word)
+                finally:
+                    self.api.lock.release()
+            finally:
+                permit.release()
 
     def control(self, value):
         if value == {"action": "reset"}:
@@ -456,6 +494,10 @@ class Runtime:
             raise AdapterError("bad-request")
         adapter = self.registry.get(value["light"]).adapter
         fault = value["kind"]
+        if fault in ("owner-key-provisioned", "sky-display-unverified", "ha-sky-bound"):
+            self.registry.require_control(value["light"])
+            if adapter.config.adapter != "lametric-sky":
+                raise AdapterError("bad-request")
         if fault.startswith("disk-"):
             self.library.fault = fault  # failure stage is global, clearance is per injector
             self.library.fault_light = value["light"]
@@ -480,6 +522,9 @@ class Runtime:
         self.faults[value["light"]] = adapter.faults
         faults = adapter.faults
         adapter.temporary_display_verified = "temporary-display-unverified" not in faults
+        adapter.sky_display_verified = "sky-display-unverified" not in faults
+        if adapter.config.adapter == "lametric-sky" and fault == "owner-key-provisioned":
+            adapter._obs = replace(adapter._obs, direct_paired=True)
         adapter.fault(offline=bool(faults & {"offline", "throttle", "timeout-before-write"}),
             unauthorized="unauthorized" in faults, external_sync=bool(faults & {"external-sync", "claim-race"}),
             guard_known="sync-unknown" not in faults, ambiguous="timeout-after-write" in faults)
@@ -535,7 +580,16 @@ class Runtime:
                         request = dict(request, received_at=self.clock().mono - 3)
                 except AdapterError:
                     pass
-            return self.api.handle(request)
+            reply = self.api.handle(request)
+            if request.get("method") == "POST":
+                self.drain_intents()
+                code, body = reply
+                if 200 <= code < 300 and "lights" in body and self.api.lock.acquire(blocking=False):
+                    try:
+                        reply = code, public_times(self.api.status())
+                    finally:
+                        self.api.lock.release()
+            return reply
         headers = self.api._boundary(request)
         if not headers:
             return 403, {"error": "bad-request"}
@@ -556,6 +610,7 @@ class Runtime:
             value = parse_body(body)
             with self.control_permit:
                 self.control(value)
+                self.drain_intents()
             return 200, {"ok": True}
         except (AdapterError, TypeError, KeyError) as exc:
             word = exc.word if isinstance(exc, AdapterError) else "bad-request"

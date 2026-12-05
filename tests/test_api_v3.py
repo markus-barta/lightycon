@@ -178,6 +178,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.post("/api/pairing/start", light="area"), (200, dict(contract_version=3, paired=True)))
 
     def test_pairing_all_modes_and_failed_storage(self):
+        self.runtime.control(dict(action="fault", light="sky", kind="owner-key-provisioned"))
         for light in ("pendant", "area", "panels", "sky", "strip"):
             self.assertEqual(self.post("/api/pairing/start", light=light), (200, dict(contract_version=3, paired=True)))
         self.adapter("strip").fault(offline=True)
@@ -317,6 +318,8 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(next(p for p in self.get()[1]["programs"] if p["id"] == "rainbow")["edited"])
 
     def test_favourite_choice_passive_and_captured_default(self):
+        self.runtime.control(dict(action="fault", light="sky", kind="ha-sky-bound"))
+        self.assertEqual(self.post("/api/lights/connection", light="sky", mode="home-assistant")[0], 200)
         favs = self.get()[1]["favourites"]
         favs[0]["colour"] = {"ct": 500}
         before = list(self.adapter("sky").ha.calls)
@@ -459,6 +462,8 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.api.take_intents(), [])
 
     def test_direct_authority_is_independent_from_selected_ha_authority(self):
+        self.runtime.control(dict(action="fault", light="sky", kind="ha-sky-bound"))
+        self.assertEqual(self.post("/api/lights/connection", light="sky", mode="home-assistant")[0], 200)
         adapter = self.adapter("sky")
         adapter._obs = replace(adapter._obs, direct_paired=False, ha_authorized=True)
         sky = next(l for l in self.get()[1]["lights"] if l["id"] == "sky")
@@ -467,7 +472,8 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(sky["connection"]["ha_bound"])
         self.assertTrue(sky["connection"]["ha_available"])
         self.assertEqual(self.post("/api/start", light="sky")[0], 200)
-        self.error("/api/lights/connection", "unsupported", 400, light="sky", mode="direct")
+        self.assertEqual(self.post("/api/lights/connection", light="sky", mode="direct")[0], 200)
+        self.error("/api/start", "needs-secret", 503, light="sky")
 
     def test_layout_oversize_is_typed_unavailable_and_disables_spatial(self):
         adapter = self.adapter("strip")
@@ -963,7 +969,7 @@ class CoreTests(unittest.TestCase):
 
     def test_connection_refusal_precedes_durable_commit(self):
         before = deepcopy((self.runtime.library.state, self.api.playbacks, self.api.generations))
-        self.error("/api/lights/connection", "unsupported", 400, light="sky", mode="direct")
+        self.error("/api/lights/connection", "ha-unbound", 400, light="sky", mode="home-assistant")
         self.assertEqual((self.runtime.library.state, self.api.playbacks, self.api.generations), before)
         self.assertEqual(self.runtime.library.writes, [])
         adapter = self.adapter("strip")
@@ -1043,6 +1049,74 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.api.house.status()["program"], "read")
         self.assertEqual(self.api.playbacks["strip"]["settings"]["program"], "read")
         self.assertEqual(self.api.generations["strip"], self.api.house.playbacks["strip"].generation)
+
+    def test_controller_coalesces_obsolete_effect_waiters(self):
+        adapter = self.adapter("strip")
+        entered, release = threading.Event(), threading.Event()
+        original = adapter._before_write
+        results, workers = {}, []
+        def held(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return original(*args, **kwargs)
+        def press(name, client):
+            results[name] = self.api.handle(request("/api/effects/play",
+                dict(contract_version=3, light="strip", effect="wled:0"), client=client))
+        owner = adapter.config.credential_owner
+        with patch.object(adapter, "_before_write", side_effect=held):
+            try:
+                for index, name in enumerate(("active", "obsolete", "latest"), 1):
+                    worker = threading.Thread(target=press, args=(name, format(index, "016x")))
+                    workers.append(worker)
+                    worker.start()
+                    if index == 1:
+                        self.assertTrue(entered.wait(5))
+                    else:
+                        with self.api.waiter_changed:
+                            self.assertTrue(self.api.waiter_changed.wait_for(
+                                lambda: self.api.controller_waiters[owner]["output"] >= index, timeout=5))
+                        if index == 2:
+                            for effect in ("malformed", "wled:999"):
+                                self.assertEqual(self.api.handle(request("/api/effects/play",
+                                    dict(contract_version=3, light="strip", effect=effect), client="ffffffffffffffff",
+                                    counter=1 if effect == "malformed" else 2)), (400, {"error": "bad-request"}))
+                            self.assertEqual(self.api.waiter_sequence, 2)
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(5)
+        self.assertFalse(any(worker.is_alive() for worker in workers))
+        self.assertEqual(results["obsolete"], (503, {"error": "deadline-exceeded"}))
+        self.assertEqual([results[name][0] for name in ("active", "latest")], [200, 200])
+        self.assertEqual([e.operation for e in adapter.events if e.operation != "read"], ["effect", "effect"])
+
+    def test_controller_latest_look_precedes_newer_queued_effect(self):
+        adapter = self.adapter("strip")
+        owner = adapter.config.credential_owner
+        permit = self.api.controller_permits[owner]
+        permit.acquire()
+        results, workers = {}, []
+        def press(name, path, value, client):
+            results[name] = self.api.handle(request(path, dict(contract_version=3, light="strip", **value), client=client))
+        try:
+            for index, (name, path, value) in enumerate((
+                    ("old-look", "/api/stop", dict(look="off")),
+                    ("latest-look", "/api/stop", dict(look="default")),
+                    ("effect", "/api/effects/play", dict(effect="wled:0"))), 1):
+                worker = threading.Thread(target=press, args=(name, path, value, format(index, "016x")))
+                workers.append(worker)
+                worker.start()
+                with self.api.waiter_changed:
+                    self.assertTrue(self.api.waiter_changed.wait_for(
+                        lambda: self.api.controller_waiters.get(owner, {}).get("output", 0) >= index, timeout=5))
+        finally:
+            permit.release()
+            for worker in workers:
+                worker.join(5)
+        self.assertFalse(any(worker.is_alive() for worker in workers))
+        self.assertEqual(results["old-look"], (503, {"error": "deadline-exceeded"}))
+        self.assertEqual([results[name][0] for name in ("latest-look", "effect")], [200, 200])
+        self.assertEqual([e.operation for e in adapter.events if e.operation != "read"], ["colour", "effect"])
 
     def test_slow_controller_does_not_block_other_light_or_library(self):
         entered, release = threading.Event(), threading.Event()

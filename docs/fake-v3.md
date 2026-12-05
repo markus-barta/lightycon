@@ -7,10 +7,13 @@ blocks non-loopback socket operations and name lookups, and never opens device
 transports or credentials. Stop with Ctrl-C. Temporary state is fake-owned.
 
 The seven-light inventory is pendant, area, panels, panels-listed, sky, strip,
-strip-listed. Sky uses the closed in-memory HA core with `direct_paired:false`;
-the second panel and strip
+strip-listed. Sky starts on direct with `direct_paired:false`, state needs-secret,
+paired=false, active=null, blocked=needs-secret, pairing=owner-secret and
+transport=null. Its layout is unavailable/not-paired and effects are
+unsupported/not-supported. Pairing/start returns 503 needs-secret; Sky has no
+pairing button. The second panel and strip
 are enforced listed-only. Device references are synthetic. Initial authorities
-are validated; use unauthorized followed by pairing/start and button to exercise
+other than Sky are validated; use unauthorized followed by pairing/start and button to exercise
 button jobs. Pairing has no job ID, token, or library transaction. Buttons on
 listed-only devices refuse without any mutation.
 The synthetic Nanoleaf temporary-display path is verified by default, so
@@ -21,6 +24,23 @@ lease. Its direct status remains ready with ha_bound=false and blocked=null;
 if HA is the selected route, the §2 projection is unsupported, paired=false,
 reachable=false, active=null and blocked=ha-unbound, subject to ordered safety
 precedence.
+Sky also has no HA binding by default: HA selection and fallback=true refuse
+400 ha-unbound without changing the route, library revision or playback. The
+QA-only owner-key-provisioned kind supplies synthetic direct authority, never a
+real key. It enables the verified pixel canvas (sky-pixel-canvas, pixel:x:y
+points, fidelity=canvas, tiles=null), colour and spatial output over lmsp.
+Direct Sky effects remain unsupported/not-supported and effects/play refuses
+400 unsupported. No physical tile or firmware acceptance is claimed.
+
+Sky on_off=true describes approximate off: stop the synthetic stream, set manual
+brightness to brightness_limit.min (otherwise brightness_range.min), and verify
+the display readback. The previous display brightness and mode are retained
+privately across repeated off requests and restored on Start or a default look.
+sky-display-unverified makes on_off=false and off looks refuse 400 unsupported
+after local cancellation. The optional ha-sky-bound fixture adds a reviewed
+synthetic HA light binding/profile without selecting it or providing a direct
+key. Select HA explicitly to exercise its closed in-memory core and ha: effects;
+ha-unbound can then remove that binding. Neither fixture contacts a service.
 
 All six GET and 21 POST application routes use `service/api_v3.py`. POST uses
 exact Host/Origin checks, `X-Farbspiel: 1`, `Content-Type: application/json`, one
@@ -51,7 +71,8 @@ timeout-before-write, timeout-after-write, disk-before-replace,
 disk-after-replace, disk-directory-fsync, layout-change, unknown-current,
 orientation-unconfirmed, sync-unknown, ha-unbound, layout-size-limit,
 cache-stale, deadline-exceeded, active-fallback, colour-frame, library-pending,
-temporary-display-unverified.
+temporary-display-unverified, owner-key-provisioned, sky-display-unverified,
+ha-sky-bound.
 These extra QA fault names are explicitly supported by this fixture; application
 schemas and production routes are unchanged.
 
@@ -65,10 +86,14 @@ Other lights' faults never clear those injections; reset clears them all. An idl
 does not manufacture playback history, and only a house member still owned by
 the run can become failed/ended. WLED unauthorized cannot revoke its no-auth
 direct authority. `timeout-after-write` initially quarantines the one light;
-the next qualifying synthetic actual-state reconciliation addresses that epoch
+the next qualifying synthetic actual-state reconciliation (normally the next
+ten-second tick) addresses that epoch
 and leaves playback stopped. Stop/default/off acknowledgements never clear it;
 quarantined default and ordinary off return 503 ambiguous-command after local
 cancellation. Health/current cache reads alone do not reconcile ambiguity.
+Contract §11 A7 agrees the production R2 availability relaxation. This fake uses
+synthetic proof-based clearance instead; cleared_by_relaxation remains false
+and is reserved for adapters that explicitly enable that agreed relaxation.
 
 Additional reader fixtures:
 
@@ -106,7 +131,7 @@ Additional reader fixtures:
   fault does not disable HA's separate output path.
 
 The complete additional QA-only fault set under contract §11 A5 is the following
-ten kinds. Their combinations retain ordinary ordered truth precedence; this
+thirteen kinds. Their combinations retain ordinary ordered truth precedence; this
 table describes each kind by itself on an applicable, paired fixture. None adds
 an application error word or production route.
 
@@ -122,6 +147,9 @@ an application error word or production route.
 | `colour-frame` | A fixed CT370 complete receipt with ordered samples, hash and interval=1 on the selected visible program; pendant has up/down and online lamp receipts. Listed-only: 400 listed-only. Required invalid/orientation layout: 400 unsupported; unavailable/size-limit: 400 layout-size-limit; stale cache: 503 cache-stale; ordinary truth/dispatch guards still apply. Capture capacity: 400 size-limit. |
 | `library-pending` | library_pending=true in status/house/targets over the committed revision; no fault-specific error and no candidate publication. Cleared by none or reset. |
 | `temporary-display-unverified` | Direct Nanoleaf colour=false, spatial=false, on_off=true. Default/warm, colour-frame and spatial Start: 400 unsupported; house spatial target: refused/unsupported. Stop cancels locally; off and native effects retain ordinary rules. HA output is unaffected. Cleared by none or reset. |
+| `owner-key-provisioned` | Sky only: validates synthetic owner authority. Direct state ready, paired=true, direct_paired=true, active=direct, blocked=null, pairing=owner-secret, transport=lmsp; layout ready/sky-pixel-canvas, colour=true, spatial=true. Effects unsupported/not-supported, effects=false, effects/play 400 unsupported. Pairing/start 200 paired=true. unauthorized revokes it to needs-secret/paired=false/active=null/blocked=needs-secret, layout unavailable/not-paired, pairing/start 503 needs-secret; none does not restore revoked authority. No button or real key. Other controllable adapters: 400 bad-request; listed-only: 400 listed-only. |
+| `sky-display-unverified` | Direct Sky on_off=false; off/default/warm looks 400 unsupported after local cancellation. Colour/spatial retain their independently verified canvas support; no display write or stream release is sent by a refused off. none or reset restores display verification. Other controllable adapters: 400 bad-request; listed-only: 400 listed-only. HA output is unaffected. |
+| `ha-sky-bound` | Sky only: ha_bound=true and, with usable synthetic HA authority/health, ha_available=true. Mode remains direct and without a direct key stays needs-secret. Explicit HA selection enables ready/ha-rest, layout unsupported/home-assistant, spatial=false and reviewed ha: effects. ha-unbound gives unsupported, paired=false, reachable=false, active=null, blocked=ha-unbound on selected HA, control/pairing/HA selection/fallback=true 400 ha-unbound. none/reset removes the optional binding. Other controllable adapters: 400 bad-request; listed-only: 400 listed-only. |
 
 Both synthetic panel controllers publish the required `side_source` on every
 panel: a device-reported 100-unit Canvas square, a zero-reporting Canvas square
@@ -147,7 +175,13 @@ and repair the prior committed image after refusal.
 Device actions serialize per controller (shared credential owner); house actions
 acquire only eligible members in fixed controller order. Library writes take no
 device permit and queue participation looks and replans for the engine seam;
-`take_intents()` drains that work after durable acceptance. A library request
+the fake drains queued house looks/effect joins after each POST and every tick,
+under only the relevant controller permit. Busy owners stay queued for the next
+tick, so library writes do not wait behind their transports. Scene colour intents
+remain available to the shared evaluator through take_intents(); draining them
+does not manufacture a colour receipt. Superseded unsent single-light presses
+and adapter waiters refuse as not-sent/deadline-exceeded, with latest-look
+priority. A library request
 that misses admission before staging returns 500 persistence-failed with no
 candidate or delayed commit.
 

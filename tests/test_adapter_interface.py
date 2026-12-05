@@ -264,7 +264,7 @@ def _suite(adapter, mode):
         @staticmethod
         def make_adapter(clock, listed_only):
             return make_memory_adapter(adapter, mode=mode, clock=clock, listed_only=listed_only,
-                                       verified_direct=True)
+                                       verified_direct=True, direct_authorized=True, ha_bound=True)
     Case.__name__ = "Conformance_" + adapter.replace("-", "_") + "_" + mode.replace("-", "_")
     return Case
 
@@ -409,9 +409,10 @@ class BoundaryTests(ErrorAssertions, unittest.TestCase):
         adapter.fault(external_sync=True)
         self.assertRefused("syncing", lambda: _call(adapter, 'set_power', False))
 
-    def test_default_sky_ha_and_unverified_direct_gate(self):
-        self.assertEqual(make_memory_adapter("lametric-sky").config.mode, "home-assistant")
-        direct = make_memory_adapter("lametric-sky", mode="direct")
+    def test_default_sky_direct_needs_key_and_unverified_direct_gate(self):
+        sky = make_memory_adapter("lametric-sky")
+        self.assertEqual((sky.config.mode, sky.truth().state, sky.observe().ha_bound), ("direct", "needs-secret", False))
+        direct = make_memory_adapter("lametric-sky", mode="direct", verified_direct=False, direct_authorized=True)
         _call(direct, 'refresh', "health")
         self.assertRefused("unsupported", lambda: _call(direct, 'set_power', True))
 
@@ -461,7 +462,7 @@ class BoundaryTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(EffectRef("wled:65535", "\U0001f4a1" * 24).id, "wled:65535")
         ha = FakeHACore()
         ha.emit("light.reference_0", dict(state="on", effect=None, effect_list=["x" * 97]))
-        adapter = make_memory_adapter("lametric-sky", ha=ha)
+        adapter = make_memory_adapter("lametric-sky", mode="home-assistant", ha_bound=True, ha=ha)
         _call(adapter, 'refresh', "health")
         _call(adapter, 'refresh', "effect-list")
         detail = adapter.read_effects()
@@ -477,6 +478,35 @@ class BoundaryTests(ErrorAssertions, unittest.TestCase):
 
 
 class InterfaceV2Tests(ErrorAssertions, unittest.TestCase):
+    def test_adapter_coalesces_waiters_and_keeps_latest_look_priority(self):
+        adapter = make_memory_adapter("wled")
+        for surface in ("health", "effect-list", "current"):
+            _call(adapter, "refresh", surface)
+        initial = adapter._waiter_sequence
+        futures = {}
+        with adapter._admission:
+            adapter._transport_busy = True  # held synthetic transport permit
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            try:
+                for index, (name, method, args) in enumerate((
+                        ("old-effect", "play_effect", ("wled:0", PlaySettings())),
+                        ("old-look", "set_power", (True,)),
+                        ("latest-look", "set_power", (False,)),
+                        ("latest-effect", "play_effect", ("wled:0", PlaySettings()))), 1):
+                    futures[name] = pool.submit(_call, adapter, method, *args)
+                    with adapter._admission:
+                        self.assertTrue(adapter._admission.wait_for(
+                            lambda: adapter._waiter_sequence >= initial + index, timeout=5))
+            finally:
+                with adapter._admission:
+                    adapter._transport_busy = False
+                    adapter._admission.notify_all()
+            results = {name: future.result(timeout=5) for name, future in futures.items()}
+        for name in ("old-effect", "old-look"):
+            self.assertEqual((results[name].outcome, results[name].error), ("not-sent", "deadline-exceeded"))
+        self.assertEqual([results[name].outcome for name in ("latest-look", "latest-effect")], ["accepted", "accepted"])
+        self.assertEqual([e.operation for e in adapter.events if e.operation != "read"], ["off", "effect"])
+
     def setUp(self):
         self.adapter = make_memory_adapter("wled")
         _call(self.adapter, 'refresh', "health")
@@ -780,7 +810,7 @@ class InterfaceV2Tests(ErrorAssertions, unittest.TestCase):
         self.assertFalse(adapter.capabilities().spatial)
 
     def test_connection_precheck_and_public_sky_verification(self):
-        adapter = make_memory_adapter("lametric-sky", direct_authorized=False)
+        adapter = make_memory_adapter("lametric-sky", direct_authorized=False, verified_direct=False)
         self.assertFalse(adapter.verified_direct)
         self.assertFalse(adapter.observe().direct_paired)
         before = adapter.snapshot(), adapter.config

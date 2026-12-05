@@ -11,7 +11,7 @@ Only the standard library is used. Importing these modules performs no I/O.
 | --- | --- | --- |
 | Hue | `service/adapters/hue.py` | CLIP local indices, explicit membership/backbone, filtered ownership events, authoritative guard, non-stealing busy/claim-race proof, reviewed DTLS codec. |
 | Nanoleaf | `service/adapters/nanoleaf.py` | Authenticated rotated panel layout/control square and installed-firmware temporary static bulk fixture; no persistent effect writes. |
-| Sky | `service/adapters/lametric_sky_ha.py` | Initial HA route without a direct key; optional direct requires verified lighting-widget/canvas/ownership fixtures. Physical tiles/on-off stay disabled without evidence. |
+| Sky | `service/adapters/lametric_sky.py` (direct worker); `service/adapters/lametric_sky_ha.py` (optional HA) | Initial direct route under §11 A8: needs-secret until an owner key is validated, then verified pixel-canvas LMSP. Direct effects are not-supported. Approximate off requires a validated display endpoint and restores prior brightness on Start/default. HA needs an explicit reviewed binding/profile and connection write. Physical tiles require separate evidence. |
 | WLED | `service/adapters/wled.py` | State/info/active-map fixtures, exact grouping/mirror/gap transforms, explicit segments, no preset/config/playlist/geometry/live-override writes. Actual commissioning LED counts remain unknown. |
 | HA | `service/adapters/home_assistant.py` | Closed REST calls, exact reviewed entities, filtered WS plus local filtering, capability/effect intersections and guard semantics. |
 | House/layout | `service/house.py`, `service/layout_overlay.py` | Run generations/partial results, join-now/uncheck-then, committed maps, fixed device bounds/overlay reset/conflicts. |
@@ -43,7 +43,7 @@ sampling the clock independently can disagree at a freshness boundary.
 | `clear_frame()` / `publish_frame(frame)` | Clear an obsolete generation's frame, or publish a complete controller-mapped frame with its scene ID and recomputed canonical hash. No transport I/O. |
 | `refresh(surface)` | Scheduler-only bounded health/layout/effect-list/current refresh. Schedule asynchronously in production under shared budgets. A passive reader never initiates refresh. Completion callbacks must check route/generation/ownership. Only successful observations renew the corresponding cache. |
 | `truth()` | Pure ordered §2 projection through `connection_truth`; no implicit route switch. Authorization is for the selected route, otherwise configured mode; `direct_paired` is independent. Configured WLED direct is authorized even offline. |
-| `capabilities()` | Function ceilings reduced by verified firmware, ownership, route, cache bounds and listed-only policy through `Support`/`capabilities`. HA has no spatial output; offline support is distinct from dispatch eligibility. Production Hue spatial needs the claim proof; optional Sky direct starts disabled. |
+| `capabilities()` | Function ceilings reduced by verified firmware, ownership, route, cache bounds and listed-only policy through `Support`/`capabilities`. HA has no spatial output; offline support is distinct from dispatch eligibility. Production Hue spatial needs the claim proof. Sky starts on direct with owner-secret; verified canvas enables colour/spatial, validated display enables approximate off, and direct effects remain disabled under A8. |
 | `read_layout()` | Detached `Layout`; `.envelope(light)` gives exactly `{contract_version:3,light,layout}`. Summary excludes geometry/path. Hash canonical published `{geometry,path}`, without timestamps. Geometry is already validated/rounded by the adapter/layout worker. |
 | `read_effects()` | Detached `Effects`; `.envelope(light)` gives exactly `{contract_version:3,light,effects}`. Summary has status/time/revision/count/reason only. Hash canonical `{items,current}`. Keep separate list and current success times. |
 | `apply_colours(frame)` | `ColourFrame` captures internal phase, `PlaySettings`, ordered complete normalized `Sample`s and direct spatial layout revision. Samples come from the single shared curve at that phase, with the published positions and vertical still weight. Adapter validates the complete bound/membership/revision before dispatch, rechecks guards and publishes only a complete same-generation batch in `DispatchResult.frame`. No partial frame becomes observable. |
@@ -392,7 +392,11 @@ This amendment extends the binding shared rule above. It was settled with:
 - a Codex gate (two rounds);
 - an independent Fable opinion, requested under the owner's 2026-12-05 mandate.
 
-The **availability relaxation** in R2 needs the contract review group's agreement, recorded in contract v3 §11, before any adapter enables it. Until that agreement exists, R2 is off and quarantine holds.
+Contract v3 §11 A7 records agreement for the **availability relaxation** in R2.
+Production adapters may enable it only with its reviewed profile, allowances and
+monitoring requirements. The memory reference/fake instead clears quarantine by
+matching-epoch synthetic proof-based reconciliation, normally on the next
+ten-second tick; it does not exercise production relaxation timing.
 
 ### R1. Late replies
 
@@ -593,8 +597,9 @@ quarantine, publishes a frame or resumes playback. The synchronous memory model
 has no unresolved socket by default; `queue_dispatch(...,draining=True)` models
 one retained permit and `late_reply(epoch=...,ordinal=...,outcome=...)` resolves
 its accounting. Production drain/abort proofs belong to the transport workers.
-`cleared_by_relaxation` is reserved on dispatch and reconciliation records and
-stays false: R2 is OFF. Matching-epoch evidence remains required.
+`cleared_by_relaxation` is reserved on dispatch and reconciliation records for
+adapters that enable the A7-agreed R2 relaxation. It stays false in the memory
+reference/fake, whose clearance requires matching-epoch synthetic proof.
 
 Wire time projection (`base.public_times`) and canonical hashes use the same
 nearest-even four-place timestamps. Reference Nanoleaf geometry includes each
@@ -633,4 +638,4 @@ epoch-reconciliation signatures. It is an injected private transport boundary;
 | Retired `v3-skyha` | Already contained by `v3-hafallback`; retire its separate integration path and request-only HAClient addition. Migrate once through the HA/Sky row above. |
 | House / `house.py` | Uses only pure adapter snapshots. API-owned live playback views provide the single generation table; controller consumes planned intents and returned transport results, reports failed(intent,reason), ended or detach before invalidation, and uses replan for owned repaints. Keep detached/ended history, aggregate HouseAction rules and independent reconciliation scheduling. |
 | Core / `api_v3.py` | Migrated in this change: original receipt context through I/O, explicit result/error/cancellation inspection and frame/pairing unwraps, snapshot epochs rather than ambiguity inference, pre-commit connection decision and committed publication, no Stop-acknowledgement bypass. Per-action serialization prevents late house-run overwrite; supersession returns deadline-exceeded, never stale. Definite pre-send refusal preserves prior playback. |
-| V3 fake / `tests/fakes/lights_fake_v3.py` | Migrated alongside core. Refresh, guard, timer, button, colour and pairing jobs carry bounded contexts and inspect results. FixtureAdapter uses recovery rather than safe and forwards context. Runtime uses real API, house and overlay modules over memory v2 adapters; skipped observations stay due. Quarantine clears only through explicit epoch reconciliation, never fault(ambiguous=False), current cache reads or power acknowledgements. Colour/Stop outcomes are unwrapped, and direct_authorized keeps initial Sky HA honest. |
+| V3 fake / `tests/fakes/lights_fake_v3.py` | Migrated alongside core. Refresh, guard, timer, button, colour and pairing jobs carry bounded contexts and inspect results. FixtureAdapter uses recovery rather than safe and forwards context. Runtime uses real API, house and overlay modules over memory v2 adapters; skipped observations stay due. Quarantine clears only through explicit synthetic proof-based epoch reconciliation, never fault(ambiguous=False), current cache reads or power acknowledgements. Colour/Stop outcomes are unwrapped. Sky starts direct/needs-secret, with separate QA owner-key, display-verification and optional HA-binding fixtures under A8. |
