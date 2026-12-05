@@ -1680,7 +1680,11 @@ def _mutation(*, passive=False):
                 if any(c in ("accepted", "uncertain") for c in parts):
                     self._cancel_local()
                     operation.cancelled = True
-                return self._result(outcome, error="ambiguous-command" if outcome == "uncertain" else exc.word,
+                word = exc.word
+                if outcome == "uncertain":
+                    word = self.truth().connection["blocked"]
+                    word = word if word in ("syncing", "sync-unknown") else "ambiguous-command"
+                return self._result(outcome, error=word,
                     cancelled=operation.cancelled, components=parts)
             except Exception:
                 parts = tuple(operation.components)
@@ -1690,7 +1694,11 @@ def _mutation(*, passive=False):
                 outcome = ("uncertain" if "uncertain" in parts else "accepted" if parts and all(
                     c == "accepted" for c in parts) else "known-partial" if "accepted" in parts
                     else "definitely-rejected" if "definitely-rejected" in parts else "not-sent")
-                return self._result(outcome, error="ambiguous-command" if outcome == "uncertain" else "internal",
+                word = "internal"
+                if outcome == "uncertain":
+                    word = self.truth().connection["blocked"]
+                    word = word if word in ("syncing", "sync-unknown") else "ambiguous-command"
+                return self._result(outcome, error=word,
                     cancelled=operation.cancelled or sent, components=parts)
             finally:
                 self._operations.current = previous

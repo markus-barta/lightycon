@@ -1051,7 +1051,8 @@ class NanoleafAdapter(Adapter):
         cancelled = operation["cancelled"] or operation.get("generation", self._generation) != self._generation
         epoch = operation.get('epoch', self._epoch.number if self._epoch else None)
         if outcome == 'uncertain':
-            error, cancelled = 'ambiguous-command', True
+            word = self.truth().connection['blocked']
+            error, cancelled = word if word in ('syncing', 'sync-unknown') else 'ambiguous-command', True
         elif outcome == 'accepted' and error not in (None, 'deadline-exceeded', 'internal'):
             error = 'internal'  # proven acceptance survives a local completion fault
         if outcome == 'known-partial' and all(s == 'accepted' for s in states):
