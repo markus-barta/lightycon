@@ -610,14 +610,14 @@
           </fieldset>
           <div>
             <label class="lab" for="r-round">Tempo <span class="val" id="o-round" aria-hidden="true"></span></label>
-            <input class="range" id="r-round" type="range" min="0" max="100" step="1" aria-describedby="still-note" />
+            <input class="range" id="r-round" type="range" min="0" max="100" step="1" />
             <div class="ends"><span>ruhig</span><span>schnell</span></div>
           </div>
           <div>
             <label class="lab" for="r-bri">Helligkeit <span class="val" id="o-bri" aria-hidden="true"></span></label>
             <input class="range" id="r-bri" type="range" min="5" max="100" step="1" />
           </div>
-          <fieldset aria-describedby="still-note">
+          <fieldset>
             <legend class="lab">Farben oben und unten</legend>
             <div class="row3" id="offs"></div>
           </fieldset>
@@ -1056,6 +1056,10 @@
           const still = status.programs.find((p) => p.id === setting("program")).kind === "still";
           $("r-round").disabled = still;
           for (const input of document.getElementsByName("offset")) input.disabled = still;
+          for (const el of [$("r-round"), $("offs").closest("fieldset")]) {
+            if (still) attr(el, "aria-describedby", "still-note");
+            else el.removeAttribute("aria-describedby");
+          }
           $("still-note").hidden = !still;
           const round = setting("round");
           const bri = setting("brightness");

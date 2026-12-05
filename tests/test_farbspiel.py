@@ -531,6 +531,41 @@ class ControllerTests(unittest.TestCase):
                     controller.tick()
                     self.assertEqual(len(client.sent), 3)
 
+    def test_still_receipt_inspection_error_is_dropped_until_retry(self):
+        self.c.configure(dict(program="dinner", duration=0))
+        inspect = mock.Mock(side_effect=RuntimeError("fixture failure"))
+        broken = SimpleNamespace(rc=0, is_published=inspect)
+        publish = self.client.publish
+        failed = False
+
+        def fail_once(topic, *args, **kwargs):
+            nonlocal failed
+            receipt = publish(topic, *args, **kwargs)
+            if topic == f.TOPICS["down"] + "/set" and not failed:
+                failed = True
+                return broken
+            return receipt
+
+        with mock.patch.object(self.client, "publish", side_effect=fail_once), mock.patch.object(f, "log") as log:
+            self.c.start()
+            self.c.tick()
+            inspect.assert_called_once_with()
+            log.assert_called_once_with("farbspiel: MQTT publish failed")
+            for _ in range(39):
+                self.advance(.05)
+            inspect.assert_called_once_with()
+            log.assert_called_once_with("farbspiel: MQTT publish failed")
+            self.assertEqual(self.c.still_step["receipts"], {})
+            self.assertEqual(len(self.client.sent), 2)
+            self.assertIsNone(self.c.status()["now"]["sent"])
+            self.advance(.05)
+            inspect.assert_called_once_with()
+            log.assert_called_once_with("farbspiel: MQTT publish failed")
+        self.assertEqual(len(self.client.sent), 3)
+        self.assertEqual(self.client.sent[-1][1], f.TOPICS["down"] + "/set")
+        self.assertEqual(self.c.status()["now"]["sent"]["program"], "dinner")
+        self.assertIsNone(self.c._wait_timeout())
+
     def test_still_retry_backoff_is_bounded_and_stops_after_recovery(self):
         self.c.configure(dict(program="nightlight", duration=0))
         publish = self.client.publish
@@ -667,6 +702,38 @@ class ControllerTests(unittest.TestCase):
         self.advance(60)
         self.assertEqual(self.c.status()["now"]["sent"], snapshot)
         self.assertEqual(len(self.client.sent), 4)
+
+    def test_still_settings_change_during_receipt_inspection_sends_new_settings(self):
+        self.c.configure(dict(program="dinner", brightness=70, duration=0))
+        ready = armed = False
+
+        def inspect():
+            nonlocal armed
+            self.assertTrue(self.c.lock.acquire(blocking=False), "receipt inspection under lock")
+            self.c.lock.release()
+            if armed:
+                armed = False
+                self.c.configure(dict(brightness=20))
+            return ready
+
+        self.client.receipt = SimpleNamespace(rc=0, is_published=inspect)
+        self.c.start()
+        self.c.tick()
+        self.assertIsNone(self.c.status()["now"]["sent"])
+        self.assertEqual([p["brightness"] for p in self.payloads()], [178, 178])
+        self.client.receipt = Receipt()
+        ready = armed = True
+        self.advance(1)
+        self.assertFalse(armed)
+        snapshot = dict(up={"ct": 415}, down=f.hs(32, 60), program="dinner",
+                        round=48, brightness=20, offset=0)
+        self.assertEqual(self.c.status()["settings"]["brightness"], 20)
+        self.assertEqual([p["brightness"] for p in self.payloads()], [178, 178, 51, 51])
+        self.assertEqual(self.c.status()["now"]["sent"], snapshot)
+        self.advance(60)
+        self.assertEqual(len(self.client.sent), 4)
+        self.assertEqual(self.c.status()["now"]["sent"], snapshot)
+        self.assertIsNone(self.c._wait_timeout())
 
     def test_swing_ct_multiple_stops_and_ring_unwrapped_hues(self):
         scene = dict(f.PROGRAM_BY_ID["sea"], id="fixture", colours=[{"ct": 153}, {"ct": 300}, {"ct": 500}])
