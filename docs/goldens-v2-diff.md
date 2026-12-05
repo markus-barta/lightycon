@@ -1,0 +1,5017 @@
+# V2 wire capture diff
+
+Generated offline with `python3 -B scripts/capture-v2-goldens.py`.
+Old source: `96825eb43`; refactor: `892e41c3b`; capture base: `175c5b6`.
+V2 is the uncommitted source accompanying this capture; the builder report binds the delivered patch digest.
+
+The immutable v1.1 pin is test evidence only. Production has one v2 engine.
+The full machine-readable manifest, including every unchanged case, is [payloads-v2.json](../tests/fixtures/payloads-v2.json).
+The original input product and old serialized payloads remain in [payloads-v1_1.json](../tests/fixtures/payloads-v1_1.json).
+
+| Scene | Pairs | Changed / unchanged pairs | Changed / unchanged lamps | Old SHA256 | V2 SHA256 |
+| --- | --- | --- | --- | --- | --- |
+| rainbow | 189 | 189 / 0 | 378 / 0 | `95aa5c5bcb0d18ea14521b56ffffc7d1dcdec6f505211218e8f1d02360d9e73c` | `c46cfdd31c5a4780389a43a185bb6b979d9f3ab2d996537e11c44ff924c827aa` |
+| sunset | 189 | 189 / 0 | 378 / 0 | `00efb64e39691802e31ff802589194565e9dca1a2ad7f60e0a1f111eb75dee25` | `18ab7838d6dfcd588dbc685c0472887fb15514ac9c46a2b1400dab1621bc34e5` |
+| sea | 189 | 189 / 0 | 378 / 0 | `d5bf3585bb4ebb1c674e3ac217db1854897309e54ac3dc1edb2e15f18e9c0632` | `cdb268aef2e252b69c5b842966740f32faa2838082c72b93d329d70007fc6c5a` |
+| party | 189 | 63 / 126 | 81 / 297 | `1d58578bb1e42b43b5a6adf30fe09ce724ab1654f9a3a7e6725c5784fb7a6741` | `c79312a371722e5f8b9cc2320b3e22444073508a26efb461a6a603de505eb155` |
+
+There are 189 pairs per scene, 756 total. Numeric representation-only changes are labelled separately.
+Unchanged cases are the exhaustive complement of the changed case indexes below within each named section.
+
+## Positioned-stop rounding
+
+| Scene | Stop | Old k/N | V2 |
+| --- | --- | --- | --- |
+| nikolaus | 1 | 1/3 = 0.3333333333333333 | 0.3333 |
+| nikolaus | 2 | 2/3 = 0.6666666666666666 | 0.6667 |
+| christmas | 1 | 1/3 = 0.3333333333333333 | 0.3333 |
+| christmas | 2 | 2/3 = 0.6666666666666666 | 0.6667 |
+| halloween | 1 | 1/3 = 0.3333333333333333 | 0.3333 |
+| halloween | 2 | 2/3 = 0.6666666666666666 | 0.6667 |
+| austria | 1 | 1/3 = 0.3333333333333333 | 0.3333 |
+| austria | 2 | 2/3 = 0.6666666666666666 | 0.6667 |
+| party | 1 | 1/6 = 0.16666666666666666 | 0.1667 |
+| party | 2 | 2/6 = 0.3333333333333333 | 0.3333 |
+| party | 4 | 4/6 = 0.6666666666666666 | 0.6667 |
+| party | 5 | 5/6 = 0.8333333333333334 | 0.8333 |
+| disco | 1 | 1/6 = 0.16666666666666666 | 0.1667 |
+| disco | 2 | 2/6 = 0.3333333333333333 | 0.3333 |
+| disco | 4 | 4/6 = 0.6666666666666666 | 0.6667 |
+| disco | 5 | 5/6 = 0.8333333333333334 | 0.8333 |
+
+## Exhaustive payload changes
+
+Each case records scene, round, offset, brightness, phase and each changed lamp field.
+
+- Case 0, legacy-756: rainbow, round 8, offset 0, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 1, legacy-756: rainbow, round 8, offset 0, brightness 5, phase 0.125:
+  - `down.color.hue`: `90.0` → `90`; representation only.
+  - `up.color.hue`: `90.0` → `90`; representation only.
+- Case 2, legacy-756: rainbow, round 8, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 3, legacy-756: rainbow, round 8, offset 0, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 4, legacy-756: rainbow, round 8, offset 0, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 5, legacy-756: rainbow, round 8, offset 0, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 6, legacy-756: rainbow, round 8, offset 0, brightness 5, phase 0.99:
+  - `down.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 7, legacy-756: rainbow, round 8, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 8, legacy-756: rainbow, round 8, offset 0, brightness 80, phase 0.125:
+  - `down.color.hue`: `90.0` → `90`; representation only.
+  - `up.color.hue`: `90.0` → `90`; representation only.
+- Case 9, legacy-756: rainbow, round 8, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 10, legacy-756: rainbow, round 8, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 11, legacy-756: rainbow, round 8, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 12, legacy-756: rainbow, round 8, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 13, legacy-756: rainbow, round 8, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 14, legacy-756: rainbow, round 8, offset 0, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 15, legacy-756: rainbow, round 8, offset 0, brightness 100, phase 0.125:
+  - `down.color.hue`: `90.0` → `90`; representation only.
+  - `up.color.hue`: `90.0` → `90`; representation only.
+- Case 16, legacy-756: rainbow, round 8, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 17, legacy-756: rainbow, round 8, offset 0, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 18, legacy-756: rainbow, round 8, offset 0, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 19, legacy-756: rainbow, round 8, offset 0, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 20, legacy-756: rainbow, round 8, offset 0, brightness 100, phase 0.99:
+  - `down.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 21, legacy-756: rainbow, round 8, offset 90, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 22, legacy-756: rainbow, round 8, offset 90, brightness 5, phase 0.125:
+  - `down.color.hue`: `180.0` → `180`; representation only.
+  - `up.color.hue`: `90.0` → `90`; representation only.
+- Case 23, legacy-756: rainbow, round 8, offset 90, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `195.0` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 24, legacy-756: rainbow, round 8, offset 90, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 25, legacy-756: rainbow, round 8, offset 90, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 26, legacy-756: rainbow, round 8, offset 90, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 27, legacy-756: rainbow, round 8, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `131.4` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 28, legacy-756: rainbow, round 8, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 29, legacy-756: rainbow, round 8, offset 90, brightness 80, phase 0.125:
+  - `down.color.hue`: `180.0` → `180`; representation only.
+  - `up.color.hue`: `90.0` → `90`; representation only.
+- Case 30, legacy-756: rainbow, round 8, offset 90, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `195.0` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 31, legacy-756: rainbow, round 8, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 32, legacy-756: rainbow, round 8, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 33, legacy-756: rainbow, round 8, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 34, legacy-756: rainbow, round 8, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `131.4` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 35, legacy-756: rainbow, round 8, offset 90, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 36, legacy-756: rainbow, round 8, offset 90, brightness 100, phase 0.125:
+  - `down.color.hue`: `180.0` → `180`; representation only.
+  - `up.color.hue`: `90.0` → `90`; representation only.
+- Case 37, legacy-756: rainbow, round 8, offset 90, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `195.0` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 38, legacy-756: rainbow, round 8, offset 90, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 39, legacy-756: rainbow, round 8, offset 90, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 40, legacy-756: rainbow, round 8, offset 90, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 41, legacy-756: rainbow, round 8, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `131.4` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 42, legacy-756: rainbow, round 8, offset 180, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 43, legacy-756: rainbow, round 8, offset 180, brightness 5, phase 0.125:
+  - `down.color.hue`: `270.0` → `270`; representation only.
+  - `up.color.hue`: `90.0` → `90`; representation only.
+- Case 44, legacy-756: rainbow, round 8, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `285.0` → `270`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 45, legacy-756: rainbow, round 8, offset 180, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 46, legacy-756: rainbow, round 8, offset 180, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 47, legacy-756: rainbow, round 8, offset 180, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 48, legacy-756: rainbow, round 8, offset 180, brightness 5, phase 0.99:
+  - `down.color.hue`: `221.4` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 49, legacy-756: rainbow, round 8, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 50, legacy-756: rainbow, round 8, offset 180, brightness 80, phase 0.125:
+  - `down.color.hue`: `270.0` → `270`; representation only.
+  - `up.color.hue`: `90.0` → `90`; representation only.
+- Case 51, legacy-756: rainbow, round 8, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `285.0` → `270`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 52, legacy-756: rainbow, round 8, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 53, legacy-756: rainbow, round 8, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 54, legacy-756: rainbow, round 8, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 55, legacy-756: rainbow, round 8, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `221.4` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 56, legacy-756: rainbow, round 8, offset 180, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 57, legacy-756: rainbow, round 8, offset 180, brightness 100, phase 0.125:
+  - `down.color.hue`: `270.0` → `270`; representation only.
+  - `up.color.hue`: `90.0` → `90`; representation only.
+- Case 58, legacy-756: rainbow, round 8, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `285.0` → `270`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `105.0` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 59, legacy-756: rainbow, round 8, offset 180, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 60, legacy-756: rainbow, round 8, offset 180, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 61, legacy-756: rainbow, round 8, offset 180, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 62, legacy-756: rainbow, round 8, offset 180, brightness 100, phase 0.99:
+  - `down.color.hue`: `221.4` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `41.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 63, legacy-756: rainbow, round 48, offset 0, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 64, legacy-756: rainbow, round 48, offset 0, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 65, legacy-756: rainbow, round 48, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 66, legacy-756: rainbow, round 48, offset 0, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 67, legacy-756: rainbow, round 48, offset 0, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 68, legacy-756: rainbow, round 48, offset 0, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 69, legacy-756: rainbow, round 48, offset 0, brightness 5, phase 0.99:
+  - `down.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 70, legacy-756: rainbow, round 48, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 71, legacy-756: rainbow, round 48, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 72, legacy-756: rainbow, round 48, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 73, legacy-756: rainbow, round 48, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 74, legacy-756: rainbow, round 48, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 75, legacy-756: rainbow, round 48, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 76, legacy-756: rainbow, round 48, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 77, legacy-756: rainbow, round 48, offset 0, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 78, legacy-756: rainbow, round 48, offset 0, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 79, legacy-756: rainbow, round 48, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 80, legacy-756: rainbow, round 48, offset 0, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 81, legacy-756: rainbow, round 48, offset 0, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 82, legacy-756: rainbow, round 48, offset 0, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 83, legacy-756: rainbow, round 48, offset 0, brightness 100, phase 0.99:
+  - `down.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 84, legacy-756: rainbow, round 48, offset 90, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 85, legacy-756: rainbow, round 48, offset 90, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 86, legacy-756: rainbow, round 48, offset 90, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 87, legacy-756: rainbow, round 48, offset 90, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 88, legacy-756: rainbow, round 48, offset 90, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 89, legacy-756: rainbow, round 48, offset 90, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 90, legacy-756: rainbow, round 48, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `101.4` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 91, legacy-756: rainbow, round 48, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 92, legacy-756: rainbow, round 48, offset 90, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 93, legacy-756: rainbow, round 48, offset 90, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 94, legacy-756: rainbow, round 48, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 95, legacy-756: rainbow, round 48, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 96, legacy-756: rainbow, round 48, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 97, legacy-756: rainbow, round 48, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `101.4` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 98, legacy-756: rainbow, round 48, offset 90, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 99, legacy-756: rainbow, round 48, offset 90, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 100, legacy-756: rainbow, round 48, offset 90, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 101, legacy-756: rainbow, round 48, offset 90, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 102, legacy-756: rainbow, round 48, offset 90, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 103, legacy-756: rainbow, round 48, offset 90, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 104, legacy-756: rainbow, round 48, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `101.4` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 105, legacy-756: rainbow, round 48, offset 180, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 106, legacy-756: rainbow, round 48, offset 180, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 107, legacy-756: rainbow, round 48, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 108, legacy-756: rainbow, round 48, offset 180, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 109, legacy-756: rainbow, round 48, offset 180, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 110, legacy-756: rainbow, round 48, offset 180, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 111, legacy-756: rainbow, round 48, offset 180, brightness 5, phase 0.99:
+  - `down.color.hue`: `191.4` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 112, legacy-756: rainbow, round 48, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 113, legacy-756: rainbow, round 48, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 114, legacy-756: rainbow, round 48, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 115, legacy-756: rainbow, round 48, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 116, legacy-756: rainbow, round 48, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 117, legacy-756: rainbow, round 48, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 118, legacy-756: rainbow, round 48, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `191.4` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 119, legacy-756: rainbow, round 48, offset 180, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 120, legacy-756: rainbow, round 48, offset 180, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 121, legacy-756: rainbow, round 48, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 122, legacy-756: rainbow, round 48, offset 180, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 123, legacy-756: rainbow, round 48, offset 180, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 124, legacy-756: rainbow, round 48, offset 180, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 125, legacy-756: rainbow, round 48, offset 180, brightness 100, phase 0.99:
+  - `down.color.hue`: `191.4` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 126, legacy-756: rainbow, round 300, offset 0, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 127, legacy-756: rainbow, round 300, offset 0, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 128, legacy-756: rainbow, round 300, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 129, legacy-756: rainbow, round 300, offset 0, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 130, legacy-756: rainbow, round 300, offset 0, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 131, legacy-756: rainbow, round 300, offset 0, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 132, legacy-756: rainbow, round 300, offset 0, brightness 5, phase 0.99:
+  - `down.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 133, legacy-756: rainbow, round 300, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 134, legacy-756: rainbow, round 300, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 135, legacy-756: rainbow, round 300, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 136, legacy-756: rainbow, round 300, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 137, legacy-756: rainbow, round 300, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 138, legacy-756: rainbow, round 300, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 139, legacy-756: rainbow, round 300, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 140, legacy-756: rainbow, round 300, offset 0, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 141, legacy-756: rainbow, round 300, offset 0, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 142, legacy-756: rainbow, round 300, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 143, legacy-756: rainbow, round 300, offset 0, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 144, legacy-756: rainbow, round 300, offset 0, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 145, legacy-756: rainbow, round 300, offset 0, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 146, legacy-756: rainbow, round 300, offset 0, brightness 100, phase 0.99:
+  - `down.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 147, legacy-756: rainbow, round 300, offset 90, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 148, legacy-756: rainbow, round 300, offset 90, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 149, legacy-756: rainbow, round 300, offset 90, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 150, legacy-756: rainbow, round 300, offset 90, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 151, legacy-756: rainbow, round 300, offset 90, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 152, legacy-756: rainbow, round 300, offset 90, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 153, legacy-756: rainbow, round 300, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `91.2` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 154, legacy-756: rainbow, round 300, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 155, legacy-756: rainbow, round 300, offset 90, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 156, legacy-756: rainbow, round 300, offset 90, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 157, legacy-756: rainbow, round 300, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 158, legacy-756: rainbow, round 300, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 159, legacy-756: rainbow, round 300, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 160, legacy-756: rainbow, round 300, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `91.2` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 161, legacy-756: rainbow, round 300, offset 90, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 162, legacy-756: rainbow, round 300, offset 90, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 163, legacy-756: rainbow, round 300, offset 90, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 164, legacy-756: rainbow, round 300, offset 90, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 165, legacy-756: rainbow, round 300, offset 90, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 166, legacy-756: rainbow, round 300, offset 90, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 167, legacy-756: rainbow, round 300, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `91.2` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 168, legacy-756: rainbow, round 300, offset 180, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 169, legacy-756: rainbow, round 300, offset 180, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 170, legacy-756: rainbow, round 300, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 171, legacy-756: rainbow, round 300, offset 180, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 172, legacy-756: rainbow, round 300, offset 180, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 173, legacy-756: rainbow, round 300, offset 180, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 174, legacy-756: rainbow, round 300, offset 180, brightness 5, phase 0.99:
+  - `down.color.hue`: `181.2` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 175, legacy-756: rainbow, round 300, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 176, legacy-756: rainbow, round 300, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 177, legacy-756: rainbow, round 300, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 178, legacy-756: rainbow, round 300, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 179, legacy-756: rainbow, round 300, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 180, legacy-756: rainbow, round 300, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 181, legacy-756: rainbow, round 300, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `181.2` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 182, legacy-756: rainbow, round 300, offset 180, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 183, legacy-756: rainbow, round 300, offset 180, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 184, legacy-756: rainbow, round 300, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 185, legacy-756: rainbow, round 300, offset 180, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 186, legacy-756: rainbow, round 300, offset 180, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 187, legacy-756: rainbow, round 300, offset 180, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 188, legacy-756: rainbow, round 300, offset 180, brightness 100, phase 0.99:
+  - `down.color.hue`: `181.2` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `1.2` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 189, legacy-756: sunset, round 8, offset 0, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 190, legacy-756: sunset, round 8, offset 0, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 191, legacy-756: sunset, round 8, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 192, legacy-756: sunset, round 8, offset 0, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 193, legacy-756: sunset, round 8, offset 0, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 194, legacy-756: sunset, round 8, offset 0, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 195, legacy-756: sunset, round 8, offset 0, brightness 5, phase 0.99:
+  - `down.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 196, legacy-756: sunset, round 8, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 197, legacy-756: sunset, round 8, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 198, legacy-756: sunset, round 8, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 199, legacy-756: sunset, round 8, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 200, legacy-756: sunset, round 8, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 201, legacy-756: sunset, round 8, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 202, legacy-756: sunset, round 8, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 203, legacy-756: sunset, round 8, offset 0, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 204, legacy-756: sunset, round 8, offset 0, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 205, legacy-756: sunset, round 8, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 206, legacy-756: sunset, round 8, offset 0, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 207, legacy-756: sunset, round 8, offset 0, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 208, legacy-756: sunset, round 8, offset 0, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 209, legacy-756: sunset, round 8, offset 0, brightness 100, phase 0.99:
+  - `down.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 210, legacy-756: sunset, round 8, offset 90, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 211, legacy-756: sunset, round 8, offset 90, brightness 5, phase 0.125:
+  - `down.color.hue`: `45.0` → `45`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 212, legacy-756: sunset, round 8, offset 90, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `38.8` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `13.8` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 213, legacy-756: sunset, round 8, offset 90, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 214, legacy-756: sunset, round 8, offset 90, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 215, legacy-756: sunset, round 8, offset 90, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 216, legacy-756: sunset, round 8, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `24.8` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 217, legacy-756: sunset, round 8, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 218, legacy-756: sunset, round 8, offset 90, brightness 80, phase 0.125:
+  - `down.color.hue`: `45.0` → `45`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 219, legacy-756: sunset, round 8, offset 90, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `38.8` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `13.8` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 220, legacy-756: sunset, round 8, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 221, legacy-756: sunset, round 8, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 222, legacy-756: sunset, round 8, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 223, legacy-756: sunset, round 8, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `24.8` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 224, legacy-756: sunset, round 8, offset 90, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 225, legacy-756: sunset, round 8, offset 90, brightness 100, phase 0.125:
+  - `down.color.hue`: `45.0` → `45`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 226, legacy-756: sunset, round 8, offset 90, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `38.8` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `13.8` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 227, legacy-756: sunset, round 8, offset 90, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 228, legacy-756: sunset, round 8, offset 90, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 229, legacy-756: sunset, round 8, offset 90, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 230, legacy-756: sunset, round 8, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `24.8` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 231, legacy-756: sunset, round 8, offset 180, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 232, legacy-756: sunset, round 8, offset 180, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 233, legacy-756: sunset, round 8, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 234, legacy-756: sunset, round 8, offset 180, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 235, legacy-756: sunset, round 8, offset 180, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 236, legacy-756: sunset, round 8, offset 180, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 237, legacy-756: sunset, round 8, offset 180, brightness 5, phase 0.99:
+  - `down.color.hue`: `27.8` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 238, legacy-756: sunset, round 8, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 239, legacy-756: sunset, round 8, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 240, legacy-756: sunset, round 8, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 241, legacy-756: sunset, round 8, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 242, legacy-756: sunset, round 8, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 243, legacy-756: sunset, round 8, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 244, legacy-756: sunset, round 8, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `27.8` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 245, legacy-756: sunset, round 8, offset 180, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 246, legacy-756: sunset, round 8, offset 180, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 247, legacy-756: sunset, round 8, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 248, legacy-756: sunset, round 8, offset 180, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 249, legacy-756: sunset, round 8, offset 180, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 250, legacy-756: sunset, round 8, offset 180, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 251, legacy-756: sunset, round 8, offset 180, brightness 100, phase 0.99:
+  - `down.color.hue`: `27.8` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `347.2` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 252, legacy-756: sunset, round 48, offset 0, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 253, legacy-756: sunset, round 48, offset 0, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 254, legacy-756: sunset, round 48, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 255, legacy-756: sunset, round 48, offset 0, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 256, legacy-756: sunset, round 48, offset 0, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 257, legacy-756: sunset, round 48, offset 0, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 258, legacy-756: sunset, round 48, offset 0, brightness 5, phase 0.99:
+  - `down.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 259, legacy-756: sunset, round 48, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 260, legacy-756: sunset, round 48, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 261, legacy-756: sunset, round 48, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 262, legacy-756: sunset, round 48, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 263, legacy-756: sunset, round 48, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 264, legacy-756: sunset, round 48, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 265, legacy-756: sunset, round 48, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 266, legacy-756: sunset, round 48, offset 0, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 267, legacy-756: sunset, round 48, offset 0, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 268, legacy-756: sunset, round 48, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 269, legacy-756: sunset, round 48, offset 0, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 270, legacy-756: sunset, round 48, offset 0, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 271, legacy-756: sunset, round 48, offset 0, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 272, legacy-756: sunset, round 48, offset 0, brightness 100, phase 0.99:
+  - `down.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 273, legacy-756: sunset, round 48, offset 90, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 274, legacy-756: sunset, round 48, offset 90, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 275, legacy-756: sunset, round 48, offset 90, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 276, legacy-756: sunset, round 48, offset 90, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 277, legacy-756: sunset, round 48, offset 90, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 278, legacy-756: sunset, round 48, offset 90, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 279, legacy-756: sunset, round 48, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `12.2` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 280, legacy-756: sunset, round 48, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 281, legacy-756: sunset, round 48, offset 90, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 282, legacy-756: sunset, round 48, offset 90, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 283, legacy-756: sunset, round 48, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 284, legacy-756: sunset, round 48, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 285, legacy-756: sunset, round 48, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 286, legacy-756: sunset, round 48, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `12.2` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 287, legacy-756: sunset, round 48, offset 90, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 288, legacy-756: sunset, round 48, offset 90, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 289, legacy-756: sunset, round 48, offset 90, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 290, legacy-756: sunset, round 48, offset 90, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 291, legacy-756: sunset, round 48, offset 90, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 292, legacy-756: sunset, round 48, offset 90, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 293, legacy-756: sunset, round 48, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `12.2` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 294, legacy-756: sunset, round 48, offset 180, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 295, legacy-756: sunset, round 48, offset 180, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 296, legacy-756: sunset, round 48, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 297, legacy-756: sunset, round 48, offset 180, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 298, legacy-756: sunset, round 48, offset 180, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 299, legacy-756: sunset, round 48, offset 180, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 300, legacy-756: sunset, round 48, offset 180, brightness 5, phase 0.99:
+  - `down.color.hue`: `40.2` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 301, legacy-756: sunset, round 48, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 302, legacy-756: sunset, round 48, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 303, legacy-756: sunset, round 48, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 304, legacy-756: sunset, round 48, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 305, legacy-756: sunset, round 48, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 306, legacy-756: sunset, round 48, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 307, legacy-756: sunset, round 48, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `40.2` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 308, legacy-756: sunset, round 48, offset 180, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 309, legacy-756: sunset, round 48, offset 180, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 310, legacy-756: sunset, round 48, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 311, legacy-756: sunset, round 48, offset 180, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 312, legacy-756: sunset, round 48, offset 180, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 313, legacy-756: sunset, round 48, offset 180, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 314, legacy-756: sunset, round 48, offset 180, brightness 100, phase 0.99:
+  - `down.color.hue`: `40.2` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 315, legacy-756: sunset, round 300, offset 0, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 316, legacy-756: sunset, round 300, offset 0, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 317, legacy-756: sunset, round 300, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 318, legacy-756: sunset, round 300, offset 0, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 319, legacy-756: sunset, round 300, offset 0, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 320, legacy-756: sunset, round 300, offset 0, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 321, legacy-756: sunset, round 300, offset 0, brightness 5, phase 0.99:
+  - `down.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 322, legacy-756: sunset, round 300, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 323, legacy-756: sunset, round 300, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 324, legacy-756: sunset, round 300, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 325, legacy-756: sunset, round 300, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 326, legacy-756: sunset, round 300, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 327, legacy-756: sunset, round 300, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 328, legacy-756: sunset, round 300, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 329, legacy-756: sunset, round 300, offset 0, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 330, legacy-756: sunset, round 300, offset 0, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 331, legacy-756: sunset, round 300, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 332, legacy-756: sunset, round 300, offset 0, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 333, legacy-756: sunset, round 300, offset 0, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 334, legacy-756: sunset, round 300, offset 0, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 335, legacy-756: sunset, round 300, offset 0, brightness 100, phase 0.99:
+  - `down.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 336, legacy-756: sunset, round 300, offset 90, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 337, legacy-756: sunset, round 300, offset 90, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 338, legacy-756: sunset, round 300, offset 90, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 339, legacy-756: sunset, round 300, offset 90, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 340, legacy-756: sunset, round 300, offset 90, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 341, legacy-756: sunset, round 300, offset 90, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 342, legacy-756: sunset, round 300, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `8.0` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 343, legacy-756: sunset, round 300, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 344, legacy-756: sunset, round 300, offset 90, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 345, legacy-756: sunset, round 300, offset 90, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 346, legacy-756: sunset, round 300, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 347, legacy-756: sunset, round 300, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 348, legacy-756: sunset, round 300, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 349, legacy-756: sunset, round 300, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `8.0` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 350, legacy-756: sunset, round 300, offset 90, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 351, legacy-756: sunset, round 300, offset 90, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 352, legacy-756: sunset, round 300, offset 90, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 353, legacy-756: sunset, round 300, offset 90, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 354, legacy-756: sunset, round 300, offset 90, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 355, legacy-756: sunset, round 300, offset 90, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 356, legacy-756: sunset, round 300, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `8.0` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 357, legacy-756: sunset, round 300, offset 180, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 358, legacy-756: sunset, round 300, offset 180, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 359, legacy-756: sunset, round 300, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 360, legacy-756: sunset, round 300, offset 180, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 361, legacy-756: sunset, round 300, offset 180, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 362, legacy-756: sunset, round 300, offset 180, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 363, legacy-756: sunset, round 300, offset 180, brightness 5, phase 0.99:
+  - `down.color.hue`: `44.5` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 364, legacy-756: sunset, round 300, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 365, legacy-756: sunset, round 300, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 366, legacy-756: sunset, round 300, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 367, legacy-756: sunset, round 300, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 368, legacy-756: sunset, round 300, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 369, legacy-756: sunset, round 300, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 370, legacy-756: sunset, round 300, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `44.5` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 371, legacy-756: sunset, round 300, offset 180, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 372, legacy-756: sunset, round 300, offset 180, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 373, legacy-756: sunset, round 300, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 374, legacy-756: sunset, round 300, offset 180, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 375, legacy-756: sunset, round 300, offset 180, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 376, legacy-756: sunset, round 300, offset 180, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 377, legacy-756: sunset, round 300, offset 180, brightness 100, phase 0.99:
+  - `down.color.hue`: `44.5` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `330.5` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 378, legacy-756: sea, round 8, offset 0, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 379, legacy-756: sea, round 8, offset 0, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 380, legacy-756: sea, round 8, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 381, legacy-756: sea, round 8, offset 0, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 382, legacy-756: sea, round 8, offset 0, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 383, legacy-756: sea, round 8, offset 0, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 384, legacy-756: sea, round 8, offset 0, brightness 5, phase 0.99:
+  - `down.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 385, legacy-756: sea, round 8, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 386, legacy-756: sea, round 8, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 387, legacy-756: sea, round 8, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 388, legacy-756: sea, round 8, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 389, legacy-756: sea, round 8, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 390, legacy-756: sea, round 8, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 391, legacy-756: sea, round 8, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 392, legacy-756: sea, round 8, offset 0, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 393, legacy-756: sea, round 8, offset 0, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 394, legacy-756: sea, round 8, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 395, legacy-756: sea, round 8, offset 0, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 396, legacy-756: sea, round 8, offset 0, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 397, legacy-756: sea, round 8, offset 0, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 398, legacy-756: sea, round 8, offset 0, brightness 100, phase 0.99:
+  - `down.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 399, legacy-756: sea, round 8, offset 90, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 400, legacy-756: sea, round 8, offset 90, brightness 5, phase 0.125:
+  - `down.color.hue`: `265.0` → `265`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 401, legacy-756: sea, round 8, offset 90, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `256.2` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `221.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 402, legacy-756: sea, round 8, offset 90, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 403, legacy-756: sea, round 8, offset 90, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 404, legacy-756: sea, round 8, offset 90, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 405, legacy-756: sea, round 8, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `236.6` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 406, legacy-756: sea, round 8, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 407, legacy-756: sea, round 8, offset 90, brightness 80, phase 0.125:
+  - `down.color.hue`: `265.0` → `265`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 408, legacy-756: sea, round 8, offset 90, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `256.2` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `221.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 409, legacy-756: sea, round 8, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 410, legacy-756: sea, round 8, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 411, legacy-756: sea, round 8, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 412, legacy-756: sea, round 8, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `236.6` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 413, legacy-756: sea, round 8, offset 90, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 414, legacy-756: sea, round 8, offset 90, brightness 100, phase 0.125:
+  - `down.color.hue`: `265.0` → `265`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 415, legacy-756: sea, round 8, offset 90, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `256.2` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `221.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+  - `up.transition`: `1.0` → `0.6666666666666667`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 416, legacy-756: sea, round 8, offset 90, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 417, legacy-756: sea, round 8, offset 90, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 418, legacy-756: sea, round 8, offset 90, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 419, legacy-756: sea, round 8, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `236.6` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 420, legacy-756: sea, round 8, offset 180, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 421, legacy-756: sea, round 8, offset 180, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 422, legacy-756: sea, round 8, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 423, legacy-756: sea, round 8, offset 180, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 424, legacy-756: sea, round 8, offset 180, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 425, legacy-756: sea, round 8, offset 180, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 426, legacy-756: sea, round 8, offset 180, brightness 5, phase 0.99:
+  - `down.color.hue`: `240.9` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 427, legacy-756: sea, round 8, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 428, legacy-756: sea, round 8, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 429, legacy-756: sea, round 8, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 430, legacy-756: sea, round 8, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 431, legacy-756: sea, round 8, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 432, legacy-756: sea, round 8, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 433, legacy-756: sea, round 8, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `240.9` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 434, legacy-756: sea, round 8, offset 180, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 435, legacy-756: sea, round 8, offset 180, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 436, legacy-756: sea, round 8, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 437, legacy-756: sea, round 8, offset 180, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 438, legacy-756: sea, round 8, offset 180, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 439, legacy-756: sea, round 8, offset 180, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 440, legacy-756: sea, round 8, offset 180, brightness 100, phase 0.99:
+  - `down.color.hue`: `240.9` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `184.2` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.08000000000000007`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 441, legacy-756: sea, round 48, offset 0, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 442, legacy-756: sea, round 48, offset 0, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 443, legacy-756: sea, round 48, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 444, legacy-756: sea, round 48, offset 0, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 445, legacy-756: sea, round 48, offset 0, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 446, legacy-756: sea, round 48, offset 0, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 447, legacy-756: sea, round 48, offset 0, brightness 5, phase 0.99:
+  - `down.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 448, legacy-756: sea, round 48, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 449, legacy-756: sea, round 48, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 450, legacy-756: sea, round 48, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 451, legacy-756: sea, round 48, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 452, legacy-756: sea, round 48, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 453, legacy-756: sea, round 48, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 454, legacy-756: sea, round 48, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 455, legacy-756: sea, round 48, offset 0, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 456, legacy-756: sea, round 48, offset 0, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 457, legacy-756: sea, round 48, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 458, legacy-756: sea, round 48, offset 0, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 459, legacy-756: sea, round 48, offset 0, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 460, legacy-756: sea, round 48, offset 0, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 461, legacy-756: sea, round 48, offset 0, brightness 100, phase 0.99:
+  - `down.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 462, legacy-756: sea, round 48, offset 90, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 463, legacy-756: sea, round 48, offset 90, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 464, legacy-756: sea, round 48, offset 90, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 465, legacy-756: sea, round 48, offset 90, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 466, legacy-756: sea, round 48, offset 90, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 467, legacy-756: sea, round 48, offset 90, brightness 5, phase 0.75:
+  - `down.color.hue`: `168.7` → `168.8`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 468, legacy-756: sea, round 48, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `219.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 469, legacy-756: sea, round 48, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 470, legacy-756: sea, round 48, offset 90, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 471, legacy-756: sea, round 48, offset 90, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 472, legacy-756: sea, round 48, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 473, legacy-756: sea, round 48, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 474, legacy-756: sea, round 48, offset 90, brightness 80, phase 0.75:
+  - `down.color.hue`: `168.7` → `168.8`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 475, legacy-756: sea, round 48, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `219.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 476, legacy-756: sea, round 48, offset 90, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 477, legacy-756: sea, round 48, offset 90, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 478, legacy-756: sea, round 48, offset 90, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 479, legacy-756: sea, round 48, offset 90, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 480, legacy-756: sea, round 48, offset 90, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 481, legacy-756: sea, round 48, offset 90, brightness 100, phase 0.75:
+  - `down.color.hue`: `168.7` → `168.8`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 482, legacy-756: sea, round 48, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `219.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 483, legacy-756: sea, round 48, offset 180, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 484, legacy-756: sea, round 48, offset 180, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 485, legacy-756: sea, round 48, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 486, legacy-756: sea, round 48, offset 180, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 487, legacy-756: sea, round 48, offset 180, brightness 5, phase 0.5:
+  - `down.color.hue`: `168.7` → `168.8`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 488, legacy-756: sea, round 48, offset 180, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 489, legacy-756: sea, round 48, offset 180, brightness 5, phase 0.99:
+  - `down.color.hue`: `258.3` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 490, legacy-756: sea, round 48, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 491, legacy-756: sea, round 48, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 492, legacy-756: sea, round 48, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 493, legacy-756: sea, round 48, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 494, legacy-756: sea, round 48, offset 180, brightness 80, phase 0.5:
+  - `down.color.hue`: `168.7` → `168.8`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 495, legacy-756: sea, round 48, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 496, legacy-756: sea, round 48, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `258.3` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 497, legacy-756: sea, round 48, offset 180, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 498, legacy-756: sea, round 48, offset 180, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 499, legacy-756: sea, round 48, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 500, legacy-756: sea, round 48, offset 180, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 501, legacy-756: sea, round 48, offset 180, brightness 100, phase 0.5:
+  - `down.color.hue`: `168.7` → `168.8`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 502, legacy-756: sea, round 48, offset 180, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 503, legacy-756: sea, round 48, offset 180, brightness 100, phase 0.99:
+  - `down.color.hue`: `258.3` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `2.0` → `0.4800000000000004`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 504, legacy-756: sea, round 300, offset 0, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 505, legacy-756: sea, round 300, offset 0, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 506, legacy-756: sea, round 300, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 507, legacy-756: sea, round 300, offset 0, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 508, legacy-756: sea, round 300, offset 0, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 509, legacy-756: sea, round 300, offset 0, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 510, legacy-756: sea, round 300, offset 0, brightness 5, phase 0.99:
+  - `down.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 511, legacy-756: sea, round 300, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 512, legacy-756: sea, round 300, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 513, legacy-756: sea, round 300, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 514, legacy-756: sea, round 300, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 515, legacy-756: sea, round 300, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 516, legacy-756: sea, round 300, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 517, legacy-756: sea, round 300, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 518, legacy-756: sea, round 300, offset 0, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 519, legacy-756: sea, round 300, offset 0, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 520, legacy-756: sea, round 300, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 521, legacy-756: sea, round 300, offset 0, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 522, legacy-756: sea, round 300, offset 0, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 523, legacy-756: sea, round 300, offset 0, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 524, legacy-756: sea, round 300, offset 0, brightness 100, phase 0.99:
+  - `down.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 525, legacy-756: sea, round 300, offset 90, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 526, legacy-756: sea, round 300, offset 90, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 527, legacy-756: sea, round 300, offset 90, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 528, legacy-756: sea, round 300, offset 90, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 529, legacy-756: sea, round 300, offset 90, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 530, legacy-756: sea, round 300, offset 90, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 531, legacy-756: sea, round 300, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `213.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 532, legacy-756: sea, round 300, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 533, legacy-756: sea, round 300, offset 90, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 534, legacy-756: sea, round 300, offset 90, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 535, legacy-756: sea, round 300, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 536, legacy-756: sea, round 300, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 537, legacy-756: sea, round 300, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 538, legacy-756: sea, round 300, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `213.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 539, legacy-756: sea, round 300, offset 90, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 540, legacy-756: sea, round 300, offset 90, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 541, legacy-756: sea, round 300, offset 90, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 542, legacy-756: sea, round 300, offset 90, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 543, legacy-756: sea, round 300, offset 90, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 544, legacy-756: sea, round 300, offset 90, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 545, legacy-756: sea, round 300, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `213.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 546, legacy-756: sea, round 300, offset 180, brightness 5, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 547, legacy-756: sea, round 300, offset 180, brightness 5, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 548, legacy-756: sea, round 300, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 549, legacy-756: sea, round 300, offset 180, brightness 5, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 550, legacy-756: sea, round 300, offset 180, brightness 5, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 551, legacy-756: sea, round 300, offset 180, brightness 5, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 552, legacy-756: sea, round 300, offset 180, brightness 5, phase 0.99:
+  - `down.color.hue`: `264.3` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 553, legacy-756: sea, round 300, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 554, legacy-756: sea, round 300, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 555, legacy-756: sea, round 300, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 556, legacy-756: sea, round 300, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 557, legacy-756: sea, round 300, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 558, legacy-756: sea, round 300, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 559, legacy-756: sea, round 300, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `264.3` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 560, legacy-756: sea, round 300, offset 180, brightness 100, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 561, legacy-756: sea, round 300, offset 180, brightness 100, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 562, legacy-756: sea, round 300, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 563, legacy-756: sea, round 300, offset 180, brightness 100, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 564, legacy-756: sea, round 300, offset 180, brightness 100, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 565, legacy-756: sea, round 300, offset 180, brightness 100, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 566, legacy-756: sea, round 300, offset 180, brightness 100, phase 0.99:
+  - `down.color.hue`: `264.3` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `160.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `4.0` → `3.0000000000000027`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 569, legacy-756: party, round 8, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 576, legacy-756: party, round 8, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 583, legacy-756: party, round 8, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 589, legacy-756: party, round 8, offset 90, brightness 5, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 590, legacy-756: party, round 8, offset 90, brightness 5, phase 0.16666666666666666:
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 591, legacy-756: party, round 8, offset 90, brightness 5, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 593, legacy-756: party, round 8, offset 90, brightness 5, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 594, legacy-756: party, round 8, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 596, legacy-756: party, round 8, offset 90, brightness 80, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 597, legacy-756: party, round 8, offset 90, brightness 80, phase 0.16666666666666666:
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 598, legacy-756: party, round 8, offset 90, brightness 80, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 600, legacy-756: party, round 8, offset 90, brightness 80, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 601, legacy-756: party, round 8, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 603, legacy-756: party, round 8, offset 90, brightness 100, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 604, legacy-756: party, round 8, offset 90, brightness 100, phase 0.16666666666666666:
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 605, legacy-756: party, round 8, offset 90, brightness 100, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 607, legacy-756: party, round 8, offset 90, brightness 100, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 608, legacy-756: party, round 8, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 611, legacy-756: party, round 8, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `280` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 618, legacy-756: party, round 8, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `280` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 625, legacy-756: party, round 8, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `280` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 632, legacy-756: party, round 48, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 639, legacy-756: party, round 48, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 646, legacy-756: party, round 48, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 652, legacy-756: party, round 48, offset 90, brightness 5, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 653, legacy-756: party, round 48, offset 90, brightness 5, phase 0.16666666666666666:
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 654, legacy-756: party, round 48, offset 90, brightness 5, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 656, legacy-756: party, round 48, offset 90, brightness 5, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 657, legacy-756: party, round 48, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 659, legacy-756: party, round 48, offset 90, brightness 80, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 660, legacy-756: party, round 48, offset 90, brightness 80, phase 0.16666666666666666:
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 661, legacy-756: party, round 48, offset 90, brightness 80, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 663, legacy-756: party, round 48, offset 90, brightness 80, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 664, legacy-756: party, round 48, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 666, legacy-756: party, round 48, offset 90, brightness 100, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 667, legacy-756: party, round 48, offset 90, brightness 100, phase 0.16666666666666666:
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 668, legacy-756: party, round 48, offset 90, brightness 100, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 670, legacy-756: party, round 48, offset 90, brightness 100, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 671, legacy-756: party, round 48, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 674, legacy-756: party, round 48, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `280` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 681, legacy-756: party, round 48, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `280` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 688, legacy-756: party, round 48, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `280` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 695, legacy-756: party, round 300, offset 0, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 702, legacy-756: party, round 300, offset 0, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 709, legacy-756: party, round 300, offset 0, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 715, legacy-756: party, round 300, offset 90, brightness 5, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 716, legacy-756: party, round 300, offset 90, brightness 5, phase 0.16666666666666666:
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 717, legacy-756: party, round 300, offset 90, brightness 5, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 719, legacy-756: party, round 300, offset 90, brightness 5, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 720, legacy-756: party, round 300, offset 90, brightness 5, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 722, legacy-756: party, round 300, offset 90, brightness 80, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 723, legacy-756: party, round 300, offset 90, brightness 80, phase 0.16666666666666666:
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 724, legacy-756: party, round 300, offset 90, brightness 80, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 726, legacy-756: party, round 300, offset 90, brightness 80, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 727, legacy-756: party, round 300, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 729, legacy-756: party, round 300, offset 90, brightness 100, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 730, legacy-756: party, round 300, offset 90, brightness 100, phase 0.16666666666666666:
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 731, legacy-756: party, round 300, offset 90, brightness 100, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 733, legacy-756: party, round 300, offset 90, brightness 100, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 734, legacy-756: party, round 300, offset 90, brightness 100, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 737, legacy-756: party, round 300, offset 180, brightness 5, phase 0.16666666666666666:
+  - `down.color.hue`: `280` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 744, legacy-756: party, round 300, offset 180, brightness 80, phase 0.16666666666666666:
+  - `down.color.hue`: `280` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 751, legacy-756: party, round 300, offset 180, brightness 100, phase 0.16666666666666666:
+  - `down.color.hue`: `280` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+  - `up.color.hue`: `35` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 756, both-lamps-all-offsets: rainbow, round 24, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 757, both-lamps-all-offsets: rainbow, round 24, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 758, both-lamps-all-offsets: rainbow, round 24, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 759, both-lamps-all-offsets: rainbow, round 24, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 760, both-lamps-all-offsets: rainbow, round 24, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 761, both-lamps-all-offsets: rainbow, round 24, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 762, both-lamps-all-offsets: rainbow, round 24, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 763, both-lamps-all-offsets: rainbow, round 24, offset 90, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 764, both-lamps-all-offsets: rainbow, round 24, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 765, both-lamps-all-offsets: rainbow, round 24, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 766, both-lamps-all-offsets: rainbow, round 24, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 767, both-lamps-all-offsets: rainbow, round 24, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `101.4` → `90`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 768, both-lamps-all-offsets: rainbow, round 24, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 769, both-lamps-all-offsets: rainbow, round 24, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 770, both-lamps-all-offsets: rainbow, round 24, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 771, both-lamps-all-offsets: rainbow, round 24, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 772, both-lamps-all-offsets: rainbow, round 24, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 773, both-lamps-all-offsets: rainbow, round 24, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `191.4` → `180`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 774, both-lamps-all-offsets: sunset, round 24, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 775, both-lamps-all-offsets: sunset, round 24, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 776, both-lamps-all-offsets: sunset, round 24, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 777, both-lamps-all-offsets: sunset, round 24, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 778, both-lamps-all-offsets: sunset, round 24, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 779, both-lamps-all-offsets: sunset, round 24, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 780, both-lamps-all-offsets: sunset, round 24, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 781, both-lamps-all-offsets: sunset, round 24, offset 90, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 782, both-lamps-all-offsets: sunset, round 24, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 783, both-lamps-all-offsets: sunset, round 24, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 784, both-lamps-all-offsets: sunset, round 24, offset 90, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 785, both-lamps-all-offsets: sunset, round 24, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `12.2` → `7.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 786, both-lamps-all-offsets: sunset, round 24, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 787, both-lamps-all-offsets: sunset, round 24, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 788, both-lamps-all-offsets: sunset, round 24, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 789, both-lamps-all-offsets: sunset, round 24, offset 180, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 790, both-lamps-all-offsets: sunset, round 24, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 791, both-lamps-all-offsets: sunset, round 24, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `40.2` → `45`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `334.8` → `330`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 792, both-lamps-all-offsets: sea, round 24, offset 0, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 793, both-lamps-all-offsets: sea, round 24, offset 0, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 794, both-lamps-all-offsets: sea, round 24, offset 0, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 795, both-lamps-all-offsets: sea, round 24, offset 0, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 796, both-lamps-all-offsets: sea, round 24, offset 0, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 797, both-lamps-all-offsets: sea, round 24, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 798, both-lamps-all-offsets: sea, round 24, offset 90, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 799, both-lamps-all-offsets: sea, round 24, offset 90, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 800, both-lamps-all-offsets: sea, round 24, offset 90, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 801, both-lamps-all-offsets: sea, round 24, offset 90, brightness 80, phase 0.5:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 802, both-lamps-all-offsets: sea, round 24, offset 90, brightness 80, phase 0.75:
+  - `down.color.hue`: `168.7` → `168.8`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 803, both-lamps-all-offsets: sea, round 24, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `219.2` → `212.5`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 804, both-lamps-all-offsets: sea, round 24, offset 180, brightness 80, phase 0:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 805, both-lamps-all-offsets: sea, round 24, offset 180, brightness 80, phase 0.125:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 806, both-lamps-all-offsets: sea, round 24, offset 180, brightness 80, phase 0.25:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 807, both-lamps-all-offsets: sea, round 24, offset 180, brightness 80, phase 0.5:
+  - `down.color.hue`: `168.7` → `168.8`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 808, both-lamps-all-offsets: sea, round 24, offset 180, brightness 80, phase 0.75:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 809, both-lamps-all-offsets: sea, round 24, offset 180, brightness 80, phase 0.99:
+  - `down.color.hue`: `258.3` → `265`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `166.7` → `160`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+- Case 817, both-lamps-all-offsets: party, round 24, offset 90, brightness 80, phase 0.125:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 818, both-lamps-all-offsets: party, round 24, offset 90, brightness 80, phase 0.25:
+  - `down.color.hue`: `120` → `190`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 820, both-lamps-all-offsets: party, round 24, offset 90, brightness 80, phase 0.75:
+  - `down.color.hue`: `320` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 821, both-lamps-all-offsets: party, round 24, offset 90, brightness 80, phase 0.99:
+  - `down.color.hue`: `0` → `35`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 837, wrap-rounding: rainbow, round 8, offset 0, brightness 80, phase 0.8749:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 838, wrap-rounding: sunset, round 8, offset 0, brightness 80, phase 0.0747:
+  - `down.color.saturation`: `100` → `100.0`; representation only.
+  - `up.color.saturation`: `100` → `100.0`; representation only.
+- Case 839, party-explicit-offset: party, round 24, offset 90, brightness 80, phase 0.08333333333333333:
+  - `down.color.hue`: `35` → `120`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- Case 840, rainbow-clipped-wrap: rainbow, round 24, offset 0, brightness 80, phase 0.99:
+  - `down.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `down.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+  - `up.color.hue`: `11.4` → `0`; segment-aware target stops at the shared boundary (§4.2).
+  - `up.transition`: `1.0` → `0.2400000000000002`; shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2).
+
+## All 31 scenes: first two actual batches
+
+These capture complete wire payloads and event times; still scenes send once. The second moving batch is evaluated at the scheduler deadline, rather than assuming nominal status.interval is the next deadline.
+
+- krampus: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- krampus: unchanged.
+- nikolaus: changed/unchanged pairs 1/1; changed/unchanged wire lamps 1/3 (pair comparison includes deadline changes).
+- nikolaus, handoff 2, `at`: `8.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- nikolaus, handoff 2, `payload.color.hue`: `42` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- nikolaus, handoff 2, `payload.color.saturation`: `80` → `95`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- nikolaus, handoff 3, `at`: `8.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- advent: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- advent: unchanged.
+- christmas: changed/unchanged pairs 1/1; changed/unchanged wire lamps 1/3 (pair comparison includes deadline changes).
+- christmas, handoff 2, `at`: `8.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- christmas, handoff 2, `payload.color.hue`: `130` → `0`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- christmas, handoff 2, `payload.color.saturation`: `90` → `95`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- christmas, handoff 3, `at`: `8.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- silent-night: changed/unchanged pairs 0/1; changed/unchanged wire lamps 0/2 (pair comparison includes deadline changes).
+- silent-night: unchanged.
+- new-year: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- new-year: unchanged.
+- winter: changed/unchanged pairs 1/1; changed/unchanged wire lamps 1/3 (pair comparison includes deadline changes).
+- winter, handoff 3, `payload.color.saturation`: `43.33333333333333` → `43.333333333333336`; segment-aware target stops at the shared boundary (§4.2).
+- carnival: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- carnival: unchanged.
+- valentine: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- valentine: unchanged.
+- easter: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- easter: unchanged.
+- halloween: changed/unchanged pairs 1/1; changed/unchanged wire lamps 1/3 (pair comparison includes deadline changes).
+- halloween, handoff 2, `at`: `8.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- halloween, handoff 2, `payload.color.hue`: `95` → `25`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- halloween, handoff 2, `payload.color.saturation`: `90` → `100`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- halloween, handoff 3, `at`: `8.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- austria: changed/unchanged pairs 1/1; changed/unchanged wire lamps 1/3 (pair comparison includes deadline changes).
+- austria, handoff 2, `at`: `8.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- austria, handoff 2, `payload.color`: `"<absent>"` → `{"hue": 0, "saturation": 100}`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- austria, handoff 2, `payload.color_temp`: `200` → `"<absent>"`; continuous degree offset and rounded positioned hard boundaries (§3, §4.3).
+- austria, handoff 3, `at`: `8.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- birthday: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- birthday: unchanged.
+- relax: changed/unchanged pairs 0/1; changed/unchanged wire lamps 0/2 (pair comparison includes deadline changes).
+- relax: unchanged.
+- read: changed/unchanged pairs 0/1; changed/unchanged wire lamps 0/2 (pair comparison includes deadline changes).
+- read: unchanged.
+- concentrate: changed/unchanged pairs 0/1; changed/unchanged wire lamps 0/2 (pair comparison includes deadline changes).
+- concentrate: unchanged.
+- energize: changed/unchanged pairs 0/1; changed/unchanged wire lamps 0/2 (pair comparison includes deadline changes).
+- energize: unchanged.
+- nightlight: changed/unchanged pairs 0/1; changed/unchanged wire lamps 0/2 (pair comparison includes deadline changes).
+- nightlight: unchanged.
+- dinner: changed/unchanged pairs 0/1; changed/unchanged wire lamps 0/2 (pair comparison includes deadline changes).
+- dinner: unchanged.
+- cosy: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- cosy: unchanged.
+- romance: changed/unchanged pairs 0/1; changed/unchanged wire lamps 0/2 (pair comparison includes deadline changes).
+- romance: unchanged.
+- movie: changed/unchanged pairs 0/1; changed/unchanged wire lamps 0/2 (pair comparison includes deadline changes).
+- movie: unchanged.
+- northern-lights: changed/unchanged pairs 2/0; changed/unchanged wire lamps 2/2 (pair comparison includes deadline changes).
+- northern-lights, handoff 1, `payload.color.saturation`: `80` → `80.0`; representation only.
+- northern-lights, handoff 3, `payload.color.saturation`: `80` → `80.0`; representation only.
+- forest: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- forest: unchanged.
+- dawn: changed/unchanged pairs 1/1; changed/unchanged wire lamps 1/3 (pair comparison includes deadline changes).
+- dawn, handoff 3, `payload.color.saturation`: `55.833333333333336` → `55.83333333333333`; segment-aware target stops at the shared boundary (§4.2).
+- fireplace: changed/unchanged pairs 0/2; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- fireplace: unchanged.
+- sea: changed/unchanged pairs 2/0; changed/unchanged wire lamps 4/0 (pair comparison includes deadline changes).
+- sea, handoff 0, `payload.color.saturation`: `100` → `100.0`; representation only.
+- sea, handoff 1, `payload.color.saturation`: `100` → `100.0`; representation only.
+- sea, handoff 2, `payload.color.saturation`: `100` → `100.0`; representation only.
+- sea, handoff 3, `payload.color.saturation`: `100` → `100.0`; representation only.
+- sunset: changed/unchanged pairs 2/0; changed/unchanged wire lamps 4/0 (pair comparison includes deadline changes).
+- sunset, handoff 0, `payload.color.saturation`: `100` → `100.0`; representation only.
+- sunset, handoff 1, `payload.color.saturation`: `100` → `100.0`; representation only.
+- sunset, handoff 2, `payload.color.saturation`: `100` → `100.0`; representation only.
+- sunset, handoff 3, `payload.color.saturation`: `100` → `100.0`; representation only.
+- rainbow: changed/unchanged pairs 2/0; changed/unchanged wire lamps 4/0 (pair comparison includes deadline changes).
+- rainbow, handoff 0, `payload.color.saturation`: `100` → `100.0`; representation only.
+- rainbow, handoff 1, `payload.color.saturation`: `100` → `100.0`; representation only.
+- rainbow, handoff 2, `payload.color.saturation`: `100` → `100.0`; representation only.
+- rainbow, handoff 3, `payload.color.saturation`: `100` → `100.0`; representation only.
+- party: changed/unchanged pairs 1/1; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- party, handoff 2, `at`: `4.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- party, handoff 3, `at`: `4.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- disco: changed/unchanged pairs 1/1; changed/unchanged wire lamps 0/4 (pair comparison includes deadline changes).
+- disco, handoff 2, `at`: `4.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+- disco, handoff 3, `at`: `4.0` → `4.0008`; next event of either lamp and rounded positions (§4.3).
+
+## Scheduler assertion changes
+
+The fixed products above cover both-lamp offsets, 3/4/8-stop offsets and wrap-rounding assertions. Party's extra u=1/12, offset 90 vector pins lower 35° → 120° with unchanged upper 0°; rainbow u=.99, round 24 pins 11.4° / 1 s → 0° / .24 s.
+Party tests now advance to the rounded authored event positions, including shifted lower events, rather than exact rational k/N times. A 90° offset may introduce an event halfway through an upper segment. Rapid settings continue to defer an extra batch that would leave less than a full second before the next event. Tests retain the batch floor, cancellation and receipt assertions.
+Baseline names, colours/order (except four-stop rainbow expansion), tempo, brightness and seasons are compared against the immutable source data. R4 rounding shifts are listed above; no additional aesthetic changes are intended.
+
+## Exhaustive scheduler comparison
+
+Each indexed observation has its full old/new clock, phase, next deadline and wire handoffs in the machine-readable manifest. Both original rational inputs and authored decimal event inputs are retained. The rapid authored comparison uses each version's authored boundary times; other products use the same observation times.
+
+- party-delayed-ticks: 6 observations; 6 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `8.0` → `3.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `16.0` → `12.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].next_step`: `24.0` → `20.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `32.0` → `27.998400000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `48.0` → `44.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].next_step`: `56.0` → `51.998400000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-near-boundary: 5 observations; 5 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `2.0` → `2.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `2.0` → `2.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].next_step`: `4.0` → `2.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].total_handoffs`: `4` → `2`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `4.0` → `3.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `4.0` → `3.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-full-second: 4 observations; 3 changed, 1 unchanged (exhaustive complement).
+  - `[0].next_step`: `8.0` → `8.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].next_step`: `8.0` → `3.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `16.0` → `12.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-original-rational-8: 120 observations; 120 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `1.3333333333333333` → `1.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `2.6666666666666665` → `1.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].total_handoffs`: `4` → `2`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].total_handoffs`: `6` → `4`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `5.333333333333333` → `5.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].total_handoffs`: `8` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `6.666666666666666` → `5.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].total_handoffs`: `10` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].total_handoffs`: `12` → `8`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].next_step`: `9.333333333333334` → `9.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].total_handoffs`: `14` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].next_step`: `10.666666666666668` → `9.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].total_handoffs`: `16` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].total_handoffs`: `18` → `12`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].next_step`: `13.333333333333334` → `13.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].total_handoffs`: `20` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].next_step`: `14.666666666666668` → `13.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].total_handoffs`: `22` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].total_handoffs`: `24` → `16`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].next_step`: `17.333333333333332` → `17.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].total_handoffs`: `26` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].next_step`: `18.666666666666664` → `17.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].total_handoffs`: `28` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].total_handoffs`: `30` → `20`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].next_step`: `21.333333333333332` → `21.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].total_handoffs`: `32` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].next_step`: `22.666666666666664` → `21.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].total_handoffs`: `34` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].total_handoffs`: `36` → `24`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].next_step`: `25.333333333333332` → `25.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].total_handoffs`: `38` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].next_step`: `26.666666666666664` → `25.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].total_handoffs`: `40` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].total_handoffs`: `42` → `28`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].next_step`: `29.333333333333332` → `29.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].total_handoffs`: `44` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].next_step`: `30.666666666666664` → `29.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].total_handoffs`: `46` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].total_handoffs`: `48` → `32`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].next_step`: `33.333333333333336` → `33.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].total_handoffs`: `50` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].next_step`: `34.66666666666667` → `33.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].total_handoffs`: `52` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].total_handoffs`: `54` → `36`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].next_step`: `37.333333333333336` → `37.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].total_handoffs`: `56` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].next_step`: `38.66666666666667` → `37.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].total_handoffs`: `58` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].total_handoffs`: `60` → `40`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].next_step`: `41.333333333333336` → `41.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].total_handoffs`: `62` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].next_step`: `42.66666666666667` → `41.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].total_handoffs`: `64` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].total_handoffs`: `66` → `44`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].next_step`: `45.333333333333336` → `45.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].total_handoffs`: `68` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].next_step`: `46.66666666666667` → `45.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].total_handoffs`: `70` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].total_handoffs`: `72` → `48`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].next_step`: `49.333333333333336` → `49.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].total_handoffs`: `74` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].next_step`: `50.66666666666667` → `49.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].total_handoffs`: `76` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].total_handoffs`: `78` → `52`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].next_step`: `53.333333333333336` → `53.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].total_handoffs`: `80` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].next_step`: `54.66666666666667` → `53.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].total_handoffs`: `82` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].total_handoffs`: `84` → `56`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].next_step`: `57.333333333333336` → `57.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].total_handoffs`: `86` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].next_step`: `58.66666666666667` → `57.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].total_handoffs`: `88` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].total_handoffs`: `90` → `60`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].next_step`: `61.333333333333336` → `61.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].total_handoffs`: `92` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].next_step`: `62.66666666666667` → `61.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].total_handoffs`: `94` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].total_handoffs`: `96` → `64`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].next_step`: `65.33333333333333` → `65.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].total_handoffs`: `98` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].next_step`: `66.66666666666666` → `65.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].total_handoffs`: `100` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].total_handoffs`: `102` → `68`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].next_step`: `69.33333333333333` → `69.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].total_handoffs`: `104` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].next_step`: `70.66666666666666` → `69.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].total_handoffs`: `106` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].total_handoffs`: `108` → `72`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].next_step`: `73.33333333333333` → `73.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].total_handoffs`: `110` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].next_step`: `74.66666666666666` → `73.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].total_handoffs`: `112` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].total_handoffs`: `114` → `76`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].next_step`: `77.33333333333333` → `77.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].total_handoffs`: `116` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].next_step`: `78.66666666666666` → `77.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].total_handoffs`: `118` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].total_handoffs`: `120` → `80`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].next_step`: `81.33333333333333` → `81.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].total_handoffs`: `122` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].next_step`: `82.66666666666666` → `81.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].total_handoffs`: `124` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].total_handoffs`: `126` → `84`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].next_step`: `85.33333333333333` → `85.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].total_handoffs`: `128` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].next_step`: `86.66666666666666` → `85.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].total_handoffs`: `130` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].total_handoffs`: `132` → `88`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].next_step`: `89.33333333333333` → `89.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].total_handoffs`: `134` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].next_step`: `90.66666666666666` → `89.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].total_handoffs`: `136` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].total_handoffs`: `138` → `92`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].next_step`: `93.33333333333333` → `93.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].total_handoffs`: `140` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].next_step`: `94.66666666666666` → `93.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].total_handoffs`: `142` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].total_handoffs`: `144` → `96`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].next_step`: `97.33333333333333` → `97.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].total_handoffs`: `146` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].next_step`: `98.66666666666666` → `97.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].total_handoffs`: `148` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].total_handoffs`: `150` → `100`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].next_step`: `101.33333333333333` → `101.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].total_handoffs`: `152` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].next_step`: `102.66666666666666` → `101.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].total_handoffs`: `154` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].total_handoffs`: `156` → `104`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].next_step`: `105.33333333333333` → `105.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].total_handoffs`: `158` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].next_step`: `106.66666666666666` → `105.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].total_handoffs`: `160` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].total_handoffs`: `162` → `108`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].next_step`: `109.33333333333333` → `109.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].total_handoffs`: `164` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].next_step`: `110.66666666666666` → `109.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].total_handoffs`: `166` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].total_handoffs`: `168` → `112`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].next_step`: `113.33333333333333` → `113.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].total_handoffs`: `170` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].next_step`: `114.66666666666666` → `113.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].total_handoffs`: `172` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].total_handoffs`: `174` → `116`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].next_step`: `117.33333333333333` → `117.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].total_handoffs`: `176` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].next_step`: `118.66666666666666` → `117.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].total_handoffs`: `178` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].total_handoffs`: `180` → `120`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].next_step`: `121.33333333333333` → `121.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].total_handoffs`: `182` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].next_step`: `122.66666666666666` → `121.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].total_handoffs`: `184` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].total_handoffs`: `186` → `124`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].next_step`: `125.33333333333333` → `125.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].total_handoffs`: `188` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].next_step`: `126.66666666666666` → `125.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].total_handoffs`: `190` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].total_handoffs`: `192` → `128`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].next_step`: `129.33333333333334` → `129.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].total_handoffs`: `194` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].next_step`: `130.66666666666669` → `129.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].total_handoffs`: `196` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].total_handoffs`: `198` → `132`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].next_step`: `133.33333333333334` → `133.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].total_handoffs`: `200` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].next_step`: `134.66666666666669` → `133.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].total_handoffs`: `202` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].total_handoffs`: `204` → `136`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].next_step`: `137.33333333333334` → `137.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].total_handoffs`: `206` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].next_step`: `138.66666666666669` → `137.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].total_handoffs`: `208` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].total_handoffs`: `210` → `140`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].next_step`: `141.33333333333334` → `141.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].total_handoffs`: `212` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].next_step`: `142.66666666666669` → `141.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].total_handoffs`: `214` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].total_handoffs`: `216` → `144`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].next_step`: `145.33333333333334` → `145.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].total_handoffs`: `218` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].next_step`: `146.66666666666669` → `145.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].total_handoffs`: `220` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].total_handoffs`: `222` → `148`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].next_step`: `149.33333333333334` → `149.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].total_handoffs`: `224` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].next_step`: `150.66666666666669` → `149.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].total_handoffs`: `226` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].total_handoffs`: `228` → `152`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].next_step`: `153.33333333333334` → `153.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].total_handoffs`: `230` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].next_step`: `154.66666666666669` → `153.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].total_handoffs`: `232` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].total_handoffs`: `234` → `156`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].next_step`: `157.33333333333334` → `157.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].total_handoffs`: `236` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].next_step`: `158.66666666666669` → `157.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].total_handoffs`: `238` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].total_handoffs`: `240` → `160`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-authored-decimal-8: 120 observations; 120 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `1.3333333333333333` → `1.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `2.6666666666666665` → `2.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].next_step`: `2.6666666666666665` → `4.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].total_handoffs`: `4` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `5.333333333333333` → `5.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].total_handoffs`: `6` → `8`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `6.666666666666666` → `6.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].total_handoffs`: `8` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].next_step`: `6.666666666666666` → `8.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].total_handoffs`: `8` → `12`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].next_step`: `9.333333333333334` → `9.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].total_handoffs`: `10` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].next_step`: `10.666666666666668` → `10.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].total_handoffs`: `12` → `16`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].next_step`: `10.666666666666668` → `12.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].total_handoffs`: `12` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].next_step`: `13.333333333333334` → `13.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].total_handoffs`: `14` → `20`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].next_step`: `14.666666666666666` → `14.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].total_handoffs`: `16` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].next_step`: `14.666666666666666` → `16.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].total_handoffs`: `16` → `24`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].next_step`: `17.333333333333332` → `17.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].total_handoffs`: `18` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].next_step`: `18.666666666666668` → `18.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].total_handoffs`: `20` → `28`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].next_step`: `18.666666666666668` → `20.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].total_handoffs`: `20` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].next_step`: `21.333333333333332` → `21.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].total_handoffs`: `22` → `32`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].next_step`: `22.666666666666668` → `22.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].total_handoffs`: `24` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].next_step`: `22.666666666666668` → `24.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].total_handoffs`: `24` → `36`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].next_step`: `25.333333333333332` → `25.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].total_handoffs`: `26` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].next_step`: `26.666666666666668` → `26.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].total_handoffs`: `28` → `40`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].next_step`: `26.666666666666668` → `28.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].total_handoffs`: `28` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].next_step`: `29.333333333333332` → `29.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].total_handoffs`: `30` → `44`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].next_step`: `30.666666666666668` → `30.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].total_handoffs`: `32` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].next_step`: `30.666666666666668` → `32.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].total_handoffs`: `32` → `48`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].next_step`: `33.333333333333336` → `33.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].total_handoffs`: `34` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].next_step`: `34.666666666666664` → `34.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].total_handoffs`: `36` → `52`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].next_step`: `34.666666666666664` → `36.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].total_handoffs`: `36` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].next_step`: `37.333333333333336` → `37.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].total_handoffs`: `38` → `56`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].next_step`: `38.666666666666664` → `38.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].total_handoffs`: `40` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].next_step`: `38.666666666666664` → `40.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].total_handoffs`: `40` → `60`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].next_step`: `41.333333333333336` → `41.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].total_handoffs`: `42` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].next_step`: `42.666666666666664` → `42.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].total_handoffs`: `44` → `64`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].next_step`: `42.666666666666664` → `44.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].total_handoffs`: `44` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].next_step`: `45.333333333333336` → `45.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].total_handoffs`: `46` → `68`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].next_step`: `46.666666666666664` → `46.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].total_handoffs`: `48` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].next_step`: `46.666666666666664` → `48.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].total_handoffs`: `48` → `72`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].next_step`: `49.333333333333336` → `49.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].total_handoffs`: `50` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].next_step`: `50.666666666666664` → `50.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].total_handoffs`: `52` → `76`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].next_step`: `50.666666666666664` → `52.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].total_handoffs`: `52` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].next_step`: `53.333333333333336` → `53.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].total_handoffs`: `54` → `80`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].next_step`: `54.666666666666664` → `54.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].total_handoffs`: `56` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].next_step`: `54.666666666666664` → `56.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].total_handoffs`: `56` → `84`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].next_step`: `57.333333333333336` → `57.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].total_handoffs`: `58` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].next_step`: `58.666666666666664` → `58.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].total_handoffs`: `60` → `88`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].next_step`: `58.666666666666664` → `60.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].total_handoffs`: `60` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].next_step`: `61.333333333333336` → `61.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].total_handoffs`: `62` → `92`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].next_step`: `62.666666666666664` → `62.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].total_handoffs`: `64` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].next_step`: `62.666666666666664` → `64.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].total_handoffs`: `64` → `96`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].next_step`: `65.33333333333333` → `65.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].total_handoffs`: `66` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].next_step`: `66.66666666666667` → `66.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].total_handoffs`: `68` → `100`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].next_step`: `66.66666666666667` → `68.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].total_handoffs`: `68` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].next_step`: `69.33333333333333` → `69.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].total_handoffs`: `70` → `104`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].next_step`: `70.66666666666667` → `70.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].total_handoffs`: `72` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].next_step`: `70.66666666666667` → `72.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].total_handoffs`: `72` → `108`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].next_step`: `73.33333333333333` → `73.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].total_handoffs`: `74` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].next_step`: `74.66666666666667` → `74.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].total_handoffs`: `76` → `112`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].next_step`: `74.66666666666667` → `76.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].total_handoffs`: `76` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].next_step`: `77.33333333333333` → `77.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].total_handoffs`: `78` → `116`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].next_step`: `78.66666666666667` → `78.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].total_handoffs`: `80` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].next_step`: `78.66666666666667` → `80.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].total_handoffs`: `80` → `120`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].next_step`: `81.33333333333333` → `81.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].total_handoffs`: `82` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].next_step`: `82.66666666666667` → `82.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].total_handoffs`: `84` → `124`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].next_step`: `82.66666666666667` → `84.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].total_handoffs`: `84` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].next_step`: `85.33333333333333` → `85.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].total_handoffs`: `86` → `128`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].next_step`: `86.66666666666667` → `86.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].total_handoffs`: `88` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].next_step`: `86.66666666666667` → `88.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].total_handoffs`: `88` → `132`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].next_step`: `89.33333333333333` → `89.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].total_handoffs`: `90` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].next_step`: `90.66666666666667` → `90.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].total_handoffs`: `92` → `136`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].next_step`: `90.66666666666667` → `92.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].total_handoffs`: `92` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].next_step`: `93.33333333333333` → `93.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].total_handoffs`: `94` → `140`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].next_step`: `94.66666666666667` → `94.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].total_handoffs`: `96` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].next_step`: `94.66666666666667` → `96.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].total_handoffs`: `96` → `144`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].next_step`: `97.33333333333333` → `97.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].total_handoffs`: `98` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].next_step`: `98.66666666666667` → `98.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].total_handoffs`: `100` → `148`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].next_step`: `98.66666666666667` → `100.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].total_handoffs`: `100` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].next_step`: `101.33333333333333` → `101.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].total_handoffs`: `102` → `152`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].next_step`: `102.66666666666667` → `102.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].total_handoffs`: `104` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].next_step`: `102.66666666666667` → `104.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].total_handoffs`: `104` → `156`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].next_step`: `105.33333333333333` → `105.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].total_handoffs`: `106` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].next_step`: `106.66666666666667` → `106.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].total_handoffs`: `108` → `160`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].next_step`: `106.66666666666667` → `108.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].total_handoffs`: `108` → `162`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].next_step`: `109.33333333333333` → `109.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].total_handoffs`: `110` → `164`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].next_step`: `110.66666666666667` → `110.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].total_handoffs`: `112` → `166`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].next_step`: `110.66666666666667` → `112.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].total_handoffs`: `112` → `168`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].next_step`: `113.33333333333333` → `113.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].total_handoffs`: `114` → `170`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].next_step`: `114.66666666666667` → `114.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].total_handoffs`: `116` → `172`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].next_step`: `114.66666666666667` → `116.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].total_handoffs`: `116` → `174`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].next_step`: `117.33333333333333` → `117.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].total_handoffs`: `118` → `176`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].next_step`: `118.66666666666667` → `118.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].total_handoffs`: `120` → `178`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].next_step`: `118.66666666666667` → `120.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].total_handoffs`: `120` → `180`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].next_step`: `121.33333333333333` → `121.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].total_handoffs`: `122` → `182`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].next_step`: `122.66666666666667` → `122.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].total_handoffs`: `124` → `184`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].next_step`: `122.66666666666667` → `124.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].total_handoffs`: `124` → `186`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].next_step`: `125.33333333333333` → `125.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].total_handoffs`: `126` → `188`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].next_step`: `126.66666666666667` → `126.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].total_handoffs`: `128` → `190`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].next_step`: `126.66666666666667` → `128.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].total_handoffs`: `128` → `192`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].next_step`: `129.33333333333334` → `129.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].total_handoffs`: `130` → `194`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].next_step`: `130.66666666666666` → `130.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].total_handoffs`: `132` → `196`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].next_step`: `130.66666666666666` → `132.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].total_handoffs`: `132` → `198`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].next_step`: `133.33333333333334` → `133.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].total_handoffs`: `134` → `200`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].next_step`: `134.66666666666666` → `134.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].total_handoffs`: `136` → `202`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].next_step`: `134.66666666666666` → `136.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].total_handoffs`: `136` → `204`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].next_step`: `137.33333333333334` → `137.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].total_handoffs`: `138` → `206`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].next_step`: `138.66666666666666` → `138.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].total_handoffs`: `140` → `208`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].next_step`: `138.66666666666666` → `140.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].total_handoffs`: `140` → `210`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].next_step`: `141.33333333333334` → `141.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].total_handoffs`: `142` → `212`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].next_step`: `142.66666666666666` → `142.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].total_handoffs`: `144` → `214`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].next_step`: `142.66666666666666` → `144.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].total_handoffs`: `144` → `216`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].next_step`: `145.33333333333334` → `145.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].total_handoffs`: `146` → `218`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].next_step`: `146.66666666666666` → `146.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].total_handoffs`: `148` → `220`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].next_step`: `146.66666666666666` → `148.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].total_handoffs`: `148` → `222`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].next_step`: `149.33333333333334` → `149.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].total_handoffs`: `150` → `224`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].next_step`: `150.66666666666666` → `150.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].total_handoffs`: `152` → `226`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].next_step`: `150.66666666666666` → `152.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].total_handoffs`: `152` → `228`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].next_step`: `153.33333333333334` → `153.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].total_handoffs`: `154` → `230`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].next_step`: `154.66666666666666` → `154.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].total_handoffs`: `156` → `232`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].next_step`: `154.66666666666666` → `156.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].total_handoffs`: `156` → `234`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].next_step`: `157.33333333333334` → `157.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].total_handoffs`: `158` → `236`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].next_step`: `158.66666666666666` → `158.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].total_handoffs`: `160` → `238`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].next_step`: `158.66666666666666` → `160.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].total_handoffs`: `160` → `240`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-original-rational-12: 120 observations; 120 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `2.0` → `2.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `4.0` → `2.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].total_handoffs`: `4` → `2`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].total_handoffs`: `6` → `4`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `8.0` → `8.000399999999999`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].total_handoffs`: `8` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `10.0` → `8.000399999999999`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].total_handoffs`: `10` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].total_handoffs`: `12` → `8`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].next_step`: `14.0` → `14.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].total_handoffs`: `14` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].next_step`: `16.0` → `14.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].total_handoffs`: `16` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].next_step`: `18.0` → `18.000000000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].total_handoffs`: `18` → `12`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].next_step`: `20.0` → `20.000400000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].total_handoffs`: `20` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].next_step`: `22.0` → `20.000400000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].total_handoffs`: `22` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].next_step`: `24.0` → `24.000000000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].total_handoffs`: `24` → `16`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].next_step`: `26.0` → `26.000400000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].total_handoffs`: `26` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].next_step`: `28.0` → `26.000400000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].total_handoffs`: `28` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].next_step`: `30.0` → `30.000000000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].total_handoffs`: `30` → `20`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].next_step`: `32.0` → `32.000400000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].total_handoffs`: `32` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].next_step`: `34.0` → `32.000400000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].total_handoffs`: `34` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].next_step`: `36.0` → `36.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].total_handoffs`: `36` → `24`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].next_step`: `38.0` → `38.000400000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].total_handoffs`: `38` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].next_step`: `40.0` → `38.000400000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].total_handoffs`: `40` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].next_step`: `42.0` → `42.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].total_handoffs`: `42` → `28`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].next_step`: `44.0` → `44.000400000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].total_handoffs`: `44` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].next_step`: `46.0` → `44.000400000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].total_handoffs`: `46` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].next_step`: `48.0` → `48.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].total_handoffs`: `48` → `32`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].next_step`: `50.0` → `50.000400000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].total_handoffs`: `50` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].next_step`: `52.0` → `50.000400000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].total_handoffs`: `52` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].next_step`: `54.0` → `54.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].total_handoffs`: `54` → `36`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].next_step`: `56.0` → `56.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].total_handoffs`: `56` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].next_step`: `58.0` → `56.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].total_handoffs`: `58` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].next_step`: `60.0` → `60.000000000000014`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].total_handoffs`: `60` → `40`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].next_step`: `62.0` → `62.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].total_handoffs`: `62` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].next_step`: `64.0` → `62.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].total_handoffs`: `64` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].next_step`: `66.0` → `66.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].total_handoffs`: `66` → `44`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].next_step`: `68.0` → `68.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].total_handoffs`: `68` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].next_step`: `70.0` → `68.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].total_handoffs`: `70` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].next_step`: `72.0` → `72.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].total_handoffs`: `72` → `48`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].next_step`: `74.0` → `74.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].total_handoffs`: `74` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].next_step`: `76.0` → `74.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].total_handoffs`: `76` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].next_step`: `78.0` → `78.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].total_handoffs`: `78` → `52`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].next_step`: `80.0` → `80.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].total_handoffs`: `80` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].next_step`: `82.0` → `80.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].total_handoffs`: `82` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].next_step`: `84.0` → `84.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].total_handoffs`: `84` → `56`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].next_step`: `86.0` → `86.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].total_handoffs`: `86` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].next_step`: `88.0` → `86.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].total_handoffs`: `88` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].next_step`: `90.0` → `90.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].total_handoffs`: `90` → `60`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].next_step`: `92.0` → `92.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].total_handoffs`: `92` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].next_step`: `94.0` → `92.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].total_handoffs`: `94` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].next_step`: `96.0` → `96.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].total_handoffs`: `96` → `64`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].next_step`: `98.0` → `98.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].total_handoffs`: `98` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].next_step`: `100.0` → `98.00040000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].total_handoffs`: `100` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].next_step`: `102.0` → `102.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].total_handoffs`: `102` → `68`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].next_step`: `104.0` → `104.00040000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].total_handoffs`: `104` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].next_step`: `106.0` → `104.00040000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].total_handoffs`: `106` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].next_step`: `108.0` → `108.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].total_handoffs`: `108` → `72`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].next_step`: `110.0` → `110.00040000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].total_handoffs`: `110` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].next_step`: `112.0` → `110.00040000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].total_handoffs`: `112` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].next_step`: `114.0` → `114.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].total_handoffs`: `114` → `76`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].next_step`: `116.0` → `116.00040000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].total_handoffs`: `116` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].next_step`: `118.0` → `116.00040000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].total_handoffs`: `118` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].next_step`: `120.0` → `120.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].total_handoffs`: `120` → `80`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].next_step`: `122.0` → `122.00040000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].total_handoffs`: `122` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].next_step`: `124.0` → `122.00040000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].total_handoffs`: `124` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].next_step`: `126.0` → `126.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].total_handoffs`: `126` → `84`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].next_step`: `128.0` → `128.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].total_handoffs`: `128` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].next_step`: `130.0` → `128.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].total_handoffs`: `130` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].next_step`: `132.0` → `132.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].total_handoffs`: `132` → `88`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].next_step`: `134.0` → `134.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].total_handoffs`: `134` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].next_step`: `136.0` → `134.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].total_handoffs`: `136` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].next_step`: `138.0` → `138.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].total_handoffs`: `138` → `92`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].next_step`: `140.0` → `140.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].total_handoffs`: `140` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].next_step`: `142.0` → `140.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].total_handoffs`: `142` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].next_step`: `144.0` → `144.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].total_handoffs`: `144` → `96`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].next_step`: `146.0` → `146.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].total_handoffs`: `146` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].next_step`: `148.0` → `146.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].total_handoffs`: `148` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].next_step`: `150.0` → `150.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].total_handoffs`: `150` → `100`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].next_step`: `152.0` → `152.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].total_handoffs`: `152` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].next_step`: `154.0` → `152.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].total_handoffs`: `154` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].next_step`: `156.0` → `156.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].total_handoffs`: `156` → `104`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].next_step`: `158.0` → `158.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].total_handoffs`: `158` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].next_step`: `160.0` → `158.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].total_handoffs`: `160` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].next_step`: `162.0` → `162.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].total_handoffs`: `162` → `108`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].next_step`: `164.0` → `164.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].total_handoffs`: `164` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].next_step`: `166.0` → `164.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].total_handoffs`: `166` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].next_step`: `168.0` → `168.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].total_handoffs`: `168` → `112`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].next_step`: `170.0` → `170.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].total_handoffs`: `170` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].next_step`: `172.0` → `170.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].total_handoffs`: `172` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].next_step`: `174.0` → `174.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].total_handoffs`: `174` → `116`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].next_step`: `176.0` → `176.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].total_handoffs`: `176` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].next_step`: `178.0` → `176.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].total_handoffs`: `178` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].next_step`: `180.0` → `180.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].total_handoffs`: `180` → `120`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].next_step`: `182.0` → `182.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].total_handoffs`: `182` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].next_step`: `184.0` → `182.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].total_handoffs`: `184` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].next_step`: `186.0` → `186.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].total_handoffs`: `186` → `124`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].next_step`: `188.0` → `188.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].total_handoffs`: `188` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].next_step`: `190.0` → `188.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].total_handoffs`: `190` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].next_step`: `192.0` → `192.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].total_handoffs`: `192` → `128`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].next_step`: `194.0` → `194.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].total_handoffs`: `194` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].next_step`: `196.0` → `194.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].total_handoffs`: `196` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].next_step`: `198.0` → `198.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].total_handoffs`: `198` → `132`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].next_step`: `200.0` → `200.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].total_handoffs`: `200` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].next_step`: `202.0` → `200.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].total_handoffs`: `202` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].next_step`: `204.0` → `204.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].total_handoffs`: `204` → `136`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].next_step`: `206.0` → `206.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].total_handoffs`: `206` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].next_step`: `208.0` → `206.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].total_handoffs`: `208` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].next_step`: `210.0` → `210.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].total_handoffs`: `210` → `140`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].next_step`: `212.0` → `212.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].total_handoffs`: `212` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].next_step`: `214.0` → `212.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].total_handoffs`: `214` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].next_step`: `216.0` → `216.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].total_handoffs`: `216` → `144`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].next_step`: `218.0` → `218.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].total_handoffs`: `218` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].next_step`: `220.0` → `218.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].total_handoffs`: `220` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].next_step`: `222.0` → `222.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].total_handoffs`: `222` → `148`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].next_step`: `224.0` → `224.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].total_handoffs`: `224` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].next_step`: `226.0` → `224.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].total_handoffs`: `226` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].next_step`: `228.0` → `228.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].total_handoffs`: `228` → `152`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].next_step`: `230.0` → `230.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].total_handoffs`: `230` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].next_step`: `232.0` → `230.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].total_handoffs`: `232` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].next_step`: `234.0` → `234.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].total_handoffs`: `234` → `156`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].next_step`: `236.0` → `236.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].total_handoffs`: `236` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].next_step`: `238.0` → `236.00040000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].total_handoffs`: `238` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].next_step`: `240.0` → `240.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].total_handoffs`: `240` → `160`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-authored-decimal-12: 120 observations; 120 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `2.0` → `2.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `4.0` → `3.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].next_step`: `4.0` → `6.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].total_handoffs`: `4` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `8.0` → `8.000399999999999`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].total_handoffs`: `6` → `8`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `9.999999999999998` → `9.999600000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].total_handoffs`: `8` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].next_step`: `9.999999999999998` → `12.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].total_handoffs`: `8` → `12`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].next_step`: `14.0` → `14.000399999999999`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].total_handoffs`: `10` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].next_step`: `16.0` → `15.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].total_handoffs`: `12` → `16`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].next_step`: `16.0` → `18.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].total_handoffs`: `12` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].next_step`: `20.0` → `20.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].total_handoffs`: `14` → `20`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].next_step`: `22.0` → `21.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].total_handoffs`: `16` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].next_step`: `22.0` → `24.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].total_handoffs`: `16` → `24`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].next_step`: `26.0` → `26.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].total_handoffs`: `18` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].next_step`: `28.0` → `27.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].total_handoffs`: `20` → `28`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].next_step`: `28.0` → `30.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].total_handoffs`: `20` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].next_step`: `32.0` → `32.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].total_handoffs`: `22` → `32`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].next_step`: `34.0` → `33.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].total_handoffs`: `24` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].next_step`: `34.0` → `36.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].total_handoffs`: `24` → `36`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].next_step`: `38.0` → `38.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].total_handoffs`: `26` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].next_step`: `40.0` → `39.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].total_handoffs`: `28` → `40`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].next_step`: `40.0` → `42.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].total_handoffs`: `28` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].next_step`: `44.0` → `44.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].total_handoffs`: `30` → `44`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].next_step`: `46.0` → `45.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].total_handoffs`: `32` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].next_step`: `46.0` → `48.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].total_handoffs`: `32` → `48`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].next_step`: `50.0` → `50.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].total_handoffs`: `34` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].next_step`: `52.0` → `51.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].total_handoffs`: `36` → `52`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].next_step`: `52.0` → `54.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].total_handoffs`: `36` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].next_step`: `56.0` → `56.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].total_handoffs`: `38` → `56`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].next_step`: `58.0` → `57.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].total_handoffs`: `40` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].next_step`: `58.0` → `60.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].total_handoffs`: `40` → `60`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].next_step`: `62.0` → `62.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].total_handoffs`: `42` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].next_step`: `64.0` → `63.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].total_handoffs`: `44` → `64`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].next_step`: `64.0` → `66.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].total_handoffs`: `44` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].next_step`: `68.0` → `68.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].total_handoffs`: `46` → `68`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].next_step`: `70.0` → `69.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].total_handoffs`: `48` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].next_step`: `70.0` → `72.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].total_handoffs`: `48` → `72`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].next_step`: `74.0` → `74.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].total_handoffs`: `50` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].next_step`: `76.0` → `75.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].total_handoffs`: `52` → `76`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].next_step`: `76.0` → `78.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].total_handoffs`: `52` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].next_step`: `80.0` → `80.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].total_handoffs`: `54` → `80`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].next_step`: `82.0` → `81.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].total_handoffs`: `56` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].next_step`: `82.0` → `84.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].total_handoffs`: `56` → `84`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].next_step`: `86.0` → `86.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].total_handoffs`: `58` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].next_step`: `88.0` → `87.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].total_handoffs`: `60` → `88`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].next_step`: `88.0` → `90.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].total_handoffs`: `60` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].next_step`: `92.0` → `92.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].total_handoffs`: `62` → `92`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].next_step`: `94.0` → `93.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].total_handoffs`: `64` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].next_step`: `94.0` → `96.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].total_handoffs`: `64` → `96`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].next_step`: `98.0` → `98.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].total_handoffs`: `66` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].next_step`: `100.00000000000001` → `99.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].total_handoffs`: `68` → `100`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].next_step`: `100.00000000000001` → `102.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].total_handoffs`: `68` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].next_step`: `104.0` → `104.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].total_handoffs`: `70` → `104`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].next_step`: `106.00000000000001` → `105.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].total_handoffs`: `72` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].next_step`: `106.00000000000001` → `108.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].total_handoffs`: `72` → `108`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].next_step`: `110.0` → `110.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].total_handoffs`: `74` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].next_step`: `112.00000000000001` → `111.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].total_handoffs`: `76` → `112`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].next_step`: `112.00000000000001` → `114.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].total_handoffs`: `76` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].next_step`: `116.0` → `116.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].total_handoffs`: `78` → `116`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].next_step`: `118.00000000000001` → `117.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].total_handoffs`: `80` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].next_step`: `118.00000000000001` → `120.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].total_handoffs`: `80` → `120`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].next_step`: `122.0` → `122.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].total_handoffs`: `82` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].next_step`: `124.00000000000001` → `123.9996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].total_handoffs`: `84` → `124`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].next_step`: `124.00000000000001` → `126.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].total_handoffs`: `84` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].next_step`: `128.0` → `128.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].total_handoffs`: `86` → `128`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].next_step`: `130.0` → `129.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].total_handoffs`: `88` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].next_step`: `130.0` → `132.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].total_handoffs`: `88` → `132`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].next_step`: `134.0` → `134.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].total_handoffs`: `90` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].next_step`: `136.0` → `135.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].total_handoffs`: `92` → `136`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].next_step`: `136.0` → `138.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].total_handoffs`: `92` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].next_step`: `140.0` → `140.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].total_handoffs`: `94` → `140`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].next_step`: `142.0` → `141.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].total_handoffs`: `96` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].next_step`: `142.0` → `144.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].total_handoffs`: `96` → `144`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].next_step`: `146.0` → `146.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].total_handoffs`: `98` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].next_step`: `148.0` → `147.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].total_handoffs`: `100` → `148`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].next_step`: `148.0` → `150.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].total_handoffs`: `100` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].next_step`: `152.0` → `152.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].total_handoffs`: `102` → `152`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].next_step`: `154.0` → `153.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].total_handoffs`: `104` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].next_step`: `154.0` → `156.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].total_handoffs`: `104` → `156`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].next_step`: `158.0` → `158.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].total_handoffs`: `106` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].next_step`: `160.0` → `159.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].total_handoffs`: `108` → `160`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].next_step`: `160.0` → `162.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].total_handoffs`: `108` → `162`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].next_step`: `164.0` → `164.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].total_handoffs`: `110` → `164`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].next_step`: `166.0` → `165.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].total_handoffs`: `112` → `166`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].next_step`: `166.0` → `168.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].total_handoffs`: `112` → `168`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].next_step`: `170.0` → `170.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].total_handoffs`: `114` → `170`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].next_step`: `172.0` → `171.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].total_handoffs`: `116` → `172`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].next_step`: `172.0` → `174.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].total_handoffs`: `116` → `174`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].next_step`: `176.0` → `176.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].total_handoffs`: `118` → `176`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].next_step`: `178.0` → `177.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].total_handoffs`: `120` → `178`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].next_step`: `178.0` → `180.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].total_handoffs`: `120` → `180`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].next_step`: `182.0` → `182.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].total_handoffs`: `122` → `182`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].next_step`: `184.0` → `183.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].total_handoffs`: `124` → `184`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].next_step`: `184.0` → `186.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].total_handoffs`: `124` → `186`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].next_step`: `188.0` → `188.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].total_handoffs`: `126` → `188`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].next_step`: `190.0` → `189.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].total_handoffs`: `128` → `190`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].next_step`: `190.0` → `192.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].total_handoffs`: `128` → `192`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].next_step`: `194.0` → `194.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].total_handoffs`: `130` → `194`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].next_step`: `195.99999999999997` → `195.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].total_handoffs`: `132` → `196`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].next_step`: `195.99999999999997` → `198.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].total_handoffs`: `132` → `198`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].next_step`: `200.0` → `200.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].total_handoffs`: `134` → `200`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].next_step`: `201.99999999999997` → `201.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].total_handoffs`: `136` → `202`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].next_step`: `201.99999999999997` → `204.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].total_handoffs`: `136` → `204`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].next_step`: `206.0` → `206.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].total_handoffs`: `138` → `206`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].next_step`: `207.99999999999997` → `207.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].total_handoffs`: `140` → `208`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].next_step`: `207.99999999999997` → `210.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].total_handoffs`: `140` → `210`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].next_step`: `212.0` → `212.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].total_handoffs`: `142` → `212`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].next_step`: `213.99999999999997` → `213.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].total_handoffs`: `144` → `214`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].next_step`: `213.99999999999997` → `216.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].total_handoffs`: `144` → `216`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].next_step`: `218.0` → `218.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].total_handoffs`: `146` → `218`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].next_step`: `219.99999999999997` → `219.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].total_handoffs`: `148` → `220`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].next_step`: `219.99999999999997` → `222.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].total_handoffs`: `148` → `222`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].next_step`: `224.0` → `224.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].total_handoffs`: `150` → `224`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].next_step`: `225.99999999999997` → `225.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].total_handoffs`: `152` → `226`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].next_step`: `225.99999999999997` → `228.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].total_handoffs`: `152` → `228`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].next_step`: `230.0` → `230.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].total_handoffs`: `154` → `230`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].next_step`: `231.99999999999997` → `231.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].total_handoffs`: `156` → `232`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].next_step`: `231.99999999999997` → `234.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].total_handoffs`: `156` → `234`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].next_step`: `236.0` → `236.0004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].total_handoffs`: `158` → `236`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].next_step`: `237.99999999999997` → `237.99960000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].total_handoffs`: `160` → `238`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].next_step`: `237.99999999999997` → `240.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].total_handoffs`: `160` → `240`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-original-rational-48: 120 observations; 120 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `8.0` → `8.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `16.0` → `8.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].total_handoffs`: `4` → `2`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].total_handoffs`: `6` → `4`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `32.0` → `32.001599999999996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].total_handoffs`: `8` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `40.0` → `32.001599999999996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].total_handoffs`: `10` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].total_handoffs`: `12` → `8`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].next_step`: `56.0` → `56.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].total_handoffs`: `14` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].next_step`: `64.0` → `56.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].total_handoffs`: `16` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].next_step`: `72.0` → `72.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].total_handoffs`: `18` → `12`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].next_step`: `80.0` → `80.00160000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].total_handoffs`: `20` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].next_step`: `88.0` → `80.00160000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].total_handoffs`: `22` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].next_step`: `96.0` → `96.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].total_handoffs`: `24` → `16`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].next_step`: `104.0` → `104.00160000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].total_handoffs`: `26` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].next_step`: `112.0` → `104.00160000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].total_handoffs`: `28` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].next_step`: `120.0` → `120.00000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].total_handoffs`: `30` → `20`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].next_step`: `128.0` → `128.00160000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].total_handoffs`: `32` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].next_step`: `136.0` → `128.00160000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].total_handoffs`: `34` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].next_step`: `144.0` → `144.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].total_handoffs`: `36` → `24`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].next_step`: `152.0` → `152.00160000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].total_handoffs`: `38` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].next_step`: `160.0` → `152.00160000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].total_handoffs`: `40` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].next_step`: `168.0` → `168.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].total_handoffs`: `42` → `28`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].next_step`: `176.0` → `176.00160000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].total_handoffs`: `44` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].next_step`: `184.0` → `176.00160000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].total_handoffs`: `46` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].next_step`: `192.0` → `192.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].total_handoffs`: `48` → `32`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].next_step`: `200.0` → `200.00160000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].total_handoffs`: `50` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].next_step`: `208.0` → `200.00160000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].total_handoffs`: `52` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].next_step`: `216.0` → `216.00000000000003`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].total_handoffs`: `54` → `36`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].next_step`: `224.0` → `224.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].total_handoffs`: `56` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].next_step`: `232.0` → `224.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].total_handoffs`: `58` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].next_step`: `240.0` → `240.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].total_handoffs`: `60` → `40`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].next_step`: `248.0` → `248.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].total_handoffs`: `62` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].next_step`: `256.0` → `248.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].total_handoffs`: `64` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].next_step`: `264.0` → `264.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].total_handoffs`: `66` → `44`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].next_step`: `272.0` → `272.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].total_handoffs`: `68` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].next_step`: `280.0` → `272.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].total_handoffs`: `70` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].next_step`: `288.0` → `288.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].total_handoffs`: `72` → `48`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].next_step`: `296.0` → `296.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].total_handoffs`: `74` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].next_step`: `304.0` → `296.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].total_handoffs`: `76` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].next_step`: `312.0` → `312.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].total_handoffs`: `78` → `52`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].next_step`: `320.0` → `320.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].total_handoffs`: `80` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].next_step`: `328.0` → `320.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].total_handoffs`: `82` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].next_step`: `336.0` → `336.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].total_handoffs`: `84` → `56`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].next_step`: `344.0` → `344.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].total_handoffs`: `86` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].next_step`: `352.0` → `344.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].total_handoffs`: `88` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].next_step`: `360.0` → `360.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].total_handoffs`: `90` → `60`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].next_step`: `368.0` → `368.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].total_handoffs`: `92` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].next_step`: `376.0` → `368.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].total_handoffs`: `94` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].next_step`: `384.0` → `384.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].total_handoffs`: `96` → `64`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].next_step`: `392.0` → `392.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].total_handoffs`: `98` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].next_step`: `400.0` → `392.00160000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].total_handoffs`: `100` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].next_step`: `408.0` → `408.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].total_handoffs`: `102` → `68`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].next_step`: `416.0` → `416.0016000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].total_handoffs`: `104` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].next_step`: `424.0` → `416.0016000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].total_handoffs`: `106` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].next_step`: `432.0` → `432.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].total_handoffs`: `108` → `72`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].next_step`: `440.0` → `440.0016000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].total_handoffs`: `110` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].next_step`: `448.0` → `440.0016000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].total_handoffs`: `112` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].next_step`: `456.0` → `456.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].total_handoffs`: `114` → `76`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].next_step`: `464.0` → `464.0016000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].total_handoffs`: `116` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].next_step`: `472.0` → `464.0016000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].total_handoffs`: `118` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].next_step`: `480.0` → `480.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].total_handoffs`: `120` → `80`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].next_step`: `488.0` → `488.0016000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].total_handoffs`: `122` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].next_step`: `496.0` → `488.0016000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].total_handoffs`: `124` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].next_step`: `504.0` → `504.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].total_handoffs`: `126` → `84`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].next_step`: `512.0` → `512.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].total_handoffs`: `128` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].next_step`: `520.0` → `512.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].total_handoffs`: `130` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].next_step`: `528.0` → `528.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].total_handoffs`: `132` → `88`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].next_step`: `536.0` → `536.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].total_handoffs`: `134` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].next_step`: `544.0` → `536.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].total_handoffs`: `136` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].next_step`: `552.0` → `552.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].total_handoffs`: `138` → `92`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].next_step`: `560.0` → `560.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].total_handoffs`: `140` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].next_step`: `568.0` → `560.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].total_handoffs`: `142` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].next_step`: `576.0` → `576.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].total_handoffs`: `144` → `96`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].next_step`: `584.0` → `584.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].total_handoffs`: `146` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].next_step`: `592.0` → `584.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].total_handoffs`: `148` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].next_step`: `600.0` → `600.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].total_handoffs`: `150` → `100`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].next_step`: `608.0` → `608.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].total_handoffs`: `152` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].next_step`: `616.0` → `608.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].total_handoffs`: `154` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].next_step`: `624.0` → `624.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].total_handoffs`: `156` → `104`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].next_step`: `632.0` → `632.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].total_handoffs`: `158` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].next_step`: `640.0` → `632.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].total_handoffs`: `160` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].next_step`: `648.0` → `648.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].total_handoffs`: `162` → `108`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].next_step`: `656.0` → `656.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].total_handoffs`: `164` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].next_step`: `664.0` → `656.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].total_handoffs`: `166` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].next_step`: `672.0` → `672.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].total_handoffs`: `168` → `112`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].next_step`: `680.0` → `680.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].total_handoffs`: `170` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].next_step`: `688.0` → `680.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].total_handoffs`: `172` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].next_step`: `696.0` → `696.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].total_handoffs`: `174` → `116`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].next_step`: `704.0` → `704.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].total_handoffs`: `176` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].next_step`: `712.0` → `704.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].total_handoffs`: `178` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].next_step`: `720.0` → `720.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].total_handoffs`: `180` → `120`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].next_step`: `728.0` → `728.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].total_handoffs`: `182` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].next_step`: `736.0` → `728.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].total_handoffs`: `184` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].next_step`: `744.0` → `744.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].total_handoffs`: `186` → `124`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].next_step`: `752.0` → `752.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].total_handoffs`: `188` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].next_step`: `760.0` → `752.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].total_handoffs`: `190` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].next_step`: `768.0` → `768.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].total_handoffs`: `192` → `128`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].next_step`: `776.0` → `776.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].total_handoffs`: `194` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].next_step`: `784.0` → `776.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].total_handoffs`: `196` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].next_step`: `792.0` → `792.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].total_handoffs`: `198` → `132`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].next_step`: `800.0` → `800.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].total_handoffs`: `200` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].next_step`: `808.0` → `800.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].total_handoffs`: `202` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].next_step`: `816.0` → `816.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].total_handoffs`: `204` → `136`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].next_step`: `824.0` → `824.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].total_handoffs`: `206` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].next_step`: `832.0` → `824.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].total_handoffs`: `208` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].next_step`: `840.0` → `840.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].total_handoffs`: `210` → `140`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].next_step`: `848.0` → `848.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].total_handoffs`: `212` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].next_step`: `856.0` → `848.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].total_handoffs`: `214` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].next_step`: `864.0` → `864.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].total_handoffs`: `216` → `144`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].next_step`: `872.0` → `872.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].total_handoffs`: `218` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].next_step`: `880.0` → `872.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].total_handoffs`: `220` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].next_step`: `888.0` → `888.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].total_handoffs`: `222` → `148`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].next_step`: `896.0` → `896.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].total_handoffs`: `224` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].next_step`: `904.0` → `896.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].total_handoffs`: `226` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].next_step`: `912.0` → `912.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].total_handoffs`: `228` → `152`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].next_step`: `920.0` → `920.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].total_handoffs`: `230` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].next_step`: `928.0` → `920.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].total_handoffs`: `232` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].next_step`: `936.0` → `936.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].total_handoffs`: `234` → `156`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].next_step`: `944.0` → `944.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].total_handoffs`: `236` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].next_step`: `952.0` → `944.0016000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].total_handoffs`: `238` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].next_step`: `960.0` → `960.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].total_handoffs`: `240` → `160`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-authored-decimal-48: 120 observations; 120 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `8.0` → `8.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `16.0` → `15.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].next_step`: `16.0` → `24.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].total_handoffs`: `4` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `32.0` → `32.001599999999996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].total_handoffs`: `6` → `8`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `39.99999999999999` → `39.998400000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].total_handoffs`: `8` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].next_step`: `39.99999999999999` → `48.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].total_handoffs`: `8` → `12`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].next_step`: `56.0` → `56.001599999999996`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].total_handoffs`: `10` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].next_step`: `64.0` → `63.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].total_handoffs`: `12` → `16`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].next_step`: `64.0` → `72.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].total_handoffs`: `12` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].next_step`: `80.0` → `80.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].total_handoffs`: `14` → `20`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].next_step`: `88.0` → `87.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].total_handoffs`: `16` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].next_step`: `88.0` → `96.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].total_handoffs`: `16` → `24`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].next_step`: `104.0` → `104.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].total_handoffs`: `18` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].next_step`: `112.0` → `111.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].total_handoffs`: `20` → `28`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].next_step`: `112.0` → `120.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].total_handoffs`: `20` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].next_step`: `128.0` → `128.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].total_handoffs`: `22` → `32`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].next_step`: `136.0` → `135.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].total_handoffs`: `24` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].next_step`: `136.0` → `144.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].total_handoffs`: `24` → `36`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].next_step`: `152.0` → `152.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].total_handoffs`: `26` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].next_step`: `160.0` → `159.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].total_handoffs`: `28` → `40`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].next_step`: `160.0` → `168.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].total_handoffs`: `28` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].next_step`: `176.0` → `176.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].total_handoffs`: `30` → `44`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].next_step`: `184.0` → `183.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].total_handoffs`: `32` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].next_step`: `184.0` → `192.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].total_handoffs`: `32` → `48`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].next_step`: `200.0` → `200.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].total_handoffs`: `34` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].next_step`: `208.0` → `207.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].total_handoffs`: `36` → `52`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].next_step`: `208.0` → `216.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].total_handoffs`: `36` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].next_step`: `224.0` → `224.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].total_handoffs`: `38` → `56`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].next_step`: `232.0` → `231.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].total_handoffs`: `40` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].next_step`: `232.0` → `240.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].total_handoffs`: `40` → `60`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].next_step`: `248.0` → `248.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].total_handoffs`: `42` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].next_step`: `256.0` → `255.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].total_handoffs`: `44` → `64`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].next_step`: `256.0` → `264.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].total_handoffs`: `44` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].next_step`: `272.0` → `272.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].total_handoffs`: `46` → `68`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].next_step`: `280.0` → `279.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].total_handoffs`: `48` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].next_step`: `280.0` → `288.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].total_handoffs`: `48` → `72`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].next_step`: `296.0` → `296.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].total_handoffs`: `50` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].next_step`: `304.0` → `303.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].total_handoffs`: `52` → `76`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].next_step`: `304.0` → `312.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].total_handoffs`: `52` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].next_step`: `320.0` → `320.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].total_handoffs`: `54` → `80`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].next_step`: `328.0` → `327.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].total_handoffs`: `56` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].next_step`: `328.0` → `336.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].total_handoffs`: `56` → `84`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].next_step`: `344.0` → `344.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].total_handoffs`: `58` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].next_step`: `352.0` → `351.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].total_handoffs`: `60` → `88`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].next_step`: `352.0` → `360.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].total_handoffs`: `60` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].next_step`: `368.0` → `368.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].total_handoffs`: `62` → `92`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].next_step`: `376.0` → `375.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].total_handoffs`: `64` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].next_step`: `376.0` → `384.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].total_handoffs`: `64` → `96`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].next_step`: `392.0` → `392.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].total_handoffs`: `66` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].next_step`: `400.00000000000006` → `399.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].total_handoffs`: `68` → `100`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].next_step`: `400.00000000000006` → `408.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].total_handoffs`: `68` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].next_step`: `416.0` → `416.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].total_handoffs`: `70` → `104`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].next_step`: `424.00000000000006` → `423.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].total_handoffs`: `72` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].next_step`: `424.00000000000006` → `432.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].total_handoffs`: `72` → `108`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].next_step`: `440.0` → `440.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].total_handoffs`: `74` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].next_step`: `448.00000000000006` → `447.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].total_handoffs`: `76` → `112`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].next_step`: `448.00000000000006` → `456.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].total_handoffs`: `76` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].next_step`: `464.0` → `464.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].total_handoffs`: `78` → `116`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].next_step`: `472.00000000000006` → `471.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].total_handoffs`: `80` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].next_step`: `472.00000000000006` → `480.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].total_handoffs`: `80` → `120`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].next_step`: `488.0` → `488.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].total_handoffs`: `82` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].next_step`: `496.00000000000006` → `495.9984`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].total_handoffs`: `84` → `124`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].next_step`: `496.00000000000006` → `504.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].total_handoffs`: `84` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].next_step`: `512.0` → `512.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].total_handoffs`: `86` → `128`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].next_step`: `520.0` → `519.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].total_handoffs`: `88` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].next_step`: `520.0` → `528.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].total_handoffs`: `88` → `132`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].next_step`: `536.0` → `536.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].total_handoffs`: `90` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].next_step`: `544.0` → `543.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].total_handoffs`: `92` → `136`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].next_step`: `544.0` → `552.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].total_handoffs`: `92` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].next_step`: `560.0` → `560.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].total_handoffs`: `94` → `140`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].next_step`: `568.0` → `567.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].total_handoffs`: `96` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].next_step`: `568.0` → `576.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].total_handoffs`: `96` → `144`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].next_step`: `584.0` → `584.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].total_handoffs`: `98` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].next_step`: `592.0` → `591.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].total_handoffs`: `100` → `148`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].next_step`: `592.0` → `600.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].total_handoffs`: `100` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].next_step`: `608.0` → `608.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].total_handoffs`: `102` → `152`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].next_step`: `616.0` → `615.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].total_handoffs`: `104` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].next_step`: `616.0` → `624.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].total_handoffs`: `104` → `156`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].next_step`: `632.0` → `632.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].total_handoffs`: `106` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].next_step`: `640.0` → `639.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].total_handoffs`: `108` → `160`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].next_step`: `640.0` → `648.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].total_handoffs`: `108` → `162`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].next_step`: `656.0` → `656.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].total_handoffs`: `110` → `164`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].next_step`: `664.0` → `663.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].total_handoffs`: `112` → `166`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].next_step`: `664.0` → `672.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].total_handoffs`: `112` → `168`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].next_step`: `680.0` → `680.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].total_handoffs`: `114` → `170`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].next_step`: `688.0` → `687.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].total_handoffs`: `116` → `172`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].next_step`: `688.0` → `696.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].total_handoffs`: `116` → `174`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].next_step`: `704.0` → `704.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].total_handoffs`: `118` → `176`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].next_step`: `712.0` → `711.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].total_handoffs`: `120` → `178`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].next_step`: `712.0` → `720.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].total_handoffs`: `120` → `180`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].next_step`: `728.0` → `728.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].total_handoffs`: `122` → `182`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].next_step`: `736.0` → `735.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].total_handoffs`: `124` → `184`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].next_step`: `736.0` → `744.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].total_handoffs`: `124` → `186`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].next_step`: `752.0` → `752.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].total_handoffs`: `126` → `188`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].next_step`: `760.0` → `759.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].total_handoffs`: `128` → `190`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].next_step`: `760.0` → `768.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].total_handoffs`: `128` → `192`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].next_step`: `776.0` → `776.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].total_handoffs`: `130` → `194`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].next_step`: `783.9999999999999` → `783.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].total_handoffs`: `132` → `196`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].next_step`: `783.9999999999999` → `792.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].total_handoffs`: `132` → `198`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].next_step`: `800.0` → `800.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].total_handoffs`: `134` → `200`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].next_step`: `807.9999999999999` → `807.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].total_handoffs`: `136` → `202`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].next_step`: `807.9999999999999` → `816.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].total_handoffs`: `136` → `204`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].next_step`: `824.0` → `824.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].total_handoffs`: `138` → `206`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].next_step`: `831.9999999999999` → `831.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].total_handoffs`: `140` → `208`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].next_step`: `831.9999999999999` → `840.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].total_handoffs`: `140` → `210`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].next_step`: `848.0` → `848.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].total_handoffs`: `142` → `212`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].next_step`: `855.9999999999999` → `855.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].total_handoffs`: `144` → `214`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].next_step`: `855.9999999999999` → `864.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].total_handoffs`: `144` → `216`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].next_step`: `872.0` → `872.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].total_handoffs`: `146` → `218`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].next_step`: `879.9999999999999` → `879.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].total_handoffs`: `148` → `220`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].next_step`: `879.9999999999999` → `888.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].total_handoffs`: `148` → `222`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].next_step`: `896.0` → `896.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].total_handoffs`: `150` → `224`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].next_step`: `903.9999999999999` → `903.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].total_handoffs`: `152` → `226`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].next_step`: `903.9999999999999` → `912.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].total_handoffs`: `152` → `228`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].next_step`: `920.0` → `920.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].total_handoffs`: `154` → `230`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].next_step`: `927.9999999999999` → `927.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].total_handoffs`: `156` → `232`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].next_step`: `927.9999999999999` → `936.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].total_handoffs`: `156` → `234`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].next_step`: `944.0` → `944.0016`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].total_handoffs`: `158` → `236`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].next_step`: `951.9999999999999` → `951.9984000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].total_handoffs`: `160` → `238`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].next_step`: `951.9999999999999` → `960.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].total_handoffs`: `160` → `240`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-original-rational-300: 120 observations; 120 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `50.0` → `50.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `100.0` → `50.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].total_handoffs`: `4` → `2`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].total_handoffs`: `6` → `4`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `200.0` → `200.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].total_handoffs`: `8` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `250.0` → `200.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].total_handoffs`: `10` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].total_handoffs`: `12` → `8`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].next_step`: `350.0` → `350.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].total_handoffs`: `14` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].next_step`: `400.0` → `350.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].total_handoffs`: `16` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].next_step`: `450.0` → `450.00000000000006`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].total_handoffs`: `18` → `12`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].next_step`: `500.0` → `500.01000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].total_handoffs`: `20` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].next_step`: `550.0` → `500.01000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].total_handoffs`: `22` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].next_step`: `600.0` → `600.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].total_handoffs`: `24` → `16`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].next_step`: `650.0` → `650.0100000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].total_handoffs`: `26` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].next_step`: `700.0` → `650.0100000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].total_handoffs`: `28` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].next_step`: `750.0` → `750.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].total_handoffs`: `30` → `20`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].next_step`: `800.0` → `800.0100000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].total_handoffs`: `32` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].next_step`: `850.0` → `800.0100000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].total_handoffs`: `34` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].next_step`: `900.0` → `900.0000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].total_handoffs`: `36` → `24`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].next_step`: `950.0` → `950.0100000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].total_handoffs`: `38` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].next_step`: `1000.0` → `950.0100000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].total_handoffs`: `40` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].next_step`: `1050.0` → `1050.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].total_handoffs`: `42` → `28`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].next_step`: `1100.0` → `1100.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].total_handoffs`: `44` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].next_step`: `1150.0` → `1100.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].total_handoffs`: `46` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].next_step`: `1200.0` → `1200.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].total_handoffs`: `48` → `32`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].next_step`: `1250.0` → `1250.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].total_handoffs`: `50` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].next_step`: `1300.0` → `1250.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].total_handoffs`: `52` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].next_step`: `1350.0` → `1350.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].total_handoffs`: `54` → `36`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].next_step`: `1400.0` → `1400.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].total_handoffs`: `56` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].next_step`: `1450.0` → `1400.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].total_handoffs`: `58` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].next_step`: `1500.0` → `1500.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].total_handoffs`: `60` → `40`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].next_step`: `1550.0` → `1550.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].total_handoffs`: `62` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].next_step`: `1600.0` → `1550.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].total_handoffs`: `64` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].next_step`: `1650.0` → `1650.0000000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].total_handoffs`: `66` → `44`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].next_step`: `1700.0` → `1700.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].total_handoffs`: `68` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].next_step`: `1750.0` → `1700.0100000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].total_handoffs`: `70` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].next_step`: `1800.0` → `1800.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].total_handoffs`: `72` → `48`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].next_step`: `1850.0` → `1850.0100000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].total_handoffs`: `74` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].next_step`: `1900.0` → `1850.0100000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].total_handoffs`: `76` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].next_step`: `1950.0` → `1950.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].total_handoffs`: `78` → `52`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].next_step`: `2000.0` → `2000.0100000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].total_handoffs`: `80` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].next_step`: `2050.0` → `2000.0100000000004`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].total_handoffs`: `82` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].next_step`: `2100.0` → `2100.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].total_handoffs`: `84` → `56`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].next_step`: `2150.0` → `2150.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].total_handoffs`: `86` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].next_step`: `2200.0` → `2150.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].total_handoffs`: `88` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].next_step`: `2250.0` → `2250.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].total_handoffs`: `90` → `60`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].next_step`: `2300.0` → `2300.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].total_handoffs`: `92` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].next_step`: `2350.0` → `2300.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].total_handoffs`: `94` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].next_step`: `2400.0` → `2400.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].total_handoffs`: `96` → `64`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].next_step`: `2450.0` → `2450.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].total_handoffs`: `98` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].next_step`: `2500.0` → `2450.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].total_handoffs`: `100` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].next_step`: `2550.0` → `2550.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].total_handoffs`: `102` → `68`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].next_step`: `2600.0` → `2600.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].total_handoffs`: `104` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].next_step`: `2650.0` → `2600.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].total_handoffs`: `106` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].next_step`: `2700.0` → `2700.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].total_handoffs`: `108` → `72`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].next_step`: `2750.0` → `2750.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].total_handoffs`: `110` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].next_step`: `2800.0` → `2750.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].total_handoffs`: `112` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].next_step`: `2850.0` → `2850.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].total_handoffs`: `114` → `76`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].next_step`: `2900.0` → `2900.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].total_handoffs`: `116` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].next_step`: `2950.0` → `2900.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].total_handoffs`: `118` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].next_step`: `3000.0` → `3000.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].total_handoffs`: `120` → `80`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].next_step`: `3050.0` → `3050.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].total_handoffs`: `122` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].next_step`: `3100.0` → `3050.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].total_handoffs`: `124` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].next_step`: `3150.0` → `3150.0000000000005`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].total_handoffs`: `126` → `84`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].next_step`: `3200.0` → `3200.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].total_handoffs`: `128` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].next_step`: `3250.0` → `3200.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].total_handoffs`: `130` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].next_step`: `3300.0` → `3300.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].total_handoffs`: `132` → `88`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].next_step`: `3350.0` → `3350.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].total_handoffs`: `134` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].next_step`: `3400.0` → `3350.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].total_handoffs`: `136` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].next_step`: `3450.0` → `3450.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].total_handoffs`: `138` → `92`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].next_step`: `3500.0` → `3500.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].total_handoffs`: `140` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].next_step`: `3550.0` → `3500.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].total_handoffs`: `142` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].next_step`: `3600.0` → `3600.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].total_handoffs`: `144` → `96`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].next_step`: `3650.0` → `3650.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].total_handoffs`: `146` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].next_step`: `3700.0` → `3650.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].total_handoffs`: `148` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].next_step`: `3750.0` → `3750.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].total_handoffs`: `150` → `100`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].next_step`: `3800.0` → `3800.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].total_handoffs`: `152` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].next_step`: `3850.0` → `3800.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].total_handoffs`: `154` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].next_step`: `3900.0` → `3900.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].total_handoffs`: `156` → `104`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].next_step`: `3950.0` → `3950.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].total_handoffs`: `158` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].next_step`: `4000.0` → `3950.0100000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].total_handoffs`: `160` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].next_step`: `4050.0` → `4050.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].total_handoffs`: `162` → `108`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].next_step`: `4100.0` → `4100.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].total_handoffs`: `164` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].next_step`: `4150.0` → `4100.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].total_handoffs`: `166` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].next_step`: `4200.0` → `4200.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].total_handoffs`: `168` → `112`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].next_step`: `4250.0` → `4250.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].total_handoffs`: `170` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].next_step`: `4300.0` → `4250.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].total_handoffs`: `172` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].next_step`: `4350.0` → `4350.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].total_handoffs`: `174` → `116`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].next_step`: `4400.0` → `4400.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].total_handoffs`: `176` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].next_step`: `4450.0` → `4400.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].total_handoffs`: `178` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].next_step`: `4500.0` → `4500.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].total_handoffs`: `180` → `120`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].next_step`: `4550.0` → `4550.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].total_handoffs`: `182` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].next_step`: `4600.0` → `4550.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].total_handoffs`: `184` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].next_step`: `4650.0` → `4650.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].total_handoffs`: `186` → `124`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].next_step`: `4700.0` → `4700.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].total_handoffs`: `188` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].next_step`: `4750.0` → `4700.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].total_handoffs`: `190` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].next_step`: `4800.0` → `4800.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].total_handoffs`: `192` → `128`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].next_step`: `4850.0` → `4850.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].total_handoffs`: `194` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].next_step`: `4900.0` → `4850.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].total_handoffs`: `196` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].next_step`: `4950.0` → `4950.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].total_handoffs`: `198` → `132`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].next_step`: `5000.0` → `5000.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].total_handoffs`: `200` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].next_step`: `5050.0` → `5000.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].total_handoffs`: `202` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].next_step`: `5100.0` → `5100.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].total_handoffs`: `204` → `136`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].next_step`: `5150.0` → `5150.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].total_handoffs`: `206` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].next_step`: `5200.0` → `5150.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].total_handoffs`: `208` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].next_step`: `5250.0` → `5250.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].total_handoffs`: `210` → `140`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].next_step`: `5300.0` → `5300.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].total_handoffs`: `212` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].next_step`: `5350.0` → `5300.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].total_handoffs`: `214` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].next_step`: `5400.0` → `5400.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].total_handoffs`: `216` → `144`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].next_step`: `5450.0` → `5450.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].total_handoffs`: `218` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].next_step`: `5500.0` → `5450.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].total_handoffs`: `220` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].next_step`: `5550.0` → `5550.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].total_handoffs`: `222` → `148`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].next_step`: `5600.0` → `5600.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].total_handoffs`: `224` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].next_step`: `5650.0` → `5600.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].total_handoffs`: `226` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].next_step`: `5700.0` → `5700.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].total_handoffs`: `228` → `152`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].next_step`: `5750.0` → `5750.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].total_handoffs`: `230` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 35, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].next_step`: `5800.0` → `5750.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].total_handoffs`: `232` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].next_step`: `5850.0` → `5850.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].total_handoffs`: `234` → `156`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].next_step`: `5900.0` → `5900.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].total_handoffs`: `236` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].handed[0]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].handed[1]`: `{"state": "ON", "brightness": 203, "color": {"hue": 280, "saturation": 100}, "transition": 0.3}` → `"<absent>"`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].next_step`: `5950.0` → `5900.010000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].total_handoffs`: `238` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].next_step`: `6000.0` → `6000.000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].total_handoffs`: `240` → `160`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-authored-decimal-300: 120 observations; 120 changed, 0 unchanged (exhaustive complement).
+  - `[0].next_step`: `50.0` → `50.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].next_step`: `100.0` → `99.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].next_step`: `100.0` → `150.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].total_handoffs`: `4` → `6`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `200.0` → `200.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].total_handoffs`: `6` → `8`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].next_step`: `249.99999999999997` → `249.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].total_handoffs`: `8` → `10`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].next_step`: `249.99999999999997` → `300.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].total_handoffs`: `8` → `12`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].next_step`: `350.0` → `350.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].total_handoffs`: `10` → `14`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].next_step`: `400.00000000000006` → `399.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].total_handoffs`: `12` → `16`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].next_step`: `400.00000000000006` → `450.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].total_handoffs`: `12` → `18`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].next_step`: `500.0` → `500.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].total_handoffs`: `14` → `20`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].next_step`: `550.0` → `549.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].total_handoffs`: `16` → `22`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].next_step`: `550.0` → `600.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].total_handoffs`: `16` → `24`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].next_step`: `650.0` → `650.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].total_handoffs`: `18` → `26`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].next_step`: `700.0` → `699.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].total_handoffs`: `20` → `28`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].next_step`: `700.0` → `750.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].total_handoffs`: `20` → `30`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].next_step`: `800.0` → `800.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].total_handoffs`: `22` → `32`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].next_step`: `850.0` → `849.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].total_handoffs`: `24` → `34`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].next_step`: `850.0` → `900.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].total_handoffs`: `24` → `36`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].next_step`: `950.0` → `950.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].total_handoffs`: `26` → `38`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].next_step`: `1000.0` → `999.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].total_handoffs`: `28` → `40`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].next_step`: `1000.0` → `1050.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].total_handoffs`: `28` → `42`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].next_step`: `1100.0` → `1100.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].total_handoffs`: `30` → `44`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].next_step`: `1150.0` → `1149.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].total_handoffs`: `32` → `46`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].next_step`: `1150.0` → `1200.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].total_handoffs`: `32` → `48`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].next_step`: `1250.0` → `1250.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[24].total_handoffs`: `34` → `50`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].next_step`: `1300.0` → `1299.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[25].total_handoffs`: `36` → `52`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].next_step`: `1300.0` → `1350.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[26].total_handoffs`: `36` → `54`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].next_step`: `1400.0` → `1400.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[27].total_handoffs`: `38` → `56`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].next_step`: `1450.0` → `1449.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[28].total_handoffs`: `40` → `58`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].next_step`: `1450.0` → `1500.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[29].total_handoffs`: `40` → `60`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].next_step`: `1550.0` → `1550.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[30].total_handoffs`: `42` → `62`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].next_step`: `1600.0` → `1599.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[31].total_handoffs`: `44` → `64`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].next_step`: `1600.0` → `1650.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[32].total_handoffs`: `44` → `66`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].next_step`: `1700.0` → `1700.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[33].total_handoffs`: `46` → `68`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].next_step`: `1750.0` → `1749.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[34].total_handoffs`: `48` → `70`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].next_step`: `1750.0` → `1800.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[35].total_handoffs`: `48` → `72`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].next_step`: `1850.0` → `1850.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[36].total_handoffs`: `50` → `74`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].next_step`: `1900.0` → `1899.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[37].total_handoffs`: `52` → `76`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].next_step`: `1900.0` → `1950.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[38].total_handoffs`: `52` → `78`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].next_step`: `2000.0` → `2000.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[39].total_handoffs`: `54` → `80`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].next_step`: `2050.0` → `2049.9900000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[40].total_handoffs`: `56` → `82`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].next_step`: `2050.0` → `2100.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[41].total_handoffs`: `56` → `84`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].next_step`: `2150.0` → `2150.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[42].total_handoffs`: `58` → `86`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].next_step`: `2199.9999999999995` → `2199.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[43].total_handoffs`: `60` → `88`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].next_step`: `2199.9999999999995` → `2250.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[44].total_handoffs`: `60` → `90`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].next_step`: `2300.0` → `2300.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[45].total_handoffs`: `62` → `92`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].next_step`: `2349.9999999999995` → `2349.9900000000002`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[46].total_handoffs`: `64` → `94`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].next_step`: `2349.9999999999995` → `2400.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[47].total_handoffs`: `64` → `96`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].next_step`: `2450.0` → `2450.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[48].total_handoffs`: `66` → `98`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].next_step`: `2500.0` → `2499.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[49].total_handoffs`: `68` → `100`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].next_step`: `2500.0` → `2550.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[50].total_handoffs`: `68` → `102`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].next_step`: `2600.0` → `2600.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[51].total_handoffs`: `70` → `104`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].next_step`: `2650.0` → `2649.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[52].total_handoffs`: `72` → `106`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].next_step`: `2650.0` → `2700.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[53].total_handoffs`: `72` → `108`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].next_step`: `2750.0` → `2750.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[54].total_handoffs`: `74` → `110`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].next_step`: `2800.0` → `2799.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[55].total_handoffs`: `76` → `112`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].next_step`: `2800.0` → `2850.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[56].total_handoffs`: `76` → `114`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].next_step`: `2900.0` → `2900.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[57].total_handoffs`: `78` → `116`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].next_step`: `2950.0` → `2949.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[58].total_handoffs`: `80` → `118`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].next_step`: `2950.0` → `3000.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[59].total_handoffs`: `80` → `120`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].next_step`: `3050.0` → `3050.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[60].total_handoffs`: `82` → `122`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].next_step`: `3100.0` → `3099.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[61].total_handoffs`: `84` → `124`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].next_step`: `3100.0` → `3150.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[62].total_handoffs`: `84` → `126`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].next_step`: `3200.0` → `3200.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[63].total_handoffs`: `86` → `128`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].next_step`: `3250.0` → `3249.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[64].total_handoffs`: `88` → `130`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].next_step`: `3250.0` → `3300.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[65].total_handoffs`: `88` → `132`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].next_step`: `3350.0` → `3350.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[66].total_handoffs`: `90` → `134`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].next_step`: `3400.0` → `3399.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[67].total_handoffs`: `92` → `136`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].next_step`: `3400.0` → `3450.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[68].total_handoffs`: `92` → `138`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].next_step`: `3500.0` → `3500.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[69].total_handoffs`: `94` → `140`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].next_step`: `3550.0` → `3549.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[70].total_handoffs`: `96` → `142`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].next_step`: `3550.0` → `3600.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[71].total_handoffs`: `96` → `144`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].next_step`: `3650.0` → `3650.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[72].total_handoffs`: `98` → `146`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].next_step`: `3700.0` → `3699.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[73].total_handoffs`: `100` → `148`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].next_step`: `3700.0` → `3750.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[74].total_handoffs`: `100` → `150`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].next_step`: `3800.0` → `3800.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[75].total_handoffs`: `102` → `152`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].next_step`: `3850.0` → `3849.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[76].total_handoffs`: `104` → `154`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].next_step`: `3850.0` → `3900.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[77].total_handoffs`: `104` → `156`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].next_step`: `3950.0` → `3950.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[78].total_handoffs`: `106` → `158`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].next_step`: `4000.0` → `3999.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[79].total_handoffs`: `108` → `160`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].next_step`: `4000.0` → `4050.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[80].total_handoffs`: `108` → `162`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].next_step`: `4100.0` → `4100.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[81].total_handoffs`: `110` → `164`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].next_step`: `4150.0` → `4149.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[82].total_handoffs`: `112` → `166`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].next_step`: `4150.0` → `4200.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[83].total_handoffs`: `112` → `168`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].next_step`: `4250.0` → `4250.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[84].total_handoffs`: `114` → `170`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].next_step`: `4300.0` → `4299.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[85].total_handoffs`: `116` → `172`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].next_step`: `4300.0` → `4350.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[86].total_handoffs`: `116` → `174`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].next_step`: `4400.0` → `4400.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[87].total_handoffs`: `118` → `176`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].next_step`: `4450.0` → `4449.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[88].total_handoffs`: `120` → `178`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].next_step`: `4450.0` → `4500.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[89].total_handoffs`: `120` → `180`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].next_step`: `4550.0` → `4550.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[90].total_handoffs`: `122` → `182`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].next_step`: `4600.0` → `4599.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[91].total_handoffs`: `124` → `184`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].next_step`: `4600.0` → `4650.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[92].total_handoffs`: `124` → `186`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].next_step`: `4700.0` → `4700.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[93].total_handoffs`: `126` → `188`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].next_step`: `4750.0` → `4749.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[94].total_handoffs`: `128` → `190`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].next_step`: `4750.0` → `4800.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[95].total_handoffs`: `128` → `192`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].next_step`: `4850.0` → `4850.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[96].total_handoffs`: `130` → `194`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].next_step`: `4899.999999999999` → `4899.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[97].total_handoffs`: `132` → `196`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].next_step`: `4899.999999999999` → `4950.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[98].total_handoffs`: `132` → `198`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].next_step`: `5000.0` → `5000.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[99].total_handoffs`: `134` → `200`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].next_step`: `5049.999999999999` → `5049.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[100].total_handoffs`: `136` → `202`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].next_step`: `5049.999999999999` → `5100.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[101].total_handoffs`: `136` → `204`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].next_step`: `5150.0` → `5150.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[102].total_handoffs`: `138` → `206`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].next_step`: `5199.999999999999` → `5199.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[103].total_handoffs`: `140` → `208`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].next_step`: `5199.999999999999` → `5250.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[104].total_handoffs`: `140` → `210`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].next_step`: `5300.0` → `5300.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[105].total_handoffs`: `142` → `212`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].next_step`: `5349.999999999999` → `5349.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[106].total_handoffs`: `144` → `214`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].next_step`: `5349.999999999999` → `5400.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[107].total_handoffs`: `144` → `216`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].next_step`: `5450.0` → `5450.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[108].total_handoffs`: `146` → `218`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].next_step`: `5499.999999999999` → `5499.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[109].total_handoffs`: `148` → `220`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].next_step`: `5499.999999999999` → `5550.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[110].total_handoffs`: `148` → `222`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].next_step`: `5600.0` → `5600.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[111].total_handoffs`: `150` → `224`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].next_step`: `5649.999999999999` → `5649.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[112].total_handoffs`: `152` → `226`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].next_step`: `5649.999999999999` → `5700.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[113].total_handoffs`: `152` → `228`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].next_step`: `5750.0` → `5750.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[114].total_handoffs`: `154` → `230`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].next_step`: `5799.999999999999` → `5799.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[115].total_handoffs`: `156` → `232`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 120, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].next_step`: `5799.999999999999` → `5850.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[116].total_handoffs`: `156` → `234`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].next_step`: `5900.0` → `5900.01`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[117].total_handoffs`: `158` → `236`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].next_step`: `5949.999999999999` → `5949.99`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[118].total_handoffs`: `160` → `238`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].handed[0]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].handed[1]`: `"<absent>"` → `{"state": "ON", "brightness": 203, "color": {"hue": 320, "saturation": 100}, "transition": 0.3}`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].next_step`: `5949.999999999999` → `6000.0`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[119].total_handoffs`: `160` → `240`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- party-rapid-settings-authored: 24 observations; 24 changed, 0 unchanged (exhaustive complement).
+  - `[0].at`: `1.3333333333333333` → `1.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[0].next_step`: `2.6666666666666665` → `2.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[0].phase`: `0.16666666666666666` → `0.1667`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].at`: `2.6666666666666665` → `2.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[1].phase`: `0.3333333333333333` → `0.3333`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[2].next_step`: `5.333333333333333` → `5.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].at`: `5.333333333333333` → `5.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].next_step`: `6.666666666666666` → `6.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[3].phase`: `0.6666666666666666` → `0.6667`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].at`: `6.666666666666667` → `6.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[4].phase`: `0.8333333333333334` → `0.8333`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[5].at`: `8.0` → `8`; representation only.
+  - `[5].next_step`: `9.333333333333334` → `9.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].at`: `9.333333333333334` → `9.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].next_step`: `10.666666666666668` → `10.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[6].phase`: `0.16666666666666674` → `0.16670000000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].at`: `10.666666666666666` → `10.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[7].phase`: `0.33333333333333326` → `0.33329999999999993`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[8].next_step`: `13.333333333333334` → `13.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].at`: `13.333333333333334` → `13.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].next_step`: `14.666666666666668` → `14.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[9].phase`: `0.6666666666666667` → `0.6667000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].at`: `14.666666666666666` → `14.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[10].phase`: `0.8333333333333333` → `0.8332999999999999`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[11].at`: `16.0` → `16`; representation only.
+  - `[11].next_step`: `17.333333333333332` → `17.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].at`: `17.333333333333332` → `17.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].next_step`: `18.666666666666664` → `18.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[12].phase`: `0.16666666666666652` → `0.16670000000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].at`: `18.666666666666668` → `18.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[13].phase`: `0.3333333333333335` → `0.33329999999999993`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[14].next_step`: `21.333333333333332` → `21.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].at`: `21.333333333333332` → `21.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].next_step`: `22.666666666666664` → `22.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[15].phase`: `0.6666666666666665` → `0.6667000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].at`: `22.666666666666668` → `22.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[16].phase`: `0.8333333333333335` → `0.8332999999999999`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[17].at`: `24.0` → `24`; representation only.
+  - `[17].next_step`: `25.333333333333332` → `25.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].at`: `25.333333333333332` → `25.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].next_step`: `26.666666666666664` → `26.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[18].phase`: `0.16666666666666652` → `0.16670000000000007`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].at`: `26.666666666666668` → `26.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[19].phase`: `0.3333333333333335` → `0.33329999999999993`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[20].next_step`: `29.333333333333332` → `29.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].at`: `29.333333333333332` → `29.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].next_step`: `30.666666666666664` → `30.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[21].phase`: `0.6666666666666665` → `0.6667000000000001`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].at`: `30.666666666666668` → `30.6664`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[22].phase`: `0.8333333333333335` → `0.8332999999999999`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+  - `[23].at`: `32.0` → `32`; representation only.
+  - `[23].next_step`: `33.333333333333336` → `33.3336`; rounded positions and next event of either lamp; extra batches defer to preserve the one-second floor (§4.3).
+- smooth-rapid-settings-floor: 6 observations; 6 changed, 0 unchanged (exhaustive complement).
+  - `[0].handed[0].color.saturation`: `100` → `100.0`; representation only.
+  - `[0].handed[1].color.saturation`: `100` → `100.0`; representation only.
+  - `[1].handed[0].color.saturation`: `100` → `100.0`; representation only.
+  - `[1].handed[1].color.saturation`: `100` → `100.0`; representation only.
+  - `[2].handed[0].color.saturation`: `100` → `100.0`; representation only.
+  - `[2].handed[1].color.saturation`: `100` → `100.0`; representation only.
+  - `[3].handed[0].color.saturation`: `100` → `100.0`; representation only.
+  - `[3].handed[1].color.saturation`: `100` → `100.0`; representation only.
+  - `[4].handed[0].color.saturation`: `100` → `100.0`; representation only.
+  - `[4].handed[1].color.saturation`: `100` → `100.0`; representation only.
+  - `[5].handed[0].color.saturation`: `100` → `100.0`; representation only.
+  - `[5].handed[1].color.saturation`: `100` → `100.0`; representation only.

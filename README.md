@@ -56,6 +56,7 @@ peer networks independently. Changing a listener does not widen either allow-lis
 | `FARBSPIEL_STATE_DIRECTORY` | `/var/lib/farbspiel` | Absolute path to an existing writable state directory. The service stores `settings.json` there and never resumes playback on load. |
 | `FARBSPIEL_TOPIC_UP` | `z2m/example/light/pendant-up` | Upper lamp's complete MQTT base topic, without `/set` or `/availability`. |
 | `FARBSPIEL_TOPIC_DOWN` | `z2m/example/light/pendant-down` | Lower lamp's complete MQTT base topic. Must differ from the upper topic. Wildcards, control characters, empty topics and trailing slashes are refused. |
+| `FARBSPIEL_DEVICE_UP`, `FARBSPIEL_DEVICE_DOWN` | Typed z2m refs derived from the corresponding topics without `z2m/` | Optional JSON objects, exactly one of `{"ieee":"0x0200000000000001"}`, `{"mac":"02:00:00:00:00:01"}`, or `{"z2m":"example/pendant-up"}`. Configure known IEEE refs explicitly; the two refs must differ and stay ordered upper/lower. Real deployment refs belong only in runtime configuration. |
 | `FARBSPIEL_PAGE_FILE` | Checkout's `service/farbspiel-page.html` | Optional immutable page path, exactly `/nix/store/<32 lowercase alphanumeric characters>-farbspiel-page.html`. Existing strict path and single-inline-script/CSP checks apply. |
 | `FARBSPIEL_SCENE_FILE` | Unset; `/scene.js` returns 404 | Optional checked self-contained scene bundle, exactly `/nix/store/<32 lowercase alphanumeric characters>-farbspiel-scene.js`, at most 4 MiB. Never serve the unbundled source as this asset. |
 
@@ -71,7 +72,8 @@ Lamp topics retain the existing protocol: publish `<base>/set`, subscribe to
 MQTT v5 noLocal subscriptions. The service must not share the two configured
 topics. There is no discovery or automatic topic rewriting.
 
-The fake accepts `--bind` (default `127.0.0.1`, IPv4 loopback only),
+The fake accepts `--contract 2` (default) or `--contract 1.1`,
+`--bind` (default `127.0.0.1`, IPv4 loopback only),
 `--farbspiel-port` and `--control-port` (both default `0`, choosing free ports;
 explicit values 0..65535). Its control listener exposes `GET /state`, `GET /calls`
 and `POST /control` with JSON. A control body selects `service: "farbspiel"`,
@@ -112,12 +114,46 @@ repository bootstrap does not download dependencies or produce that bundle.
 
 ## Contract and deployment
 
-The implemented service and fake retain the v1.1 status shape, without a
-`contract_version` discriminator. [The agreed v2 contract](docs/contract-v2.md)
-is **agreed v2, not yet implemented**. It records the future status and write
-contract; it is not evidence that v2 routes, fields or persistence guarantees
-exist today. Contract changes go through the agreed contract review process
-before implementation, with reader/fake compatibility and rollout gates intact.
+The service and default fake implement the play-settings portion of
+[the agreed v2 contract](docs/contract-v2.md): moving/still recipes with
+positioned stops; softness, loop/pingpong and direction; one shared engine;
+and the exact v2 status shape with `contract_version:2`, one pendant and
+consistent playback aliases. The German page validates that shape before
+enabling controls. Live shows the last complete sent pair; idle preview shows
+the ideal recipe rather than physical lamp readback. The mixed-colour profile
+`xy-srgb-d65-v1` is an approximation.
+
+V2 settings require `contract_version:2` and accept round 2..3600 seconds,
+brightness 1..100, offset 0..359 degrees and duration 0..1440 minutes.
+Unversioned settings retain v1.1 input keys/ranges. A scene selection applies
+its transition/plays/direction defaults for omitted fields; round and brightness
+change only when supplied. Both request formats execute the v2 engine. The
+[wire diff manifest](docs/goldens-v2-diff.md) records intentional changes to
+stepped lower offsets, rounded positions and fade targets.
+
+This is an intermediate feature-branch build. Own scenes, built-in library
+writes and favourite/chosen writes remain unimplemented and return 404.
+Their status fields contain their initial values: no hidden/own scenes,
+unedited built-ins, six factory favourites, chosen `4`, revision `0` and
+pending `false` for fresh/imported state. The default look is labelled `default`
+(accepting `warm` as an input alias) but retains the existing 427-mired command
+until the separate default-light change. These fields do not claim library
+durability or chosen-look behaviour. This intermediate producer must not be
+deployed; the combined v2 fake and dual-version reader gates remain required.
+
+`--contract 1.1` uses the frozen baseline service/page under
+`tests/fakes/v1_1/`, imported through the same fail-closed fake boundary.
+Production never imports that snapshot or selects a legacy engine. Keep this
+pin while readers support both versions; it is test evidence, not a second
+maintained production implementation.
+
+State saves use the v2 envelope. Valid unversioned settings import without
+starting playback or writing on load; the first migration save preserves a
+private, create-only `settings-v1.json` backup. Unknown/corrupt formats and v2
+snapshots containing unimplemented library data fall back to safe defaults
+without an automatic rewrite. Settings/play acknowledgments retain in-memory
+semantics; a failed background save does not undo an accepted press.
+Contract changes still go through the agreed review and rollout gates.
 
 Deployment is owned by nixcfg through an immutable pinned lightycon input.
 That module supplies deployment-specific network options, lamp topics,

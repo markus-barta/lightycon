@@ -195,6 +195,27 @@ class Requests:
 
 
 class Outcomes(Requests):
+    def test_v2_shape_controls_capture_and_legacy_refusals(self):
+        code,status=self.json_request("farbspiel","/api/status")
+        self.assertEqual(code,200)
+        self.assertEqual(status["contract_version"],2)
+        self.assertEqual(status["library_revision"],0)
+        self.assertFalse(status["library_pending"])
+        for key,value in status["lights"][0]["playback"].items():
+            self.assertEqual(value,status[key])
+        value=dict(contract_version=2,round=2,brightness=1,offset=359,duration=1,transition=25,plays="pingpong",direction="reverse",light="pendant")
+        code,status=self.farbspiel("/api/settings",value)
+        self.assertEqual(code,200)
+        self.assertEqual(status["settings"]["offset"],359)
+        self.assertEqual(self.farbspiel("/api/settings",{"transition":25})[0],400)
+        self.assertEqual(self.farbspiel("/api/start",{"contract_version":2,"light":"pendant"})[0],200)
+        self.assertEqual(self.farbspiel("/api/stop",{"contract_version":2,"look":"default"})[0],200)
+        self.assertEqual(self.fake.controller.last_end["look"],"default")
+        self.control("farbspiel",state={"settings":{"contract_version":2,"offset":45,"transition":100}})
+        self.assertEqual(self.fake.controller.settings["offset"],45)
+        calls=self.fake.calls
+        self.assertTrue(any(c.get("body")==json.dumps(value) for c in calls))
+
     def test_farbspiel_catalogue_and_validation_match_shipped_service(self):
         spec = importlib.util.spec_from_file_location("catalogue_reference", ROOT / "service/farbspiel.py")
         real = importlib.util.module_from_spec(spec)
@@ -205,7 +226,7 @@ class Outcomes(Requests):
         self.assertTrue(real.valid_programs(result["programs"]))
         self.assertEqual(len(result["programs"]), 31)
         for program in result["programs"]:
-            self.assertEqual(set(program), {"id", "names", "group", "kind", "colours", "tempo", "bri", "season"})
+            self.assertEqual(set(program), {"id", "names", "group", "kind", "colours", "tempo", "bri", "season", "transition", "plays", "direction", "edited", "targets"})
             self.assertEqual(set(program["names"]), {"en", "de"})
             for name in program["names"].values():
                 self.assertIsInstance(name, str)
@@ -421,6 +442,27 @@ class MemoryHandlerTests(Outcomes, unittest.TestCase):
 
 
 class SafetyAndContractTests(unittest.TestCase):
+    def test_frozen_v1_1_pin_and_v2_share_the_fail_closed_fake_boundary(self):
+        for contract in ("1.1","2"):
+            fake=lights.LightsFake(contract=contract)
+            try:
+                snapshot=fake.controller.status()
+                if contract=="1.1":
+                    self.assertNotIn("contract_version",snapshot)
+                    self.assertEqual(set(snapshot["settings"]),{"program","round","brightness","offset","duration","end"})
+                    self.assertEqual(snapshot["settings"]["end"],"warm")
+                    self.assertEqual(fake.f.PROGRAM_BY_ID["rainbow"]["kind"],"ring")
+                else:
+                    self.assertEqual(snapshot["contract_version"],2)
+                    self.assertEqual(len(snapshot["settings"]),10)
+                    self.assertEqual(fake.f.PROGRAM_BY_ID["rainbow"]["kind"],"moving")
+                with self.assertRaises(RuntimeError):fake.f.MQTT()
+                with self.assertRaises(RuntimeError):fake.f.serve()
+                self.assertEqual(len(snapshot["programs"]),31)
+            finally:
+                fake.close()
+        with self.assertRaises(ValueError):lights.LightsFake(contract="3")
+
     def test_environment_guards_run_before_import_or_file_access(self):
         for name in ("MQTT_HOST", "MQTT_USER", "MQTT_PASS", "MIIO_TOKEN", "AQARA_PORT", "AQARA_PAGE_FILE",
                      "AQARA_LISTEN_ADDRESSES", "FARBSPIEL_LISTEN_ADDRESSES", "FARBSPIEL_PORT",
@@ -544,7 +586,7 @@ class SafetyAndContractTests(unittest.TestCase):
                         source = source.replace(old, new)
                     (source_root / filename).write_text(source)
 
-                def load_mutant():
+                def load_mutant(contract="2"):
                     with mock.patch.object(lights, "ROOT", root):
                         return original_loader()
 

@@ -56,19 +56,28 @@ FORBIDDEN_BUNDLE_FORMS = (
 )
 
 
+def play_settings(program="rainbow", **values):
+    return f.selected_settings(program, **values)
+
+
+def sent_pair(up, down, **values):
+    defaults = play_settings(**values)
+    return dict(up=up, down=down, **{key: defaults[key] for key in f.SENT_FIELDS})
+
+
 class LegacyPayloadTests(unittest.TestCase):
     def test_rounding_at_hue_wrap_sends_zero_in_payload_and_snapshot(self):
         # These phases previously rounded to 360.0; the contract requires < 360.
         for program, phase in (("rainbow", .8749), ("sunset", .0747)):
             with self.subTest(program=program), tempfile.TemporaryDirectory() as directory:
-                settings = dict(f.DEFAULTS, program=program, round=8, offset=0)
+                settings = play_settings(program=program, round=8, offset=0)
                 payloads = f.step_payloads(settings, phase)
                 self.assertEqual([p["color"]["hue"] for p in payloads.values()], [0.0, 0.0])
                 clock = Clock()
                 client = Client(clock)
                 controller = f.Controller(client, directory, clock)
                 controller.connection(True)
-                controller.configure(settings)
+                controller.configure(dict(settings, contract_version=2))
                 controller.phase = phase
                 controller.start()
                 controller.tick()
@@ -76,16 +85,18 @@ class LegacyPayloadTests(unittest.TestCase):
                     self.assertEqual(controller.status()["now"]["sent"][lamp], f.hs(0.0))
 
     def test_payload_bytes_captured_before_catalogue_refactor(self):
-        # Captured from the unmodified service at 96825eb43 (567 pairs per id).
-        expected = {'rainbow': '95aa5c5bcb0d18ea14521b56ffffc7d1dcdec6f505211218e8f1d02360d9e73c', 'sunset': '00efb64e39691802e31ff802589194565e9dca1a2ad7f60e0a1f111eb75dee25', 'sea': 'd5bf3585bb4ebb1c674e3ac217db1854897309e54ac3dc1edb2e15f18e9c0632', 'party': '1d58578bb1e42b43b5a6adf30fe09ce724ab1654f9a3a7e6725c5784fb7a6741'}
-        for program, digest in expected.items():
-            with self.subTest(program=program):
-                payloads = [f.step_payloads(dict(f.DEFAULTS, program=program, round=seconds,
-                                               offset=offset, brightness=bri), phase)
-                            for seconds, offset, bri, phase in itertools.product(
-                                (8, 48, 300), (0, 90, 180), (5, 80, 100),
-                                (0, .125, 1/6, .25, .5, .75, .99))]
-                self.assertEqual(hashlib.sha256(json.dumps(payloads).encode()).hexdigest(), digest)
+        # Original static evidence is retained; v2 is re-captured independently.
+        baseline = json.loads((ROOT / "tests/fixtures/payloads-v1_1.json").read_text())
+        capture = json.loads((ROOT / "tests/fixtures/payloads-v2.json").read_text())
+        old_digests = {'rainbow': '95aa5c5bcb0d18ea14521b56ffffc7d1dcdec6f505211218e8f1d02360d9e73c', 'sunset': '00efb64e39691802e31ff802589194565e9dca1a2ad7f60e0a1f111eb75dee25', 'sea': 'd5bf3585bb4ebb1c674e3ac217db1854897309e54ac3dc1edb2e15f18e9c0632', 'party': '1d58578bb1e42b43b5a6adf30fe09ce724ab1654f9a3a7e6725c5784fb7a6741'}
+        for pid, old_digest in old_digests.items():
+            previous = [r["payloads"] for r in baseline["cases"] if r["settings"]["program"] == pid]
+            self.assertEqual(len(previous), 189)
+            self.assertEqual(hashlib.sha256(json.dumps(previous).encode()).hexdigest(), old_digest)
+            rows = [r for r in capture["cases"] if r["section"] == "legacy-756" and r["settings"]["program"] == pid]
+            current = [f.step_payloads(r["settings"], r["phase"]) for r in rows]
+            self.assertEqual(current, [r["new"] for r in rows])
+            self.assertEqual(hashlib.sha256(json.dumps(current).encode()).hexdigest(), capture["summaries"][pid]["new_sha256"])
 
 
 class CatalogueTests(unittest.TestCase):
@@ -100,7 +111,7 @@ class CatalogueTests(unittest.TestCase):
                           for group in ("season", "mood", "nature", "colour")], [13, 9, 6, 3])
         self.assertTrue(f.valid_programs(programs))
         for p in programs:
-            self.assertEqual(set(p), {"id", "names", "group", "kind", "colours", "tempo", "bri", "season"})
+            self.assertEqual(set(p), {"id", "names", "group", "kind", "colours", "tempo", "bri", "season", "transition", "plays", "direction", "edited", "targets"})
             self.assertEqual(set(p["names"]), {"en", "de"})
             for name in p["names"].values():
                 self.assertIsInstance(name, str)
@@ -110,7 +121,7 @@ class CatalogueTests(unittest.TestCase):
             self.assertTrue(f.valid_settings({"program": p["id"]}))
         for pid in ("", "unknown", "RAINBOW", None, 1, [], {}):
             self.assertFalse(f.valid_settings({"program": pid}))
-        self.assertEqual(f.PROGRAM_BY_ID["rainbow"]["colours"], [{"hue": 0, "sat": 100}, {"hue": 360, "sat": 100}])
+        self.assertEqual(f.PROGRAM_BY_ID["rainbow"]["colours"], [dict(f.hs(h), position=k/4) for k,h in enumerate((0,90,180,270))])
         self.assertIsNone(next(p for p in programs if p["id"] == "birthday")["season"])
 
     def test_exact_english_and_german_names(self):
@@ -166,7 +177,7 @@ class CatalogueTests(unittest.TestCase):
             "names": ("", {}, {"en": "Rainbow"}, {"de": "Regenbogen"}),
             "group": ("unknown", None), "kind": ("unknown", None),
             "colours": ([], [f.hs(0)], [f.hs(0)] * 3, [{"ct": 200}, {"ct": 300}], None),
-            "tempo": (None, 7, 301, 8.0, True), "bri": (4, 101, 5.0, True),
+            "tempo": (None, 1, 3601, 8.0, True), "bri": (0, 101, 5.0, True),
             "season": ({}, {"from": "2026-02-30", "to": "2026-03-01"},
                        {"from": "2026-1-01", "to": "2026-01-02"},
                        {"from": "2026-01-02", "to": "2026-01-01"},
@@ -180,21 +191,22 @@ class CatalogueTests(unittest.TestCase):
             changed = base.copy()
             del changed[key]
             self.assertFalse(f.valid_programs([changed]))
-        for value in (None, {}, [], [base] * 65, [base, base], [dict(base, extra=1)],
+        for value in (None, {}, [base] * 64, [base, base], [dict(base, extra=1)],
                       [base, f.PROGRAM_BY_ID["relax"]]):
             self.assertFalse(f.valid_programs(value))
-        for kind in ("swing", "steps"):
-            for length in (1, 9):
-                self.assertFalse(f.valid_programs([dict(base, kind=kind, colours=[f.hs(0)] * length)]))
-            for length in (2, 8):
-                self.assertTrue(f.valid_programs([dict(base, kind=kind, colours=[f.hs(0)] * length)]))
-        mixed = [f.hs(0), {"ct": 200}]
-        self.assertFalse(f.valid_programs([dict(base, kind="swing", colours=mixed)]))
-        self.assertTrue(f.valid_programs([dict(base, kind="steps", colours=mixed)]))
-        self.assertTrue(f.valid_programs([dict(base, kind="still", tempo=None, colours=mixed)]))
+        self.assertTrue(f.valid_programs([]))
+        for length in (1,9):
+            stops = [dict(f.hs(0), position=k/10) for k in range(length)]
+            self.assertFalse(f.valid_programs([dict(base, colours=stops)]))
+        for length in (2,8):
+            stops = [dict(f.hs(0), position=k/10) for k in range(length)]
+            self.assertTrue(f.valid_programs([dict(base, colours=stops)]))
+        mixed = [dict(f.hs(0), position=0), {"ct":200,"position":.5}]
+        self.assertTrue(f.valid_programs([dict(base, colours=mixed)]))
+        self.assertTrue(f.valid_programs([dict(base, kind="still", tempo=None, transition=0, colours=[f.hs(0),{"ct":200}])]))
         self.assertFalse(f.valid_programs([dict(base, kind="still")]))
-        self.assertTrue(f.valid_programs([dict(base, tempo=8, bri=5, season={"from": "2026-01-01", "to": "2026-04-03"})]))
-        self.assertTrue(f.valid_programs([dict(base, tempo=300, bri=100)]))
+        self.assertTrue(f.valid_programs([dict(base, tempo=2, bri=1, season={"from":"2026-01-01","to":"2026-04-03"})]))
+        self.assertTrue(f.valid_programs([dict(base, tempo=3600, bri=100)]))
 
     def test_movable_feasts_2026_to_2028(self):
         for year, sunday, ash in ((2026, "2026-04-05", "2026-02-18"),
@@ -363,39 +375,12 @@ class ControllerTests(unittest.TestCase):
         return [entry[2] for entry in self.client.sent]
 
     def test_every_scene_first_two_steps_and_still_one_shot(self):
-        expected = {
-            "krampus": ((f.hs(0), f.hs(345)), (f.hs(18), f.hs(355))),
-            "nikolaus": ((f.hs(0, 95), f.hs(42, 80)), (f.hs(42, 80), {"ct": 370})),
-            "advent": ((f.hs(27, 85-5/12), f.hs(37, 80+5/12)), (f.hs(28, 85-5/6), f.hs(36, 80+5/6))),
-            "christmas": ((f.hs(0, 95), f.hs(130, 90)), (f.hs(130, 90), f.hs(44, 80))),
-            "silent-night": (({"ct": 455}, f.hs(40, 70)),),
-            "new-year": ((f.hs(45, 90), f.hs(310)), ({"ct": 153}, f.hs(230))),
-            "winter": ((f.hs(187.5, 35+10/12), f.hs(212.5, 45-10/12)), (f.hs(190, 35+10/6), f.hs(210, 45-10/6))),
-            "carnival": ((f.hs(0), f.hs(175)), (f.hs(30), f.hs(210))),
-            "valentine": ((f.hs(332.5, 85+5/12), f.hs(357.5, 90-5/12)), (f.hs(335, 85+5/6), f.hs(355, 90-5/6))),
-            "easter": ((f.hs(55, 45), f.hs(280, 35)), (f.hs(150, 40), f.hs(330, 40))),
-            "halloween": ((f.hs(25), f.hs(95, 90)), (f.hs(95, 90), f.hs(275))),
-            "austria": ((f.hs(0), {"ct": 200}), ({"ct": 200}, f.hs(0))),
-            "birthday": ((f.hs(330, 80), f.hs(175, 80)), (f.hs(50, 90), f.hs(270, 80))),
-            "relax": (({"ct": 370}, {"ct": 370}),),
-            "read": (({"ct": 250}, {"ct": 250}),),
-            "concentrate": (({"ct": 200}, {"ct": 200}),),
-            "energize": (({"ct": 153}, {"ct": 153}),),
-            "nightlight": (({"ct": 500}, f.hs(30, 90)),),
-            "dinner": (({"ct": 415}, f.hs(32, 60)),),
-            "cosy": ((f.hs(23.3, 75-5/12), f.hs(36.7, 70+5/12)), (f.hs(24.7, 75-5/6), f.hs(35.3, 70+5/6))),
-            "romance": ((f.hs(340, 70), f.hs(285, 90)),),
-            "movie": (({"ct": 500}, f.hs(230, 90)),),
-            "northern-lights": ((f.hs(137.5, 90-10/6), f.hs(270.8, 80)), (f.hs(145, 90-10/3), f.hs(251.7, 80))),
-            "forest": ((f.hs(90.4, 70+5/12), f.hs(144.6, 75-5/12)), (f.hs(95.8, 70+5/6), f.hs(139.2, 75-5/6))),
-            "dawn": ((f.hs(13.3, 60-5/12), f.hs(46.7, 55+5/12)), (f.hs(16.7, 60-5/6), f.hs(43.3, 55+5/6))),
-            "fireplace": ((f.hs(18), f.hs(12)), (f.hs(28), f.hs(35, 95))),
-            "sea": ((f.hs(168.8), f.hs(256.2)), (f.hs(177.5), f.hs(247.5))),
-            "sunset": ((f.hs(336.2), f.hs(38.8)), (f.hs(342.5), f.hs(32.5))),
-            "rainbow": ((f.hs(15), f.hs(195)), (f.hs(30), f.hs(210))),
-            "party": ((f.hs(0), f.hs(190)), (f.hs(35), f.hs(280))),
-            "disco": ((f.hs(0), f.hs(60)), (f.hs(120), f.hs(180))),
-        }
+        captures = json.loads((ROOT / "tests/fixtures/payloads-v2.json").read_text())["first_two_steps"]
+        expected = {}
+        for pid, row in captures.items():
+            payloads = [x["payload"] for x in row["new"]]
+            expected[pid] = [tuple(dict(ct=p["color_temp"]) if "color_temp" in p else f.hs(p["color"]["hue"],p["color"]["saturation"])
+                                   for p in payloads[i:i+2]) for i in range(0,len(payloads),2)]
         self.assertEqual(set(expected), set(f.PROGRAM_BY_ID))
         for pid, pairs in expected.items():
             with self.subTest(program=pid), tempfile.TemporaryDirectory() as directory:
@@ -409,16 +394,16 @@ class ControllerTests(unittest.TestCase):
                 scene = f.PROGRAM_BY_ID[pid]
                 for index, pair in enumerate(pairs):
                     if index:
-                        clock.advance(controller.status()["now"]["interval"])
+                        clock.advance(controller.next_step-clock.now)
                     controller.tick()
                     self.assertEqual(len(client.sent), (index + 1) * 2)
                     snapshot = controller.status()["now"]["sent"]
-                    self.assertEqual(set(snapshot), {"up", "down", "program", "round", "brightness", "offset"})
+                    self.assertEqual(set(snapshot), {"up", "down", *f.SENT_FIELDS})
                     for lamp, want, (_, topic, payload) in zip(f.TOPICS, pair, client.sent[-2:]):
                         self.assertEqual(topic, f.TOPICS[lamp] + "/set")
                         self.assertEqual(payload["state"], "ON")
                         self.assertEqual(payload["brightness"], 94)
-                        self.assertEqual(payload["transition"], .3 if scene["kind"] in ("steps", "still") else 1.0)
+                        self.assertEqual(payload["transition"], captures[pid]["new"][index*2]["payload"]["transition"])
                         if "ct" in want:
                             self.assertEqual(set(payload), {"state", "brightness", "transition", "color_temp"})
                             self.assertEqual(payload["color_temp"], want["ct"])
@@ -449,7 +434,7 @@ class ControllerTests(unittest.TestCase):
     def test_still_end_foreign_reconnect_and_ignored_controls(self):
         for offset in (0, 90, 180):
             for seconds in (8, 300):
-                settings = dict(f.DEFAULTS, program="nightlight", round=seconds, offset=offset)
+                settings = play_settings(program="nightlight", round=seconds, offset=offset)
                 self.assertEqual(f.step_payloads(settings, .75), f.step_payloads(dict(settings, round=48, offset=0), 0))
         self.c.configure(dict(program="nightlight", duration=15))
         self.play()
@@ -524,7 +509,7 @@ class ControllerTests(unittest.TestCase):
                     self.assertEqual(len(client.sent), 3)
                     self.assertEqual(client.sent[-1][1], f.TOPICS[lamp] + "/set")
                     self.assertEqual(controller.status()["now"]["sent"],
-                                     dict(up={"ct": 415}, down=f.hs(32, 60), program="dinner",
+                                     sent_pair(up={"ct": 415}, down=f.hs(32, 60), program="dinner",
                                           round=48, brightness=80, offset=0))
                     self.assertIsNone(controller._wait_timeout())
                     clock.advance(5000)
@@ -680,7 +665,7 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(self.c.status()["now"]["sent"])
         self.advance(1)
         snapshot = self.c.status()["now"]["sent"]
-        self.assertEqual(snapshot, dict(up={"ct": 500}, down=f.hs(30, 90), **changes))
+        self.assertEqual(snapshot, sent_pair(up={"ct": 500}, down=f.hs(30, 90), **changes))
         self.assertEqual([p["brightness"] for p in self.payloads()[-2:]], [25, 25])
         self.advance(60)
         self.assertEqual(len(self.client.sent), 4)
@@ -696,7 +681,7 @@ class ControllerTests(unittest.TestCase):
         self.client.receipt = Receipt()
         self.advance(1)
         snapshot = self.c.status()["now"]["sent"]
-        self.assertEqual(snapshot, dict(up={"ct": 250}, down={"ct": 250}, program="read",
+        self.assertEqual(snapshot, sent_pair(up={"ct": 250}, down={"ct": 250}, program="read",
                                         round=48, brightness=37, offset=0))
         old_receipt.ready = True
         self.advance(60)
@@ -725,7 +710,7 @@ class ControllerTests(unittest.TestCase):
         ready = armed = True
         self.advance(1)
         self.assertFalse(armed)
-        snapshot = dict(up={"ct": 415}, down=f.hs(32, 60), program="dinner",
+        snapshot = sent_pair(up={"ct": 415}, down=f.hs(32, 60), program="dinner",
                         round=48, brightness=20, offset=0)
         self.assertEqual(self.c.status()["settings"]["brightness"], 20)
         self.assertEqual([p["brightness"] for p in self.payloads()], [178, 178, 51, 51])
@@ -736,27 +721,25 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(self.c._wait_timeout())
 
     def test_swing_ct_multiple_stops_and_ring_unwrapped_hues(self):
-        scene = dict(f.PROGRAM_BY_ID["sea"], id="fixture", colours=[{"ct": 153}, {"ct": 300}, {"ct": 500}])
+        scene = dict(f.PROGRAM_BY_ID["sea"], id="fixture", colours=[{"ct":153,"position":0},{"ct":300,"position":.5},{"ct":500,"position":1}])
         with mock.patch.dict(f.PROGRAM_BY_ID, fixture=scene):
             self.assertTrue(f.valid_programs([scene]))
-            for phase, expected in ((0, 153), (.125, 226), (.25, 300), (.375, 400), (.5, 500), (.75, 300), (1, 153)):
-                self.assertEqual(f.colour("fixture", phase), {"ct": expected})
-            payload = f.step_payloads(dict(f.DEFAULTS, program="fixture", round=24, offset=180), 0)
-            self.assertEqual(payload["up"]["color_temp"], 178)
-            self.assertEqual(payload["down"]["color_temp"], 467)
-            scene.update(kind="ring", colours=[f.hs(350, 50), f.hs(710, 100)])
-            self.assertEqual(f.colour("fixture", .5), f.hs(170, 75))
-            scene.update(colours=[f.hs(0), f.hs(360)])
-            self.assertEqual(f.colour("fixture", .99999), f.hs(0))
-            scene.update(kind="steps", colours=[f.hs(720, 45), {"ct": 200}])
-            self.assertEqual(f.colour("fixture", 0), f.hs(0, 45))
+            for phase, expected in ((0,153),(.125,226),(.25,300),(.375,400),(.5,500),(.75,300),(1,153)):
+                self.assertEqual(f.colour("fixture",phase),{"ct":expected})
+            payload = f.step_payloads(play_settings(program="fixture",round=24,offset=180),0)
+            self.assertEqual(payload["up"]["color_temp"],178)
+            self.assertEqual(payload["down"]["color_temp"],467)
+            scene.update(plays="loop", colours=[dict(f.hs(350,50),position=0),dict(f.hs(710,100),position=.5)])
+            self.assertEqual(f.colour("fixture",.25),f.hs(350,75))
+            scene.update(transition=0,colours=[dict(f.hs(720,45),position=0),{"ct":200,"position":.5}])
+            self.assertEqual(f.colour("fixture",0),f.hs(0,45))
 
     def test_steps_offsets_for_three_four_and_eight_stops(self):
         for pid, lower in (("nikolaus", (f.hs(0, 95), f.hs(0, 95), f.hs(42, 80))),
                            ("krampus", (f.hs(0), f.hs(18), f.hs(345))),
                            ("carnival", (f.hs(0), f.hs(55), f.hs(175)))):
             for offset, want in zip((0, 90, 180), lower):
-                payload = f.step_payloads(dict(f.DEFAULTS, program=pid, offset=offset), 0)["down"]
+                payload = f.step_payloads(play_settings(program=pid, offset=offset), 0)["down"]
                 self.assertEqual(f.hs(payload["color"]["hue"], payload["color"]["saturation"]), want)
         self.c.configure(dict(program="carnival", round=8, offset=90))
         self.play()
@@ -783,10 +766,10 @@ class ControllerTests(unittest.TestCase):
     def test_intervals_and_brightness_boundaries(self):
         for program in ("rainbow", "sunset", "sea", "party"):
             for seconds, expected in ((8, 1), (48, 2), (300, 4)):
-                settings = dict(f.DEFAULTS, program=program, round=seconds)
-                self.assertEqual(f.interval(settings), max(1, seconds / 6) if program == "party" else expected)
+                settings = play_settings(program=program, round=seconds)
+                self.assertAlmostEqual(f.interval(settings), max(1, seconds * .1666) if program == "party" else expected)
         for percent, expected in ((5, 13), (80, 203), (100, 254)):
-            self.assertEqual(f.step_payloads(dict(f.DEFAULTS, brightness=percent), 0)["up"]["brightness"], expected)
+            self.assertEqual(f.step_payloads(play_settings(brightness=percent), 0)["up"]["brightness"], expected)
 
     def test_colour_functions_at_fixed_phases(self):
         vectors = {
@@ -804,25 +787,15 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(f.colour("party", (index + .5) / 6)["hue"], hue)
 
     def test_both_lamps_all_offsets_and_fade_target(self):
-        # Round 24 gives one second/one twenty-fourth forward for smooth fades.
-        for program in ("rainbow", "sunset", "sea", "party"):
-            for offset in (0, 90, 180):
-                for phase in (0, .125, .25, .5, .75, .99):
-                    settings = dict(f.DEFAULTS, program=program, offset=offset, round=24)
-                    payloads = f.step_payloads(settings, phase)
-                    for lamp in ("up", "down"):
-                        target = phase + (0 if program == "party" else 1 / 24)
-                        if lamp == "down":
-                            target += offset / 360
-                        if program == "party":
-                            slot = math.floor(phase * 6)
-                            shift = {0: 0, 90: 1, 180: 3}[offset] if lamp == "down" else 0
-                            expected = (0, 35, 120, 190, 280, 320)[(slot + shift) % 6]
-                        else:
-                            expected = f.colour(program, target)["hue"]
-                        self.assertEqual(payloads[lamp]["color"]["hue"], expected)
-                        self.assertEqual(payloads[lamp]["color"]["saturation"], 100)
-                        self.assertEqual(payloads[lamp]["transition"], .3 if program == "party" else 1)
+        rows = json.loads((ROOT / "tests/fixtures/payloads-v2.json").read_text())["cases"]
+        for row in rows:
+            if row["section"] != "both-lamps-all-offsets":
+                continue
+            payloads = f.step_payloads(row["settings"], row["phase"])
+            self.assertEqual(payloads,row["new"])
+            for payload in payloads.values():
+                self.assertTrue(0<=payload["color"]["hue"]<360)
+                self.assertEqual(payload["color"]["saturation"],100)
 
     def test_step_schedule_and_rapid_changes_have_one_second_floor(self):
         with mock.patch.object(self.c, "_save"):
@@ -904,7 +877,7 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(len(self.client.sent), 2)
             self.advance(.02)
             self.assertEqual(self.payloads(), [f.LOOKS[look]] * 4)
-            self.assertEqual(self.c.status()["last_end"]["look"], look)
+            self.assertEqual(self.c.status()["last_end"]["look"], "default" if look == "warm" else look)
 
     def test_repeat_cancelled_by_start(self):
         self.play()
@@ -1544,7 +1517,9 @@ class ControllerTests(unittest.TestCase):
             pair = self.payloads()[-2:]
             hues = (0, 35, 120, 190, 280, 320)
             self.assertEqual([p["color"]["hue"] for p in pair], [hues[slot], hues[(slot + 1) % 6]])
-            self.assertAlmostEqual(self.c.next_step, (math.floor(when / 8) + 1) * 8)
+            events = [0,.0833,.1667,.25,.3333,.4167,.5,.5833,.6667,.75,.8333,.9167,1]
+            next_event = next(p for p in events if p > (when % 48)/48)
+            self.assertAlmostEqual(self.c.next_step, math.floor(when/48)*48 + next_event*48)
 
     def test_party_settings_wait_for_near_boundary(self):
         self.c.configure(dict(program="party", round=12))
@@ -1553,12 +1528,12 @@ class ControllerTests(unittest.TestCase):
         self.c.configure(dict(offset=180))
         self.c.tick()
         self.assertEqual(self.client.sent, [])
-        self.advance(.3)  # Settings ride the boundary at 2, without delay.
+        self.advance(.3004)  # Rounded first stop .1667 * 12; settings ride the event.
         self.assertEqual(len(self.client.sent), 2)
         self.advance(.71)
         self.assertEqual(len(self.client.sent), 2)
         self.assertEqual([p["color"]["hue"] for p in self.payloads()[-2:]], [35, 280])
-        self.assertAlmostEqual(self.c.next_step, 4)
+        self.assertAlmostEqual(self.c.next_step, 3.9996)
 
     def test_party_exact_boundaries_do_not_repeat_slots_from_roundoff(self):
         for period in (8, 12, 48, 300):
@@ -1566,7 +1541,7 @@ class ControllerTests(unittest.TestCase):
             self.c.start()
             start = self.clock.now
             for index in range(120):
-                self.clock.now = start + index * period / 6
+                self.clock.now = start + (index//6 + (0,.1667,.3333,.5,.6667,.8333)[index%6])*period
                 self.c.tick()
                 expected = (0, 35, 120, 190, 280, 320)[index % 6]
                 self.assertEqual(self.payloads()[-2]["color"]["hue"], expected, (period, index))
@@ -1762,7 +1737,7 @@ class ControllerTests(unittest.TestCase):
         self.c.tick()
         expected = {lamp: f.hs(payload["color"]["hue"], payload["color"]["saturation"]) for lamp, payload in
                     zip(f.TOPICS, self.payloads()[-2:])}
-        expected.update(program="rainbow", round=48, brightness=80, offset=0)
+        expected.update(program="rainbow", round=48, brightness=80, offset=0, transition=100, plays="loop", direction="forward")
         self.assertEqual(self.c.status()["now"]["sent"], expected)
         self.clock.advance(.5)
         changes = dict(program="sea", round=24, brightness=37, offset=180)
@@ -1774,7 +1749,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(status["now"]["sent"], expected)
         expected = {lamp: f.hs(payload["color"]["hue"], payload["color"]["saturation"]) for lamp, payload in
                     zip(f.TOPICS, self.payloads()[-2:])}
-        expected.update(changes)
+        expected.update(changes, transition=100, plays="pingpong", direction="forward")
         self.assertNotEqual(expected["up"], expected["down"])
         status = self.c.status()
         self.assertEqual(status["now"]["sent"], expected)
@@ -1823,11 +1798,11 @@ class ControllerTests(unittest.TestCase):
         with mock.patch.object(self.c, "lock", gate), mock.patch.object(f, "step_payloads", side_effect=payloads):
             self.c.tick()
         self.assertEqual(observed, [previous])
-        self.assertEqual(self.c.status()["settings"], dict(f.DEFAULTS, **changes))
+        self.assertEqual(self.c.status()["settings"], play_settings(**changes))
         self.assertEqual([p["color"]["hue"] for p in self.payloads()], [30.0, 30.0])
         self.assertEqual([p["brightness"] for p in self.payloads()], [203, 203])
         self.assertEqual(self.c.status()["now"]["sent"],
-                         dict(up=f.hs(30.0), down=f.hs(30.0), program="rainbow", round=48, brightness=80, offset=0))
+                         sent_pair(up=f.hs(30.0), down=f.hs(30.0), program="rainbow", round=48, brightness=80, offset=0))
         self.advance(1)
         self.assertEqual({key: self.c.status()["now"]["sent"][key] for key in changes}, changes)
 
@@ -1850,9 +1825,9 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual([p["color"]["hue"] for p in self.payloads()], [30.0, 30.0])
         self.assertEqual([p["brightness"] for p in self.payloads()], [203, 203])
         self.assertEqual(self.c.status()["now"]["sent"],
-                         dict(up=f.hs(30.0), down=f.hs(30.0), program="rainbow", round=48, brightness=80, offset=0))
+                         sent_pair(up=f.hs(30.0), down=f.hs(30.0), program="rainbow", round=48, brightness=80, offset=0))
         self.advance(1)
-        self.assertEqual(self.c.status()["now"]["sent"], dict(up=f.hs(0), down=f.hs(190), **changes))
+        self.assertEqual(self.c.status()["now"]["sent"], sent_pair(up=f.hs(0), down=f.hs(190), **changes))
         self.assertEqual([p["color"]["hue"] for p in self.payloads()[-2:]], [0, 190])
         self.assertEqual([p["brightness"] for p in self.payloads()[-2:]], [94, 94])
 
@@ -1862,7 +1837,7 @@ class ControllerTests(unittest.TestCase):
                 for failure in ("rc", "exception"):
                     with self.subTest(prior=prior, fail_at=fail_at, failure=failure):
                         self.clock.advance(4)
-                        self.c.configure(f.DEFAULTS.copy())
+                        self.c.configure(dict(f.DEFAULTS, contract_version=2))
                         self.c.start()
                         if prior:
                             self.c.tick()
@@ -1893,7 +1868,7 @@ class ControllerTests(unittest.TestCase):
             for at in (1, 2):
                 with self.subTest(supersede=supersede, at=at):
                     self.clock.advance(4)
-                    self.c.configure(f.DEFAULTS.copy())
+                    self.c.configure(dict(f.DEFAULTS, contract_version=2))
                     self.play()
                     previous = self.c.status()["now"]["sent"]
                     self.clock.advance(2)
@@ -1971,8 +1946,8 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.client.sent, [])
         self.advance(.5)
         self.assertEqual([p["color"]["hue"] for p in self.payloads()], [0, 35])
-        self.assertAlmostEqual(self.c.next_step, 8)
-        self.advance(7)
+        self.assertAlmostEqual(self.c.next_step, 3.9984)
+        self.advance(7.0016)
         self.assertEqual([p["color"]["hue"] for p in self.payloads()[-2:]], [35, 120])
 
     def test_party_round_eight_boundaries_survive_rapid_settings_changes(self):
@@ -1982,8 +1957,9 @@ class ControllerTests(unittest.TestCase):
         hues = (0, 35, 120, 190, 280, 320)
         with mock.patch.object(self.c, "_save"):
             for slot in range(1, 25):
-                previous = (slot - 1) * 8 / 6
-                boundary = slot * 8 / 6
+                positions = (0,.1667,.3333,.5,.6667,.8333)
+                previous = ((slot-1)//6 + positions[(slot-1)%6])*8
+                boundary = (slot//6 + positions[slot%6])*8
                 for fraction in range(1, 100):
                     self.clock.now = previous + (boundary - previous) * fraction / 100
                     self.c.configure(dict(brightness=5 + fraction % 96, offset=180))
@@ -1996,8 +1972,392 @@ class ControllerTests(unittest.TestCase):
                                  [hues[slot % 6], hues[(slot + 3) % 6]])
                 self.assertEqual(self.client.sent[-1][0], boundary)
                 self.assertEqual(self.c.status()["now"]["sent"],
-                                 dict(up=f.hs(hues[slot % 6]), down=f.hs(hues[(slot + 3) % 6]),
+                                 sent_pair(up=f.hs(hues[slot % 6]), down=f.hs(hues[(slot + 3) % 6]),
                                       program="party", round=8, brightness=5 + 99 % 96, offset=180))
+
+
+class V2ContractTests(unittest.TestCase):
+    setUp = ControllerTests.setUp
+    advance = ControllerTests.advance
+    play = ControllerTests.play
+    payloads = ControllerTests.payloads
+
+    def scene(self, colours, **values):
+        value = dict(f.PROGRAM_BY_ID["rainbow"], id="fixture", colours=colours)
+        value.update(values)
+        return mock.patch.dict(f.PROGRAM_BY_ID, fixture=value)
+
+    def test_all_31_baseline_recipes_and_ideal_paths(self):
+        old = json.loads((ROOT / "tests/fixtures/payloads-v1_1.json").read_text())["programs"]
+        self.assertEqual(len(old),31)
+        self.assertEqual([p["id"] for p in old],[p["id"] for p in f.PROGRAMS])
+        for before in old:
+            after = f.PROGRAM_BY_ID[before["id"]]
+            for key in ("id","names","group","tempo","bri","season"):
+                self.assertEqual(before[key],after[key])
+            kind = before["kind"]
+            self.assertEqual(after["transition"],0 if kind in ("steps","still") else 100)
+            self.assertEqual(after["plays"],"pingpong" if kind=="swing" else "loop")
+            self.assertEqual(after["direction"],"forward")
+            self.assertFalse(after["edited"])
+            self.assertEqual(after["targets"],{"pendant":{"source":"self"}})
+            if kind=="ring":
+                self.assertEqual(after["colours"],[dict(f.hs(h),position=i/4) for i,h in enumerate((0,90,180,270))])
+            else:
+                self.assertEqual([{k:v for k,v in c.items() if k!="position"} for c in after["colours"]],before["colours"])
+                if kind!="still":
+                    n=len(before["colours"])
+                    self.assertEqual([c["position"] for c in after["colours"]],[round(k/(n-1 if kind=="swing" else n),4) for k in range(n)])
+            for u in (.023,.127,.263,.417,.541,.731,.913):
+                stops=before["colours"]
+                if kind=="ring":
+                    want=f.hs(round(u*360,1))
+                elif kind=="swing":
+                    x=(1-abs(2*u-1))*(len(stops)-1)
+                    k=min(math.floor(x),len(stops)-2)
+                    a,b=stops[k:k+2]
+                    want=f.hs(round((a["hue"]+(b["hue"]-a["hue"])*(x-k))%360,1),a["sat"]+(b["sat"]-a["sat"])*(x-k))
+                else:
+                    want=stops[0 if kind=="still" else math.floor(u*len(stops))]
+                got=f.colour(before["id"],u)
+                self.assertEqual(got.keys(),want.keys())
+                for key in got:
+                    self.assertAlmostEqual(got[key],want[key],places=7)
+
+    def test_v2_settings_discriminator_ranges_selection_and_atomicity(self):
+        self.c.configure(dict(contract_version=2,round=2,brightness=1,offset=359,duration=1440,
+                              transition=25,plays="pingpong",direction="reverse",end="warm",light="pendant"))
+        self.assertEqual(self.c.settings["end"],"default")
+        self.c.configure({"contract_version":2})
+        # Legacy subsets retain untouched wider values and use the same engine.
+        self.c.configure({"brightness":5})
+        self.assertEqual(self.c.settings["offset"],359)
+        self.c.configure({"program":"party"})
+        self.assertEqual([self.c.settings[k] for k in ("transition","plays","direction")],[0,"loop","forward"])
+        self.assertEqual((self.c.settings["round"],self.c.settings["brightness"]),(2,5))
+        self.c.configure(dict(contract_version=2,program="sea",transition=25,plays="loop",direction="reverse"))
+        self.assertEqual([self.c.settings[k] for k in ("transition","plays","direction")],[25,"loop","reverse"])
+        invalid=[{"contract_version":v} for v in (None,True,False,1,3,2.0,"2",[],{})]
+        invalid += [{k:v} for k,v in (("light","pendant"),("transition",0),("plays","loop"),("direction","forward"),("engine","v2"))]
+        invalid += [dict(contract_version=2,**{k:v}) for k,values in {
+            "round":(1,3601,2.0,True),"brightness":(0,101,False),"offset":(-1,360,.5),
+            "duration":(-1,1441,True),"transition":(-1,101,25.0,True),"light":("other",None),
+            "plays":("steps",None),"direction":("backward",None),"end":("none",None),"engine":("v2",)
+        }.items() for v in values]
+        for changes in invalid:
+            before=self.c.settings.copy()
+            with self.subTest(changes=changes),self.assertRaises(ValueError):
+                self.c.configure(changes)
+            self.assertEqual(before,self.c.settings)
+        for fields in (dict(round=3600,brightness=100,offset=0,duration=0,transition=100),
+                       dict(round=2,brightness=1,offset=359,duration=1,transition=0)):
+            self.c.configure(dict(contract_version=2,**fields))
+
+    def test_same_v1_v2_and_imported_settings_use_identical_execution(self):
+        legacy=dict(program="party",round=48,brightness=80,offset=90,duration=15,end="warm")
+        with tempfile.TemporaryDirectory() as a,tempfile.TemporaryDirectory() as b:
+            (Path(b)/"settings.json").write_text(json.dumps(dict(settings=legacy,last_end=None)))
+            explicit=f.Controller(self.client,a,self.clock)
+            imported=f.Controller(self.client,b,self.clock)
+            self.c.configure(legacy)
+            explicit.configure(dict(legacy,contract_version=2))
+            self.assertEqual(self.c.settings,explicit.settings)
+            self.assertEqual(self.c.settings,imported.settings)
+            for u in (0,1/12,.25,.99):
+                payload=f.step_payloads(self.c.settings,u)
+                self.assertEqual(payload,f.step_payloads(explicit.settings,u))
+                self.assertEqual(payload,f.step_payloads(imported.settings,u))
+            self.assertFalse(imported.running)
+            self.assertFalse(imported.dirty)
+            self.assertFalse((Path(b)/"settings-v1.json").exists())
+
+    def test_catalogue_positions_numbers_names_ownership_and_still_defaults(self):
+        base=deepcopy(f.PROGRAM_BY_ID["rainbow"])
+        for positions in ((0,0),(.5,.2),(0,1),(0,.12345),(0,True)):
+            p=dict(base,colours=[dict(f.hs(h),position=x) for h,x in zip((0,120),positions)])
+            self.assertFalse(f.valid_programs([p]))
+        p=dict(base,colours=[dict(f.hs(0),position=0),dict(f.hs(120),position=1)],plays="pingpong")
+        self.assertTrue(f.valid_programs([p]))
+        for name in (" ","\u00a0\u2003","a\ud800","a\u0085","a\u061c","a\u2028","a\u2069"):
+            self.assertFalse(f.valid_programs([dict(base,names={"en":name,"de":name})]))
+        self.assertTrue(f.valid_name("💡"*32))
+        for number in (.12345,1e-5,True,float("nan"),float("inf")):
+            self.assertFalse(f.valid_colour({"hue":number,"sat":100}))
+        mine=dict(base,id="mine-0123456789abcdef",group="mine")
+        self.assertTrue(f.valid_programs([mine]))
+        self.assertFalse(f.valid_programs([dict(mine,group="colour")]))
+        self.assertFalse(f.valid_programs([dict(mine,id="fixture")]))
+        self.assertFalse(f.valid_programs([dict(mine,edited=True)]))
+        still=f.PROGRAM_BY_ID["dinner"]
+        for change in (dict(tempo=8),dict(transition=1),dict(plays="pingpong"),dict(direction="reverse")):
+            self.assertFalse(f.valid_programs([dict(still,**change)]))
+
+    def test_shortest_hue_tie_mired_and_mixed_profile_vectors(self):
+        for a,b,w,want in ((f.hs(350),f.hs(10),.5,f.hs(0)),(f.hs(0),f.hs(180),.5,f.hs(90)),
+                           ({"ct":200},{"ct":400},.5,{"ct":300}),({"ct":200},{"ct":201},.5,{"ct":200})):
+            self.assertEqual(f.normal_colour(f.interpolate(a,b,w)),want)
+        for a,b,want in ((f.hs(30,70),{"ct":370},f.hs(30.1,67.465923)),
+                         (f.hs(240),{"ct":200},f.hs(249.6,40.981219))):
+            self.assertEqual(f.normal_colour(f.interpolate(a,b,.5)),want)
+            self.assertEqual(f.interpolate(a,b,0),a)
+            self.assertEqual(f.interpolate(a,b,1),b)
+
+    def test_uneven_holds_loop_wrap_and_pingpong_endpoints(self):
+        with self.scene([dict(f.hs(0),position=0),dict(f.hs(120),position=.5)]):
+            for soft,x,want in ((0,.499,0),(0,.5,120),(25,.375,0),(25,.4375,60),(25,.5,120),(100,.25,60)):
+                settings=play_settings(program="fixture",transition=soft)
+                self.assertEqual(f.colour("fixture",x,settings),f.hs(want))
+        with self.scene([dict(f.hs(0),position=.1),dict(f.hs(120),position=.7)]):
+            settings=play_settings(program="fixture")
+            self.assertEqual(f.colour("fixture",.9,settings),f.hs(60))
+            self.assertEqual(f.colour("fixture",0,settings),f.hs(30))
+            settings.update(plays="pingpong")
+            for u,want in ((0,0),(.025,0),(.4,120),(.5,120),(.6,120),(.975,0)):
+                self.assertEqual(f.colour("fixture",u,settings),f.hs(want))
+        with self.scene([dict(f.hs(0),position=0),dict(f.hs(120),position=1)],plays="pingpong"):
+            settings=play_settings(program="fixture",transition=0)
+            self.assertEqual(f.colour("fixture",.5,settings),f.hs(120))
+            self.assertEqual(f.colour("fixture",.5001,settings),f.hs(0))
+            # A play override accepts the hard 0/1 seam without moving stops.
+            settings.update(plays="loop",transition=100,round=24)
+            payload=f.step_payloads(settings,.99)["up"]
+            self.assertEqual(payload["color"]["hue"],120)
+            self.assertAlmostEqual(payload["transition"],.24)
+
+    def test_both_pingpong_legs_reverse_and_offsets_before_folding(self):
+        with self.scene([dict(f.hs(0),position=0),dict(f.hs(120),position=1)],plays="pingpong"):
+            for reverse,offset,u in itertools.product((False,True),(0,45,90,180,359),(.1,.3,.6,.9)):
+                settings=play_settings(program="fixture",direction="reverse" if reverse else "forward",offset=offset)
+                for shift in (0,offset/360):
+                    q=(u+shift)%1
+                    if reverse:q=(-q)%1
+                    want=round((1-abs(2*q-1))*120,1)
+                    self.assertEqual(f.colour("fixture",u+shift,settings),f.hs(want))
+        with self.scene([dict(f.hs(0),position=0),dict(f.hs(120),position=.5)]):
+            for soft in (0,25,100):
+                forward=play_settings(program="fixture",transition=soft)
+                reverse=dict(forward,direction="reverse")
+                for u in (.1,.3,.4,.7,.9):
+                    self.assertEqual(f.colour("fixture",u,reverse),f.colour("fixture",(-u)%1,forward))
+
+    def test_segment_aware_shared_horizon_and_no_early_hold_blend(self):
+        with self.scene([dict(f.hs(0),position=0),dict(f.hs(120),position=.5)]):
+            settings=play_settings(program="fixture",round=8,transition=25,offset=90)
+            a=f.step_payloads(settings,0)
+            self.assertEqual([p["transition"] for p in a.values()],[.3,.3])
+            self.assertEqual([p["color"]["hue"] for p in a.values()],[0,0])
+            b=f.step_payloads(settings,.125)
+            self.assertEqual(b["up"]["transition"],.3)
+            self.assertEqual(b["up"]["color"]["hue"],0)
+            self.assertEqual(b["down"]["transition"],1)
+            self.assertEqual(b["down"]["color"]["hue"],120)
+            # Reverse at a hold end enters a hold, rather than a new blend.
+            reverse=dict(settings,direction="reverse",offset=0)
+            self.assertEqual(f.step_payloads(reverse,.625)["up"]["transition"],.3)
+        wrap=f.step_payloads(play_settings(round=24),.99)
+        self.assertEqual([p["color"]["hue"] for p in wrap.values()],[0,0])
+        self.assertAlmostEqual(wrap["up"]["transition"],.24)
+        party=f.step_payloads(play_settings(program="party",round=24,offset=90),1/12)
+        self.assertEqual([p["color"]["hue"] for p in party.values()],[0,120])
+        self.assertEqual([p["transition"] for p in party.values()],[.3,.3])
+
+    def test_short_segments_floor_and_shifted_lower_events(self):
+        self.c.configure(dict(contract_version=2,program="party",round=48,offset=90,duration=0))
+        self.play()
+        self.assertAlmostEqual(self.c.next_step,3.9984)
+        self.advance(3.9984)
+        self.assertEqual([p["color"]["hue"] for p in self.payloads()],[0,120])
+        self.c.configure(dict(contract_version=2,round=2,offset=359,transition=100,direction="reverse"))
+        self.client.sent.clear()
+        for _ in range(50):
+            self.advance(.1)
+            self.c.configure(dict(contract_version=2,brightness=1))
+        times=[r[0] for r in self.client.sent[::2]]
+        self.assertGreaterEqual(len(times),3)
+        self.assertTrue(all(b-a>=1-1e-9 for a,b in zip(times,times[1:])))
+
+    def test_still_ignores_all_unused_controls_and_keeps_captured_settings(self):
+        self.c.configure({"program":"dinner"})
+        self.play()
+        sent=self.c.status()["now"]["sent"]
+        self.advance(1)
+        self.c.configure(dict(contract_version=2,round=2,offset=359,transition=25,plays="pingpong",direction="reverse"))
+        self.c.tick()
+        self.assertEqual(self.client.sent,[])
+        self.assertEqual(self.c.status()["now"]["sent"],sent)
+        self.assertEqual(sent["transition"],0)
+        self.c.configure(dict(contract_version=2,brightness=1))
+        self.c.tick()
+        self.assertEqual(len(self.client.sent),2)
+
+    def test_status_exact_aliases_phase_device_refs_and_serialized_size_bound(self):
+        expected={"contract_version","library_revision","library_pending","running","started_at","ends_at","server_time",
+                  "last_end","settings","now","lamps","mqtt","programs","hidden_programs","favourites","chosen","lights"}
+        self.c.start()
+        self.clock.advance(12)
+        status=self.c.status()
+        self.assertEqual(set(status),expected)
+        self.assertEqual(status["contract_version"],2)
+        self.assertEqual(status["library_revision"],0)
+        self.assertFalse(status["library_pending"])
+        self.assertEqual(status["now"]["phase"],.25)
+        self.assertEqual(len(status["settings"]),10)
+        light=status["lights"][0]
+        self.assertEqual(set(light),{"id","name","kind","state","devices","playback"})
+        self.assertEqual(light["state"],"ready")
+        self.assertEqual(light["devices"],[{"z2m":"example/light/pendant-up"},{"z2m":"example/light/pendant-down"}])
+        for key,value in light["playback"].items():
+            self.assertEqual(status[key],value)
+        light["playback"]["settings"]["brightness"]=1
+        self.assertEqual(status["settings"]["brightness"],80)
+        self.assertEqual(status["chosen"],"4")
+        self.assertEqual([v["colour"] for v in status["favourites"]],[{"ct":165},{"ct":220},{"ct":270},{"ct":370},{"ct":455},f.hs(30,70)])
+        self.assertLessEqual(len(json.dumps(status).encode()),131072)
+        with mock.patch.object(f,"catalogue",return_value=[{"oversize":"ä"*131072}]):
+            with self.assertRaises(ValueError):self.c.status()
+        self.c.shutdown()
+        self.assertEqual(self.c.status()["lights"][0]["state"],"offline")
+
+    def test_v1_backup_v2_roundtrip_unknown_storage_no_start_or_write_on_load(self):
+        legacy=dict(program="sea",round=48,brightness=80,offset=90,duration=15,end="warm")
+        last=dict(at=1234,reason="user",look="warm")
+        path=self.root/"settings.json"
+        original=json.dumps(dict(settings=legacy,last_end=last)).encode()
+        path.write_bytes(original)
+        c=f.Controller(self.client,self.root,self.clock)
+        self.assertFalse(c.running)
+        self.assertFalse(c.dirty)
+        self.assertEqual(path.read_bytes(),original)
+        self.assertEqual(c.last_end,dict(last,look="default"))
+        c.configure({"contract_version":2,"brightness":1})
+        c.tick()
+        self.assertEqual((self.root/"settings-v1.json").read_bytes(),original)
+        saved=json.loads(path.read_bytes())
+        self.assertEqual(saved["storage_version"],2)
+        self.assertNotIn("library_pending",saved)
+        d=f.Controller(self.client,self.root,self.clock)
+        self.assertEqual(d.settings,c.settings)
+        self.assertEqual(d.last_end,c.last_end)
+        self.assertFalse(d.running)
+        d.configure({"brightness":10});d.tick()
+        self.assertEqual((self.root/"settings-v1.json").read_bytes(),original)
+        for version in (None,True,1,3,2.0,"2"):
+            raw=json.dumps(dict(saved,storage_version=version)).encode();path.write_bytes(raw)
+            with contextlib.redirect_stderr(io.StringIO()) as logs:
+                d=f.Controller(self.client,self.root,self.clock)
+            self.assertEqual(d.settings,f.DEFAULTS)
+            self.assertEqual(path.read_bytes(),raw)
+            self.assertFalse(d.running)
+            self.assertEqual(logs.getvalue(),"farbspiel: saved state invalid; using defaults\n")
+
+    def test_page_exact_v2_decoder_and_ideal_preview_vectors(self):
+        import re
+        source=(ROOT/"service/farbspiel-page.html").read_text()
+        decoder=source[source.index("        function validStatus("):source.index("        async function call(")]
+        maths=source[source.index("        function colourAt("):source.index("        // sRGB, 0..1")]
+        self.c.configure(dict(contract_version=2,offset=359,transition=25,plays="pingpong",direction="reverse"))
+        self.play()
+        status=self.c.status()
+        checks=r'''
+const assert = require("node:assert/strict");
+const GROUP={season:1,mood:1,nature:1,colour:1,mine:1};
+const REASON={user:1,timer:1,foreign:1,shutdown:1};
+const tri=u=>1-Math.abs(2*u-1), frac=x=>((x%1)+1)%1;
+'''+maths+decoder+'\nconst base='+json.dumps(status)+r''';
+assert.equal(validStatus(base),true);
+for (const v of ["2.0","2e0"]) assert.throws(()=>parseStatus(JSON.stringify(base).replace('"contract_version":2','"contract_version":'+v)));
+const rawStatus=JSON.stringify(base), catalogueStart=rawStatus.indexOf('"programs":');
+assert.throws(()=>parseStatus(rawStatus.slice(0,catalogueStart)+rawStatus.slice(catalogueStart).replace('"sat":100','"sat":100.00000')));
+assert.throws(()=>parseStatus(JSON.stringify(base).replace('"contract_version":2','"contract_version":2,"contract_version":2')));
+const reject=mutate=>{const s=structuredClone(base);mutate(s);assert.equal(validStatus(s),false);};
+for(const v of [null,true,1,3,"2"])reject(s=>s.contract_version=v);
+reject(s=>delete s.contract_version);
+reject(s=>s.extra=1);
+reject(s=>s.settings.engine="v2");
+reject(s=>s.settings.offset=360);
+reject(s=>s.lights[0].playback.settings.brightness=1);
+reject(s=>s.lights[0].room="example");
+reject(s=>s.lights[0].devices.push({z2m:"example/third"}));
+reject(s=>s.lights[0].devices[1]=s.lights[0].devices[0]);
+reject(s=>s.programs[0].targets={pendant:{source:"self"},other:{source:"self"}});
+reject(s=>s.programs[0].colours[1].position=s.programs[0].colours[0].position);
+reject(s=>s.programs[0].colours[1].position=.12345);
+reject(s=>s.programs[0].names.de="\u2066bad");
+reject(s=>s.programs[0].names.de="\ud800");
+reject(s=>s.now.sent.transition=101);
+reject(s=>s.now.sent.plays="steps");
+reject(s=>s.now.phase=1);
+reject(s=>s.now.interval=3601);
+reject(s=>s.hidden_programs.push(s.programs[0]));
+const ordered=structuredClone(base);ordered.lights[0].playback=Object.fromEntries(Object.entries(ordered.lights[0].playback).reverse());
+assert.equal(validStatus(ordered),true);
+const own=structuredClone(base);
+own.programs.push({...structuredClone(own.programs.at(-1)),id:"mine-0123456789abcdef",group:"mine",names:{en:"💡",de:"💡"}});
+assert.equal(validStatus(own),true);
+for(const [a,b,h,s] of [[{hue:30,sat:70},{ct:370},30.1,67.465923],[{hue:240,sat:100},{ct:200},249.6,40.981219]]) {
+  const c=blend(a,b,.5);assert.ok(Math.abs(c.hue-h)<=.05);assert.ok(Math.abs(c.sat-s)<=.001);
+}
+const p={kind:"moving",colours:[{hue:0,sat:100,position:0},{hue:120,sat:100,position:.5}],transition:25,plays:"loop",direction:"forward"};
+assert.equal(colourAt(p,.375).hue,0);assert.ok(Math.abs(colourAt(p,.4375).hue-60)<1e-10);
+assert.equal(colourAt(p,.125,{...p,direction:"reverse"}).hue,120);
+'''
+        result=subprocess.run(["node"],input=checks,text=True,capture_output=True,timeout=10)
+        self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_device_configuration_typed_refs_prefer_explicit_ieee(self):
+        devices=[{"ieee":"0x0200000000000001"},{"ieee":"0x0200000000000002"}]
+        options=f.runtime_options({"FARBSPIEL_DEVICE_UP":json.dumps(devices[0]),"FARBSPIEL_DEVICE_DOWN":json.dumps(devices[1])})
+        self.assertEqual(options["devices"],devices)
+        c=f.Controller(self.client,self.root,self.clock,devices=devices)
+        self.assertEqual(c.status()["lights"][0]["devices"],devices)
+        for ref in ({"ieee":"0x020000000000000A"},{"mac":"02:00:00:00:00:0A"},{"z2m":" "},
+                    {"z2m":"example/up","ieee":"0x0200000000000001"},{"key":"example"}):
+            with self.subTest(ref=ref),self.assertRaises(ValueError):
+                f.runtime_options({"FARBSPIEL_DEVICE_UP":json.dumps(ref)})
+        for ref in ({"z2m":"example/up"},{"mac":"02:00:00:00:00:01"},devices[0]):
+            self.assertTrue(f.valid_device(ref))
+        with self.assertRaises(ValueError):
+            f.runtime_options({"FARBSPIEL_DEVICE_UP":json.dumps(devices[0]),"FARBSPIEL_DEVICE_DOWN":json.dumps(devices[0])})
+
+    def test_failed_migration_backup_never_replaces_v1_state(self):
+        data=dict(settings={k:("warm" if k=="end" else f.DEFAULTS[k]) for k in f.LEGACY_FIELDS},last_end=None)
+        path=self.root/"settings.json"
+        original=json.dumps(data).encode();path.write_bytes(original)
+        c=f.Controller(self.client,self.root,self.clock)
+        c.configure({"round":100})
+        with mock.patch.object(f.os,"link",side_effect=OSError("synthetic")),contextlib.redirect_stderr(io.StringIO()) as logs:
+            c.tick()
+        self.assertEqual(path.read_bytes(),original)
+        self.assertEqual(c.settings["round"],100)
+        self.assertEqual(logs.getvalue(),"farbspiel: state persistence failed\n")
+        self.assertEqual(list(self.root.glob(".settings-*")),[])
+
+    def test_atomic_snapshot_failures_leave_complete_json_and_accepted_memory(self):
+        self.c.configure({"brightness":20});self.c.tick()
+        original=(self.root/"settings.json").read_bytes()
+        for failure in ("file_fsync","replace","directory_fsync"):
+            (self.root/"settings.json").write_bytes(original)
+            self.c.configure({"brightness":30})
+            real_sync=f.os.fsync
+            count=0
+
+            def fsync(fd):
+                nonlocal count
+                count+=1
+                if count==(1 if failure=="file_fsync" else 2):
+                    raise OSError("synthetic")
+                return real_sync(fd)
+
+            with contextlib.ExitStack() as stack:
+                if failure=="replace":stack.enter_context(mock.patch.object(f.os,"replace",side_effect=OSError("synthetic")))
+                else:stack.enter_context(mock.patch.object(f.os,"fsync",side_effect=fsync))
+                logs=stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                self.c.tick()
+            saved=json.loads((self.root/"settings.json").read_bytes())
+            self.assertEqual(saved["settings"]["brightness"],30 if failure=="directory_fsync" else 20)
+            self.assertEqual(self.c.settings["brightness"],30)
+            self.assertEqual(logs.getvalue(),"farbspiel: state persistence failed\n")
+            self.assertEqual(list(self.root.glob(".settings-*")),[])
 
 
 class RuntimeOptionsTests(unittest.TestCase):
@@ -2236,6 +2596,31 @@ class HTTPTests(unittest.TestCase):
                         (operation if isinstance(operation, list) else [operation])]
         return self.request("POST", path, body, headers)
 
+    def test_v2_writes_routing_versions_and_consumed_semantic_refusals(self):
+        self.controller.connection(True)
+        code,_,body=self.post("/api/settings",dict(contract_version=2,program="party",round=2,brightness=1,offset=359,duration=1))
+        self.assertEqual(code,200)
+        status=json.loads(body)
+        self.assertEqual(status["contract_version"],2)
+        self.assertEqual(status["settings"]["transition"],0)
+        self.assertEqual(self.post("/api/start",dict(contract_version=2,light="pendant"))[0],200)
+        self.assertEqual(self.post("/api/stop",dict(contract_version=2,light="pendant",look="default"))[0],200)
+        self.assertEqual(self.controller.last_end["look"],"default")
+        for i,(path,value) in enumerate((("/api/settings",{"transition":25}),("/api/start",{"light":"pendant"}),
+                                      ("/api/stop",{"look":"off","light":"pendant"}),
+                                      ("/api/settings",{"contract_version":2.0}),
+                                      ("/api/start",{"contract_version":2,"light":"other"}),
+                                      ("/api/stop",{"contract_version":2,"look":"off","extra":1}))):
+            operation="0123456789abcdef."+str(i+1)
+            self.assertEqual(self.post(path,value,operation)[0],400)
+            self.assertEqual(self.post(path,value,operation)[0],409)
+        before=self.controller.settings.copy()
+        for route in ("create","update","delete","override","reset","hide","restore"):
+            self.assertEqual(self.post("/api/scenes/"+route,{"contract_version":2})[0],404)
+        for route in ("favourites","chosen"):
+            self.assertEqual(self.post("/api/"+route,{"contract_version":2})[0],404)
+        self.assertEqual(self.controller.settings,before)
+
     def test_delayed_start_after_newer_stop_is_stale_and_publishes_nothing(self):
         self.controller.connection(True)
         self.assertEqual(self.post("/api/stop", dict(look="off"), "0123456789abcdef.2")[0], 200)
@@ -2359,7 +2744,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(headers["X-Frame-Options"], "DENY")
         code, headers, body = self.request()
         self.assertEqual(code, 200)
-        self.assertEqual(set(json.loads(body)), {"running", "started_at", "ends_at", "server_time", "last_end", "settings", "now", "lamps", "mqtt", "programs"})
+        self.assertEqual(set(json.loads(body)), {"running", "started_at", "ends_at", "server_time", "last_end", "settings", "now", "lamps", "mqtt", "programs", "contract_version", "library_revision", "library_pending", "hidden_programs", "favourites", "chosen", "lights"})
         page = ROOT / "service/farbspiel-page.html"
         if page.exists():
             import re
@@ -2712,7 +3097,7 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(mqtt.call_args.args[0], (options["mqtt_host"] or "127.0.0.1", "fixture", "fixture"))
             self.assertEqual(mqtt.call_args.kwargs, {"port": options["mqtt_port"]})
             mqtt.call_args.args[1](client)
-            make_controller.assert_called_once_with(client, options["state_dir"])
+            make_controller.assert_called_once_with(client, options["state_dir"], devices=options["devices"])
         read.assert_called_once_with(options["credentials_file"])
         load_scene.assert_called_once_with()
         self.assertIn(f.signal.SIGTERM, callbacks)
