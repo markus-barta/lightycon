@@ -183,6 +183,175 @@ Contract changes still go through the agreed review and rollout gates. Producer
 v2 requires two consecutive dual-reader releases and the contract review group’s
 readiness signal; local integration does not authorize rollout.
 
+The standalone v3 WLED adapter accepts only explicit controller membership and
+the closed runtime `/json/state` write surface. Its 1D pixel codec is pinned to
+WLED 0.15.3; other firmware and 2D transforms require reviewed `WireEvidence`.
+It never writes presets, configuration, geometry, playlists or realtime override.
+The socket-free fake proves protocol behavior, not hardware commissioning.
+
+Every interface-v2 mutation returns `DispatchResult`: not-sent, accepted,
+definitely-rejected, known-partial or uncertain, with the fixed error word,
+cancellation, current quarantine epoch and ordered component accounting.
+Frames and pairing replies are unwrapped from successful results.
+`snapshot()` returns detached observation, generation, quarantine scope,
+reconciliation evidence and bounded dispatch/late-reply accounting; the legacy
+`dispatch_status()` record remains a private recovery diagnostic. An uncertain
+write quarantines its bound outputs. Schedule health/current refreshes and
+explicit `reconcile(epoch=..., context=...)` independently, even while stopped
+or offline. Ordinary refreshes and Stop acknowledgements never clear quarantine. Production
+direct HTTP uses `WledHttpBinding` with a `RecoveryJournal` injected into the
+adapter. The private journal directory must already be owned by the service
+user with mode 0700, use a resolved absolute path, and contain no symlink.
+First commissioning explicitly uses `create=True`; subsequent starts must use
+the existing journal. A missing, corrupt, mismatched or untrusted journal
+refuses construction. The lock prevents concurrent journal owners. Each
+dispatch is marked with file-fsync/replace/directory-fsync **before** transmission;
+unretired dispatches quarantine on startup, including crashes before timeout
+classification. Every accepted dispatch, including a spatial frame, retires
+immediately with a second durable save before success. Recorded acceptance is
+never restored as uncertain or used as a late-write signature. A crash between
+the device reply and the retirement commit still conservatively quarantines the
+unresolved mark; recovery leaves playback stopped. If retirement storage fails,
+the accepted look stays accepted and a bounded diagnostic records the storage
+issue; the next durable mark retries storage. If retirement exhausts the receipt
+deadline, the result retains `accepted` with `deadline-exceeded`, cancellation
+and no frame; playback stays stopped. A failed or slow **pre-send**
+commit is `not-sent` / `deadline-exceeded`, creates no command ambiguity and leaves
+a retryable storage-dirty flag. Every later send still requires a successful
+durable mark, which clears that flag. A potentially late storage worker is
+serialized before its replacement; it cannot authorize a late transmission.
+The main journal path alone is committed. A safe owned regular `.next` file is
+uncommitted scratch: startup ignores its contents, and the next save overwrites
+them under the journal flock before fsync/replace/directory-fsync. This also
+recovers from a crash before replace without operator deletion. Symlinks,
+unsafe modes, extra links or foreign ownership are refused and left untouched;
+a missing or invalid main record still fails closed. Disk work holds no snapshot
+lock, is serialized and deadline bounded.
+Private configuration supplies a stable transport `binding_id`, changed on
+retargeting; concrete HTTP also pins a digest of the numeric peer and port.
+Another light's, peer's or binding's recovery state is refused. Legacy
+socket-free injected callables and `quarantine` reinjection remain test seams;
+they do not enable automatic relaxation or supply production crash safety.
+
+Direct HTTP uses numeric configured addresses (loopback by default), with no
+proxy, retries, redirects, file wrappers or reused connection. An unresolved
+write keeps its socket and the controller lane until a complete late reply
+or D=30 seconds after the caller deadline. `SO_LINGER(1,0)` is set and read back
+before connecting. After a complete, validated reply, linger is disabled under
+the request mutex immediately before close, giving the peer a clean EOF.
+Malformed replies, uncertain write replies, aborts, timeouts and connect/send
+failures retain zero linger for a reset. Abort calls `shutdown(SHUT_RD)` under
+the request mutex, then waits outside it for at most one second for the request
+thread to close.
+The descriptor stays valid until that close, so even a read entered after
+shutdown wakes with EOF. Zero linger stays enabled for the reset without a
+preceding FIN. Only a worker that has not finished within the bound requires
+an abort-side fallback close, recorded as `abort_fallback_close`. A request
+thread abort closes directly without waiting on itself. Closure evidence is
+computed after the actual abortive close and verifies descriptor -1 and zero
+linger; a graceful close never supplies abortive-close evidence.
+Reads abort at their caller deadline, with no 30-second write drain. A firmware
+`503 {"error":3}` read response is a skipped observation respecting Retry-After;
+it changes neither the last successful observation nor the running frame.
+Missing-map GET 404s are classified without content decoding, including the
+firmware's gzip HTML error page. Their framing is validated and their declared
+body is read completely before graceful close. A gzip 200 map remains
+unsupported by this HTTP profile and never becomes a false absence or
+identity-map assumption.
+A late reply reclassifies
+acceptance separately from cancellation, never publishes the cancelled frame,
+and alone does not clear quarantine. An injected reviewed
+`writes_settled(write_ids)` may still provide a device-side ordering proof.
+Otherwise contract A7 enables the **availability relaxation**, which is not an
+ordering proof: after verified closure, wait S=3 seconds, conservatively also
+retain the original D window after an early late reply, then begin the complete
+evidence observation. A validated late application acceptance or refusal also
+allows that evidence sequence after D and S, despite its graceful close.
+An in-process adapter rebuild preserves a shared transport's live request and
+waits S after its actual close. Under the reviewed process-restart rule, startup
+counts as the old process's verified abortive close (its sockets already had
+zero linger). An unresolved mark then waits a fresh S=3 seconds and requires the
+complete evidence observation; restarting alone never clears it. Before first
+contact, a quarantined light reports `ambiguous-command` with its guard still
+unknown. Persisted monotonic timestamps and device uptime are never used as
+barriers.
+
+| Uncertain command | Required observation and identity | Unobservable / clearance |
+| --- | --- | --- |
+| Runtime power/brightness, colour/effect/freeze, individual pixels | Validated `/json/si`, active map read (or confirmed absent), and confirming `/json/si`: master and affected segment power/brightness, effect/freeze/colour, realtime `live`, playlist, UDP isolation, exact segment/map identity and firmware. External ownership prevents clearance. | State reads never report individual-colour `i` values. No exact pixel receipt is inferred. Atomic matching-epoch retirement records `proof` or `cleared by relaxation`; both leave playback stopped. |
+
+For 10 minutes after relaxation, a qualifying observable match to a cleared
+uncertain command that contradicts current intent records a suspected late
+write only on a new observed transition. The command can raise one suspicion;
+the triggering observation becomes the new baseline. A running output ends
+with reason `foreign` and no look, and a new quarantine epoch starts. A9 never
+disables recovery: its window starts at the suspicion and is
+`max(S, min(2^k * S, 600 seconds))`, with k incremented per suspicion and reset
+after 24 hours without one. The private journal persists k, the last suspicion,
+epoch, transition baselines and at most 32 incident/monitor entries. On restart
+the ages and any active suspicion window start conservatively from a fresh
+monotonic origin; wall clock changes cannot shorten them. A newer suspicion
+supersedes the window and prevents an older clearance from retiring its epoch.
+Clearance still requires fresh evidence, leaves playback stopped and admits
+an explicit new Start. The detector does not attribute the change's origin.
+Pixel-only changes are unobservable and cannot
+trigger this detector; neither can changes overwritten before observation.
+Monitoring survives restart with a fresh conservative 10-minute interval.
+Off refuses during quarantine; explicit epoch reconciliation must complete first.
+Unknown static freezes are foreign looks: off and fresh spatial output are
+allowed; colour/effect looks requiring an unowned release are `unsupported`.
+
+Steady spatial output sends only segment `id` and `i`. Power and master/segment
+brightness are asserted on the initial intent; an explicitly changed brightness
+setting adds only master brightness after a fresh power observation, because a
+nonzero root `bri` implicitly powers on WLED. Off looks preserve master and
+segment brightness. Health retains the independently observed
+effect identity and checks power/brightness/freeze, realtime ownership and
+membership every 10 seconds. A trustworthy divergence cancels without a look.
+Adapter-originated ends (including failed health and partial/late dispatches)
+latch: further frames return `deadline-exceeded` until the controller calls `cancel()` to fence
+the old generation and start a new run. Recovery and later healthy observations
+never reset this latch. Invalid layouts refuse spatial Start as `400 unsupported`.
+The acknowledgement contains only `success`, so it does not refresh health or
+observe pixels, realtime status, or a freeze overwritten by the pixel write.
+At the one-second floor this costs 1 request/s, shared state/info health costs 0.1/s,
+and map plus identity confirmation and effect-list refresh cost 3/300/s:
+1.11 requests/s within the 2/s aggregate limit. Explicit brightness changes need
+an additional power read and share the same 2/s budget. All requests retain 0.5-second
+spacing; bulk writes retain one-second spacing. Power-up alone may need one
+extra preparation POST. Missed frames are not queued. The caller schedules
+health/current every 10 seconds and layout/list every 300 seconds; due health
+is also checked before frames; a skipped observation stays due for the next
+eligible tick and never renews freshness or poisons caches. Frames fail fast on
+lane contention; looks wait within the original deadline, after Stop cancels
+local work. New looks fence obsolete waiters. Spacing waits, permit waits and
+the configured response allowance are included in the three-second deadline.
+All I/O mutations accept the original `DispatchContext` with the controller's
+complete-request receipt deadline and generation/ownership fence. Queuing never
+restarts that deadline; a missing, expired or superseded context safely refuses
+`deadline-exceeded`. Local cancel, frame clear, effect-list validity and connection
+precheck/commit perform no I/O. Frame publication can only remap the program of
+the current complete accepted receipt, with unchanged samples and a recomputed
+canonical public-time hash. This direct-only binding refuses HA selection or
+fallback without an HA binding; saving the same direct preferences preserves caches.
+
+Spatial preflight measures ArduinoJson-6 document memory independently from
+encoded JSON bytes: ESP32-S2 24576, other reviewed ESP32 architectures (including
+S3/C3) 32767, ESP8266 10240, and HTTP bodies strictly below 16384 bytes. The table
+is pinned to the reviewed WLED 0.15.3 `const.h`/ArduinoJson-6 build profile;
+alternate firmware requires an explicit reviewed compatible `build_firmware`
+pin, independently of pixel mapping evidence. Unknown required capacities
+project unsupported, with no writable capabilities. It budgets 16-byte variant
+slots and conservatively counts all strings without deduplication. The independent fake models WLED's zero-copy
+parser. Oversized complete frames/layouts are refused, never truncated or split
+into a misleading complete receipt. Real chip/count limits and firmware-specific
+gamma/2D mapping still need commissioning evidence.
+
+For native effects, the 0.15.3 `FX.h`/`FX.cpp` 2D-only mode IDs are excluded
+whenever any bound segment is 1D; labels never establish compatibility. A
+different firmware/build without a reviewed 1D effect profile exposes only Solid
+on a strip. This is separate from the parser-capacity and pixel-mapping pins.
+
 Deployment is owned by nixcfg through an immutable pinned lightycon input.
 That module supplies deployment-specific network options, lamp topics,
 credentials, state-directory provisioning and packaged assets. Update and review
