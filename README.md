@@ -191,4 +191,45 @@ compatible state for rollback. No deployment configuration or household topology
 belongs here. Bootstrap does not change release versions, historical metadata
 or deployment pins; calendar-version adoption needs its own approved migration.
 
+The v3 HA adapter's private binding review includes the providing integration,
+an exact [recovery profile](docs/ha-integration-profiles.json), a dedicated
+non-admin lightycon HA user, and an operator-provisioned recovery journal.
+`reviewed_profile("hue" | "nanoleaf" | "wled")` loads the shipped profiles
+for core 2026.11.3. Missing profile, dedicated user or reviewed entity binding
+means `ha-unbound`. Optional Sky-through-HA support needs an actual bound light
+entity and its providing integration's profile. HA core `lametric` has no light
+platform; this adapter does not establish Sky support in an installation.
+There is no shipped `lametric` or pendant `mqtt` profile.
+
+These are named availability assumptions under A7, not ordering proofs or
+commissioning evidence. S is twice the complete admission, attempt, backoff,
+deferred-work and device allowance, rounded up to ten seconds without a cap.
+The full windows are Hue 22,620 s, Nanoleaf 7,720 s and WLED 7,500 s; all exceed
+300 s and are flagged for commissioning review. They include the maximum
+accepted transition and conservative scheduling allowances. After verified
+socket closure plus S, an authenticated GET supplies the HA HTTP Date anchor A.
+Individual evidence reads follow after A+1+F, with per-profile fetch margins
+F of 7,590 s, 80 s and 250 s respectively. Nanoleaf also requires each entity's
+`last_reported >= A+1+F`; `last_updated` is never a substitute. Provenance comes
+from the profile's classified state paths, never HA context.
+
+Hue and WLED use the explicit assumption that continuously available,
+event-maintained state reflects the device after that margin. Their filtered
+subscription must remain continuous throughout the window and observation;
+a fresh timestamp alone cannot certify a cached metadata update or resync.
+After startup or a stream gap, a fresh available initial snapshot starts a
+new full S, conservatively later than the socket-close boundary. Startup is
+the bound for old sockets under a single-instance assumption, never immediate
+clearance. Every entity needs complete power, applicable brightness, active
+colour mode/value and effect evidence, with no assumed or restored state.
+Hue still needs its independent direct ownership guard. The ten-minute
+suspected-late-write detector uses the same evidence rules and disables
+relaxation on a violation. Recovery leaves playback stopped and sends no
+replay, restoration look or failover command.
+
+An unresolved HA drain retains the shared transport permit for up to the
+3-second caller deadline plus 60 seconds; other HA health reads may be skipped
+during that interval. Production guard-provider wiring and HTTP mode-selection
+integration remain controller work, separate from these adapter gates.
+
 Licensed under [GNU AGPL version 3](LICENSE).

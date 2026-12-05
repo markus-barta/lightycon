@@ -62,7 +62,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         # A new process's clock has no relationship to persisted old times.
         clock.advance(10000)
         restarted = HomeAssistantClient(client.binding, core, clock=clock,
-            budget=client._budget, recovery_store=core.recovery_store, observe_recovery=core.observe_recovery)
+            budget=client._budget, recovery_store=core.recovery_store, observe_recovery=core.observe_recovery, dedicated_user="reference_user")
         other = HomeAssistantAdapter(adapter.config, restarted, clock=clock)
         core.qualifying_reports = True
         other.refresh("health")
@@ -228,7 +228,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(core.recovery_store.value["quarantined"])
         self.assertEqual(len(core.calls), 1)
         other_client = HomeAssistantClient(client.binding, core, clock=clock, budget=client._budget,
-            recovery_store=core.recovery_store, observe_recovery=core.observe_recovery)
+            recovery_store=core.recovery_store, observe_recovery=core.observe_recovery, dedicated_user="reference_user")
         other = HomeAssistantAdapter(adapter.config, other_client, clock=clock)
         clock.advance(1000)
         other.refresh("health")
@@ -242,7 +242,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                         replace(core.profile, admission_seconds=float("inf"))):
             binding = replace(client.binding, profile=profile)
             unbound = HomeAssistantClient(binding, core, clock=clock, budget=client._budget,
-                recovery_store=MemoryRecoveryStore(), observe_recovery=core.observe_recovery)
+                recovery_store=MemoryRecoveryStore(), observe_recovery=core.observe_recovery, dedicated_user="reference_user")
             selected = HomeAssistantAdapter(adapter.config, unbound, clock=clock)
             self.assertEqual(selected.truth().connection["blocked"], "ha-unbound")
             self.assertRefused("ha-unbound", selected.pairing_start)

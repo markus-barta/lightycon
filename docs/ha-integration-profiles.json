@@ -1,98 +1,222 @@
 {
-  "schema_version": 1,
-  "review_revision": 1,
+  "schema_version": 2,
+  "review_revision": 2,
   "core_release": "2026.11.3",
-  "status": "source-review-incomplete-for-production-admission",
-  "activation": "No record below is an eligible production profile. An exact reviewed bounded profile and commissioned read-only device-evidence provider must be supplied together. Missing evidence is ha-unbound; it is never a timer-based clearance.",
-  "window_formula": "S = admission_seconds + attempts * attempt_seconds + backoff_seconds + deferred_seconds + device_seconds; the complete allowance follows verified closure, even when some attempts may already have run during D=60 seconds.",
+  "status": "reviewed-assumptions",
+  "activation": "Private binding review must select the providing integration, exact profile and dedicated non-admin lightycon HA user. Profile presence is not commissioning or physical acceptance. No lametric profile: core lametric has no light platform. Optional Sky route needs an actual reviewed light entity from a providing integration; no Sky light is claimed in any installation. MQTT/pendant fallback has no shipped profile.",
+  "window_formula": "S = ceil10(2 * (admission_seconds + attempts * attempt_seconds + backoff_seconds + deferred_seconds + device_seconds)); no cap. Values above 300 seconds require commissioning review and are used in full.",
   "common_review": {
-    "admission_seconds": null,
-    "reason": "A finite bound for HA service admission and downstream connector contention has not been established. A caller deadline does not cancel HA's possibly deferred service work.",
-    "client_policy": "One request in flight, no redirects, retries or proxies in the lightycon transport. An unresolved drain retains the shared permit. SO_LINGER(1,0) is installed and verified before production socket connect; response wrappers and descriptors close before the permit retires.",
-    "observation": "GET /api/states and the subscribe_entities initial snapshot are HA cache observations. Context, equality, timestamps and absent assumed_state do not prove device provenance. A commissioned observer must attest a complete actual observation started after S, with availability, power, brightness, active colour mode/value and effect for every bound light, plus independent direct Hue ownership guards where required.",
-    "correlation": "A dedicated user's non-null context is association, not exact dispatch attribution. History covers reporting delay, the five-second polling floor and transitions. Colour and brightness conversion tolerances remain unreviewed; their mismatch is unclassified. Power is exact.",
+    "observation": "After verified local close + full S, GET /api/ obtains HA Date A. Then individual evidence GETs after A+1+F; reported profiles also require last_reported >= A+1+F. Never use last_updated or context as provenance. Require all evidence fields, available on/off, assumed_state != true, no restored attribute.",
+    "push_continuity": "A complete acknowledged filtered subscription and continuous entity availability are required. On startup/gap, the effective close boundary is conservatively delayed to a new available initial snapshot and a full S begins there. Restart start is the original socket-close bound under single-instance assumption, never a clearance by itself.",
+    "diagnostic": "Same qualifying observation definition for 600 seconds after relaxation; suspected old command matching outside current intent cancels and disables relaxation until commissioning review.",
+    "bounds": "All admission, scheduling, device and read-to-write latency allowances are explicit availability assumptions, not proved execution bounds. No replay, resume, failover or guard bypass.",
     "sources": [
-      "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/helpers/service.py",
+      "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/core.py",
       "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/api/__init__.py",
-      "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/helpers/entity.py"
+      "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/helpers/entity.py",
+      "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/lametric/const.py"
     ]
   },
   "integrations": {
-    "lametric": {
-      "profile_version": "lametric-core-2026.11.3-review-1",
-      "eligible": false,
-      "serialisation": "The reviewed core setup forwards its declared platforms and initializes a device coordinator. The bound Sky light-service implementation has not been verified against this release.",
-      "attempts": null,
-      "attempt_seconds": null,
-      "backoff_seconds": null,
-      "deferred_seconds": null,
-      "downstream_transport": "Core coordinator uses demetriek LaMetricDevice; the exact lighting command and dependency retry path are not established.",
-      "device_seconds": null,
-      "S_seconds": null,
-      "observation_path": "Coordinator reads device information; a complete Sky light observation and its provenance have not been established. No direct Sky key or read is used as a shortcut.",
-      "required_evidence": "Exact installed light integration and dependency revision, bounded admission/attempt/timeout/backoff/deferred work, device allowance, and full device-derived report provider.",
-      "sources": [
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/lametric/__init__.py",
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/lametric/coordinator.py"
-      ]
-    },
     "hue": {
-      "profile_version": "hue-core-2026.11.3-aiohue-4.9.0-review-1",
-      "eligible": false,
-      "serialisation": "HA light service awaits aiohue updates. The aiohue connector limits concurrent requests to three; a finite admission/connector queue bound is not established.",
+      "profile_version": "hue-core-2026.11.3-aiohue-4.9.0-review-2",
+      "eligible": true,
+      "admission_seconds": 60,
       "attempts": 25,
-      "attempt_seconds": null,
+      "attempt_seconds": 300,
       "backoff_seconds": 81,
-      "deferred_seconds": null,
-      "downstream_transport": "Local HTTPS CLIP v2 PUT; aiohue 4.9.0 retries 429/503 at most 25 attempts, sleeping 0.25*n seconds before attempts n=2..25. Bridge event-stream updates can follow the REST acknowledgement.",
+      "deferred_seconds": 3660,
       "device_seconds": 5,
-      "S_seconds": null,
-      "observation_path": "Hue resource events are device-derived only with verified event continuity and resource membership. HA GET alone is cached. A complete qualifying read/report provider and independent direct Hue guard interface are required.",
-      "required_evidence": "Per-attempt total timeout, bounded admission and deferred work, complete post-window device report and ownership provenance. Never use five seconds alone for this HA profile.",
+      "report_seconds": 300,
+      "fetch_seconds": 7590,
+      "observation_rule": "continuous-events",
+      "commissioning_review": true,
+      "S_seconds": 22620,
+      "arithmetic": "ceil10(2 * (60 + 25 * 300 + 81 + 3660 + 5)) = 22620; uncapped",
+      "assumptions": {
+        "admission_seconds": "60: event-loop, service admission and connector contention combined; assumption, not a source bound.",
+        "deferred_seconds": "3660: maximum accepted 3600-second transition plus 60 seconds of deferred delivery/scheduling; assumption. Retries on the observation event stream do not resend commands.",
+        "device_seconds": "5: underlying device-class allowance from A7/R2; operational assumption.",
+        "report_seconds": "300: accepted-call reporting delay assumption for the bounded command history, in addition to transitions.",
+        "clock": "HA clock monotonic: HA wall time does not step backwards between anchor and reports. Date is HA-origin time at one-second resolution; a proxy-generated Date is outside this review.",
+        "attempt_seconds": "300 per aiohue attempt, including body and connector waits: explicit availability assumption; lightycon does not control HA library defaults."
+      },
       "sources": [
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/hue/manifest.json",
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/hue/v2/light.py",
-        "https://github.com/home-assistant-libs/aiohue/blob/4.9.0/aiohue/v2/__init__.py"
-      ]
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/hue/manifest.json",
+          "functions": [
+            "requirements"
+          ]
+        },
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/hue/v2/light.py",
+          "functions": [
+            "async_turn_on",
+            "async_turn_off"
+          ]
+        },
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/hue/v2/entity.py",
+          "functions": [
+            "HueBaseEntity",
+            "_handle_event"
+          ]
+        },
+        {
+          "url": "https://github.com/home-assistant-libs/aiohue/blob/4.9.0/aiohue/v2/__init__.py",
+          "functions": [
+            "request",
+            "create_request",
+            "fetch_full_state",
+            "_handle_connect_event"
+          ]
+        }
+      ],
+      "state_sources": {
+        "poll": "None: HueBaseEntity.should_poll=False.",
+        "push": "CLIP resource events update HA light state.",
+        "resync": "aiohue.initialize / fetch_full_state on reconnect after >60 seconds offline.",
+        "optimistic_or_cache": "Resource, device and connectivity callbacks can rewrite cached light fields; a newer last_reported alone cannot distinguish them. No optimistic local PUT model update is relied upon."
+      },
+      "downstream_transport": "aiohue HueBridgeV2.request: 25 attempts; 0.25*n backoff for n=2..25 totals 81. HTTPS connector limit_per_host=3. create_request creates its own aiohttp ClientSession without a timeout override.",
+      "observation_path": "Named event-maintained-state assumption: a complete available entity read after A+1+F reflects the bridge/device while the filtered lightycon subscription has been continuous since before the effective close boundary. This covers quiet lights and cached metadata callbacks; no claim that last_reported proves a Hue resync. Direct Hue ownership guard remains mandatory (A6).",
+      "fetch_margin": "7590: 25*300 + 81 + 9 seconds read-to-HA-write margin, assumed. Per-attempt 300 seconds is an explicit assumption based on the client default, not a measured bound.",
+      "eligibility_reason": "Eligible under the explicit event-continuity assumption, not under a polling or timestamp-only claim. Reconnect starts a new full S before anchoring; unknown source or broken continuity cannot qualify."
     },
     "nanoleaf": {
-      "profile_version": "nanoleaf-core-2026.11.3-aionanoleaf2-1.2.1-review-1",
-      "eligible": false,
-      "serialisation": "HS service calls await hue, saturation, power and optional brightness operations, then coordinator refresh. A multi-operation light call needs the complete per-operation retry allowance.",
-      "attempts": null,
-      "attempt_seconds": null,
-      "backoff_seconds": null,
-      "deferred_seconds": null,
-      "downstream_transport": "Local device requests through aionanoleaf2 1.2.1; the dependency's full command retry path has not been verified in this review.",
+      "profile_version": "nanoleaf-core-2026.11.3-aionanoleaf2-1.2.1-review-2",
+      "eligible": true,
+      "admission_seconds": 60,
+      "attempts": 27,
+      "attempt_seconds": 5,
+      "backoff_seconds": 0,
+      "deferred_seconds": 3660,
       "device_seconds": 5,
-      "S_seconds": null,
-      "observation_path": "The coordinator calls get_info on its one-minute cadence. Optimistic library cache mutations and SSE field updates must be distinguished from a complete new device observation.",
-      "required_evidence": "Pinned library attempt/timeout/backoff limits for all sequential writes, bounded admission/deferred work and a complete qualifying report provider.",
+      "report_seconds": 300,
+      "fetch_seconds": 80,
+      "observation_rule": "reported",
+      "commissioning_review": true,
+      "S_seconds": 7720,
+      "arithmetic": "ceil10(2 * (60 + 27 * 5 + 0 + 3660 + 5)) = 7720; uncapped",
+      "assumptions": {
+        "admission_seconds": "60: event-loop, service admission and connector contention combined; assumption, not a source bound.",
+        "deferred_seconds": "3660: maximum accepted 3600-second transition plus 60 seconds of deferred delivery/scheduling; assumption. Retries on the observation event stream do not resend commands.",
+        "device_seconds": "5: underlying device-class allowance from A7/R2; operational assumption.",
+        "report_seconds": "300: accepted-call reporting delay assumption for the bounded command history, in addition to transitions.",
+        "clock": "HA clock monotonic: HA wall time does not step backwards between anchor and reports. Date is HA-origin time at one-second resolution; a proxy-generated Date is outside this review."
+      },
       "sources": [
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/nanoleaf/manifest.json",
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/nanoleaf/light.py",
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/nanoleaf/coordinator.py"
-      ]
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/nanoleaf/manifest.json",
+          "functions": [
+            "requirements"
+          ]
+        },
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/nanoleaf/light.py",
+          "functions": [
+            "async_turn_on",
+            "async_turn_off"
+          ]
+        },
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/nanoleaf/coordinator.py",
+          "functions": [
+            "_async_update_data"
+          ]
+        },
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/nanoleaf/__init__.py",
+          "functions": [
+            "light_event_callback"
+          ]
+        },
+        {
+          "url": "https://github.com/loebi-ch/aionanoleaf2/blob/v1.2.1/aionanoleaf2/nanoleaf.py",
+          "functions": [
+            "_request",
+            "get_info",
+            "set_state",
+            "set_emersion",
+            "turn_off"
+          ]
+        }
+      ],
+      "state_sources": {
+        "poll": "NanoleafCoordinator._async_update_data awaits get_info every minute and after services.",
+        "push": "State/Effects SSE callbacks call async_set_updated_data; fields come from device events.",
+        "resync": "get_info rereads root/state/effect paths. get_emersion is an extra mode read on supported models.",
+        "optimistic_or_cache": "Setters do not mutate ordinary state properties; get_info may retain omitted fields, and SSE updates only changed fields. Assumption: complete exposed evidence fields reflect the device; incomplete/restored/assumed rows are rejected."
+      },
+      "downstream_transport": "aionanoleaf2._request has 3 attempts on timeouts/connections, total timeout 5 seconds, no HTTP retry/backoff. HA HS service performs up to 4 writes then get_info, whose root/state/effects/select/emersion paths use at most 5 requests: 9*3=27 attempts allowed for one service.",
+      "observation_path": "Reported device poll/push classification: every last_reported must be at least A+1+F. No context or last_updated fallback. The minute poll supplies new reports even when quiet. Missing full fields remain ineligible observations.",
+      "fetch_margin": "80: at most 5 get_info requests * 3 attempts * 5 seconds plus 5 seconds HA write latency assumption. All exposed fields assumed fetched or device-event-maintained, not stale omitted-property defaults."
     },
     "wled": {
-      "profile_version": "wled-core-2026.11.3-wled-1.1.1-review-1",
-      "eligible": false,
-      "serialisation": "HA uses a WLED coordinator and explicit segment controls. The dependency includes request retries; a complete bounded write-call and connector admission review remains required.",
-      "attempts": null,
-      "attempt_seconds": null,
-      "backoff_seconds": null,
-      "deferred_seconds": null,
-      "downstream_transport": "Local device HTTP/JSON and observation WebSocket through wled 1.1.1. Connection failures and 503 may be retryable; other HTTP failures are excluded by its retry predicate.",
+      "profile_version": "wled-core-2026.11.3-wled-1.1.1-review-2",
+      "eligible": true,
+      "admission_seconds": 60,
+      "attempts": 3,
+      "attempt_seconds": 8,
+      "backoff_seconds": 3,
+      "deferred_seconds": 3660,
       "device_seconds": 3,
-      "S_seconds": null,
-      "observation_path": "A full device-derived report must cover bound segment identity, availability and relevant control state. A successful HA GET or stale coordinator model is insufficient; exact individual pixels are not inferred.",
-      "required_evidence": "Complete retry decorator/attempt timeout/backoff/deferred path, bounded admission, and a full qualifying observation provider for the installed segment binding.",
+      "report_seconds": 300,
+      "fetch_seconds": 250,
+      "observation_rule": "continuous-events",
+      "commissioning_review": true,
+      "S_seconds": 7500,
+      "arithmetic": "ceil10(2 * (60 + 3 * 8 + 3 + 3660 + 3)) = 7500; uncapped",
+      "assumptions": {
+        "admission_seconds": "60: event-loop, service admission and connector contention combined; assumption, not a source bound.",
+        "deferred_seconds": "3660: maximum accepted 3600-second transition plus 60 seconds of deferred delivery/scheduling; assumption. Retries on the observation event stream do not resend commands.",
+        "device_seconds": "3: underlying device-class allowance from A7/R2; operational assumption.",
+        "report_seconds": "300: accepted-call reporting delay assumption for the bounded command history, in addition to transitions.",
+        "clock": "HA clock monotonic: HA wall time does not step backwards between anchor and reports. Date is HA-origin time at one-second resolution; a proxy-generated Date is outside this review.",
+        "other_callers": "No other HA caller wrote identical values after T_close: tolerated assumption for service-response/cache paths, never inferred from context."
+      },
       "sources": [
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/wled/manifest.json",
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/wled/light.py",
-        "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/wled/coordinator.py",
-        "https://github.com/frenck/python-wled/blob/v1.1.1/src/wled/wled.py"
-      ]
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/wled/manifest.json",
+          "functions": [
+            "requirements"
+          ]
+        },
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/wled/light.py",
+          "functions": [
+            "async_turn_on",
+            "async_turn_off"
+          ]
+        },
+        {
+          "url": "https://github.com/home-assistant/core/blob/2026.11.3/homeassistant/components/wled/coordinator.py",
+          "functions": [
+            "_async_update_data",
+            "_use_websocket",
+            "_async_handle_websocket_update"
+          ]
+        },
+        {
+          "url": "https://github.com/frenck/python-wled/blob/v1.1.1/src/wled/wled.py",
+          "functions": [
+            "request",
+            "update",
+            "listen",
+            "_is_not_retryable"
+          ]
+        }
+      ],
+      "state_sources": {
+        "poll": "Coordinator._async_update_data calls WLED.update when websocket is absent.",
+        "push": "Device WebSocket updates coordinator; polling is disabled while connected.",
+        "resync": "Websocket loss schedules a fresh update and resumes polling.",
+        "optimistic_or_cache": "POST json/state with v=True updates a shared model from the device reply. Partial responses/events and catalogue refresh can retain cached fields; do not treat last_reported alone as a full fetch."
+      },
+      "downstream_transport": "WLED.request: 3 attempts, timeout 8 seconds includes body, exponential full-jitter waits bounded by 1+2=3 seconds; connection errors and 503 retried. HA PARALLEL_UPDATES=1. Segment or master control issues one state POST. No presets/config writes authorized.",
+      "observation_path": "Named event-maintained-state assumption across the reviewed bound segment/main membership: continuously available state reflects the device after A+1+F with continuous filtered lightycon subscription. Applies to quiet websocket-only operation; raw timestamp is not a resync detector.",
+      "fetch_margin": "250: conservative assumption for up to 9 reads including repeated empty root reads, presets and catalogue/config refresh: 9*(3*8+3)=243 plus 7 seconds HA model-write latency. No individual pixel confirmation is claimed.",
+      "eligibility_reason": "Eligible under explicit event-continuity and full model-state assumptions; not timestamp-only cached-state provenance."
     }
   }
 }

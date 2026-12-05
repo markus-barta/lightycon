@@ -3,6 +3,7 @@
 from copy import deepcopy
 import json
 import os
+import struct
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -170,6 +171,8 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
                 adapter, client, core, clock = fixture(sky=sky)
                 transport = HAHTTPTransport(token_file="unused")
                 connection = Mock()
+                connection.sock.fileno.return_value = 99999
+                connection.sock.getsockopt.return_value = struct.pack("ii", 1, 0)
                 if connect_failed:
                     connection.connect.side_effect = ConnectionRefusedError()
                 else:

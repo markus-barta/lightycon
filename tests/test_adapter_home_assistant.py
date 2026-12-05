@@ -568,7 +568,7 @@ class WebSocketTests(ErrorAssertions, unittest.TestCase):
             clock = ManualClock()
             client = HomeAssistantClient(HABinding(server.core._entities, True, profile=server.core.profile), server.transport(),
                 clock=clock, budget=ImmediateBudget(), recovery_store=server.core.recovery_store,
-                observe_recovery=server.core.observe_recovery)
+                observe_recovery=server.core.observe_recovery, dedicated_user="reference_user")
             adapter = HomeAssistantAdapter(AdapterConfig("reference", "wled", "home-assistant"), client, clock=clock)
             self.addCleanup(client.close)
             self.assertTrue(client.subscribe())
@@ -608,7 +608,8 @@ class WebSocketTests(ErrorAssertions, unittest.TestCase):
                 connector = patch("socket.create_connection", side_effect=server.connect)
                 connector.start()
             server.core.unauthorized = True
-            client = HomeAssistantClient(HABinding(server.core._entities, True, profile=server.core.profile), server.transport())
+            client = HomeAssistantClient(HABinding(server.core._entities, True, profile=server.core.profile), server.transport(), recovery_store=server.core.recovery_store,
+                observe_recovery=server.core.observe_recovery, dedicated_user="reference_user")
             with redirect_stdout(output), redirect_stderr(output):
                 self.assertFalse(client.subscribe())
                 self.assertFalse(client.authorized)

@@ -4,7 +4,9 @@ Unknown queues, retries or observation provenance keep a binding unbound.
 """
 
 from dataclasses import dataclass
+import json
 import math
+from pathlib import Path
 
 
 @dataclass(frozen=True, repr=False)
@@ -20,6 +22,8 @@ class HARecoveryProfile:
     device_seconds: float
     report_seconds: float
     reviewed: bool = False
+    fetch_seconds: float = 0
+    observation_rule: str = "attested"
 
     @property
     def eligible(self):
@@ -30,6 +34,9 @@ class HARecoveryProfile:
                 and all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 86400
                         for v in (self.admission_seconds, self.attempt_seconds, self.backoff_seconds,
                                   self.deferred_seconds, self.device_seconds, self.report_seconds))
+                and type(self.fetch_seconds) in (int, float)
+                and math.isfinite(self.fetch_seconds) and 0 <= self.fetch_seconds <= 86400
+                and self.observation_rule in ("attested", "reported", "continuous-events")
                 # The bounded history also covers a 3600-second transition.
                 and self.report_seconds <= 300 and self.attempt_seconds > 0 and self.device_seconds > 0)
 
@@ -37,9 +44,34 @@ class HARecoveryProfile:
     def window(self):
         # Intentionally conservative: the complete allowance follows closure,
         # including attempts that might already have executed during D.
-        return (self.admission_seconds + self.attempts * self.attempt_seconds
-                + self.backoff_seconds + self.deferred_seconds + self.device_seconds)
+        allowance = (self.admission_seconds + self.attempts * self.attempt_seconds
+                     + self.backoff_seconds + self.deferred_seconds + self.device_seconds)
+        return math.ceil(2 * allowance / 10) * 10
+
+    @property
+    def commissioning_review(self):
+        return self.window > 300
 
 
 def eligible_profile(profile):
     return isinstance(profile, HARecoveryProfile) and profile.eligible
+
+
+def reviewed_profile(integration):
+    """Select by the privately reviewed providing integration, never by brand.
+
+    No discovery, registry requests or best-effort profile substitution. The
+    versioned review file is shipped alongside the service source tree.
+    """
+    try:
+        review = json.loads((Path(__file__).resolve().parents[2]
+                             / "docs/ha-integration-profiles.json").read_text())
+        row = review["integrations"][integration]
+        profile = HARecoveryProfile(integration, row["profile_version"], review["core_release"],
+            **{name: row[name] for name in (
+                "admission_seconds", "attempts", "attempt_seconds", "backoff_seconds",
+                "deferred_seconds", "device_seconds", "report_seconds", "fetch_seconds", "observation_rule")},
+            reviewed=review["status"] == "reviewed-assumptions" and row["eligible"] is True)
+        return profile if profile.eligible and profile.window == row["S_seconds"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None

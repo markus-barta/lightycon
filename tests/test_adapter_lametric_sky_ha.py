@@ -98,7 +98,7 @@ def make_adapter(clock=None, listed_only=False, *, ha=None, entities=ENTITIES,
     clock = clock or ManualClock()
     ha = ha or FixtureHA(entities)
     client = HomeAssistantClient(HABinding(entities, reviewed=True, profile=SYNTHETIC_PROFILE), ha, clock=clock, budget=ImmediateBudget(),
-        recovery_store=MemoryRecoveryStore(), observe_recovery=lambda **kwargs: None)
+        recovery_store=MemoryRecoveryStore(), observe_recovery=lambda **kwargs: None, dedicated_user="reference_user")
     client.authorized = authorized  # synthetic previously validated fixture authority
     adapter = CapturingSky(
         AdapterConfig("sky", "lametric-sky", mode=mode, listed_only=listed_only),
@@ -721,7 +721,7 @@ class SharedBudgetFixtureTests(ErrorAssertions, unittest.TestCase):
         ha = BudgetHA()
         adapters = [LaMetricSkyHAAdapter(AdapterConfig(f"sky-{i}", "lametric-sky", mode="home-assistant"),
                     ha=HomeAssistantClient(HABinding((entity,), True, profile=SYNTHETIC_PROFILE), ha, clock=clock, budget=ImmediateBudget(),
-        recovery_store=MemoryRecoveryStore(), observe_recovery=lambda **kwargs: None),
+        recovery_store=MemoryRecoveryStore(), observe_recovery=lambda **kwargs: None, dedicated_user="reference_user"),
                     clock=clock) for i, entity in enumerate(entities)]
         for adapter in adapters:
             adapter.refresh("health")

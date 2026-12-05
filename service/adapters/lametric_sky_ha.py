@@ -2,6 +2,9 @@
 
 HomeAssistantClient owns transport, admission, state/context caches and fences.
 There is no second HA protocol, scheduler, authority flag or command path here.
+Optional route only: HA core lametric has no light platform. An installation
+must actually expose and review a Sky light entity and its providing profile;
+an absent binding projects ha-unbound. Device brand never selects a profile.
 """
 
 from dataclasses import replace

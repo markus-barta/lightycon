@@ -1,7 +1,7 @@
 """Crash-safe private HA dispatch journal and typed device evidence.
 
-No persisted monotonic timestamps are read. A restarted unresolved dispatch
-needs new ordering evidence; a restart never restarts a guessed clearance timer.
+No persisted monotonic timestamps are read. Startup bounds old socket closure
+under the single-instance assumption; full S plus qualifying evidence follows.
 """
 
 from copy import deepcopy
@@ -160,10 +160,12 @@ class HARecoveryJournal:
 
 @dataclass(frozen=True, repr=False)
 class HADeviceEvidence:
-    """Attested by a commissioned, integration-specific read-only observer.
+    """Private full evidence from an integration-specific read-only observer.
 
     The provider must start an actual complete device observation after `after`.
-    A HA GET, state timestamp, context or absent assumed_state cannot mint this.
+    The shipped profile observer uses the named A7 availability assumptions,
+    HA-clock anchoring and source classification; none proves ordering. A GET,
+    timestamp, context or absent assumed_state alone cannot mint evidence.
     Provider authority is private configuration, never a reader-controlled flag.
     """
     epoch: int
