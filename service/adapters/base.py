@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import re
+from decimal import Decimal, ROUND_HALF_EVEN
 from typing import Callable, Literal, Mapping, Protocol, TypeAlias, runtime_checkable
 
 JSON: TypeAlias = None | bool | int | float | str | list["JSON"] | dict[str, "JSON"]
@@ -69,6 +70,27 @@ def fresh(observed: float | None, now: float, window: float) -> bool:
     return observed is not None and 0 <= now - observed <= window
 
 
+def public_times(value):
+    """One public Time projection, shared by wire encoding and frame hashing.
+
+    Never round animation clocks, phases or colour samples. Hashes must see the
+    same published timestamps as the reader, including adapter-sourced times.
+    """
+    times = {"server_time", "checked_at", "observed_at", "started_at", "ends_at", "at"}
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if key in times and item is not None:
+                if type(item) not in (int, float) or not math.isfinite(item) or item < 0:
+                    raise AdapterError("internal")
+                item = float(Decimal(str(item)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+            result[key] = public_times(item)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [public_times(item) for item in value]
+    return value
+
+
 def canonical_bytes(value: JSON) -> bytes:
     """Hash published data only. Geometry rounding belongs to its validator."""
     def normalize(item):
@@ -81,7 +103,7 @@ def canonical_bytes(value: JSON) -> bytes:
         if isinstance(item, (list, tuple)):
             return [normalize(val) for val in item]
         return item
-    return json.dumps(normalize(value), sort_keys=True, ensure_ascii=False,
+    return json.dumps(normalize(public_times(value)), sort_keys=True, ensure_ascii=False,
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
@@ -382,6 +404,16 @@ class CredentialStore(Protocol):
 class Adapter(Protocol):
     config: AdapterConfig
 
+    def configure_connection(self, *, mode: Mode, fallback: bool) -> None:
+        """Publish committed preferences without I/O; preserve route-valid caches.
+
+        The controller drains owned work before a selected-route change. A
+        fallback-only write never switches an accepted run's route.
+        """
+        ...
+    def clear_frame(self) -> None: ...
+    def publish_frame(self, frame: dict) -> None: ...
+    def effect_list_valid(self, *, at: Moment) -> bool: ...
     def observe(self) -> RouteObservation: ...
     def refresh(self, surface: Refresh) -> None:
         """Scheduler-only bounded refresh; GET projections never refresh."""

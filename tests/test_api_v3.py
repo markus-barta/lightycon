@@ -4,10 +4,12 @@ from copy import deepcopy
 from dataclasses import replace
 import importlib.util
 import json
+import threading
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
-from service.api_v3 import (APIv3, AdapterError, MAX_REVISION, POST_ROUTES,
+from service.api_v3 import (APIv3, AdapterError, CONTROL_ERRORS, MAX_REVISION, POST_ROUTES,
                             MemoryLibrary, encode_response, parse_body)
 from service.adapters.base import Layout, Moment, revision
 
@@ -606,6 +608,276 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(next(p for p in self.get()[1]["programs"] if p["id"] == "rainbow")["edited"])
         self.assertEqual(self.post("/api/scenes/reset", id="rainbow")[0], 200)
         self.assertFalse(next(p for p in self.get()[1]["programs"] if p["id"] == "rainbow")["edited"])
+
+    def test_fractional_time_sweep_all_surfaces_and_frame_hashes(self):
+        from decimal import Decimal
+        def times(value, key=None):
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    times(v, k)
+            elif isinstance(value, list):
+                for v in value:
+                    times(v)
+            elif key in {"server_time", "checked_at", "observed_at", "started_at", "ends_at", "at"} and value is not None:
+                self.assertGreaterEqual(Decimal(str(value)).as_tuple().exponent, -4, (key, value))
+        for seconds in (.1, .1, .1, .3333, .0001, 9.3655, 290.1, .0002):
+            self.runtime.advance(seconds)
+            self.assertEqual(self.post("/api/effects/play", light="strip", effect="wled:0")[0], 200)
+            self.post("/api/settings", light="strip", duration=1)
+            for path in ("/api/status", "/api/house/status", "/api/lights/strip/frame", "/api/lights/strip/effects", "/api/lights/pendant/layout"):
+                code, value = self.get(path)
+                self.assertEqual(code, 200)
+                times(value)
+                wire = json.loads(encode_response(value), parse_float=Decimal)
+                times(wire)
+            frame = self.get("/api/lights/strip/frame")[1]["frame"]
+            digest = frame["sent"].pop("frame")
+            self.assertEqual(digest, revision(frame))
+        value = json.loads(encode_response({"at": 1000.00005, "checked_at": 1000.00015}))
+        self.assertEqual(value, {"at": 1000, "checked_at": 1000.0002})
+
+    def test_refused_effect_begin_preserves_runtime_and_house_for_every_word(self):
+        self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "effect", "effect": "wled:0"})
+        self.post("/api/house/start", program="rainbow")
+        self.runtime.clock.advance(.1)
+        def snapshot():
+            return deepcopy((self.api.playbacks, self.api.phase_at, self.api.generations,
+                             self.api.intents, self.api.house.run, self.adapter("strip").read_frame()))
+        for route in ("/api/effects/play", "/api/start"):
+            for word in sorted(CONTROL_ERRORS):
+                with self.subTest(route=route, word=word):
+                    before, capture = snapshot(), self.runtime.capture()
+                    with patch.object(self.adapter("strip"), "play_effect", side_effect=AdapterError(word)):
+                        code, value = self.post(route, light="strip", **({"effect": "wled:0"} if route.endswith("play") else {}))
+                    expected = word if self.api._error_allowed(route, "POST", word) else "internal"
+                    self.assertEqual((code, value), (AdapterError(expected).status, {"error": expected}))
+                    self.assertEqual(snapshot(), before)
+                    self.assertEqual(self.runtime.capture(), capture)
+
+    def test_effect_freshness_refuses_before_adapter_dispatch(self):
+        adapter = self.adapter("strip")
+        self.runtime.clock.advance(901)
+        adapter.refresh("health")
+        adapter.refresh("current")
+        with patch.object(adapter, "play_effect", wraps=adapter.play_effect) as dispatch:
+            self.error("/api/effects/play", "cache-stale", 503, light="strip", effect="wled:0")
+        dispatch.assert_not_called()
+
+    def test_mapped_effect_sent_keeps_scene_and_canonical_hash(self):
+        self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "effect", "effect": "wled:0"})
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        frame = self.get("/api/lights/strip/frame")[1]["frame"]
+        self.assertEqual(frame["sent"]["program"], "rainbow")
+        self.assertEqual(frame["sent"]["effect"]["id"], "wled:0")
+        self.assertEqual(self.api.playbacks["strip"]["playing"], "scene")
+        digest = frame["sent"].pop("frame")
+        self.assertEqual(digest, revision(frame))
+
+    def test_connection_noop_and_fallback_save_only_preferences(self):
+        self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
+        self.post("/api/house/start", program="rainbow")
+        adapter = self.adapter("strip")
+        before = deepcopy((self.api.playbacks, self.api.generations, self.api.intents, self.api.house.run))
+        layout, effects, capture = adapter.read_layout(), adapter.read_effects(), self.runtime.capture()
+        for fallback in (False, True, True):
+            previous_revision = self.get()[1]["library_revision"]
+            self.assertEqual(self.post("/api/lights/connection", light="strip", mode="direct", fallback=fallback)[0], 200)
+            light = next(l for l in self.get()[1]["lights"] if l["id"] == "strip")
+            self.assertEqual(light["connection"]["fallback"], fallback)
+            self.assertEqual(self.get()[1]["library_revision"], previous_revision + 1)
+            self.assertEqual(deepcopy((self.api.playbacks, self.api.generations, self.api.intents, self.api.house.run)), before)
+            self.assertEqual((adapter.read_layout(), adapter.read_effects(), self.runtime.capture()), (layout, effects, capture))
+        self.assertEqual(set(self.runtime.library.state["light_states"]["strip"]), {"mode", "fallback"})
+
+    def test_connection_change_drains_without_look_and_retains_direct_cache(self):
+        adapter = self.adapter("strip")
+        layout = adapter.read_layout()
+        self.post("/api/start", light="strip")
+        capture = self.runtime.capture()
+        with patch.object(adapter, "configure_connection", wraps=adapter.configure_connection) as configure:
+            self.assertEqual(self.post("/api/lights/connection", light="strip", mode="home-assistant")[0], 200)
+            configure.assert_called_once_with(mode="home-assistant", fallback=False)
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+        self.assertEqual(self.api.playbacks["strip"]["last_end"]["look"], "none")
+        self.assertEqual(self.runtime.capture(), capture)
+        self.assertEqual(self.post("/api/lights/connection", light="strip", mode="direct")[0], 200)
+        self.assertEqual(adapter.read_layout(), layout)
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+
+    def test_participation_join_preflight_refusal_preserves_commit_and_run(self):
+        self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
+        self.post("/api/lights/participation", light="strip", enabled=False)
+        self.post("/api/house/start", program="rainbow")
+        adapter = self.adapter("strip")
+        adapter._layout = replace(adapter._layout, failed=True)
+        before = deepcopy((self.runtime.library.state, self.api.playbacks, self.api.house.run))
+        self.error("/api/lights/participation", "cache-stale", 503, light="strip", enabled=True)
+        self.assertEqual((self.runtime.library.state, self.api.playbacks, self.api.house.run), before)
+
+    def test_participation_uncheck_preflight_precedes_commit_and_end(self):
+        self.post("/api/house/start", program="rainbow")
+        self.adapter("pendant").fault(external_sync=True)
+        before = deepcopy((self.runtime.library.state, self.api.playbacks, self.api.house.run))
+        capture = self.runtime.capture()
+        self.error("/api/lights/participation", "syncing", 409, light="pendant", enabled=False)
+        self.assertEqual((self.runtime.library.state, self.api.playbacks, self.api.house.run), before)
+        self.assertEqual(self.runtime.capture(), capture)
+
+    def test_candidate_catalogue_is_revalidated_before_any_persistence(self):
+        self.runtime.library.state["programs"][0]["bri"] = 0
+        before = deepcopy(self.runtime.library.state)
+        self.error("/api/chosen", "bad-request", 400, chosen="5")
+        self.assertEqual(self.runtime.library.state, before)
+        self.assertEqual(self.runtime.library.writes, [])
+
+    def test_target_patch_reserves_complete_replacement_representation(self):
+        # A serializer seam models an oversized retained map. The current
+        # 16-target grammar fits below this independent defence-in-depth bound.
+        original = encode_response
+        def encoded(value):
+            if isinstance(value, dict) and value.keys() == {"contract_version", "expect", "id", "targets"}:
+                return b"x" * 16385
+            return original(value)
+        before = deepcopy(self.runtime.library.state)
+        with patch("service.api_v3.encode_response", side_effect=encoded):
+            self.error("/api/scenes/target", "size-limit", 400, id="rainbow", light="strip", target={"source": "self"})
+        self.assertEqual(self.runtime.library.state, before)
+        self.assertEqual(self.runtime.library.writes, [])
+
+    def test_hide_and_delete_clear_sent_for_previously_selected_scene(self):
+        scene = dict(name="Reference", kind="still", colours=[{"ct": 370}, {"ct": 455}], tempo=None,
+                     bri=50, transition=0, plays="loop", direction="forward")
+        own = self.post("/api/scenes/create", scene=scene)[1]["id"]
+        for sid, action in (("rainbow", "hide"), (own, "delete")):
+            self.post("/api/scenes/target", id=sid, light="strip", target={"source": "effect", "effect": "wled:0"})
+            self.post("/api/settings", light="strip", program=sid)
+            self.post("/api/start", light="strip")
+            self.post("/api/settings", light="strip", program="read")
+            self.assertEqual(self.api.playbacks["strip"]["now"]["sent"]["program"], sid)
+            capture = self.runtime.capture()
+            self.assertEqual(self.post("/api/scenes/" + action, id=sid)[0], 200)
+            self.assertIsNone(self.api.playbacks["strip"]["now"]["sent"])
+            self.assertIsNone(self.get("/api/lights/strip/frame")[1]["frame"])
+            self.assertEqual(self.runtime.capture(), capture)
+
+    def test_house_exclude_duplicate_and_unknown_refuse_without_new_run(self):
+        self.post("/api/house/start", program="rainbow")
+        before = deepcopy((self.api.playbacks, self.api.house.run))
+        for excluded in (["strip", "strip"], ["unknown"]):
+            self.error("/api/house/start", "bad-request", 400, program="rainbow", exclude=excluded)
+            self.assertEqual((self.api.playbacks, self.api.house.run), before)
+
+    def test_layout_points_xor_reset_refuses_before_commit(self):
+        base = self.get("/api/lights/area/layout")[1]["layout"]["revision"]
+        for fields in ({}, dict(points=[], reset=True)):
+            self.error("/api/lights/layout", "bad-request", 400, light="area", base_revision=base, **fields)
+        self.assertEqual(self.runtime.library.writes, [])
+
+    def test_legacy_stop_requires_exact_look_only_shape(self):
+        self.post("/api/start")
+        before = deepcopy(self.api.playbacks)
+        for counter, extra in enumerate((dict(light="pendant"), dict(unexpected=True)), 100):
+            self.assertEqual(self.api.handle(request("/api/stop", dict(look="off", **extra), counter=counter)), (400, {"error": "bad-request"}))
+            self.assertEqual(self.api.playbacks, before)
+
+    def test_transport_wait_does_not_hold_snapshot_lock_or_publish_over_stop(self):
+        entered, release = threading.Event(), threading.Event()
+        result = []
+        adapter = self.adapter("strip")
+        frame = adapter.play_effect("wled:0", self.api.play_settings("strip"))
+        def delayed(*args):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test transport barrier stalled")
+            return frame
+        with patch.object(adapter, "play_effect", side_effect=delayed):
+            worker = threading.Thread(target=lambda: result.append(self.post("/api/effects/play", light="strip", effect="wled:0")))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                # Acquiring proves the transport released the read lock; the
+                # timeout aborts a deadlock, never establishes expected latency.
+                self.assertTrue(self.api.lock.acquire(timeout=5))
+                try:
+                    self.assertEqual(self.get()[0], 200)
+                    self.api.clear("strip", self.runtime.clock())
+                finally:
+                    self.api.lock.release()
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result, [(409, {"error": "stale"})])
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+
+    def test_ambiguous_dispatch_cancels_only_its_owned_light_until_reconciled(self):
+        self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
+        self.post("/api/house/start", program="rainbow")
+        other = deepcopy(self.api.playbacks["pendant"])
+        adapter = self.adapter("strip")
+        def uncertain(*args):
+            adapter.fault(ambiguous=True)  # bytes may have reached this one light
+            raise AdapterError("ambiguous-command")
+        with patch.object(adapter, "play_effect", side_effect=uncertain):
+            self.error("/api/effects/play", "ambiguous-command", 503, light="strip", effect="wled:0")
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+        self.assertEqual(self.api.playbacks["pendant"], other)
+        member = next(m for m in self.api.house.run["members"] if m["light"] == "strip")
+        self.assertEqual((member["state"], member["reason"]), ("failed", "ambiguous-command"))
+        self.error("/api/start", "ambiguous-command", 503, light="strip")
+        adapter.refresh("health")
+        self.assertTrue(adapter.observe().ambiguous)
+        adapter.refresh("current")
+        self.assertFalse(adapter.observe().ambiguous)
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        adapter.fault(ambiguous=True)
+        self.assertEqual(self.post("/api/stop", light="strip", look="off")[0], 200)
+        self.assertFalse(adapter.observe().ambiguous)
+
+    def test_settings_change_updates_house_ownership_and_user_end_reason(self):
+        self.post("/api/house/start", program="rainbow")
+        self.post("/api/settings", program="read")
+        member = self.api.house.run["members"][0]
+        self.assertEqual((member["state"], member["reason"]), ("detached", "user"))
+        self.post("/api/house/start", program="rainbow")
+        self.adapter("pendant").fault(external_sync=True)
+        self.post("/api/settings", brightness=50)
+        self.assertFalse(self.api.playbacks["pendant"]["running"])
+        self.assertEqual(self.api.playbacks["pendant"]["last_end"]["reason"], "user")
+        self.assertEqual(self.api.house.run["members"][0]["state"], "detached")
+
+    def test_hue_ha_route_observes_effect_intersection(self):
+        self.post("/api/lights/connection", light="area", mode="home-assistant")
+        self.runtime.advance(300)
+        effects = self.get("/api/lights/area/effects")[1]["effects"]
+        self.assertEqual(effects["status"], "ready")
+        self.assertTrue(effects["items"])
+        self.assertTrue(all(i["id"].startswith("ha:") for i in effects["items"]))
+        self.assertEqual(self.post("/api/effects/play", light="area", effect=effects["items"][0]["id"])[0], 200)
+
+    def test_concurrent_settings_cannot_be_overwritten_by_effect_completion(self):
+        entered, release = threading.Event(), threading.Event()
+        adapter, result = self.adapter("strip"), []
+        frame = adapter.play_effect("wled:0", self.api.play_settings("strip"))
+        def delayed(*args):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test transport barrier stalled")
+            return frame
+        with patch.object(adapter, "play_effect", side_effect=delayed):
+            worker = threading.Thread(target=lambda: result.append(self.post("/api/effects/play", light="strip", effect="wled:0")))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.post("/api/settings", light="strip", brightness=37)[0], 200)
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result, [(409, {"error": "stale"})])
+        self.assertEqual(self.api.playbacks["strip"]["settings"]["brightness"], 37)
+        self.assertFalse(self.api.playbacks["strip"]["running"])
 
 
 if __name__ == "__main__":

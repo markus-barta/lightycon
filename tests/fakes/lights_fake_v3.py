@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
 
 from service.api_v3 import (APIv3, AdapterError, MemoryLibrary, RECIPE_KEYS, HOUSE_REASONS,
                             body_limit, encode_response, number, parse_body)
-from service.adapters.base import AdapterConfig, Layout, revision
+from service.adapters.base import AdapterConfig, ColourFrame, Layout, Sample, public_times, revision
 from service.adapters.memory import ManualClock, MemoryAdapter, MemoryPairing
 from service.lights import DeviceRef, LightConfig, LightRegistry
 
@@ -36,19 +36,121 @@ _spec.loader.exec_module(guards)
 
 FAULTS = frozenset(("none", "offline", "unauthorized", "throttle", "external-sync", "claim-race",
     "timeout-before-write", "timeout-after-write", "disk-before-replace", "disk-after-replace",
-    "disk-directory-fsync", "layout-change", "unknown-current"))
+    "disk-directory-fsync", "layout-change", "unknown-current", "orientation-unconfirmed",
+    "sync-unknown", "ha-unbound", "layout-size-limit", "cache-stale", "deadline-exceeded",
+    "active-fallback", "colour-frame", "library-pending"))
+_FACTORY_SOURCE = None
+
+
+class CaptureRing(list):
+    """Recent 60 seconds, at most 14 KiB per light; exact public event shape.
+
+    The private dropped counter is inspectable in process, never an added wire
+    key. Even a burst at one virtual instant has a fixed memory/answer bound.
+    """
+    def __init__(self, clock):
+        super().__init__()
+        self.clock, self.dropped, self.bytes = clock, 0, 0
+
+    @staticmethod
+    def size(event):
+        return len(encode_response(asdict(event))) + 1
+
+    def prune(self):
+        while self and (self[0].at < self.clock().mono - 60 or self.bytes > 14336):
+            self.bytes -= self.size(self.pop(0))
+            self.dropped += 1
+
+    def append(self, event):
+        super().append(event)
+        self.bytes += self.size(event)
+        self.prune()
+
+
+class FixtureAdapter(MemoryAdapter):
+    """Explicit QA observations, with independently composable fault kinds."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.faults = set()
+        self.events = CaptureRing(self.clock)
+        self._initial_ha_bound = self.observe().ha_bound
+        self.route_owned = lambda: False
+
+    def refresh(self, surface):
+        super().refresh(surface)
+        if surface == "health":
+            self._obs = replace(self._obs, ha_bound=self._initial_ha_bound and "ha-unbound" not in self.faults)
+            if "active-fallback" in self.faults:
+                # This is a pre-dispatch synthetic route selection. No command
+                # is repeated on another transport after an ambiguous write.
+                self._obs = replace(self._obs, direct_health=None)
+                if (self.config.fallback and self.truth().connection["ha_available"]
+                        and not self.route_owned() and self._obs.guard_known
+                        and not self._obs.external_sync and not self._obs.ambiguous
+                        and not self.faults & {"offline", "throttle", "timeout-before-write", "cache-stale", "layout-size-limit"}):
+                    if self.route != "home-assistant":
+                        mode = self.config.mode
+                        self.configure_connection(mode="home-assistant", fallback=True)
+                        self.config = replace(self.config, mode=mode)
+        if surface == "layout" and "layout-change" in self.faults and self._layout:
+            geometry = deepcopy(self._layout.geometry)
+            if geometry["type"] == "hue-area":
+                geometry["channels"][0]["y"] = .25  # depth; screen x/z unchanged
+            elif geometry["type"] == "nanoleaf":
+                geometry["panels"][0]["orientation"] = 90  # square, same bounds
+            elif geometry["type"] == "wled":
+                geometry["segments"][0]["reverse"] = True
+            self._layout = replace(self._layout, geometry=geometry)
+        if surface == "layout" and "orientation-unconfirmed" in self.faults and self._layout and self.config.adapter == "nanoleaf":
+            geometry = dict(self._layout.geometry, global_orientation=45)
+            self._layout = replace(self._layout, geometry=geometry)
+        if "unknown-current" in self.faults and self._effects:
+            self._effects = replace(self._effects, unknown_current=True)
+
+    def read_layout(self, *, at=None):
+        result = super().read_layout(at=at)
+        if result.status in ("ready", "stale"):
+            if "layout-size-limit" in self.faults:
+                return Layout("unavailable", reason="size-limit")
+            if "orientation-unconfirmed" in self.faults and self.config.adapter == "nanoleaf":
+                return Layout("unavailable", reason="orientation-unconfirmed")
+            if "cache-stale" in self.faults:
+                return replace(result, status="stale")
+        return result
+
+    def effect_list_valid(self, *, at):
+        return "cache-stale" not in self.faults and super().effect_list_valid(at=at)
+
+    def read_effects(self, *, at=None):
+        result = super().read_effects(at=at)
+        return replace(result, status="stale") if result.status == "ready" and "cache-stale" in self.faults else result
+
+    def _allow(self, *, safe=False):
+        if "deadline-exceeded" in self.faults:
+            raise AdapterError("deadline-exceeded")
+        return super()._allow(safe=safe)
+
+    def pairing_start(self):
+        if not self.config.listed_only and "deadline-exceeded" in self.faults:
+            raise AdapterError("deadline-exceeded")
+        return super().pairing_start()
 
 
 def factory_catalogue(at):
     """Convert factory DATA only; never execute the legacy animation branch."""
-    source = guards.load_services()[0].catalogue(at)
+    global _FACTORY_SOURCE
+    if _FACTORY_SOURCE is None:
+        _FACTORY_SOURCE = guards.load_services()[0]
+    source = _FACTORY_SOURCE.catalogue(at)
     result = []
     for item in source:
         value = deepcopy(item)
+        value.pop("targets", None)  # v2 factory data; v3 maps have separate authority
         old_kind = value["kind"]
-        value.update(transition=0 if old_kind in ("steps", "still") else 100,
-                     plays="pingpong" if old_kind == "swing" else "loop", direction="forward", edited=False)
-        if old_kind != "still":
+        value.update(transition=value.get("transition", 0 if old_kind in ("steps", "still") else 100),
+                     plays=value.get("plays", "pingpong" if old_kind == "swing" else "loop"),
+                     direction=value.get("direction", "forward"), edited=False)
+        if old_kind not in ("still", "moving"):
             value["kind"] = "moving"
             colours = ([dict(hue=h, sat=100) for h in (0, 90, 180, 270)] if old_kind == "ring"
                        else value["colours"])
@@ -70,6 +172,18 @@ class FakeLibrary(MemoryLibrary):
         self.fault = None
         self.repair_pending = False
         self.writes = []
+        self.pending_fixture = False
+        self.clock = None
+
+    def view(self):
+        value = super().view()
+        value["library_pending"] |= self.pending_fixture
+        if self.clock:
+            seasons = {p["id"]: p["season"] for p in factory_catalogue(self.clock().wall)}
+            for entry in value["programs"] + value["hidden_programs"]:
+                if entry["id"] in seasons:
+                    entry["season"] = seasons[entry["id"]]
+        return value
 
     def _save(self, value, fault=None):
         fd, path = tempfile.mkstemp(prefix="candidate-", dir=self.directory)
@@ -113,6 +227,7 @@ class FakeLibrary(MemoryLibrary):
         before = deepcopy(self.state)
         staged = deepcopy(candidate)
         staged["library_revision"] = before["library_revision"] + 1
+        staged["library_pending"] = False
         self.state["library_pending"] = True
         try:
             if clock().mono >= deadline:
@@ -222,6 +337,9 @@ class FakeHouse:
                 if m["light"] == light and m["state"] == "running":
                     m.update(state="detached", reason=reason)
 
+    def fail(self, light, reason):
+        self._member(light, "failed", reason)
+
     def repair(self, api, scene):
         if self.run and self.run["program"] == scene:
             self.run = None
@@ -283,19 +401,25 @@ class FakeHouse:
             if accepted:
                 api._check_deadline(deadline)
                 phase = api.phase(accepted[0], at)
-                self.sequence += 1
-                self.run = dict(run=format(self.sequence, "032x"), program=value["program"], started_at=round(at.wall, 4),
-                    run_library_revision=view["library_revision"], members=[])
-                for lid in accepted:
+                started = []
+                for lid in list(accepted):
                     recipe = api.recipe(lid, value["program"])
                     defaults = api.scene(value["program"]) if recipe.get("source") == "effect" else recipe
-                    p = api.playbacks[lid]
-                    api._freeze(lid, at)
-                    p["settings"].update(brightness=defaults["bri"], **{k: defaults[k] for k in ("transition", "plays", "direction")})
+                    settings = deepcopy(api.playbacks[lid]["settings"])
+                    settings.update(brightness=defaults["bri"], **{k: defaults[k] for k in ("transition", "plays", "direction")})
                     if defaults["tempo"] is not None:
-                        p["settings"]["round"] = defaults["tempo"]
-                    api.begin(lid, at, scene=value["program"], effect=recipe.get("effect"), mapped=True, phase=phase)
-                    self.run["members"].append(dict(light=lid, state="running", reason=None))
+                        settings["round"] = defaults["tempo"]
+                    try:
+                        api.begin(lid, at, scene=value["program"], effect=recipe.get("effect"), mapped=True, phase=phase, settings=settings)
+                    except AdapterError as exc:
+                        next(r for r in results if r["light"] == lid).update(outcome="refused", reason=self._reason(exc))
+                    else:
+                        started.append(lid)
+                accepted = started
+                if accepted:
+                    self.sequence += 1
+                    self.run = dict(run=format(self.sequence, "032x"), program=value["program"], started_at=at.wall,
+                        run_library_revision=view["library_revision"], members=[dict(light=lid, state="running", reason=None) for lid in accepted])
         else:
             api._check_deadline(deadline)
             look = "default" if value["look"] == "warm" else value["look"]
@@ -311,7 +435,7 @@ class FakeHouse:
     def _member(self, light, state, reason):
         if self.run:
             for member in self.run["members"]:
-                if member["light"] == light:
+                if member["light"] == light and member["state"] == "running":
                     member.update(state=state, reason=reason)
 
     def participation(self, api, light, enabled, at, *, commit, deadline):
@@ -374,15 +498,20 @@ class Runtime:
                                    listed_only=listed, house_enabled=True, credential_owner="reference-" + light)
             configs.append(LightConfig(config, "Reference " + light, {"pendant": "pendant", "hue": "hue-area", "wled": "wled"}.get(adapter, "effects"), refs, (light,)))
         def factory(config):
-            adapter = MemoryAdapter(config, clock=self.clock, pairing=self.pairing)
+            adapter = FixtureAdapter(config, clock=self.clock, pairing=self.pairing,
+                                     direct_authorized=config.adapter != "lametric-sky")
             for surface in ("health", "layout", "effect-list", "current"):
                 adapter.refresh(surface)
             return adapter
         self.registry = LightRegistry(tuple(configs), factory)
         self.library = FakeLibrary(factory_catalogue(self.clock().wall), self.state_directory.name)
+        self.library.clock = self.clock
         identifiers = count(1)
         self.api = APIv3(self.registry, self.library, clock=self.clock, house=FakeHouse(), layouts=FakeLayouts(),
                          allowed_hosts=self.allowed_hosts, id_factory=lambda: "mine-" + format(next(identifiers), "016x"))
+        for light in self.registry:
+            lid = light.config.adapter.light
+            light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
         self.faults = {}
         self.next_health, self.next_static = 10, 300
 
@@ -391,17 +520,17 @@ class Runtime:
         self.temporary.cleanup()
 
     def capture(self):
+        for light in self.registry:
+            light.adapter.events.prune()
         events = [dict(light=e.light, operation=e.operation, at=e.at, points=list(e.points)) for light in self.registry for e in light.adapter.events]
         # Stable controller order resolves simultaneous observations.
-        return dict(events=sorted(events, key=lambda e: e["at"]))
+        return public_times(dict(events=sorted(events, key=lambda e: e["at"])))
 
     def _observe_tick(self, static=False):
         for light in self.registry:
             adapter = light.adapter
             for surface in (("layout", "effect-list") if static else ("health", "current")):
                 adapter.refresh(surface)
-            if self.faults.get(adapter.config.light) == "unknown-current" and adapter._effects:
-                adapter._effects = replace(adapter._effects, unknown_current=True)
 
     def advance(self, seconds):
         end = self.clock().mono + seconds
@@ -450,30 +579,68 @@ class Runtime:
             raise AdapterError("bad-request")
         adapter = self.registry.get(value["light"]).adapter
         fault = value["kind"]
-        self.faults[value["light"]] = fault
-        self.library.fault = fault if fault.startswith("disk-") else None
-        if fault == "throttle":
-            # Reference adapters have no queue/backoff machinery. Keep output
-            # closed until the control is explicitly cleared, never fake a pass.
-            adapter.fault(offline=True)
+        if fault.startswith("disk-"):
+            self.library.fault = fault  # global, independent of transport faults
+            return
+        if fault == "library-pending":
+            self.library.pending_fixture = True
+            return
+        if fault == "colour-frame":
+            self.colour_fixture(value["light"])
+            return
+        if fault == "none":
+            adapter.faults.clear()
         else:
-            adapter.fault(offline=fault in ("offline", "timeout-before-write"), unauthorized=fault == "unauthorized",
-                external_sync=fault in ("external-sync", "claim-race"), ambiguous=fault == "timeout-after-write")
+            adapter.faults.add(fault)
+        self.faults[value["light"]] = adapter.faults
+        faults = adapter.faults
+        adapter.fault(offline=bool(faults & {"offline", "throttle", "timeout-before-write"}),
+            unauthorized="unauthorized" in faults, external_sync=bool(faults & {"external-sync", "claim-race"}),
+            guard_known="sync-unknown" not in faults, ambiguous="timeout-after-write" in faults)
         for surface in ("health", "layout", "effect-list", "current"):
+            if "timeout-after-write" in faults and surface == "current":
+                continue  # initial quarantine; next successful state tick reconciles
             adapter.refresh(surface)
-        if fault == "layout-change" and adapter._layout:
-            path = deepcopy(adapter._layout.path)
-            path["aspect"] = 1.25
-            adapter._layout = replace(adapter._layout, path=path)
-        if fault == "unknown-current" and adapter._effects:
-            adapter._effects = replace(adapter._effects, unknown_current=True)
-        if not adapter.config.listed_only and fault in ("offline", "external-sync", "claim-race", "timeout-before-write", "timeout-after-write", "unauthorized", "throttle"):
+        truth = adapter.truth()
+        if value["light"] == "pendant" and faults & {"offline", "throttle", "timeout-before-write"}:
+            self.api.playbacks["pendant"]["lamps"] = dict(up="offline", down="offline")
+        if (not adapter.config.listed_only and self.api.playbacks[value["light"]]["running"]
+                and truth.state != "ready"):
             self.api.clear(value["light"], self.clock(), "foreign")
-            self.api.house._member(value["light"], "failed", "device-unreachable" if fault == "throttle" else self.api.house._reason(AdapterError(adapter.truth().connection["blocked"] or "device-unreachable")))
+            self.api.house._member(value["light"], "failed", self.api.house._reason(AdapterError(truth.connection["blocked"] or "device-unreachable")))
+
+    def colour_fixture(self, light):
+        """One fixed typed command/receipt for reader QA, not an animation engine."""
+        adapter = self.registry.require_control(light).adapter
+        self.api.preflight(light, scene="rainbow")
+        self.api.begin(light, self.clock(), scene="rainbow")
+        if adapter.route == "home-assistant":
+            points = ["entity:0", "entity:1"] if light == "pendant" else ["entity:0"]
+        else:
+            points = [p["id"] for p in adapter.read_layout().path["points"]]
+        # Fixed normalized test samples; no alternate curve evaluator.
+        samples = tuple(Sample(point, {"ct": 370}) for point in points)
+        result = adapter.apply_colours(ColourFrame(0, self.api.play_settings(light), samples, adapter.read_layout().revision))
+        p = self.api.playbacks[light]
+        if light == "pendant":
+            settings = asdict(self.api.play_settings(light))
+            p["now"]["sent"] = dict(up={"ct": 370}, down={"ct": 370}, **settings)
+            p["lamps"] = dict(up="online", down="online")
+        else:
+            p["now"]["sent"] = result["sent"]
+        p["now"]["interval"] = 1
+        self.api.house.detach(light, "user")
 
     def handle(self, request):
         path = request.get("path")
         if path not in ("/__fake/control", "/__fake/capture"):
+            if request.get("method") == "POST" and path in ("/api/start", "/api/stop", "/api/effects/play", "/api/pairing/start"):
+                try:
+                    light = parse_body(request.get("body", b"{}"), empty=True).get("light", "pendant")
+                    if "deadline-exceeded" in self.faults.get(light, set()) and not self.registry.get(light).config.adapter.listed_only:
+                        request = dict(request, received_at=self.clock().mono - 3)
+                except AdapterError:
+                    pass
             return self.api.handle(request)
         headers = self.api._boundary(request)
         if not headers:
@@ -509,7 +676,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send_error(self, code, message=None, explain=None):
-        self.reply(code, {"error": "bad-request"})
+        self.reply(400 if code == 414 else code, {"error": "bad-request"})
 
     def reply(self, code, value):
         self.close_connection = True
@@ -522,7 +689,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
         except (OSError, AdapterError):
             return
 
@@ -536,6 +704,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(403, {"error": "bad-request"})
                 return
             if self.command == "POST":
+                if headers.get("x-farbspiel") != ["1"]:
+                    self.reply(403, {"error": "bad-request"})
+                    return
                 # Bound BEFORE read, including unrecognized routes and QA.
                 lengths = self.headers.get_all("Content-Length", [])
                 limit = body_limit(self.path)

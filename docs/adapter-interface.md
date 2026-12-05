@@ -38,6 +38,9 @@ sampling the clock independently can disagree at a freshness boundary.
 | Method | Contract |
 | --- | --- |
 | `observe()` | Latest immutable route observations. Successful monotonic observation times are distinct from public wall-clock `checked_at`, the latest attempt. Health never creates authorization; a definitive unauthorized result revokes it. |
+| `configure_connection(mode=...,fallback=...)` | Publish only committed preferences through this public interface, with no transport I/O. Preserve caches valid for the selected route. Preference-only writes and no-ops retain the accepted route; the controller cancels owned playback without a look before a selected-route change. Inactive route caches may be reused while still valid. No private observation/cache writes by the API. |
+| `effect_list_valid(at=...)` | Pure freshness check of the separately retained successful list observation, independently of current-state freshness. The API checks it before dispatch. |
+| `clear_frame()` / `publish_frame(frame)` | Clear an obsolete generation's frame, or publish a complete controller-mapped frame with its scene ID and recomputed canonical hash. No transport I/O. |
 | `refresh(surface)` | Scheduler-only bounded health/layout/effect-list/current refresh. Schedule asynchronously in production under shared budgets. A passive reader never initiates refresh. Completion callbacks must check route/generation/ownership. Only successful observations renew the corresponding cache. |
 | `truth()` | Pure ordered §2 projection through `connection_truth`; no implicit route switch. Authorization is for the selected route, otherwise configured mode; `direct_paired` is independent. Configured WLED direct is authorized even offline. |
 | `capabilities()` | Function ceilings reduced by verified firmware, ownership, route, cache bounds and listed-only policy through `Support`/`capabilities`. HA has no spatial output; offline support is distinct from dispatch eligibility. Production Hue spatial needs the claim proof; optional Sky direct starts disabled. |
@@ -65,6 +68,15 @@ vendor data. Cache only complete validated, bounded published data. Normalize
 numbers before `canonical_bytes`; it normalizes integral floats/negative zero,
 sorts keys, preserves arrays and uses compact UTF-8. It does not repair geometry
 or replace the HTTP parser's four-decimal/no-exponent validation.
+`public_times` is the shared nearest-even four-place Time projection for HTTP
+encoding and canonical frame hashing; animation clocks and colour precision
+remain internal. Adapter dispatch runs outside the controller's snapshot lock,
+and completion is fenced against a newer generation or selected route. A
+definite refusal leaves the prior playback and house membership intact.
+The house integration supplies `fail(light, reason)` to mark only a still-owned
+member failed after an adapter reports a genuinely ambiguous dispatched command.
+It preserves already detached/ended history. Confirmed safe power commands or a
+fresh successful actual-state observation reconcile that light's quarantine.
 
 ## Time, cache and safety boundaries
 

@@ -10,7 +10,6 @@ Scene starts accept intent; the shared engine must dispatch subsequent frames.
 
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import replace
 from decimal import Decimal
 import ipaddress
 import json
@@ -21,7 +20,7 @@ from threading import RLock
 from typing import Callable, Protocol
 
 from .adapters.base import (AdapterError, EffectRef, Effects, Layout, Moment, PlaySettings,
-                            MAX_RESPONSE_BYTES, valid_text)
+                            MAX_RESPONSE_BYTES, public_times, valid_text)
 from .lights import LightRegistry
 
 MAX_REVISION = 9007199254740991
@@ -172,7 +171,7 @@ def encode_response(value):
             return "{" + ",".join(emit(k) + ":" + emit(v) for k, v in item.items()) + "}"
         raise AdapterError("internal")
     try:
-        body = emit(value).encode("utf-8")
+        body = emit(public_times(value)).encode("utf-8")
     except (ValueError, UnicodeError, RecursionError):
         raise AdapterError("internal") from None
     if len(body) > MAX_RESPONSE_BYTES:
@@ -233,6 +232,7 @@ class House(Protocol):
     def status(self, api: "APIv3", at: Moment) -> dict: ...
     def action(self, api: "APIv3", path: str, value: dict, at: Moment, *, deadline: float) -> tuple[int, dict]: ...
     def detach(self, light: str, reason: str) -> None: ...
+    def fail(self, light: str, reason: str) -> None: ...
     def participation(self, api: "APIv3", light: str, enabled: bool, at: Moment,
                       *, commit: Callable[[], None], deadline: float) -> None: ...
     def repair(self, api: "APIv3", scene: str) -> None: ...
@@ -411,12 +411,13 @@ class APIv3:
             if entry["effects"]["reason"] == "size-limit":
                 entry["capabilities"]["effects"] = False
             entry["mode"] = self.registry.get(entry["id"]).adapter.config.mode
+            entry["connection"]["fallback"] = prefs.get("fallback", self.registry.get(entry["id"]).adapter.config.fallback)
         result = dict(contract_version=3, library_revision=view["library_revision"],
-                      library_pending=view["library_pending"], server_time=round(at.wall, 4),
+                      library_pending=view["library_pending"], server_time=at.wall,
                       programs=deepcopy(view["programs"]), hidden_programs=deepcopy(view["hidden_programs"]), lights=entries)
         result.update(deepcopy(entries[0]["playback"]))
         encode_response(result)
-        return result
+        return public_times(result)
 
     def status_size_reservation(self, *, lights=None):
         """Conservative escaped maximum, including all 63 entries and live sends.
@@ -448,8 +449,8 @@ class APIv3:
             e["connection"] = dict(active="home-assistant", fallback=False, reason="direct-unavailable", checked_at=TIME_MAX,
                 direct_paired=False, ha_bound=False, ha_available=False, blocked="device-unreachable")
             e["capabilities"] = dict(on_off=False, colour=False, effects=False, spatial=False, pairing="power-button", transport="hue-entertainment-v2")
-            e["layout"] = dict(status="unavailable", observed_at=TIME_MAX, revision="f" * 64, reason="device-unreachable")
-            e["effects"] = dict(e["layout"], count=512)
+            e["layout"] = dict(status="unavailable", observed_at=TIME_MAX, revision="f" * 64, reason="orientation-unconfirmed")
+            e["effects"] = dict(e["layout"], reason="device-unreachable", count=512)
             p = e["playback"]
             p.update(running=False, started_at=TIME_MAX, ends_at=TIME_MAX, last_end=last, favourites=favs, chosen="6")
             p["settings"] = dict(light="x" * 24, program="x" * 24, round=3600, brightness=100, offset=359,
@@ -477,22 +478,21 @@ class APIv3:
     def clear(self, light, at, reason="user", look="none"):
         self._freeze(light, at)
         p = self.playbacks[light]
-        p.update(running=False, started_at=None, ends_at=None, last_end=dict(at=round(at.wall, 4), reason=reason, look=look))
+        p.update(running=False, started_at=None, ends_at=None, last_end=dict(at=at.wall, reason=reason, look=look))
         if light != "pendant":
             p["playing"] = None
         p["now"].update(sent=None, interval=None)
         self.generations[light] += 1
         self.intents.pop(light, None)
         # Adapter snapshots must be invalidated at the same generation boundary.
-        if hasattr(self.registry.get(light).adapter, "_frame"):
-            self.registry.get(light).adapter._frame = None
+        self.registry.get(light).adapter.clear_frame()
 
     def preflight(self, light, *, effect=None, scene=None, stop=False, at=None):
         at = at or self.clock()
         entry = self.registry.require_control(light)
         adapter = entry.adapter
         truth = adapter.truth(at=at)
-        if truth.state != "ready":
+        if truth.state != "ready" and not (stop and truth.connection["blocked"] == "ambiguous-command"):
             word = truth.connection["blocked"] or "device-unreachable"
             if word == "device-unreachable" and light == "pendant" and adapter.config.mode == "direct":
                 word = "mqtt-disconnected"
@@ -511,54 +511,89 @@ class APIv3:
                 raise AdapterError("unsupported")
             # A stale current is independent of a fresh list. Reference exposes
             # its separate list validator; production adapters provide equivalent.
-            cache = getattr(adapter, "_effects", None)
-            valid_list = cache.list_valid(at) if cache else detail.status == "ready"
+            valid_list = adapter.effect_list_valid(at=at)
             if not valid_list:
                 raise AdapterError("cache-stale")
             if effect not in {item.id for item in detail.items}:
-                raise AdapterError("bad-request")
+                raise AdapterError("unsupported" if scene else "bad-request")
         elif not caps.colour:
             raise AdapterError("unsupported")
-        elif light != "pendant" and adapter.config.mode == "direct":
+        elif light != "pendant" and truth.connection["active"] == "direct":
             layout = self._layout(light, at)
             if layout.reason == "size-limit":
                 raise AdapterError("layout-size-limit")
-            if layout.status == "unsupported":
+            if layout.status == "unsupported" or layout.reason == "orientation-unconfirmed":
                 raise AdapterError("unsupported")
             if layout.status != "ready":
                 raise AdapterError("cache-stale")
             if not caps.spatial:
                 raise AdapterError("unsupported")
 
-    def begin(self, light, at, *, scene=None, effect=None, mapped=False, phase=None):
-        self._freeze(light, at)
-        p = self.playbacks[light]
+    def begin(self, light, at, *, scene=None, effect=None, mapped=False, phase=None, settings=None):
+        # Stage a candidate. Definite refusals must preserve phase, generation,
+        # pending intents, frame and house ownership exactly as before.
+        p = deepcopy(self.playbacks[light])
+        p["now"]["phase"] = self.phase(light, at)
+        if settings is not None:
+            p["settings"] = deepcopy(settings)
         if scene is not None:
             p["settings"]["program"] = scene
         if phase is not None:
             p["now"]["phase"] = phase
-        p.update(running=True, started_at=round(at.wall, 4), last_end=p["last_end"],
-                 ends_at=round(at.wall + p["settings"]["duration"] * 60, 4) if p["settings"]["duration"] else None)
+        p.update(running=True, started_at=at.wall, last_end=p["last_end"],
+                 ends_at=at.wall + p["settings"]["duration"] * 60 if p["settings"]["duration"] else None)
         p["now"].update(sent=None, interval=None)
-        self.generations[light] += 1
-        self.intents.pop(light, None)
         adapter = self.registry.get(light).adapter
-        if hasattr(adapter, "_frame"):
-            adapter._frame = None
         if light != "pendant":
             p["playing"] = "scene" if effect is None or mapped else "effect"
-        if not effect:
-            self._queue_scene(light, at)
         if effect:
-            frame = adapter.play_effect(effect, self.play_settings(light))
+            settings = PlaySettings(**{key: p["settings"][key] for key in PlaySettings.__dataclass_fields__})
+            frame = self.dispatch(light, lambda: adapter.play_effect(effect, settings))
             if mapped:
                 frame["sent"]["program"] = p["settings"]["program"]
                 from .adapters.base import revision
                 frame["sent"].pop("frame")
                 frame["sent"]["frame"] = revision(frame)
-                if hasattr(adapter, "_frame"):
-                    adapter._frame = deepcopy(frame)
+                adapter.publish_frame(frame)
             p["now"]["sent"] = frame["sent"]
+        else:
+            adapter.clear_frame()
+        self.playbacks[light] = p
+        self.phase_at[light] = at.mono
+        self.generations[light] += 1
+        self.intents.pop(light, None)
+        if not effect:
+            self._queue_scene(light, at)
+
+    def dispatch(self, light, command):
+        """Never hold the snapshot lock across a transport call or its waits.
+
+        Adapters fence their own callbacks; the controller also refuses to
+        publish a completion over a newer generation or selected route.
+        """
+        generation = self.generations[light]
+        adapter = self.registry.get(light).adapter
+        route = adapter.truth().connection["active"]
+        failure = None
+        self.lock.release()
+        try:
+            result = command()
+        except AdapterError as exc:
+            failure = exc
+        finally:
+            self.lock.acquire()
+        if failure is not None:
+            # Adapters mark ambiguity only after bytes may have been sent.
+            # A local ambiguous-command refusal does not create ambiguity.
+            if generation == self.generations[light] and adapter.observe().ambiguous:
+                if self.playbacks[light]["running"]:
+                    self.clear(light, self.clock(), "foreign")
+                if self.house:
+                    self.house.fail(light, "ambiguous-command")
+            raise failure
+        if generation != self.generations[light] or route != adapter.truth().connection["active"]:
+            raise AdapterError("stale")
+        return result
 
     def _queue_scene(self, light, at):
         p = self.playbacks[light]
@@ -597,7 +632,7 @@ class APIv3:
             if method == "GET" and received is not None and type(received) in (int, float):
                 self._check_deadline(received + 3)
             encode_response(value)
-            return code, value
+            return code, public_times(value)
         except AdapterError as exc:
             word = exc.word if self._error_allowed(path, method, exc.word) else "internal"
             return AdapterError(word).status, {"error": word}
@@ -768,19 +803,28 @@ class APIv3:
                     or settings["end"] not in ("default", "off") or settings["plays"] not in ("loop", "pingpong")
                     or settings["direction"] not in ("forward", "reverse")):
                 raise AdapterError("bad-request")
+            previous_program = p["settings"]["program"]
+            changed = settings != p["settings"]
             self._freeze(light, at)
             p["settings"] = settings
+            if changed:
+                self.generations[light] += 1
+                self.intents.pop(light, None)
             if p["running"]:
                 p["ends_at"] = p["started_at"] + settings["duration"] * 60 if settings["duration"] else None
                 try:
                     effect = p["now"]["sent"]["effect"]["id"] if p.get("playing") == "effect" and p["now"]["sent"] else None
                     self.preflight(light, effect=effect, scene=None if effect else settings["program"], at=at)
                 except AdapterError:
-                    self.clear(light, at, "foreign")
+                    self.clear(light, at, "user")
+                    if self.house:
+                        self.house.detach(light, "user")
                 else:
                     if p.get("playing") != "effect":
                         self.generations[light] += 1
                         self._queue_scene(light, at)
+                if self.house and previous_program != settings["program"]:
+                    self.house.detach(light, "user")
             return 200, self.status(at=at)
         if path == "/api/pairing/start":
             self._keys(value, {"light"}, {"light"})
@@ -799,7 +843,7 @@ class APIv3:
             self._check_deadline(deadline)
             prefs = self._playback(light, at)
             colour = prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
-            entry.adapter.set_power(look == "default", colour=colour if look == "default" else None)
+            self.dispatch(light, lambda: entry.adapter.set_power(look == "default", colour=colour if look == "default" else None))
             return 200, self.status(at=at)
         if path == "/api/effects/play":
             self._keys(value, {"light", "effect"}, {"light", "effect"})
@@ -809,18 +853,18 @@ class APIv3:
             self._effect_id(value["effect"])
             self.preflight(light, effect=value["effect"], at=at)
             self._check_deadline(deadline)
+            self.begin(light, at, effect=value["effect"])
             if self.house:
                 self.house.detach(light, "user")
-            self.begin(light, at, effect=value["effect"])
             return 200, self.status(at=at)
         self._keys(value, {"light"})
         self.scene(p["settings"]["program"], visible=True)
         self.preflight(light, scene=p["settings"]["program"], at=at)
         self._check_deadline(deadline)
-        if self.house:
-            self.house.detach(light, "user")
         recipe = self.recipe(light, p["settings"]["program"])
         self.begin(light, at, effect=recipe.get("effect"), mapped=True)
+        if self.house:
+            self.house.detach(light, "user")
         return 200, self.status(at=at)
 
     def _effect_id(self, effect):
@@ -977,7 +1021,7 @@ class APIv3:
                     affected.add(lid)
                     if p["running"]:
                         p["now"]["phase"] = self.phase(lid, at)
-                        p["last_end"] = dict(at=round(at.wall, 4), reason="user", look="none")
+                        p["last_end"] = dict(at=at.wall, reason="user", look="none")
                     p.update(running=False, started_at=None, ends_at=None)
                     if lid != "pendant":
                         p["playing"] = None
@@ -1005,20 +1049,24 @@ class APIv3:
                     self.phase_at[lid] = at.mono
                 self.generations[lid] += 1
                 self.intents.pop(lid, None)
-                if runtime[lid]["now"]["sent"] is None and hasattr(self.registry.get(lid).adapter, "_frame"):
-                    self.registry.get(lid).adapter._frame = None
+                if runtime[lid]["now"]["sent"] is None:
+                    self.registry.get(lid).adapter.clear_frame()
             if self.house:
                 self.house.repair(self, repaired)
         if path == "/api/lights/connection":
             lid = value["light"]
             adapter = self.registry.get(lid).adapter
-            adapter.config = replace(adapter.config, mode=candidate["light_states"][lid]["mode"], fallback=candidate["light_states"][lid]["fallback"])
-            if hasattr(adapter, "_obs"):
-                adapter._obs = replace(adapter._obs, selected=adapter.config.mode)
-                adapter._layout = adapter._effects = None
-            self.clear(lid, at)
-            if self.house:
-                self.house.detach(lid, "user")
+            prefs = candidate["light_states"][lid]
+            active = adapter.truth(at=at).connection["active"]
+            # A fallback preference or a no-op cannot switch an accepted run.
+            # Selecting the already-active fallback as the configured mode also
+            # keeps that route and its validated caches.
+            route_changed = prefs["mode"] != adapter.config.mode and active != prefs["mode"]
+            if route_changed and self.playbacks[lid]["running"]:
+                self.clear(lid, at)
+                if self.house:
+                    self.house.detach(lid, "user")
+            adapter.configure_connection(mode=prefs["mode"], fallback=prefs["fallback"])
         if path in ("/api/scenes/targets", "/api/scenes/target"):
             sid = value["id"]
             removed = before["scene_targets"][sid].keys() - candidate["scene_targets"][sid].keys()
@@ -1038,8 +1086,7 @@ class APIv3:
                         current.get("kind"), current.get("colours"), current.get("effect")):
                     self.generations[lid] += 1
                     p["now"]["sent"] = None
-                    if hasattr(self.registry.get(lid).adapter, "_frame"):
-                        self.registry.get(lid).adapter._frame = None
+                    self.registry.get(lid).adapter.clear_frame()
                     self._queue_scene(lid, at)
         status = self.status(at=at)
         return (201, dict(id=created, status=status)) if created else (200, status)

@@ -240,12 +240,15 @@ def _reference_layout(adapter):
                         segments=[dict(service=0, index=0, start=0, length=4)],
                         strip_order=[p["id"] for p in path["points"]])
     elif adapter == "nanoleaf":
-        # Two unit squares: emitting bounds are 1 wide by 2 high, not the
-        # point-center bounding box. Corners are included in normalization.
+        # Two 100-unit emitting Canvas squares; the third square demonstrates
+        # an unknown vendor shape with a zero size (one-unit placeholder).
+        # Bounds include corners, rather than only the point-center box.
         path.update(aspect=.5, points=[point("panel:11", .5, .25, 0), point("panel:12", .5, .75, .5)])
+        raw_panels = ((11, 0, 2, 100, True), (12, 100, 2, 0, True), (13, 50, 65535, 0, False))
         geometry = dict(type="nanoleaf", global_orientation=0, panels=[
-            dict(id=i, x=0, y=y, orientation=0, side_length=1, shape="square", renderable=True)
-            for i, y in ((11, 0), (12, 1))])
+            dict(id=i, x=0, y=y, orientation=0, **panel_side_length(reported, shape_type),
+                 shape="square" if shape_type == 2 else "unknown", renderable=emitting)
+            for i, y, shape_type, reported, emitting in raw_panels])
     elif adapter == "lametric-sky":
         path.update(coordinate_space="sky-pixel-canvas", points=[
             point("pixel:0:0", .25, .25, .875), point("pixel:1:0", .75, .25, .125),
@@ -261,16 +264,34 @@ def _reference_layout(adapter):
     return geometry, path
 
 
+# Producer nominal table, in vendor layout units. Canvas shapeType 2: 100.
+# Source: Nanoleaf OpenAPI, §3.3 Layout Data, Shape Types and Side Lengths:
+# https://nanoleaf.atlassian.net/wiki/spaces/nlapid/pages/2789310530
+# The fixture's raw sizes are (11, type2, 100), (12, type2, 0),
+# (13, unclassified non-emitting fixture accessory type65535, 0).
+NOMINAL_PANEL_SIDES = {2: 100}
+
+
+def panel_side_length(reported, shape_type):
+    if not _number(reported, 0, 65535):
+        raise AdapterError("bad-request")
+    if reported > 0:
+        return dict(side_length=reported, side_source="device")
+    nominal = NOMINAL_PANEL_SIDES.get(shape_type)
+    return dict(side_length=nominal if nominal is not None else 1,
+                side_source="nominal" if nominal is not None else "placeholder")
+
+
 class MemoryAdapter:
     """One instance per logical light. Mutable test controls are not HTTP routes."""
 
     def __init__(self, config: AdapterConfig, *, clock=None, pairing=None,
-                 authorized=True, ha_bound=True, verified_direct=False, ha=None):
+                 authorized=True, direct_authorized=None, ha_bound=True, verified_direct=False, ha=None):
         self.config, self.clock = config, clock or ManualClock()
         self.pairing = pairing or MemoryPairing(self.clock)
         self.ha = ha or FakeHACore(("light.reference_up", "light.reference_down")
                                  if config.adapter == "pendant" else ("light.reference_0",))
-        self._obs = RouteObservation(selected=config.mode, direct_paired=authorized,
+        self._obs = RouteObservation(selected=config.mode, direct_paired=authorized if direct_authorized is None else direct_authorized,
                                      ha_authorized=authorized, ha_bound=ha_bound, ha_usable=True)
         optional_unverified = config.adapter == "lametric-sky" and config.mode == "direct" and not verified_direct
         self._obs = replace(self._obs, supported=not optional_unverified)
@@ -283,6 +304,32 @@ class MemoryAdapter:
         self._offline = False
         self._native_current = None
         self.events: list[Capture] = []
+        self._route_caches = {}
+
+    @property
+    def route(self):
+        return self._obs.selected or self.config.mode
+
+    def configure_connection(self, *, mode, fallback):
+        previous = self.route
+        # Saving fallback cannot change the route of an accepted run. Changing
+        # the configured mode selects that mode; the controller drains first.
+        selected = mode if mode != self.config.mode else previous
+        self.config = replace(self.config, mode=mode, fallback=fallback)
+        if selected != previous:
+            self._route_caches[previous] = (self._layout, self._effects, self._effects_invalid, self._selectors)
+            self._layout, self._effects, self._effects_invalid, self._selectors = self._route_caches.get(selected, (None, None, False, {}))
+            self._obs = replace(self._obs, selected=selected)
+            self._support = replace(self._support, effects=selected == "home-assistant" or self.config.adapter not in ("hue", "pendant"))
+
+    def clear_frame(self):
+        self._frame = None
+
+    def publish_frame(self, frame):
+        self._frame = deepcopy(frame)
+
+    def effect_list_valid(self, *, at):
+        return self._effects is not None and not self._effects_invalid and self._effects.list_valid(at)
 
     def observe(self):
         # Completion is shared by credential owner and visible to every area's
@@ -297,8 +344,7 @@ class MemoryAdapter:
         now = at or self.clock()
         return capabilities(self.config, self.truth(at=now), self._support,
                             self.read_layout(at=now).status == "ready",
-                            self._effects is not None and not self._effects_invalid
-                            and self._effects.list_valid(now)
+                            self.effect_list_valid(at=now)
                             and self.read_effects(at=now).reason != "size-limit")
 
     def fault(self, *, offline=False, unauthorized=False, external_sync=False,
@@ -331,11 +377,11 @@ class MemoryAdapter:
             return
         if not self.truth().paired:
             return
-        if surface == "layout" and self.config.mode == "direct":
+        if surface == "layout" and self.route == "direct":
             geometry, path = _reference_layout(self.config.adapter)
             self._layout = LayoutCache(geometry, path, self.clock())
         elif surface == "effect-list" and self._support.effects:
-            if self.config.mode == "home-assistant":
+            if self.route == "home-assistant":
                 selectors, _ = self.ha.effects()
                 if selectors is None:
                     self._support = replace(self._support, effects=False)
@@ -343,7 +389,7 @@ class MemoryAdapter:
                     return
             else:
                 selectors = ["Reference"]
-            prefix = "ha" if self.config.mode == "home-assistant" else {
+            prefix = "ha" if self.route == "home-assistant" else {
                 "nanoleaf": "nanoleaf", "lametric-sky": "sky", "wled": "wled"}[self.config.adapter]
             self._selectors = {(f"wled:{i}" if prefix == "wled" else f"{prefix}:" + revision([prefix, selector])): selector
                                for i, selector in enumerate(selectors)}
@@ -363,15 +409,15 @@ class MemoryAdapter:
                                         unknown_current=not bool(current))
         elif surface == "current" and self._effects:
             known, selected = True, self._native_current
-            if self.config.mode == "home-assistant":
+            if self.route == "home-assistant":
                 _, current = self.ha.effects()
                 known, selected = current if current else (False, None)
             match = next((ref for ref in self._effects.items if self._selectors[ref.id] == selected), None)
             if known and selected is not None and match is None:
                 # Observed-but-unlisted selectors stay visible, never selectable.
-                prefix = "ha" if self.config.mode == "home-assistant" else (
+                prefix = "ha" if self.route == "home-assistant" else (
                     "sky" if self.config.adapter == "lametric-sky" else "nanoleaf")
-                if self.config.adapter == "wled" and self.config.mode == "direct":
+                if self.config.adapter == "wled" and self.route == "direct":
                     known = False  # no validated numeric selector for this synthetic case
                 else:
                     try:
@@ -379,13 +425,17 @@ class MemoryAdapter:
                     except AdapterError:
                         self._effects_invalid, self._effects = True, None
                         return
-            scope = "segment:0" if self.config.adapter == "wled" and self.config.mode == "direct" else "all"
+            scope = "segment:0" if self.config.adapter == "wled" and self.route == "direct" else "all"
             self._effects = replace(self._effects, current=(EffectCurrent(scope, match),) if known else (),
                                     observed=self.clock(), failed=False, unknown_current=not known)
+            if known:
+                # Actual state, rather than a health ping, reconciles the one
+                # light whose previous command was ambiguous.
+                self._obs = replace(self._obs, ambiguous=False)
 
     def read_layout(self, *, at=None) -> Layout:
         now = at or self.clock()
-        if self.config.mode == "home-assistant":
+        if self.route == "home-assistant":
             result = Layout("unsupported", reason="home-assistant")
         elif not self.truth(at=now).paired:
             result = Layout("unavailable", reason="not-paired")
@@ -413,13 +463,15 @@ class MemoryAdapter:
             result = Effects("unavailable", reason="size-limit")
         return deepcopy(result)
 
-    def _allow(self):
+    def _allow(self, *, safe=False):
         truth = self.truth()
+        if safe and truth.connection["blocked"] == "ambiguous-command":
+            truth = connection_truth(self.config, replace(self.observe(), ambiguous=False), self.clock())
         if truth.state != "ready":
             raise AdapterError(truth.connection["blocked"] or "device-unreachable")
 
     def _publish(self, samples, settings, effect=None):
-        sent = dict(at=self.clock().wall, route=self.config.mode,
+        sent = dict(at=self.clock().wall, route=self.route,
                     **asdict(settings), effect=asdict(effect) if effect else None,
                     confirmation="response")
         if effect:
@@ -438,9 +490,9 @@ class MemoryAdapter:
         if (not _number(frame.phase, 0, 1) or frame.phase == 1 or not frame.samples
                 or len(frame.samples) > MAX_FRAME_SAMPLES or any(not _colour(s.colour) for s in frame.samples)):
             raise AdapterError("bad-request")
-        if self.config.mode == "direct" and self.config.adapter == "pendant":
+        if self.route == "direct" and self.config.adapter == "pendant":
             expected = ["up", "down"]
-        elif self.config.mode == "direct":
+        elif self.route == "direct":
             layout = self.read_layout()
             if layout.reason == "size-limit":
                 raise AdapterError("layout-size-limit")
@@ -455,11 +507,11 @@ class MemoryAdapter:
             expected = [f"entity:{i}" for i in range(len(self.ha._entities))]
         if [sample.point for sample in frame.samples] != expected:
             raise AdapterError("bad-request")
-        if (self.config.mode == "home-assistant" and self.config.adapter != "pendant"
+        if (self.route == "home-assistant" and self.config.adapter != "pendant"
                 and any(s.colour != frame.samples[0].colour for s in frame.samples)):
             raise AdapterError("bad-request")
         result = self._publish(frame.samples, frame.settings)
-        if self.config.mode == "home-assistant":
+        if self.route == "home-assistant":
             for entity, sample in zip(self.ha._entities, frame.samples):
                 colour = sample.colour
                 fields = (dict(hs_color=[colour["hue"], colour["sat"]]) if "hue" in colour
@@ -483,7 +535,7 @@ class MemoryAdapter:
         if ref is None:
             raise AdapterError("bad-request")
         result = self._publish((), settings, ref)
-        if self.config.mode == "home-assistant":
+        if self.route == "home-assistant":
             self.ha.call("turn_on", dict(entity_id=list(self.ha._entities), effect=self._selectors[effect],
                                          brightness_pct=settings.brightness))
         self.events.append(Capture(self.config.light, "effect", self.clock().mono))
@@ -492,13 +544,13 @@ class MemoryAdapter:
         return deepcopy(result)
 
     def set_power(self, on, *, colour=None, brightness=200, transition=2):
-        self._allow()
+        self._allow(safe=True)
         if not self.capabilities().on_off:
             raise AdapterError("unsupported")
         if (type(on) is not bool or not _integer(brightness, 1, 254)
                 or not _number(transition, 0, 3600) or colour is not None and not _colour(dict(colour))):
             raise AdapterError("bad-request")
-        if self.config.mode == "home-assistant":
+        if self.route == "home-assistant":
             fields = dict(entity_id=list(self.ha._entities), transition=transition)
             if on:
                 fields["brightness_pct"] = brightness / 254 * 100
@@ -510,6 +562,7 @@ class MemoryAdapter:
             self.ha.call("turn_on" if on else "turn_off", fields)
         self.events.append(Capture(self.config.light, "colour" if on else "off", self.clock().mono))
         self._frame = None
+        self._obs = replace(self._obs, ambiguous=False)
 
     def read_frame(self):
         if self.config.adapter == "pendant":
@@ -519,7 +572,7 @@ class MemoryAdapter:
     def pairing_start(self):
         if self.config.listed_only:
             raise AdapterError("listed-only")
-        if self.config.mode == "home-assistant":
+        if self.route == "home-assistant":
             if not self._obs.ha_bound:
                 raise AdapterError("ha-unbound")
             if not self._obs.ha_authorized:
@@ -537,7 +590,7 @@ class MemoryAdapter:
 
     def pairing_status(self):
         obs = self.observe()
-        if self.config.mode == "home-assistant":
+        if self.route == "home-assistant":
             return bool(obs.ha_bound and obs.ha_authorized)
         return bool(self.config.adapter == "wled" or obs.direct_paired)
 
