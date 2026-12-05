@@ -207,6 +207,80 @@ catalogue/scalar validation, size reservation, house runs, overlay durability,
 operation counters and HTTP routing are integration work, not claimed here.
 TODO hooks in `service/lights.py` identify the house/overlay integration points.
 
+For house members the engine MUST route every layout, recipe, mapping and
+settings repaint through `House.replan(light)` instead of advancing the
+generation itself. Apply accepted
+settings changes and checkpoint phase with the shared evaluator before changing
+tempo, in the same bounded controller commit as replan. Replan reads the committed
+effective target/layout, rechecks membership and the cached guard snapshot,
+advances generation and queues an `Intent(operation="replan")` at
+the current phase. Consume it through the same evaluator/rate queues as Start;
+keep the existing run, start time and timer deadline. `dispatch_ready` drops an
+obsolete layout batch and invokes this hook for a still-owned member. A true
+return from `replan` means replacement work was queued, never device dispatch.
+`dispatch_ready` returns a `DispatchDecision`: only `READY` is truthy;
+`REPLAN_QUEUED` means replacement work is queued, while `NOT_MEMBER` means the
+obsolete light now runs independently and the engine must repaint it through
+its own path. `SKIPPED` fences obsolete/refused work. `DEFERRED` keeps ownership
+and requires rescheduling under a new background budget. Fence old
+callbacks and completions, and retain the adapter's separate physical-membership
+and device-revision checks; replan grants no newly discovered output ownership.
+
+`read_guard(light, at=Moment)` is a **pure snapshot accessor**, replacing the old
+authoritative-read callback. It returns an immutable `GuardObservation` with the
+successful observation time, selected route, ordered-continuity flag and optional
+fixed safety reason. It MUST NOT perform network I/O, refresh data or wait for a
+rate permit, including Start acceptance, Stop, dispatch, every replan retry and
+participation staging/final preparation. The background owner maintains verified
+ordered observations at intervals <=1s, invalidates them on route/binding or event
+continuity changes, and never renews a timestamp on a passive read. House checks
+age <=2s inclusive, order and route **only for required guards**: Hue areas on
+either route, including a reviewed HA binary-sensor binding (contract §§7/9).
+Absent, malformed, stale, future, unordered or wrong-route required observations
+give `sync-unknown`. Pendant, WLED, Nanoleaf and Sky do not require a snapshot and
+never call this accessor; installing it for a mixed inventory cannot impose a
+2s guard window on their ordinary observations. Their selected-route truth and
+ownership checks still apply. The engine/transport's authoritative serialized
+dispatch recheck still occurs outside controller/cache locks, under its transport
+permit, followed by generation/route/ownership revalidation (shared rule §6).
+
+HTTP preflight shares its original total <=2s authoritative-read window, including
+all replans/retries. Background `replan`/`dispatch_ready` work started later gets
+one budget of at most 2s from invocation, including lock waits. Omit `deadline`
+for that new budget; an explicit monotonic deadline only shortens the cap. A
+dispatch-triggered replan and every retry share the same absolute deadline. An
+expired deadline defers work without stopping a member or reporting `cache-stale`;
+the engine reschedules with a new budget, coalescing obsolete frames. Never pass
+an originating HTTP deadline to work scheduled minutes later. Genuine guard/cache
+expiry retains its normal safety refusal. A missed committed opt-out discovered
+by replan captures the member's then-look and chosen default colour, checks safety
+and queues that look as Stop does. If that look is unsafe, replan and post-commit
+publication both stop local output as `detached/opt-out`, with no look queued.
+Budget expiry still defers. Target removal/hide remains no-look detachment.
+
+On an uncertain write, the engine MUST atomically report the member through
+`House.failed(intent, "ambiguous-command")` **before** any engine-side generation
+invalidation, while quarantining/cancelling as shared rule §2 requires. Report
+ordinary timer/user/foreign ends through `ended()` before invalidation, or call
+`detach()` before independent playback supersedes it. These hooks fence house
+work; bare generation bumps must not erase the member's failure/end reason.
+Neither a replan nor clearing quarantine authorizes replay or automatic recovery.
+
+House spatial refusals map `orientation-unconfirmed` and `invalid-layout` to
+`unsupported`: these need explicit configuration/overlay repair. Absent/expired
+required data stays `cache-stale`; oversize spatial data stays `size-limit`.
+Native effects and end looks keep their ordinary rules without a layout.
+For participation writes, hold the controller lock across final preparation,
+committed-view swap and publication; final preparation checks only cached
+observations, never transport reads or waits. Same-generation opt-outs use the initial
+staged end look/colour. If disk I/O crossed a new run, final preparation stages
+that member's current look/colour before its guard; publication consumes only
+that capture. Preparation failures after durability return a repair/safety plan,
+and publication reports committed with any repair flag; never turn saved bytes
+into a failed HTTP write. An invalid overlay's null effective revision remains
+unusable for points writes. Only explicit reviewed Reset may use the validated
+current device revision through the operator/editor repair path.
+
 Run the reusable `AdapterConformance` mixin in `tests/test_adapter_interface.py`
 against each worker's injected transport/clock fixture. Current parameterization
 covers all five adapters in direct and HA modes. Additionally each worker must
@@ -273,10 +347,11 @@ This section is binding for every adapter and for the controller code that dispa
 - Quarantine never outlives the first qualifying reconciliation observation. Unsupported evidence never becomes success merely to guarantee clearance.
 - **Scheduling.** Reconciliation continues asynchronously under the shared budgets and backoff while playback is stopped and the light projects offline. It does not depend on `ready` or `running`. Reconciliation callbacks use their own epoch, not the cancelled playback generation.
 - **Not reconciliation:**
-  - a restart;
-  - elapsed time;
+  - a restart alone;
+  - elapsed time alone;
   - a route change;
   - an unrelated health, layout or catalogue success.
+  The only exceptions are the named procedures in "Recovery relaxation, HA correlation and playback ownership" below.
 - **After clearing.** Clearing leaves playback stopped. Recovery never resumes automatically.
 - **Evidence matrix.** Each adapter supplies a reviewed command-to-observation matrix, with its ordering/completion proof and its unobservable fields:
 
@@ -341,3 +416,130 @@ This section is binding for every adapter and for the controller code that dispa
 - Gradient count, topology, membership and sample completeness are structural constraints. Rebuild a complete valid frame through the shared evaluator, or refuse. Never truncate samples or invent destinations.
 - Capability validation reduces predictable rejections but cannot guarantee that a device never answers 400.
 - **Logging.** Log only bounded, predefined internal warning codes, obtained through an allowlisted mapping; an unrecognised warning maps to a fixed unknown code. Never log raw warning text, resource or entity names, identifiers, URLs or values. Record reconciliation through the existing bounded normalised models, without raw response capture.
+
+## Recovery relaxation, HA correlation and playback ownership (rule amendment)
+
+This amendment extends the binding shared rule above. It was settled with:
+- a Codex gate (two rounds);
+- an independent Fable opinion, requested under the owner's 2026-12-05 mandate.
+
+The **availability relaxation** in R2 needs the contract review group's agreement, recorded in contract v3 §11, before any adapter enables it. Until that agreement exists, R2 is off and quarantine holds.
+
+### R1. Late replies
+
+- An uncertain request keeps its connection open in the background for a drain window D after the caller's 3 s deadline:
+  - D = 30 s for WLED, Nanoleaf and Hue CLIP;
+  - D = 60 s for HA REST.
+- **Accounting.** An unresolved request keeps counting against one-request-in-flight and the shared budgets until it resolves or is aborted. Draining has a bounded resource cap: at most one draining request per controller. If draining prevents freshness, dependent output stops or refuses under the existing rules.
+- **A late reply reclassifies; it does not by itself clear.** A complete, validated late reply reclassifies that dispatch using the endpoint's application semantics, independently of cancellation. It establishes an ordering barrier only where the reviewed endpoint/integration profile proves that all potentially effective old work has completed or been irrevocably discarded, including deferred downstream work and retries. Otherwise the R2 relaxation applies (when enabled).
+- **Clearing** still requires all of:
+  - the applicable evidence-row observation;
+  - an atomic matching-epoch check;
+  - no newer uncertainty.
+  It publishes no cancelled frame and no fabricated physical receipt.
+
+### R2. Availability relaxation (named; not an ordering proof)
+
+This controller drives lights. A late old write shows a wrong colour or power state, never a safety hazard. Detecting it depends on qualifying observable evidence (see the evidence matrix's unobservable fields) and on the change surviving until it is observed (see R4). On that basis the following bounded sequence is a deliberate **availability relaxation**: the delay values are explicit operational assumptions, not firmware timing guarantees.
+
+1. **Abortive close.** When D passes without a reply, the adapter aborts the connection:
+   - `SO_LINGER` is enabled with a zero timeout when the socket is opened;
+   - response and file wrappers are closed and descriptor closure is verified;
+   - library retries and redirects are disabled, and there is no proxy in the path;
+   - the connection is never reused.
+   Tests prove these properties.
+2. **Window S.** A device-class window S passes after the abortive close:
+   - WLED 3 s;
+   - Nanoleaf 5 s, until measured;
+   - Hue bridge 5 s.
+   - **HA** relaxation requires a versioned, reviewed integration profile describing admission queues, complete attempt/timeout/backoff behaviour, deferred work, downstream transport and the underlying device allowance. S includes those allowances, including the underlying device-class window unless the profile accounts for it elsewhere. Unknown or unbounded deferred delivery is ineligible; such a light stays quarantined.
+3. **Observation.** A full command-specific evidence-row observation, started after the window, is required. Optimistic, restored or cached HA state does not become qualifying evidence merely because the window elapsed.
+4. **Clearance.** The existing epoch, binding, ownership and atomic-clearance checks apply. Clearance is recorded as **"cleared by relaxation"**, distinct from a proof-based clearance, and it leaves playback stopped.
+5. **Suspected late write.** For a diagnostic monitoring period of 10 minutes after a relaxation clearance, an observed state that qualifyingly matches the cleared uncertain command but not the current intent records a **suspected late-write violation**, without asserting its origin.
+   - Current local output is cancelled without a look, and the output is re-quarantined.
+   - A suspected violation disables automatic relaxation for the affected profile and output until commissioning review approves revised parameters.
+   - The monitoring period is diagnostic coverage, not an execution-lifetime bound.
+6. **Restarts.**
+   - A restart alone never clears ambiguity.
+   - A verified device restart may replace the delay portion only under an adapter-specific reviewed barrier that accounts for every potentially effective dispatch, upstream retransmission or retry, and downstream queue. The boot must postdate every affected dispatch, with the marker's timing uncertainty included.
+   - Direct transport and disabled client retries alone do not establish this barrier. The required observation follows.
+7. **Crash safety.**
+   - Before transmission, mark the affected output durably as having potentially effective work, or use an equivalent startup fail-closed scheme.
+   - At startup, every unretired dispatch is quarantined, as is every affected output whose recovery state cannot be trusted.
+   - A crash must not erase ambiguity merely because its timeout classification had not happened yet.
+   - Persisted timing data never reuses a previous process's monotonic clock.
+8. **Scope.** The relaxation permits only this recovery sequence. It grants:
+   - no automatic resume;
+   - no replay of the uncertain command;
+   - no mid-run failover;
+   - no bypass of current ownership guards.
+   Quarantine keeps the route-specific error table and truth precedence. Every HTTP response keeps its 3 s deadline, and recovery always runs asynchronously.
+
+### R3. Home Assistant correlation
+
+- **Association, not attribution.** A non-null context carrying the dedicated lightycon HA user is evidence of association with our activity. An unknown context id does not by itself make an observation foreign. Exact dispatch attribution requires independently verified correlation. An empty REST reply is valid and need not supply that attribution.
+- **Context handling.**
+  - Context deltas on `subscribe_entities` are partial, so id, parent and user are carried forward per entity.
+  - Null contexts never match.
+  - Parent relationships count only with verified causal semantics.
+- **Command history.** Keep a bounded history of converted dispatched commands after acceptance, covering the integration profile's reporting delay, polling cadence and transitions. Test observations against all still-plausible historical commands before declaring a contradiction. State matching alone does not establish provenance.
+- **Classification.**
+  - An own-associated observation without sufficient dispatch attribution is **unclassified**. It may conservatively cancel local output without a look, but it cannot reconcile by association alone.
+  - A trustworthy contradiction outside all plausible commands and transitions may be classified **foreign**, including when HA reuses our context.
+  - A proven self-echo never causes foreign cancellation and never alone clears quarantine.
+- **Tolerances.** Numerical tolerances are provisional fixture values. Production foreign-change classification uses a reviewed integration profile covering actual colour conversion, gamut clipping, minimum brightness, quantisation, transitions and report latency.
+  - Until that profile exists, a brightness or colour mismatch is unclassified, not proven foreign; conservative cancellation without a look stays permitted.
+  - Power comparison is exact. A trustworthy observed off during an on-run cancels immediately under the ownership rules.
+  - No compensating off is ever sent after an earlier off is discovered.
+- **Buffering.** Only observations that need command correlation are buffered, bounded by the request deadline. These are processed immediately:
+  - guard failure;
+  - external takeover;
+  - definitive unavailability;
+  - rejected authority.
+- **Validated replies.**
+  - A validated reply for a cancelled intent stays **accepted and cancelled**. Each batch component is classified separately, and the cancelled generation's frame is never published.
+  - Well-formed reply entries for entities outside the reviewed binding (groups, templates) do not by themselves create uncertainty, though parsing, bounds and semantic validation still apply. Ignoring them never authorises commanding them.
+- **Guard freshness.** Ping/pong proves transport responsiveness only and never renews guard observation time. In HA mode the Hue sync guard uses approved direct Hue guard reads; without them, Start is `sync-unknown`.
+
+### R3a. Pending contract proposal A6: `subscribe_entities`
+
+Contract §8 and the HA paragraph above currently permit `subscribe_trigger`, which requires an admin user. Proposal A6 is pending agreement by the contract review group and is not in effect until recorded in contract v3 §11. Under A6, the WebSocket `subscribe_entities` replaces `subscribe_trigger` and is readable by a non-admin user:
+- It uses an explicit, non-empty list containing only reviewed bound lights and configured guards. An omitted or empty list would select every permitted entity, so it is refused.
+- The subscription acknowledgement and the complete initial snapshot are validated.
+- Compressed additions, changes and removals are merged correctly.
+- Every entity is filtered locally.
+- Missing required entities or permissions fail closed.
+- A reconnect requires a new acknowledged subscription and initial snapshot.
+- The contract §9 fake requirements follow the same text.
+
+The R3 correlation rules above apply to whichever filtered subscription is in effect.
+
+### R4. Playback ownership
+
+- **No re-assertion.** During a run, power and brightness (global and segment) are asserted only for the initial accepted intent or an explicitly accepted change. An observed divergence is never a reason to restore our value.
+- **Response observations** establish only the fields the write preserves and the exact endpoint reports. Examples:
+  - WLED `/json/state` lacks the realtime-owner info fields;
+  - individual-colour writes freeze the segment themselves.
+  Fields overwritten implicitly or explicitly, realtime ownership, membership and map identity need independent ownership evidence.
+- **Cadence.** Ownership checks use the existing health cadence within the contract's polling floor, plus such response fields. No detection latency is promised beyond that cadence, and none for changes overwritten before observation.
+- **Divergence.** On trustworthy foreign divergence, the run and queued looks are cancelled without restoration.
+- **Power-on writes.** Writes that imply power-on (HA `light.turn_on`, the Nanoleaf effect write) are sent only for an accepted intent that includes "on". They are never sent to refresh a frame after an observed off.
+
+### R5. Smaller rules
+
+- **Skipped observation.** A locally skipped observation stays due and is retried on the next eligible scheduler tick, respecting floors, spacing, backoff and Retry-After. It changes no successful timestamp or failure counter. Reserved observation capacity keeps health from expiring mid-playback.
+- **Permit wait.**
+  - Wait for a transport permit outside controller and cache locks, within the original request deadline including response completion. Send only when the remaining budget covers the response timeout.
+  - Cancel Stop's local work before waiting, coalesce obsolete waiters, preserve latest-look priority, and revalidate generation, route and ownership right before dispatch.
+  - Expiry before dispatch is `not sent` with `deadline-exceeded`. Local contention never yields `sync-unknown`.
+- **Nanoleaf default look.** A uniform static colour frame on all emitting panels, including the emitting control square, may bypass orientation confirmation. It requires verified authenticated membership and a verified temporary-display path on the installed firmware. Until then, the physical default look is refused with `unsupported`, and Stop still cancels local playback.
+- **WLED JSON capacity** comes from a reviewed firmware/build profile:
+  - ESP32-S2: 24576;
+  - other ESP32 (classic, S3, C3, …): 32767;
+  - ESP8266: 10240;
+  - the HTTP body must stay below 16384 bytes.
+  These are parser/request capacities, independent of LED counts and contract ceilings. An unknown required capacity refuses dependent output through the existing `unsupported` projection.
+- **Hue.**
+  - Event-stream loss cancels frames and queued work immediately and never auto-resumes.
+  - The warning allowlist covers every field the adapter sends.
+  - The strip-end height check uses a stated tolerance of 0.01 of the area bounds.
