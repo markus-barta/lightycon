@@ -3,7 +3,9 @@
 from copy import deepcopy
 from dataclasses import replace
 import json
+from threading import Event, Thread
 import unittest
+from unittest.mock import patch
 
 from service.adapters.base import AdapterConfig, AdapterError, Layout, canonical_bytes
 from service.adapters.memory import ManualClock, MemoryAdapter
@@ -12,6 +14,7 @@ from service.house import (
     targets_payload, validate_recipe, validate_target,
 )
 from service.lights import DeviceRef, LightConfig, LightRegistry
+from service.layout_overlay import compose_layout, stage_layout_write
 
 
 def recipe(**changes):
@@ -183,10 +186,11 @@ class HouseTests(ErrorCase):
                                                deadline=self.clock.mono + 3)
 
     def commit(self, edit):
-        self.assertTrue(self.house.participation_current(edit))
-        self.library = replace(self.library, revision=self.library.revision + 1,
-                               participation=dict(self.library.participation, **{edit.light: edit.enabled}))
-        self.house.publish_participation(edit, deadline=self.clock.mono + 3)
+        with self.house.lock:
+            prepared = self.house.prepare_participation(edit, deadline=self.clock.mono + 3)
+            self.library = replace(self.library, revision=self.library.revision + 1,
+                                   participation=dict(self.library.participation, **{edit.light: edit.enabled}))
+            return self.house.publish_participation(prepared, library=self.library)
 
     def test_empty_status_exact_no_run_and_stop_requires_look(self):
         status = self.house.status()
@@ -331,8 +335,10 @@ class HouseTests(ErrorCase):
     def test_house_public_time_rounds_nearest_even_without_rounding_internal_clock(self):
         self.clock.wall = 1000.12345
         status = self.start().body["status"]
-        self.assertEqual(status["started_at"], 1000.1234)
+        self.assertEqual(status["started_at"], 1000.1235)
         self.assertEqual(self.playbacks["pendant"].started_at, 1000.12345)
+        self.clock.wall = 1000.03125  # exact binary tie, nearest-even rounds down
+        self.assertEqual(self.start().body["status"]["started_at"], 1000.0312)
 
     def test_cache_refusals_and_stop_does_not_depend_on_layout(self):
         self.start()
@@ -452,9 +458,11 @@ class HouseTests(ErrorCase):
         self.start()
         old = next(i for i in self.house.take_intents() if i.light == "strip")
         edit = self.stage()
-        self.library = replace(self.library, revision=8, participation=dict(self.library.participation, strip=False))
         self.registry.get("strip").adapter.fault(external_sync=True)
-        self.refused("syncing", lambda: self.house.publish_participation(edit, deadline=3))
+        result = self.commit(edit)
+        self.assertTrue(result.committed)
+        self.assertFalse(result.repair_required)
+        self.assertFalse(self.library.participation["strip"])
         self.assertFalse(self.playbacks["strip"].running)
         self.assertFalse(self.house.dispatch_ready(old, deadline=3))
         self.assertEqual(self.house.take_intents(), [])
@@ -507,8 +515,7 @@ class HouseTests(ErrorCase):
         self.house.detach("strip")
         self.playbacks["strip"].generation += 1
         self.assertFalse(self.house.participation_current(edit))
-        self.library = replace(self.library, revision=8, participation=dict(self.library.participation, strip=False))
-        self.house.publish_participation(edit, deadline=3)
+        self.commit(edit)
         self.assertTrue(self.playbacks["strip"].running)
 
     def test_target_removal_and_scene_hide_cancel_owned_only_and_never_look(self):
@@ -597,7 +604,9 @@ class HouseTests(ErrorCase):
         playback = {light: Playback(settings(light)) for light in ("pendant", "area")}
         library = replace(self.library, targets={"rainbow": {"pendant": {"source": "self"}, "area": {"source": "self"}}},
                           participation={"pendant": False, "area": True})
-        house = House(registry, playback, lambda: library, clock=self.clock)
+        self.refused("bad-request", lambda: House(registry, playback, lambda: library, clock=self.clock))
+        house = House(registry, playback, lambda: library, clock=self.clock,
+                      read_layout=lambda light, **kwargs: registry.get(light).adapter.read_layout(**kwargs))
         body = dict(contract_version=3, program="rainbow")
         reply = house.start(body, deadline=3)
         self.assertEqual(reply.status, 409)
@@ -611,6 +620,244 @@ class HouseTests(ErrorCase):
         self.refused("bad-request", lambda: self.stop(look="then"))
         self.refused("bad-request", lambda: self.stage(enabled=1))
         self.assertEqual(self.house.take_intents(), [])
+
+    def test_house_start_keeps_last_end_like_single_light_start(self):
+        previous = dict(at=999, reason="timer", look="off")
+        self.playbacks["strip"].last_end = deepcopy(previous)
+        self.start()
+        self.assertEqual(self.playbacks["strip"].last_end, previous)
+
+    def test_status_uses_committed_participation_even_while_pending(self):
+        from test_adapter_interface import _playback
+        self.library = replace(self.library, pending=True,
+                               participation=dict(self.library.participation, strip=False))
+        playbacks = {light: _playback(light, light == "pendant") for light in self.playbacks}
+        entries = self.house.light_status(playbacks, at=self.clock())
+        self.assertEqual({e["id"]: e["house_enabled"] for e in entries},
+                         dict(pendant=True, listed=False, panels=True, strip=False))
+        self.assertTrue(self.registry.get("strip").config.adapter.house_enabled)
+
+    def test_joining_ascii_earlier_member_still_projects_status_order(self):
+        self.library.participation["panels"] = False
+        self.start()
+        self.commit(self.stage("panels", True))
+        self.assertEqual([m["light"] for m in self.house.status()["members"]], ["pendant", "panels", "strip"])
+
+    def test_layout_size_limit_exception_is_mapped_to_house_result(self):
+        def guard(light, *args):
+            if light == "strip":
+                raise AdapterError("layout-size-limit")
+        self.house.guard = guard
+        self.assertEqual(self.start().body["results"][-1],
+                         dict(light="strip", outcome="refused", reason="size-limit"))
+
+    def test_effective_layout_invalid_overlay_is_refused_and_valid_revision_is_pinned(self):
+        from test_layout_overlay import device_layout
+        registry = LightRegistry((config("pendant", 1, adapter="pendant"), config("area", 2, adapter="hue")),
+                                 lambda cfg: MemoryAdapter(cfg, clock=self.clock))
+        for entry in registry:
+            entry.adapter.refresh("health")
+            entry.adapter.refresh("layout")
+        device = device_layout()
+        overlay = stage_layout_write(dict(contract_version=3, light="area", base_revision=device.revision,
+                                         points=[dict(point="channel:0", x=.3, y=.8)]),
+                                     config=registry.get("area").config.adapter, library_revision=7, device=device).overlay
+        effective = compose_layout(device, overlay)
+        library = replace(self.library, targets={"rainbow": {"pendant": {"source": "self"}, "area": {"source": "self"}}},
+                          participation=dict(pendant=False, area=True))
+        playbacks = {light: Playback(settings(light)) for light in ("pendant", "area")}
+        house = House(registry, playbacks, lambda: library, clock=self.clock, guard=lambda *args: None,
+                      read_layout=lambda light, **kwargs: effective if light == "area" else registry.get(light).adapter.read_layout(**kwargs))
+        reply = house.start(dict(contract_version=3, program="rainbow"), deadline=3)
+        self.assertEqual(reply.status, 200)
+        intent = house.take_intents()[0]
+        self.assertEqual(intent.layout_revision, effective.revision)
+        self.assertNotEqual(intent.layout_revision, device.revision)
+        self.assertTrue(house.dispatch_ready(intent, deadline=3))
+        effective = compose_layout(device, dict(overlay, points=[dict(point="channel:0", x=.4, y=.8)]))
+        self.assertEqual(effective.status, "ready")
+        self.assertFalse(house.dispatch_ready(intent, deadline=3))
+        house.start(dict(contract_version=3, program="rainbow"), deadline=3)
+        intent = house.take_intents()[0]
+        self.assertEqual(intent.layout_revision, effective.revision)
+        overlay["base_geometry"] = "0" * 64
+        effective = compose_layout(device, overlay)
+        self.assertEqual(effective.reason, "invalid-layout")
+        self.assertFalse(house.dispatch_ready(intent, deadline=3))
+        reply = house.start(dict(contract_version=3, program="rainbow"), deadline=3)
+        self.assertEqual(reply.body["results"][-1], dict(light="area", outcome="refused", reason="cache-stale"))
+        self.assertEqual(house.take_intents(), [])
+        from test_adapter_interface import _playback
+        entries = house.light_status({light: _playback(light, light == "pendant") for light in playbacks}, at=self.clock())
+        self.assertEqual(entries[-1]["layout"]["reason"], "invalid-layout")
+        self.assertFalse(entries[-1]["capabilities"]["spatial"])
+
+    def slow_write(self, edit, during_io):
+        """Block writer I/O by observable barriers, never timing assumptions."""
+        writing, durable = Event(), Event()
+        result, failures = [], []
+        def writer():
+            try:
+                writing.set()
+                if not durable.wait(5):
+                    raise AssertionError("writer barrier stalled")
+                result.append(self.commit(edit))
+            except BaseException as error:
+                failures.append(error)
+        thread = Thread(target=writer)
+        thread.start()
+        try:
+            self.assertTrue(writing.wait(5), "writer never reached I/O")
+            during_io()
+        finally:
+            durable.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive(), "writer did not finish")
+        self.assertEqual(failures, [])
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0].committed)
+        return result[0]
+
+    def test_slow_uncheck_across_start_ends_current_member_with_own_then(self):
+        edit = self.stage()
+        self.playbacks["strip"].settings["end"] = "off"
+        self.slow_write(edit, self.start)
+        self.assertFalse(self.playbacks["strip"].running)
+        self.assertFalse(self.library.participation["strip"])
+        looks = [i for i in self.house.take_intents() if i.light == "strip" and i.operation == "look"]
+        self.assertEqual([i.look for i in looks], ["off"])
+        self.assertEqual(self.house.status()["members"][-1]["reason"], "opt-out")
+        self.stop()
+        self.assertFalse(self.house.status()["running"])
+
+    def test_slow_enable_across_start_joins_current_run(self):
+        self.library.participation["strip"] = False
+        edit = self.stage(enabled=True)
+        self.slow_write(edit, self.start)
+        self.assertTrue(self.playbacks["strip"].running)
+        self.assertEqual([m["light"] for m in self.house.status()["members"]], ["pendant", "panels", "strip"])
+        self.assertEqual([i.light for i in self.house.take_intents()], ["pendant", "panels", "strip"])
+
+    def test_slow_checkbox_across_stop_never_rejoins_or_looks_twice(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.setUp()
+                self.library.participation["strip"] = not enabled
+                self.start()
+                self.house.take_intents()
+                edit = self.stage(enabled=enabled)
+                self.slow_write(edit, self.stop)
+                intents = self.house.take_intents()
+                self.assertTrue(all(i.operation == "look" for i in intents))
+                self.assertEqual(sum(i.light == "strip" for i in intents), 0 if enabled else 1)
+                self.assertFalse(self.house.status()["running"])
+
+    def test_stop_reconciles_every_owned_member_with_committed_opt_out(self):
+        self.start()
+        self.house.take_intents()
+        self.playbacks["strip"].settings["end"] = "off"
+        self.library = replace(self.library, revision=8, participation=dict(self.library.participation, strip=False))
+        reply = self.stop(look="default")
+        self.assertEqual(reply.body["results"][-1]["outcome"], "accepted")
+        self.assertFalse(reply.body["status"]["running"])
+        look = next(i for i in self.house.take_intents() if i.light == "strip")
+        self.assertEqual(look.look, "off")
+
+    def test_postcommit_publisher_is_pure_and_inconsistency_returns_committed_repair(self):
+        self.start()
+        edit = self.stage()
+        prepared = self.house.prepare_participation(edit, deadline=3)
+        self.library = replace(self.library, revision=8, participation=dict(self.library.participation, strip=False))
+        with patch.object(self.house, "clock", side_effect=AssertionError("clock after commit")), \
+             patch.object(self.house, "read_library", side_effect=AssertionError("read after commit")), \
+             patch.object(self.house, "_preflight", side_effect=AssertionError("guard after commit")):
+            result = self.house.publish_participation(prepared, library=self.library)
+        self.assertTrue(result.committed)
+        self.assertFalse(result.repair_required)
+        # Host used a stale final preparation: saved write still reports committed.
+        result = self.house.publish_participation(prepared, library=self.library)
+        self.assertTrue(result.committed)
+        self.assertTrue(result.repair_required)
+        self.assertFalse(self.playbacks["strip"].running)
+        for invalid in (None, replace(prepared, edit=replace(edit, light="unknown"))):
+            result = self.house.publish_participation(invalid, library=self.library)
+            self.assertTrue(result.committed)
+            self.assertTrue(result.repair_required)
+
+    def test_saved_join_refusal_and_callback_error_never_become_failed_write(self):
+        for word in ("device-unreachable", "internal", "deadline-exceeded"):
+            with self.subTest(word=word):
+                self.setUp()
+                self.library.participation["strip"] = False
+                self.start()
+                self.house.take_intents()
+                edit = self.stage(enabled=True)
+                def guard(*args):
+                    raise AdapterError(word)
+                self.house.guard = guard
+                result = self.commit(edit)
+                self.assertTrue(result.committed)
+                self.assertEqual(result.repair_required, word != "device-unreachable")
+                self.assertTrue(self.library.participation["strip"])
+                self.assertEqual(self.house.status()["members"][-1]["state"], "failed")
+                self.assertEqual(self.house.take_intents(), [])
+
+    def test_postcommit_partial_apply_inconsistency_is_committed_repair_and_fences_work(self):
+        self.library.participation["strip"] = False
+        self.start()
+        self.house.take_intents()
+        edit = self.stage(enabled=True)
+        prepared = self.house.prepare_participation(edit, deadline=3)
+        self.library = replace(self.library, revision=8, participation=dict(self.library.participation, strip=True))
+        start_member = self.house._start_member
+        def faulty_apply(*args):
+            start_member(*args)
+            raise RuntimeError("synthetic local apply inconsistency")
+        with patch.object(self.house, "_start_member", side_effect=faulty_apply):
+            result = self.house.publish_participation(prepared, library=self.library)
+        self.assertTrue(result.committed)
+        self.assertTrue(result.repair_required)
+        self.assertTrue(self.library.participation["strip"])
+        self.assertFalse(self.playbacks["strip"].running)
+        intent = self.house.take_intents()[0]
+        self.assertFalse(self.house.dispatch_ready(intent, deadline=3))
+        self.assertTrue(self.playbacks["pendant"].running)
+
+    def test_old_end_generation_is_ignored_even_while_new_generation_is_owned(self):
+        self.start()
+        old = self.playbacks["strip"].generation
+        self.start()
+        before = deepcopy(self.playbacks["strip"])
+        self.house.ended("strip", old, "timer")
+        self.assertEqual(self.playbacks["strip"], before)
+        self.assertEqual(self.house.status()["members"][-1]["state"], "running")
+
+    def test_timer_end_records_members_own_look_without_enqueuing_second_look(self):
+        self.playbacks["strip"].settings["end"] = "off"
+        self.start()
+        self.house.take_intents()
+        for light in ("pendant", "strip"):
+            self.house.ended(light, self.playbacks[light].generation, "timer")
+        self.assertEqual(self.playbacks["pendant"].last_end, dict(at=1000, reason="timer", look="default"))
+        self.assertEqual(self.playbacks["strip"].last_end, dict(at=1000, reason="timer", look="off"))
+        self.assertEqual(self.house.take_intents(), [])
+
+    def test_stale_running_member_never_projects_running_in_stopped_house(self):
+        self.start(exclude=["pendant", "panels"])
+        old = self.playbacks["strip"].generation
+        self.playbacks["strip"].generation += 1
+        self.playbacks["strip"].running = False
+        self.playbacks["strip"].last_end = dict(at=1000, reason="timer", look="default")
+        self.house.ended("strip", old, "timer")
+        status = self.house.status()
+        self.assertFalse(status["running"])
+        self.assertEqual(status["members"], [dict(light="strip", state="ended", reason="timer")])
+
+    def test_background_dispatch_deadline_is_total_and_fences_old_work(self):
+        self.start()
+        intent = self.house.take_intents()[0]
+        self.assertFalse(self.house.dispatch_ready(intent, deadline=0))
+        self.assertFalse(self.house.dispatch_ready(intent, deadline=3))
 
 
 class BoundsTests(ErrorCase):

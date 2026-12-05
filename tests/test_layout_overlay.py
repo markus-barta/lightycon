@@ -2,12 +2,14 @@
 
 from copy import deepcopy
 from dataclasses import replace
+from decimal import Decimal
 import json
 import unittest
+from unittest.mock import patch
 
 from service.adapters.base import AdapterConfig, AdapterError, Layout, LayoutCache, Moment, revision
 from service.adapters.memory import make_memory_adapter
-from service.layout_overlay import compose_layout, stage_layout_write, tv_path
+from service.layout_overlay import _points, _position, compose_layout, membership_revision, stage_layout_write, tv_path
 
 
 def device_layout(*, aspect=1, extras=True):
@@ -68,7 +70,7 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(edit.layout.geometry, before.geometry)
         self.assertEqual(edit.layout.path["aspect"], before.path["aspect"])
         self.assertEqual(self.device, before)
-        self.assertEqual(edit.overlay, dict(base_geometry=revision(before.geometry),
+        self.assertEqual(edit.overlay, dict(base_geometry=membership_revision(before.geometry),
                                              points=[dict(point="channel:0", x=.1234, y=.9876)]))
         self.assertEqual(set(edit.overlay), {"base_geometry", "points"})
         for point in edit.layout.path["points"]:
@@ -122,7 +124,7 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(self.points(edit.layout)["channel:4"]["position"], 0)
         self.assertEqual([point["id"] for point in edit.layout.path["points"]][:2], ["channel:0", "channel:4"])
         edit = self.stage([dict(point="channel:4", x=.0006, y=1)])
-        self.assertEqual(self.points(edit.layout)["channel:4"]["position"], .9998)
+        self.assertEqual(self.points(edit.layout)["channel:4"]["position"], .9999)
 
     def test_device_property_cannot_be_written_and_exact_closed_actions(self):
         for point in (dict(point="channel:0", x=.2, y=.8, device=dict(x=0, y=1)),
@@ -177,6 +179,76 @@ class OverlayTests(unittest.TestCase):
         # cleared on a passive read or used against reassigned numeric channels.
         self.assertEqual(edit.overlay["points"][0]["point"], "channel:0")
 
+    def test_device_status_matrix_passes_through_even_with_stored_overlay(self):
+        overlay = self.stage([dict(point="channel:0", x=.3, y=.8)]).overlay
+        for status, reason in (("unsupported", "home-assistant"), ("unsupported", "not-supported"),
+                               ("unavailable", "not-paired"), ("unavailable", "device-unreachable"),
+                               ("unavailable", "invalid-layout"), ("unavailable", "size-limit"),
+                               ("unavailable", "listed-only")):
+            with self.subTest(status=status, reason=reason):
+                device = Layout(status, reason=reason)
+                result = compose_layout(device, overlay)
+                self.assertEqual(result, device)
+                self.assertIsNot(result, device)
+        missing = replace(self.device, geometry=None)
+        self.assertEqual(compose_layout(missing, overlay), missing)
+
+    def test_names_and_coordinate_drift_keep_overlay_device_points_follow_device(self):
+        overlay = self.stage([dict(point="channel:0", x=.3, y=.8)]).overlay
+        device = deepcopy(self.device)
+        device.geometry["elements"][0]["name"] = "Renamed"
+        device.geometry["channels"][0]["x"] += .0001
+        self.points(device)["channel:0"]["x"] = .0001
+        self.points(device)["channel:1"]["x"] = .0002
+        result = compose_layout(device, overlay)
+        self.assertEqual(result.status, "ready")
+        owner = self.points(result)["channel:0"]
+        self.assertEqual((owner["x"], owner["y"]), (.3, .8))
+        self.assertEqual(owner["device"], dict(x=.0001, y=1))
+        self.assertEqual(self.points(result)["channel:1"]["x"], .0002)
+        self.assertEqual(result.geometry, device.geometry)
+        self.assertNotEqual(result.revision, self.stage([dict(point="channel:0", x=.3, y=.8)]).layout.revision)
+
+    def test_added_removed_points_invalidate_and_reset_repairs_with_current_device_base(self):
+        overlay = self.stage([dict(point="channel:0", x=.3, y=.8)]).overlay
+        for changed in (device_layout(extras=False), device_layout()):
+            if changed.geometry == self.device.geometry:
+                changed = deepcopy(changed)
+                changed.geometry["channels"][0]["members"][0]["index"] = 10
+            changed = replace(changed, revision=revision(dict(geometry=changed.geometry, path=changed.path)))
+            with self.subTest(revision=changed.revision):
+                self.assertEqual(compose_layout(changed, overlay).reason, "invalid-layout")
+                body = dict(contract_version=3, expect=8, light="area", base_revision=changed.revision, reset=True)
+                edit = stage_layout_write(body, config=self.config, library_revision=8, device=changed, overlay=overlay)
+                self.assertIsNone(edit.overlay)
+                self.assertEqual(edit.layout, changed)
+                self.refused("stale", lambda: stage_layout_write(dict(body, base_revision="0" * 64),
+                             config=self.config, library_revision=8, device=changed, overlay=overlay))
+        smaller_overlay = stage_layout_write(dict(contract_version=3, light="area", base_revision=device_layout(extras=False).revision,
+                            points=[dict(point="channel:0", x=.3, y=.8)]), config=self.config,
+                            library_revision=8, device=device_layout(extras=False)).overlay
+        self.assertEqual(compose_layout(self.device, smaller_overlay).reason, "invalid-layout")
+
+    def test_owner_placed_input_is_never_accepted_as_device_layout(self):
+        owner = self.stage([dict(point="channel:0", x=.3, y=.8)]).layout
+        self.assertEqual(compose_layout(owner), Layout("unavailable", reason="invalid-layout"))
+        self.refused("unsupported", lambda: stage_layout_write(dict(contract_version=3, light="area",
+                     base_revision=owner.revision, reset=True), config=self.config, library_revision=8, device=owner))
+
+    def test_numeric_tie_order_includes_channel_nine_and_ten(self):
+        device = deepcopy(self.device)
+        for index in (10, 9):
+            device.geometry["elements"].append(dict(id=index, kind="bulb", name="Reference",
+                                                    path_role="outer", points=[f"channel:{index}"]))
+            device.path["points"].append(dict(id=f"channel:{index}", x=0, y=1, position=0, placed="device"))
+        tied = [p["id"] for p in tv_path(device.geometry, device.path)["points"] if p["position"] == 0]
+        self.assertEqual(tied, ["channel:0", "channel:9", "channel:10"])
+
+    def test_rounding_uses_numeric_value_without_decimal_string_double_rounding(self):
+        for value, expected in ((.12345, .1235), (.00015, .0001),
+                                (Decimal(".12345"), .1234), (Decimal(".12355"), .1236)):
+            self.assertEqual(_position(value), expected)
+
     def test_stale_data_keeps_timestamp_reason_and_hash_without_extending_validity(self):
         cache = LayoutCache(self.device.geometry, self.device.path, Moment(1000, 0), failed=True)
         stale = cache.read(Moment(2000, 1000))
@@ -215,7 +287,11 @@ class OverlayTests(unittest.TestCase):
             self.refused("unsupported", lambda: tv_path(geometry, self.device.path))
 
     def test_more_than_256_points_and_overlarge_complete_answer_fail_closed(self):
-        self.refused("bad-request", lambda: self.stage([dict(point="channel:0", x=0, y=0)] * 257))
+        points = [dict(point=f"channel:{i}", x=0, y=0) for i in range(257)]
+        with patch("service.layout_overlay._channel") as channel_check:
+            self.refused("bad-request", lambda: _points(points, {p["point"] for p in points}))
+            channel_check.assert_not_called()  # cap checked before membership/grammar
+        self.assertEqual(len(_points(points[:256], {p["point"] for p in points})), 256)
         # Synthetic already-validated metadata expansion demonstrates that the
         # complete response is checked; no point truncation is permitted.
         geometry = deepcopy(self.device.geometry)

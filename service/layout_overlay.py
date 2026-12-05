@@ -29,7 +29,7 @@ def _digest(value):
 
 def _position(value):
     # Published positions alone are rounded; distance calculations are not.
-    rounded = Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+    rounded = Decimal(value).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
     return float(rounded % 1) if rounded % 1 else 0
 
 
@@ -44,6 +44,7 @@ def _project(point, start, end):
 def tv_path(geometry, path):
     """Apply tv-strip-v1 to published coordinates, preserving bounds and aspect.
 
+    This is the single tv-strip-v1 implementation, including for Hue adapters.
     Bottom points project onto the closing bottom stretch; outer points project
     onto the physical three-sided strip. Distance ties use earliest perimeter
     position. Coincident vertices contribute zero distance, never angular rank.
@@ -128,20 +129,33 @@ def _points(points, known):
     return sorted(deepcopy(points), key=lambda point: int(point["point"][8:]))
 
 
+def membership_revision(geometry):
+    """Pin point ownership, including local-index reassignment, not placement.
+
+    Names, coordinates, aspect and path positions may drift without losing owner
+    coordinates. Physical channel membership must never silently be reassigned.
+    Inputs are the adapter's validated, numerically ordered geometry arrays.
+    """
+    return revision(dict(
+        elements=[dict(id=e["id"], points=e["points"]) for e in geometry["elements"]],
+        channels=[dict(id=c["id"], element=c["element"], members=c["members"])
+                  for c in geometry["channels"]]))
+
+
 def compose_layout(device, overlay=None, *, light="area"):
     """Passive projection. Obsolete restored overlays make spatial data invalid.
 
     Both geometry and every device coordinate remain unchanged; owner coordinates
     round-trip exactly. A valid stale device layout stays stale with its reason.
     """
-    if overlay is None and (device.status not in ("ready", "stale") or device.geometry is None):
+    if device.status not in ("ready", "stale") or device.geometry is None:
         return deepcopy(device)
     try:
         _device(device)
         known = {point["id"] for point in device.path["points"]}
         if overlay is not None:
             if (not isinstance(overlay, dict) or overlay.keys() != {"base_geometry", "points"}
-                    or overlay["base_geometry"] != revision(device.geometry)):
+                    or overlay["base_geometry"] != membership_revision(device.geometry)):
                 raise AdapterError("unsupported")
             placements = _points(overlay["points"], known)
         else:
@@ -193,12 +207,17 @@ def stage_layout_write(body, *, config, library_revision, device, overlay=None):
     # layout. HA-derived geometry is never accepted as that direct base.
     _device(device)
     effective = compose_layout(device, overlay, light=config.light)
+    # An invalid overlay has no public effective revision. Explicit Reset uses
+    # the current validated device revision as its repair base; it still obeys
+    # expect and never accepts an arbitrary or obsolete base token.
+    if effective.reason == "invalid-layout" and body.get("reset") is True:
+        effective = compose_layout(device, light=config.light)
     if effective.status == "unavailable":
         raise AdapterError("unsupported")
     if body["base_revision"] != effective.revision:
         raise AdapterError("stale")
     points = _points(body.get("points", []), {point["id"] for point in device.path["points"]})
-    candidate = dict(base_geometry=revision(device.geometry), points=points) if points else None
+    candidate = dict(base_geometry=membership_revision(device.geometry), points=points) if points else None
     layout = compose_layout(device, candidate, light=config.light)
     if layout.status == "unavailable":
         raise AdapterError("size-limit" if layout.reason == "size-limit" else "unsupported")

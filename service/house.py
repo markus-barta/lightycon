@@ -3,9 +3,20 @@
 Integration contract:
 * The HTTP owner enforces origin/header/operation lanes before these handlers.
 * read_library returns a detached COMMITTED LibraryView, even while pending.
+  Build StatusV3 lights with light_status, which uses that committed participation
+  and effective layout, rather than the registry's bootstrap configuration.
 * TargetEdit/ParticipationEdit are staged inside the OPS-866 serialized writer:
   reserve complete wrappers, rebase/revalidate, file-fsync/replace/directory-fsync,
   then publish under the SAME controller lock. Never publish a refused plan.
+* After the durable write, under the final publish lock, prepare_participation
+  reconciles the CURRENT run before the committed view is swapped. Its guarded
+  preparation never rejects an already saved write: it records a safe failure.
+  Then publish_participation applies the prepared data without callbacks/I/O;
+  its result always says committed, with repair_required on inconsistencies.
+* Inject read_layout(light, at=Moment) for the EFFECTIVE layout, including the
+  committed overlay. The engine pins Intent.layout_revision (effective), uses
+  that path for sampling and rechecks it before dispatch. Adapter device-cache
+  revisions are a separate transport fence, never the evaluator's layout pin.
 * The engine consumes Intent objects, using its one evaluator and rate queues.
   It must call dispatch_ready immediately before dispatch and check generation
   again on completion. No house method sends a device command or refreshes data.
@@ -52,7 +63,7 @@ def number(value, low, high):
 def public_time(value):
     if value is None:
         return None
-    rounded = float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+    rounded = float(Decimal(value).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
     if not number(rounded, 0, 253402300799.9999):
         raise AdapterError("internal")
     return rounded
@@ -254,6 +265,7 @@ class Intent:
     target: dict | None = None
     look: str | None = None
     colour: dict | None = None
+    layout_revision: str | None = None
     # Look intents use native 1..254 units and seconds, independently of scene
     # settings. Engine normalizes the captured favourite through the shared
     # colour profile before set_power(look == "default", colour=..., ...).
@@ -279,11 +291,35 @@ class ParticipationEdit:
     colour: dict | None
 
 
+@dataclass(frozen=True)
+class ParticipationPublication:
+    edit: ParticipationEdit
+    run: str | None
+    generation: int
+    at: Moment
+    target: dict | None = None
+    look: str | None = None
+    colour: dict | None = None
+    route: str | None = None
+    layout_revision: str | None = None
+    failure: str | None = None
+    repair_required: bool = False
+
+
+@dataclass(frozen=True)
+class PublicationResult:
+    committed: bool = True
+    repair_required: bool = False
+
+
 class House:
     def __init__(self, registry, playbacks, read_library: Callable[[], LibraryView], *,
-                 clock, guard=None, lock=None, run_id=None):
+                 clock, guard=None, lock=None, run_id=None, read_layout=None):
         self.registry, self.playbacks, self.read_library = registry, playbacks, read_library
         self.clock, self.guard = clock, guard
+        if read_layout is None and any(entry.config.adapter.adapter == "hue" for entry in registry):
+            raise AdapterError("bad-request")  # an overlay-aware reader is mandatory for Hue
+        self.read_layout = read_layout or (lambda light, *, at: registry.get(light).adapter.read_layout(at=at))
         self.lock, self.run_id = lock or RLock(), run_id or (lambda: uuid4().hex)
         self.ids = tuple(light.config.adapter.light for light in registry)
         if set(self.ids) != set(playbacks):
@@ -309,10 +345,37 @@ class House:
                           running=any(self._owned(light) for light in self.members),
                           run=self.run, program=self.program, started_at=public_time(self.started_at),
                           run_library_revision=self.run_revision,
-                          members=[dict(light=light, state=self.members[light][0], reason=self.members[light][1])
+                          members=[self._member_status(light)
                                    for light in self.ids if light in self.members])
             require_fits(result)
             return result
+
+    def light_status(self, playbacks, *, at):
+        """StatusV3 Light entries from the same COMMITTED controller snapshot.
+
+        Use this instead of the configuration-only registry projection once a
+        library is attached. Pending flags never supply candidate participation.
+        """
+        with self.lock:
+            library = self.read_library()
+            entries = self.registry.status_entries(playbacks, at=at)
+            for entry in entries:
+                config = self.registry.get(entry["id"]).config.adapter
+                entry["house_enabled"] = bool(library.participation.get(entry["id"], False)) and not config.listed_only
+                entry["layout"] = self.read_layout(entry["id"], at=at).summary()
+                entry["capabilities"]["spatial"] &= entry["layout"]["status"] == "ready"
+            return entries
+
+    def _member_status(self, light):
+        state, reason, _ = self.members[light]
+        if state == "running" and not self._owned(light):
+            playback = self.playbacks[light]
+            end = playback.last_end
+            if not playback.running and end and end["reason"] in ("user", "timer", "foreign"):
+                state, reason = "ended", end["reason"]
+            else:
+                state, reason = "detached", "user"
+        return dict(light=light, state=state, reason=reason)
 
     def _preflight(self, light, target, look, at, deadline, *, check_guard=True):
         self._deadline(deadline)
@@ -322,6 +385,7 @@ class House:
         if truth.state != "ready":
             raise AdapterError(truth.connection["blocked"] or "device-unreachable")
         caps = adapter.capabilities(at=at)
+        layout_revision = None
         if look is not None:
             if not caps.on_off or look == "default" and not caps.colour:
                 raise AdapterError("unsupported")
@@ -341,13 +405,14 @@ class House:
                 raise AdapterError("unsupported")
             route = truth.connection["active"]
             if route == "direct" and entry.config.kind != "pendant":
-                layout = adapter.read_layout(at=at)
+                layout = self.read_layout(light, at=at)
                 if layout.reason == "size-limit":
                     raise AdapterError("size-limit")
                 if layout.status != "ready":
                     raise AdapterError("unsupported" if layout.status == "unsupported" else "cache-stale")
                 if not caps.spatial:
                     raise AdapterError("unsupported")
+                layout_revision = layout.revision
         if entry.config.adapter.adapter == "hue" and self.guard is None:
             raise AdapterError("sync-unknown")  # cached truth is never claim proof
         if self.guard is not None and check_guard:
@@ -358,7 +423,7 @@ class House:
             except Exception:
                 raise AdapterError("internal") from None
         self._deadline(deadline)
-        return truth.connection["active"]
+        return truth.connection["active"], layout_revision
 
     @staticmethod
     def _reason(error):
@@ -377,7 +442,7 @@ class House:
             return None
         return dict(source="colours", **deepcopy(library.roots[scene])) if target["source"] == "self" else deepcopy(target)
 
-    def _start_member(self, light, target, phase, at, route, library):
+    def _start_member(self, light, target, phase, at, route, library, layout_revision=None):
         playback = self.playbacks[light]
         recipe = library.roots[self.program] if target["source"] == "effect" else target
         settings = playback.settings
@@ -389,10 +454,10 @@ class House:
         playback.running, playback.started_at = True, at.wall
         playback.ends_at = at.wall + settings["duration"] * 60 if settings["duration"] else None
         playback.generation += 1
-        playback.sent = playback.last_end = None
+        playback.sent = None
         self.members[light] = ("running", None, playback.generation)
         self.intents.append(Intent(light, playback.generation, self.run, "start", route, at, phase,
-                                   deepcopy(settings), deepcopy(target)))
+                                   deepcopy(settings), deepcopy(target), layout_revision=layout_revision))
 
     def _cancel(self, light, at, state, reason, *, look=None, colour=None, route=None):
         playback = self.playbacks[light]
@@ -487,8 +552,9 @@ class House:
                     # dropping house ownership does not cancel their generation.
                     self.run, self.program, self.started_at, self.run_revision = run, scene, at.wall, library.revision
                     self.members = {}
-                    for light, (target, route) in accepted.items():
-                        self._start_member(light, target, phase, at, route, library)
+                    for light, (target, validation) in accepted.items():
+                        route, layout_revision = validation
+                        self._start_member(light, target, phase, at, route, library, layout_revision)
                 return self._reply(results)
         raise AdapterError("deadline-exceeded")
 
@@ -504,18 +570,25 @@ class House:
             for light in self.ids:
                 if self.registry.get(light).config.adapter.listed_only:
                     results.append(dict(light=light, outcome="skipped", reason="listed-only"))
-                elif not self._owned(light) or not library.participation.get(light, False):
+                elif not self._owned(light):
                     results.append(dict(light=light, outcome="skipped", reason="not-member"))
                 else:
                     try:
-                        route = self._preflight(light, None, look, at, deadline)
+                        # Reconcile a committed opt-out defensively, even if a
+                        # host missed its publication hook. Every owned member
+                        # stops; its own then-look wins over the house look.
+                        participating = library.participation.get(light, False)
+                        member_look = look if participating else self.playbacks[light].settings["end"]
+                        route, _ = self._preflight(light, None, member_look, at, deadline)
                     except AdapterError as error:
                         reason = self._reason(error)
                         self._cancel(light, at, "failed", reason)
                         results.append(dict(light=light, outcome="refused", reason=reason))
                     else:
-                        self._cancel(light, at, "ended", "user", look=look,
-                                     colour=self.playbacks[light].chosen_colour if look == "default" else None, route=route)
+                        self._cancel(light, at, "ended" if participating else "detached",
+                                     "user" if participating else "opt-out", look=member_look,
+                                     colour=self.playbacks[light].chosen_colour if member_look == "default" else None,
+                                     route=route)
                         results.append(dict(light=light, outcome="accepted", reason=None))
             return self._reply(results)
 
@@ -548,38 +621,90 @@ class House:
         return (self.read_library().revision == edit.base_revision and self.run == edit.run
                 and self.playbacks[edit.light].generation == edit.generation)
 
-    def publish_participation(self, edit, *, deadline):
-        """Writer post-durability hook. A failed transaction MUST NOT call this.
+    def prepare_participation(self, edit, *, deadline):
+        """Reconcile at the final publish lock, including play during disk I/O.
 
-        Revalidate/rebase plans before committing. A newer independent intent
-        arriving during I/O wins; this hook never revives or stops its playback.
-        A post-commit guard race may refuse a look after cancelling owned work.
+        Caller holds this lock continuously through committed-view swap and
+        publish_participation. Initial staging still refuses unsafe joins/leaves
+        BEFORE I/O. Here durability has succeeded: failures become safe runtime
+        results, never a failed HTTP write. No device commands are dispatched.
         """
         with self.lock:
-            library = self.read_library()
-            if library.revision <= edit.base_revision or library.participation.get(edit.light) != edit.enabled:
-                raise AdapterError("internal")
-            if self.run != edit.run or self.playbacks[edit.light].generation != edit.generation:
-                return
             at = self.clock()
-            if edit.look is not None and self._owned(edit.light):
-                self._cancel(edit.light, at, "detached", "opt-out")
-                route = self._preflight(edit.light, None, edit.look, at, deadline)
-                playback = self.playbacks[edit.light]
-                self.intents.append(Intent(edit.light, playback.generation, self.run, "look", route, at,
-                                           playback.phase, deepcopy(playback.settings), look=edit.look,
-                                           colour=deepcopy(edit.colour)))
-                playback.last_end["look"] = edit.look
-            elif edit.target is not None and any(self._owned(member) for member in self.members):
-                target = self._effective(library, self.program, edit.light)
-                if target != edit.target:
-                    return  # writer must rebase a concurrently changed map
-                route = self._preflight(edit.light, target, None, at, deadline)
+            target = look = colour = route = layout_revision = failure = None
+            repair = False
+            try:
+                library = self.read_library()
+                if not edit.enabled and self._owned(edit.light):
+                    same = self.run == edit.run and self.playbacks[edit.light].generation == edit.generation
+                    look = edit.look if same and edit.look is not None else self.playbacks[edit.light].settings["end"]
+                    colour = (deepcopy(edit.colour) if same and edit.look is not None else
+                              deepcopy(self.playbacks[edit.light].chosen_colour)) if look == "default" else None
+                    route, _ = self._preflight(edit.light, None, look, at, deadline)
+                elif edit.enabled and not self._owned(edit.light) and any(
+                        self._owned(member) for member in self.members):
+                    target = self._effective(library, self.program, edit.light)
+                    if target is not None:
+                        route, layout_revision = self._preflight(edit.light, target, None, at, deadline)
                 at = self.clock()
-                if self._preflight(edit.light, target, None, at, deadline, check_guard=False) != route:
-                    raise AdapterError("device-unreachable")
-                reference = next(member for member in self.ids if self._owned(member))
-                self._start_member(edit.light, target, self.playbacks[reference].phase_now(at), at, route, library)
+                if target is not None or look is not None:
+                    if self._preflight(edit.light, target, look, at, deadline, check_guard=False) != (route, layout_revision):
+                        raise AdapterError("cache-stale")
+            except Exception as error:
+                # Only allowlisted runtime reasons leave this boundary. In
+                # particular deadline/internal cannot turn saved bytes into 500.
+                failure = error.word if isinstance(error, AdapterError) else "unsupported"
+                failure = {"layout-size-limit": "size-limit", "mqtt-disconnected": "device-unreachable"}.get(
+                    failure, failure)
+                repair = not isinstance(error, AdapterError) or failure not in SAFETY
+                if repair:
+                    failure = "cache-stale"
+            return ParticipationPublication(edit, self.run, self.playbacks[edit.light].generation, at,
+                                            deepcopy(target), look, colour, route, layout_revision, failure, repair)
+
+    def publish_participation(self, prepared, *, library):
+        """Pure, total post-commit apply; caller holds the shared publish lock.
+
+        No clock, library reader, adapter, guard or host callback is invoked.
+        Return committed/repair_required even for a stale/inconsistent prepared
+        plan. The host responds 200 StatusV3 and schedules writer repair when
+        flagged; it must never translate this saved write into 500 internal.
+        """
+        with self.lock:
+            light, repair = None, True
+            try:
+                edit, light, at = prepared.edit, prepared.edit.light, prepared.at
+                repair = prepared.repair_required
+                mismatch = (library.revision <= edit.base_revision
+                            or library.participation.get(light) != edit.enabled
+                            or self.run != prepared.run
+                            or self.playbacks[light].generation != prepared.generation)
+                if mismatch:
+                    if not library.participation.get(light, False) and self._owned(light):
+                        self._cancel(light, at, "detached", "opt-out")
+                    return PublicationResult(repair_required=True)
+                if not edit.enabled and self._owned(light):
+                    self._cancel(light, at, "detached", "opt-out",
+                                 look=prepared.look if prepared.failure is None else None,
+                                 colour=prepared.colour, route=prepared.route)
+                elif prepared.target is not None and not self._owned(light) and any(
+                        self._owned(member) for member in self.members):
+                    if prepared.failure is not None:
+                        self.members[light] = ("failed", prepared.failure, self.playbacks[light].generation)
+                    else:
+                        reference = next(member for member in self.ids if self._owned(member))
+                        self._start_member(light, prepared.target, self.playbacks[reference].phase_now(at), at,
+                                           prepared.route, library, prepared.layout_revision)
+            except Exception:
+                # A violated validated-input invariant is a committed repair,
+                # with queued local work fenced, never an exception to writer.
+                repair = True
+                playback, member = self.playbacks.get(light), self.members.get(light)
+                if playback is not None and member is not None and member[0] == "running" and member[2] == playback.generation:
+                    playback.generation += 1
+                    playback.running, playback.started_at, playback.ends_at, playback.sent = False, None, None, None
+                    self.members[light] = ("failed", "cache-stale", playback.generation)
+            return PublicationResult(repair_required=repair)
 
     def detach(self, light):
         """Single-light Start/effect/Stop calls this before accepting its intent."""
@@ -604,12 +729,19 @@ class House:
                 self.run = self.program = self.started_at = self.run_revision = None
 
     def ended(self, light, generation, reason):
-        """Engine timer/foreign completion. Obsolete callbacks have no effect."""
+        """Report an end BEFORE the engine advances this generation.
+
+        House records the member's then-look and fences local frames. The engine
+        owns scheduling that look with its shared end evaluator/guard; this hook
+        never schedules a second look or overwrites a newer engine generation.
+        """
         with self.lock:
             if reason not in ("user", "timer", "foreign"):
                 raise AdapterError("bad-request")
             if self._owned(light) and self.playbacks[light].generation == generation:
+                look = self.playbacks[light].settings["end"] if reason == "timer" else None
                 self._cancel(light, self.clock(), "ended", reason)
+                self.playbacks[light].last_end["look"] = look or "none"
 
     def failed(self, intent, reason):
         with self.lock:
@@ -638,11 +770,15 @@ class House:
             if playback.generation != intent.generation:
                 return False
             try:
-                route = self._preflight(intent.light, intent.target, intent.look, self.clock(), deadline)
+                route, layout_revision = self._preflight(intent.light, intent.target, intent.look, self.clock(), deadline)
                 if route != intent.route:
                     raise AdapterError("device-unreachable")
+                if layout_revision != intent.layout_revision:
+                    raise AdapterError("cache-stale")
             except AdapterError as error:
-                self.failed(intent, self._reason(error))
+                reason = {"layout-size-limit": "size-limit", "mqtt-disconnected": "device-unreachable"}.get(
+                    error.word, error.word if error.word in SAFETY else "cache-stale")
+                self.failed(intent, reason)
                 return False
             return True
 
