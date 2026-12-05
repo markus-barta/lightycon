@@ -51,7 +51,8 @@ class ControllerTests(fixture.Base):
 
     def post(self, path, **value):
         self.counter += 1
-        if path not in ("/api/settings", "/api/start", "/api/stop", "/api/house/stop"):
+        if path not in ("/api/settings", "/api/start", "/api/stop", "/api/house/stop",
+                        "/api/effects/play", "/api/pairing/start"):
             value.setdefault("expect", self.library.view()["library_revision"])
         return self.api.handle(boundary.request(path, dict(contract_version=3, **value), counter=self.counter))
 
@@ -349,10 +350,116 @@ class ControllerTests(fixture.Base):
                 self.assertEqual((prefs["mode"], prefs["fallback"]), (mode, fallback))
                 adapter = self.api.registry.get("strip").adapter
                 self.assertEqual((adapter.config.mode, adapter.config.fallback), ("direct", False))
-                # A refused fallback cannot block a healthy configured direct route (§11 A7).
                 strip = next(e for e in self.get()[1]["lights"] if e["id"] == "strip")
-                self.assertEqual(strip["connection"]["blocked"], adapter.truth().connection["blocked"])
+                before = self.fake.capture()
+                if mode == "home-assistant":
+                    self.assertEqual(strip["mode"], "home-assistant")
+                    self.assertEqual(strip["state"], "unsupported")
+                    self.assertEqual(strip["connection"]["blocked"], "ha-unbound")
+                    self.assertIsNone(strip["connection"]["active"])
+                    self.assertFalse(strip["paired"])
+                    self.assertFalse(strip["reachable"])
+                    self.assertEqual(self.post("/api/start", light="strip"), (400, {"error": "ha-unbound"}))
+                    self.assertEqual(self.fake.capture(), before)
+                else:
+                    # A refused fallback alone keeps the healthy direct route (§11 A7).
+                    self.assertEqual(strip["mode"], "direct")
+                    self.assertEqual(strip["state"], "ready")
+                    self.assertIsNone(strip["connection"]["blocked"])
+                    self.assertEqual(strip["connection"]["active"], "direct")
+                    self.assertEqual(self.post("/api/start", light="strip")[0], 200)
                 self.assertEqual(self.post("/api/start", light="pendant")[0], 200)
+
+    def test_refused_fallback_status_projects_applied_preferences_together(self):
+        self.assertEqual(self.post("/api/lights/connection", light="strip", mode="direct", fallback=True)[0], 200)
+        def unbind(runtime):
+            adapter = runtime.registry.get("strip").adapter
+            adapter._obs = replace(adapter._obs, ha_bound=False)
+        self.restart(configure=unbind)
+        strip = next(e for e in self.get()[1]["lights"] if e["id"] == "strip")
+        applied = self.api.registry.get("strip").adapter.config
+        self.assertEqual((strip["mode"], strip["connection"]["fallback"]), (applied.mode, applied.fallback))
+        self.assertEqual((strip["mode"], strip["connection"]["fallback"]), ("direct", False))
+        self.assertTrue(self.library.runtime()["strip"]["fallback"])
+
+    def test_refused_ha_selection_blocks_all_output_until_committed_connection_write(self):
+        self.assertEqual(self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})[0], 200)
+        self.assertEqual(self.post("/api/lights/connection", light="strip", mode="home-assistant")[0], 200)
+        def unbind(runtime):
+            adapter = runtime.registry.get("strip").adapter
+            adapter._obs = replace(adapter._obs, ha_bound=False)
+        self.restart(configure=unbind)
+        adapter = self.api.registry.get("strip").adapter
+        before = self.fake.capture()
+        for path, value in (("/api/start", {}), ("/api/stop", {"look": "off"}),
+                ("/api/effects/play", {"effect": "wled:0"}), ("/api/pairing/start", {})):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(path, light="strip", **value), (400, {"error": "ha-unbound"}))
+                self.assertEqual(self.fake.capture(), before)
+        reply = self.post("/api/house/start", program="rainbow")[1]
+        result = next(r for r in reply["results"] if r["light"] == "strip")
+        self.assertEqual((result["outcome"], result["reason"]), ("refused", "ha-unbound"))
+        self.assertNotIn("strip", self.api.intents)
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+        self.assertEqual([e for e in self.fake.capture()["events"] if e["light"] == "strip"],
+                         [e for e in before["events"] if e["light"] == "strip"])
+        # A recovered observation alone cannot revive the rejected selection.
+        adapter._obs = replace(adapter._obs, ha_bound=True)
+        self.assertEqual(self.post("/api/chosen", light="strip", chosen="5")[0], 200)
+        self.assertEqual(self.post("/api/start", light="strip"), (400, {"error": "ha-unbound"}))
+        def fail(stage):
+            if stage == "before-file-fsync":
+                raise OSError("synthetic persistence failure")
+        self.store.checkpoint = fail
+        self.assertEqual(self.post("/api/lights/connection", light="strip", mode="direct"),
+                         (500, {"error": "persistence-failed"}))
+        self.assertEqual(self.post("/api/start", light="strip"), (400, {"error": "ha-unbound"}))
+        self.store.checkpoint = lambda _: None
+        self.assertTrue(self.api.maintain())
+        self.assertEqual(self.post("/api/lights/connection", light="strip", mode="home-assistant")[0], 200)
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        self.assertEqual(self.api.intents["strip"]["route"], "home-assistant")
+
+    def test_refused_ha_selection_preserves_ordered_safety_and_healthy_restart(self):
+        self.assertEqual(self.post("/api/lights/connection", light="strip", mode="home-assistant")[0], 200)
+        def unbind(runtime):
+            adapter = runtime.registry.get("strip").adapter
+            adapter._obs = replace(adapter._obs, ha_bound=False)
+        self.restart(configure=unbind)
+        adapter = self.api.registry.get("strip").adapter
+        unbound = adapter.observe()
+        before = self.fake.capture()
+        for fault, word, code in (({"external_sync": True}, "syncing", 409),
+                ({"guard_known": False}, "sync-unknown", 503), ({"ambiguous": True}, "ambiguous-command", 503)):
+            with self.subTest(word=word), mock.patch.object(adapter, "observe", return_value=replace(unbound, **fault)):
+                strip = next(e for e in self.get()[1]["lights"] if e["id"] == "strip")
+                self.assertEqual(strip["mode"], "home-assistant")
+                self.assertEqual(strip["connection"]["blocked"], word)
+                self.assertEqual(self.post("/api/start", light="strip"), (code, {"error": word}))
+                self.assertEqual(self.fake.capture(), before)
+        self.restart()
+        strip = next(e for e in self.get()[1]["lights"] if e["id"] == "strip")
+        self.assertEqual((strip["mode"], strip["connection"]["active"]), ("home-assistant", "home-assistant"))
+        self.assertFalse(strip["playback"]["running"])
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+
+    def test_refused_ha_selection_accepts_explicit_direct_without_ha_rebinding(self):
+        self.assertEqual(self.post("/api/lights/connection", light="strip", mode="home-assistant")[0], 200)
+        def unbind(runtime):
+            adapter = runtime.registry.get("strip").adapter
+            adapter._obs = replace(adapter._obs, ha_bound=False)
+        self.restart(configure=unbind)
+        self.assertEqual(self.post("/api/start", light="strip"), (400, {"error": "ha-unbound"}))
+        code, status = self.post("/api/lights/connection", light="strip", mode="direct")
+        self.assertEqual(code, 200)
+        strip = next(e for e in status["lights"] if e["id"] == "strip")
+        self.assertEqual((strip["mode"], strip["connection"]["active"]), ("direct", "direct"))
+        self.assertIsNone(strip["connection"]["blocked"])
+        self.assertFalse(strip["connection"]["ha_bound"])
+        self.assertFalse(strip["playback"]["running"])
+        self.assertEqual(self.disk()["light_states"]["strip"]["mode"], "direct")
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
 
     def test_first_start_sky_on_optional_ha_route_uses_configured_default(self):
         from test_adapter_ha_shared import fixture as ha_fixture

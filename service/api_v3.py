@@ -26,7 +26,7 @@ from time import monotonic
 from typing import Callable, Protocol
 
 from .adapters.base import (AdapterError, DispatchContext, DispatchResult, EffectRef, Effects, Layout, Moment, PlaySettings,
-                            MAX_RESPONSE_BYTES, public_times, valid_text)
+                            MAX_RESPONSE_BYTES, connection_truth, public_times, valid_text)
 from .lights import LightRegistry
 from .house import DispatchDecision, House, Intent, LibraryView
 from .layout_overlay import ControllerLayouts, stage_layout_write
@@ -395,7 +395,7 @@ class _PlanAdapter:
     a private plan. Config objects and adapter implementations remain shared
     read-only; only configure_connection replaces the facade's config value.
     """
-    _reads = frozenset(("truth", "capabilities", "read_layout", "read_effects",
+    _reads = frozenset(("observe", "truth", "capabilities", "read_layout", "read_effects",
                         "effect_list_valid", "connection_refusal"))
 
     def __init__(self, adapter, actions):
@@ -461,6 +461,7 @@ class _LibraryTransaction:
         shadow = copy(api)
         for field in self._tables:
             setattr(shadow, field, deepcopy(getattr(api, field)))
+        shadow.restored_ha_unbound = set(api.restored_ha_unbound)
         actions = []
         shadow.registry = copy(api.registry)
         shadow.registry._lights = {lid: replace(entry, adapter=_PlanAdapter(entry.adapter, actions))
@@ -474,6 +475,7 @@ class _LibraryTransaction:
         shadow.house.playbacks = {lid: ControllerPlayback(shadow, lid) for lid in shadow.playbacks}
         shadow.house.read_library = shadow.house_library
         shadow.house.read_layout = lambda light, *, at: shadow._layout(light, at)
+        shadow.house.read_truth = shadow._truth
         shadow._library_effects(self.path, self.value, self.before, view, api.clock(), self.deadline,
                                self.repaired, self.participation)
         # Stable transaction-owned end timestamps avoid another disk write just
@@ -497,6 +499,7 @@ class _LibraryTransaction:
             setattr(api.house, field, getattr(shadow.house, field))
         for lid, method, value in actions:
             api.local_result(getattr(api.registry.get(lid).adapter, method)(**value))
+        api.restored_ha_unbound = shadow.restored_ha_unbound
         api._runtime_saved(api._runtime_capture())
         view = api._view()
         view["library_pending"] = False
@@ -525,6 +528,7 @@ class APIv3:
         self.playbacks, self.phase_at = {}, {}
         self.generations = {}
         self.intents = {}
+        self.restored_ha_unbound = set()
         self.library.bind(lock=self.lock, capture=self._runtime_capture, saved=self._runtime_saved)
         view = library.view()
         self._validate_catalogue(view)
@@ -552,15 +556,17 @@ class APIv3:
                     or adapter.config.fallback != value.get("fallback", adapter.config.fallback)):
                 try:
                     self.local_result(adapter.configure_connection(mode=value["mode"], fallback=value["fallback"]))
-                except AdapterError:
-                    # Preserve both the stored preference and the adapter's
-                    # configured route. Its truth table owns refusal precedence;
-                    # restoring idle state never selects a replacement route.
+                except AdapterError as error:
+                    # Preserve the selected HA route without publishing an
+                    # invalid adapter configuration or silently using direct.
+                    # A refused optional fallback alone keeps the applied route.
+                    if error.word == "ha-unbound" and value["mode"] == "home-assistant":
+                        self.restored_ha_unbound.add(lid)
                     log = getattr(library, "log", lambda _: None)
                     log("lightycon: saved connection preference refused")
         self.house = House(registry, {lid: ControllerPlayback(self, lid) for lid in self.playbacks},
             self.house_library, clock=clock, lock=self.lock, read_guard=read_guard,
-            read_layout=lambda light, *, at: self._layout(light, at))
+            read_layout=lambda light, *, at: self._layout(light, at), read_truth=self._truth)
         # Reserve a maximum-shape status for this entire admitted inventory.
         self.reserved_status_bytes = self.status_size_reservation()
         if self.reserved_status_bytes > MAX_RESPONSE_BYTES:
@@ -702,6 +708,8 @@ class APIv3:
         return target if target["source"] != "self" else self.scene(scene, view=view)
 
     def _layout(self, light, at):
+        if light in self.restored_ha_unbound:
+            return Layout("unsupported", reason="home-assistant")
         value = self.layouts.read(self, light, at) if self.layouts else self.registry.get(light).adapter.read_layout(at=at)
         try:
             encode_response(value.envelope(light))
@@ -712,6 +720,8 @@ class APIv3:
         return value
 
     def _effects(self, light, at):
+        if light in self.restored_ha_unbound:
+            return Effects("unsupported", reason="not-supported")
         value = self.registry.get(light).adapter.read_effects(at=at)
         try:
             encode_response(value.envelope(light))
@@ -732,13 +742,26 @@ class APIv3:
         value = deepcopy(self.playbacks[light])
         value["now"]["phase"] = math.floor(self.phase(light, at) * 10000) / 10000
         if light == "pendant":
-            truth = self.registry.get(light).adapter.truth(at=at)
-            value["mqtt"] = "connected" if truth.state == "ready" and self.registry.get(light).adapter.config.mode == "direct" else "disconnected"
+            truth = self._truth(light, at=at)
+            value["mqtt"] = "connected" if truth.state == "ready" and self._connection_config(light).mode == "direct" else "disconnected"
         prefs = self._view()["light_states"].get(light, {})
         for key in ("favourites", "chosen"):
             if key in prefs:
                 value[key] = deepcopy(prefs[key])
         return value
+
+    def _connection_config(self, light):
+        config = self.registry.get(light).adapter.config
+        return replace(config, mode="home-assistant") if light in self.restored_ha_unbound else config
+
+    def _truth(self, light, *, at=None):
+        adapter = self.registry.get(light).adapter
+        if light not in self.restored_ha_unbound:
+            return adapter.truth(at=at)
+        # Pin the refused selection until a durable connection write or restart.
+        # Reuse the ordered truth table so sync/quarantine still take precedence.
+        observation = replace(adapter.observe(), selected="home-assistant", ha_bound=False)
+        return connection_truth(self._connection_config(light), observation, at or self.clock())
 
     def status(self, *, at=None, view=None, playbacks=None):
         at, view = at or self.clock(), view or self._view()
@@ -759,8 +782,15 @@ class APIv3:
                 entry["capabilities"]["spatial"] = False
             if entry["effects"]["reason"] == "size-limit":
                 entry["capabilities"]["effects"] = False
-            entry["mode"] = self.registry.get(entry["id"]).adapter.config.mode
-            entry["connection"]["fallback"] = prefs.get("fallback", self.registry.get(entry["id"]).adapter.config.fallback)
+            config = self._connection_config(entry["id"])
+            if entry["id"] in self.restored_ha_unbound:
+                truth = self._truth(entry["id"], at=at)
+                entry.update(state=truth.state, paired=truth.paired, reachable=truth.reachable,
+                             connection=deepcopy(truth.connection))
+                entry["capabilities"].update(on_off=False, colour=False, effects=False,
+                                             spatial=False, pairing="none", transport=None)
+            entry["mode"] = config.mode
+            entry["connection"]["fallback"] = config.fallback
         result = dict(contract_version=3, library_revision=view["library_revision"],
                       library_pending=view["library_pending"], server_time=at.wall,
                       programs=deepcopy(view["programs"]), hidden_programs=deepcopy(view["hidden_programs"]), lights=entries)
@@ -845,7 +875,7 @@ class APIv3:
         at = at or self.clock()
         entry = self.registry.require_control(light)
         adapter = entry.adapter
-        truth = adapter.truth(at=at)
+        truth = self._truth(light, at=at)
         if truth.state != "ready":
             word = truth.connection["blocked"] or "device-unreachable"
             if word == "device-unreachable" and light == "pendant" and adapter.config.mode == "direct":
@@ -932,10 +962,9 @@ class APIv3:
 
     def context(self, light, deadline=None):
         generation = self.generations[light]
-        adapter = self.registry.get(light).adapter
-        route = adapter.truth().connection["active"]
+        route = self._truth(light).connection["active"]
         return DispatchContext(self.clock().mono + 2 if deadline is None else deadline,
-            lambda: self.generations[light] == generation and adapter.truth().connection["active"] == route)
+            lambda: self.generations[light] == generation and self._truth(light).connection["active"] == route)
 
     def dispatch(self, light, command, *, deadline=None):
         """Never hold the snapshot lock across a transport call or its waits.
@@ -944,7 +973,8 @@ class APIv3:
         publish a completion over a newer generation or selected route.
         """
         generation = self.generations[light]
-        adapter = self.registry.get(light).adapter
+        if light in self.restored_ha_unbound:
+            raise AdapterError(self._truth(light).connection["blocked"] or "ha-unbound")
         context = self.context(light, deadline)
         self.dispatching.add(light)
         self.lock.release()
@@ -967,7 +997,7 @@ class APIv3:
     def fail_playback(self, light, reason):
         """Report failure before invalidation, preserving detached history."""
         intent = Intent(light, self.generations[light], self.house.run, "start",
-            self.registry.get(light).adapter.truth().connection["active"], self.clock(),
+            self._truth(light).connection["active"], self.clock(),
             self.phase(light, self.clock()), deepcopy(self.playbacks[light]["settings"]))
         self.house.failed(intent, self.house._runtime_reason(AdapterError(reason)))
         if self.playbacks[light]["running"]:
@@ -1035,7 +1065,7 @@ class APIv3:
         self.intents[light] = dict(light=light, generation=self.generations[light],
             settings=deepcopy(p["settings"]), recipe=deepcopy(self.recipe(light, p["settings"]["program"])),
             phase=self.phase(light, at), at=at.mono,
-            route=self.registry.get(light).adapter.truth(at=at).connection["active"],
+            route=self._truth(light, at=at).connection["active"],
             layout_revision=self._layout(light, at).revision)
 
     def take_intents(self):
@@ -1663,7 +1693,7 @@ class APIv3:
             lid = value["light"]
             adapter = self.registry.get(lid).adapter
             prefs = candidate["light_states"][lid]
-            active = adapter.truth(at=at).connection["active"]
+            active = self._truth(lid, at=at).connection["active"]
             # A fallback preference or a no-op cannot switch an accepted run.
             # Selecting the already-active fallback as the configured mode also
             # keeps that route and its validated caches.
@@ -1673,6 +1703,7 @@ class APIv3:
                 if self.house:
                     self.house.detach(lid)
             self.local_result(adapter.configure_connection(mode=prefs["mode"], fallback=prefs["fallback"]))
+            self.restored_ha_unbound.discard(lid)
         if path in ("/api/scenes/targets", "/api/scenes/target"):
             sid = value["id"]
             removed = before["scene_targets"][sid].keys() - candidate["scene_targets"][sid].keys()

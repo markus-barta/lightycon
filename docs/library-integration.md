@@ -27,11 +27,14 @@ Connection defaults follow each adapter's configured route, including an
 explicitly configured optional Sky HA adapter; the reference Sky configuration
 still selects direct. A refused restored mode/fallback logs only the fixed
 `lightycon: saved connection preference refused` diagnostic. Startup continues
-idle, retaining the stored preference and the adapter's configured route without
-selecting a replacement. Status uses the adapter's ordered §2 route truth:
-an unbound selected HA route reports `ha-unbound` unless an earlier safety guard
-takes precedence; a refused fallback does not block a healthy direct route.
-A later valid connection write or healthy restart can apply the preference.
+idle, retaining the stored preference. A refused restored HA mode stays selected
+in the controller and blocks output with `400 ha-unbound`, including house and
+pairing actions, unless an earlier §2 safety guard takes precedence. It cannot
+silently use direct. A later valid, durable connection write or healthy restart
+can apply the preference; a recovered observation alone cannot resume output.
+A refused fallback alone does not block a healthy direct route. Status takes
+mode and fallback from the effective applied configuration together, with the
+refused HA selection overriding mode, while the saved preference stays intact.
 
 Maintenance repairs first, even when settings/end are clean. Persistence failure
 backs off for 1, 2, 4, 8, 16, 32, then 60 seconds, retaining the 60-second cap.
