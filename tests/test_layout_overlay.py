@@ -235,6 +235,18 @@ class OverlayTests(unittest.TestCase):
         self.refused("unsupported", lambda: stage_layout_write(dict(contract_version=3, light="area",
                      base_revision=owner.revision, reset=True), config=self.config, library_revision=8, device=owner))
 
+    def test_invalid_overlay_device_repair_base_never_authorizes_points_write(self):
+        overlay = self.stage([dict(point="channel:0", x=.3, y=.8)]).overlay
+        changed = deepcopy(self.device)
+        changed.geometry["channels"][0]["members"][0]["index"] = 10
+        changed = replace(changed, revision=revision(dict(geometry=changed.geometry, path=changed.path)))
+        self.assertEqual(compose_layout(changed, overlay).reason, "invalid-layout")
+        for points in ([], [dict(point="channel:0", x=.4, y=.8)]):
+            with self.subTest(points=points):
+                body = dict(contract_version=3, light="area", base_revision=changed.revision, points=points)
+                self.refused("unsupported", lambda: stage_layout_write(body, config=self.config,
+                             library_revision=8, device=changed, overlay=overlay))
+
     def test_numeric_tie_order_includes_channel_nine_and_ten(self):
         device = deepcopy(self.device)
         for index in (10, 9):

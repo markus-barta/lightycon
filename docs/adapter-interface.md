@@ -163,6 +163,34 @@ catalogue/scalar validation, size reservation, house runs, overlay durability,
 operation counters and HTTP routing are integration work, not claimed here.
 TODO hooks in `service/lights.py` identify the house/overlay integration points.
 
+For house members the engine MUST route every layout, recipe, mapping and
+settings repaint through `House.replan(light, deadline=shared_deadline)` under
+the controller lock, instead of advancing the generation itself. Apply accepted
+settings changes and checkpoint phase with the shared evaluator before changing
+tempo. Replan reads the committed effective target/layout, rechecks membership
+and guards, advances generation and queues an `Intent(operation="replan")` at
+the current phase. Consume it through the same evaluator/rate queues as Start;
+keep the existing run, start time and timer deadline. `dispatch_ready` drops an
+obsolete layout batch and invokes this hook for a still-owned member. A true
+return from `replan` means replacement work was queued, never device dispatch;
+`dispatch_ready` returns false for the obsolete batch. Fence old
+callbacks and completions, and retain the adapter's separate physical-membership
+and device-revision checks; replan grants no newly discovered output ownership.
+
+House spatial refusals map `orientation-unconfirmed` and `invalid-layout` to
+`unsupported`: these need explicit configuration/overlay repair. Absent/expired
+required data stays `cache-stale`; oversize spatial data stays `size-limit`.
+Native effects and end looks keep their ordinary rules without a layout.
+For participation writes, hold the controller lock across final preparation,
+committed-view swap and publication. Same-generation opt-outs use the initial
+staged end look/colour. If disk I/O crossed a new run, final preparation stages
+that member's current look/colour before its guard; publication consumes only
+that capture. Preparation failures after durability return a repair/safety plan,
+and publication reports committed with any repair flag; never turn saved bytes
+into a failed HTTP write. An invalid overlay's null effective revision remains
+unusable for points writes. Only explicit reviewed Reset may use the validated
+current device revision through the operator/editor repair path.
+
 Run the reusable `AdapterConformance` mixin in `tests/test_adapter_interface.py`
 against each worker's injected transport/clock fixture. Current parameterization
 covers all five adapters in direct and HA modes. Additionally each worker must
