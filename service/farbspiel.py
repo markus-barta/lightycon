@@ -282,8 +282,8 @@ def runtime_options(environ=None):
     devices = []
     for lamp in ("up", "down"):
         raw = source.get("FARBSPIEL_DEVICE_" + lamp.upper())
-        # Explicit JSON typed union; otherwise topics are z2m/<friendly name>.
-        ref = json.loads(raw) if raw is not None else {"z2m": topics[lamp].removeprefix("z2m/")}
+        # Explicit JSON typed union; otherwise topics are <base>/<friendly name>.
+        ref = json.loads(raw) if raw is not None else {"z2m": topics[lamp].split("/", 1)[-1]}
         if not valid_device(ref):
             raise ValueError()
         devices.append(ref)
@@ -448,17 +448,19 @@ def colour_xy(value):
 
 
 def interpolate(a, b, weight):
-    if weight <= 0:
+    # Boundary arithmetic must retain the source form, especially CT stops.
+    if weight <= 1e-9:
         return {k: v for k, v in a.items() if k != "position"}
-    if weight >= 1:
+    if weight >= 1 - 1e-9:
         return {k: v for k, v in b.items() if k != "position"}
     if "ct" in a and "ct" in b:
         return dict(ct=round(a["ct"] + (b["ct"] - a["ct"]) * weight))
     if "hue" in a and "hue" in b:
-        delta = (b["hue"] - a["hue"] + 180) % 360 - 180
-        if delta == -180:
-            delta = 180
-        return hs((a["hue"] + delta * weight) % 360, a["sat"] + (b["sat"] - a["sat"]) * weight)
+        start = a["hue"] % 360
+        delta = round((b["hue"] % 360 - start) % 360, 4)
+        if delta > 180:
+            delta -= 360
+        return hs((start + delta * weight) % 360, a["sat"] + (b["sat"] - a["sat"]) * weight)
     ax, ay = colour_xy(a)
     bx, by = colour_xy(b)
     x, y = ax + (bx - ax) * weight, ay + (by - ay) * weight
@@ -920,6 +922,8 @@ class Controller:
                 if look.keys() - ({"contract_version", "light", "look"} if v2 else {"look"}) or look.get("light", "pendant") != "pendant":
                     raise ValueError()
                 look = look.get("look")
+                if not v2 and look not in ("warm", "off"):
+                    raise ValueError()
             if type(look) is not str or look not in LOOKS:
                 raise ValueError()
             look = "default" if look == "warm" else look

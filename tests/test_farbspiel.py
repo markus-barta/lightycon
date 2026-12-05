@@ -66,6 +66,31 @@ def sent_pair(up, down, **values):
 
 
 class LegacyPayloadTests(unittest.TestCase):
+    def test_golden_counts_separate_formatting_noise_and_behaviour(self):
+        spec = importlib.util.spec_from_file_location("capture", ROOT / "scripts/capture-v2-goldens.py")
+        capture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capture)
+        same = capture.fields({"sat":100}, {"sat":100})
+        formatting = capture.fields({"sat":100}, {"sat":100.0})
+        noise = capture.fields({"sat":43.33333333333333}, {"sat":43.333333333333336})
+        changed = capture.fields({"hue":35}, {"hue":120}, scene="party")
+        self.assertEqual([ch["category"] for ch in formatting], ["representation"])
+        self.assertEqual([ch["category"] for ch in noise], ["float-noise"])
+        self.assertIn("arithmetic noise", noise[0]["reason"])
+        self.assertEqual(capture.counts([same,formatting,noise,formatting+noise,changed,changed+noise]),
+                         dict(changed=2,unchanged=4,identical=1,representation_only=1,float_noise_only=2))
+        manifest = json.loads((ROOT / "tests/fixtures/payloads-v2.json").read_text())
+        self.assertIn("0cb0c2f", manifest["provenance"]["v2"])
+        for path, digest in manifest["provenance"]["v2_source_sha256"].items():
+            self.assertEqual(hashlib.sha256((ROOT/path).read_bytes()).hexdigest(), digest)
+        for pid, summary in manifest["summaries"].items():
+            rows = [r for r in manifest["cases"] if r["section"]=="legacy-756" and r["settings"]["program"]==pid]
+            classification = capture.counts([r["changes"] for r in rows])
+            self.assertEqual(classification,summary["pair_classification"])
+            self.assertEqual(classification["changed"],summary["changed_pairs"])
+            self.assertEqual(classification["unchanged"],summary["unchanged_pairs"])
+            self.assertEqual(sum(classification[k] for k in ("changed","identical","representation_only","float_noise_only")),189)
+
     def test_rounding_at_hue_wrap_sends_zero_in_payload_and_snapshot(self):
         # These phases previously rounded to 360.0; the contract requires < 360.
         for program, phase in (("rainbow", .8749), ("sunset", .0747)):
@@ -2102,6 +2127,82 @@ class V2ContractTests(unittest.TestCase):
             self.assertEqual(f.interpolate(a,b,0),a)
             self.assertEqual(f.interpolate(a,b,1),b)
 
+    def test_decimal_hue_ties_normalize_endpoints_and_turn_positive(self):
+        for start,end in itertools.product((50.4,410.4),(230.4,590.4)):
+            for weight,want in ((.25,95.4),(.5,140.4),(.75,185.4)):
+                self.assertEqual(f.normal_colour(f.interpolate(f.hs(start),f.hs(end),weight)),f.hs(want))
+        # Integer ten-thousandths give an independent exact reference for ties.
+        for ticks in range(0,3600000,7919):
+            start=ticks/10000+360
+            end=((ticks+1800000)%3600000)/10000
+            want=((ticks+900000)%3600000)/10000
+            self.assertAlmostEqual(f.interpolate(f.hs(start),f.hs(end),.5)["hue"],want,places=9)
+        for end,want in ((230.3999,140.39995),(230.4001,320.40005)):
+            self.assertAlmostEqual(f.interpolate(f.hs(410.4),f.hs(end),.5)["hue"],want,places=9)
+        with self.scene([dict(f.hs(410.4),position=0),dict(f.hs(230.4),position=.5)]):
+            self.assertEqual(f.colour("fixture",.25,play_settings(program="fixture")),f.hs(140.4))
+
+    def test_near_endpoint_weights_preserve_ct_source_forms(self):
+        ct,hue={"ct":370},f.hs(0,95)
+        for a,b in ((ct,hue),(hue,ct),(ct,{"ct":200})):
+            for weight in (0,1e-16,1e-9):
+                self.assertEqual(f.interpolate(dict(a,position=.2),b,weight),a)
+            for weight in (1,1-1e-16,1-1e-9):
+                self.assertEqual(f.interpolate(a,dict(b,position=.7),weight),b)
+        self.assertIn("hue",f.interpolate(ct,hue,2e-9))
+        self.assertIn("hue",f.interpolate(hue,ct,1-2e-9))
+
+    def test_ct_hold_end_reverse_and_pingpong_send_exact_temperature(self):
+        reverse=play_settings(program="nikolaus",round=24,transition=25,direction="reverse")
+        payload=f.step_payloads(reverse,1/24)["up"]
+        self.assertEqual(payload["color_temp"],370)
+        self.assertNotIn("color",payload)
+        self.assertAlmostEqual(payload["transition"],.9998)
+        hold=f.step_payloads(dict(reverse,round=60),4.9995/60)["up"]
+        self.assertEqual(hold["color_temp"],370)
+        self.assertEqual(hold["transition"],.3)
+        pingpong=play_settings(program="austria",round=2,transition=25,plays="pingpong",offset=45)
+        payload=f.step_payloads(pingpong,10833/20000)["down"]
+        self.assertEqual(payload["color_temp"],200)
+        self.assertNotIn("color",payload)
+        self.c.configure(dict(reverse,contract_version=2))
+        self.c.start()
+        self.clock.now=1
+        self.c.tick()
+        self.assertEqual(self.payloads()[0]["color_temp"],370)
+        self.assertEqual(self.c.status()["now"]["sent"]["up"],{"ct":370})
+
+    def test_ct_scheduler_sweep_never_sends_endpoint_hs_approximations(self):
+        # Fixed xy-srgb-d65-v1 endpoint vectors, independently calculated.
+        approximations=((299.0,2.428414),(28.4,18.511995),(30.3,65.002996))
+        hits=[]
+        total=0
+        for pid,soft,plays,direction,offset,period in itertools.product(
+                ("nikolaus","new-year","austria"),(25,50,100),("loop","pingpong"),
+                ("forward","reverse"),(0,45,90),(24,60)):
+            clock=Clock()
+            client=Client(clock)
+            c=f.Controller(client,self.root,clock)
+            c._save=lambda:None
+            c.connection(True)
+            c.configure(dict(contract_version=2,program=pid,transition=soft,plays=plays,
+                             direction=direction,offset=offset,round=period,duration=0))
+            c.start()
+            while clock.now<2*period:
+                c.tick()
+                c.dirty=False
+                wait=c._wait_timeout()
+                self.assertIsNotNone(wait)
+                clock.now+=max(wait,1e-6)
+            for _,_,payload in client.sent:
+                total+=1
+                colour=payload.get("color")
+                if colour and any(abs((colour["hue"]-h+180)%360-180)<=.1
+                                  and abs(colour["saturation"]-s)<2e-6 for h,s in approximations):
+                    hits.append((pid,soft,plays,direction,offset,period,payload))
+        self.assertGreater(total,20000)
+        self.assertEqual(hits,[])
+
     def test_uneven_holds_loop_wrap_and_pingpong_endpoints(self):
         with self.scene([dict(f.hs(0),position=0),dict(f.hs(120),position=.5)]):
             for soft,x,want in ((0,.499,0),(0,.5,120),(25,.375,0),(25,.4375,60),(25,.5,120),(100,.25,60)):
@@ -2297,6 +2398,27 @@ assert.equal(validStatus(own),true);
 for(const [a,b,h,s] of [[{hue:30,sat:70},{ct:370},30.1,67.465923],[{hue:240,sat:100},{ct:200},249.6,40.981219]]) {
   const c=blend(a,b,.5);assert.ok(Math.abs(c.hue-h)<=.05);assert.ok(Math.abs(c.sat-s)<=.001);
 }
+for (const start of [50.4,410.4]) for (const end of [230.4,590.4]) {
+  assert.ok(Math.abs(blend({hue:start,sat:100},{hue:end,sat:100},.5).hue-140.4)<1e-9);
+}
+for (let ticks=0;ticks<3600000;ticks+=7919) {
+  const c=blend({hue:ticks/10000+360,sat:100},{hue:((ticks+1800000)%3600000)/10000,sat:100},.5);
+  assert.ok(Math.abs(c.hue-((ticks+900000)%3600000)/10000)<1e-9);
+}
+for (const [end,want] of [[230.3999,140.39995],[230.4001,320.40005]]) {
+  assert.ok(Math.abs(blend({hue:410.4,sat:100},{hue:end,sat:100},.5).hue-want)<1e-9);
+}
+const ct={ct:370}, hs={hue:0,sat:95};
+for (const w of [0,1e-16,1e-9]) assert.deepEqual(blend(ct,hs,w),ct);
+for (const w of [1,1-1e-16,1-1e-9]) assert.deepEqual(blend(hs,ct,w),ct);
+assert.ok("hue" in blend(ct,hs,2e-9));
+assert.ok("hue" in blend(hs,ct,1-2e-9));
+const decimal={kind:"moving",colours:[{hue:410.4,sat:100,position:0},{hue:230.4,sat:100,position:.5}],transition:100,plays:"loop",direction:"forward"};
+assert.ok(Math.abs(colourAt(decimal,.25).hue-140.4)<1e-9);
+const nikolaus=base.programs.find(p=>p.id==="nikolaus");
+assert.equal(colourAt(nikolaus,4.9995/60,{...nikolaus,transition:25,direction:"reverse"}).ct,370);
+const austria=base.programs.find(p=>p.id==="austria");
+assert.equal(colourAt(austria,.708325,{...austria,transition:25,plays:"pingpong"}).ct,200);
 const p={kind:"moving",colours:[{hue:0,sat:100,position:0},{hue:120,sat:100,position:.5}],transition:25,plays:"loop",direction:"forward"};
 assert.equal(colourAt(p,.375).hue,0);assert.ok(Math.abs(colourAt(p,.4375).hue-60)<1e-10);
 assert.equal(colourAt(p,.125,{...p,direction:"reverse"}).hue,120);
@@ -2318,6 +2440,13 @@ assert.equal(colourAt(p,.125,{...p,direction:"reverse"}).hue,120);
             self.assertTrue(f.valid_device(ref))
         with self.assertRaises(ValueError):
             f.runtime_options({"FARBSPIEL_DEVICE_UP":json.dumps(devices[0]),"FARBSPIEL_DEVICE_DOWN":json.dumps(devices[0])})
+
+    def test_device_ref_derivation_strips_any_first_topic_segment(self):
+        for prefix in ("z2m","bridge","example-base"):
+            source={"FARBSPIEL_TOPIC_"+lamp.upper():prefix+"/example/light/"+lamp for lamp in ("up","down")}
+            self.assertEqual(f.runtime_options(source)["devices"],[{"z2m":"example/light/up"},{"z2m":"example/light/down"}])
+        self.assertEqual(f.runtime_options({"FARBSPIEL_TOPIC_UP":"example-up","FARBSPIEL_TOPIC_DOWN":"example-down"})["devices"],
+                         [{"z2m":"example-up"},{"z2m":"example-down"}])
 
     def test_failed_migration_backup_never_replaces_v1_state(self):
         data=dict(settings={k:("warm" if k=="end" else f.DEFAULTS[k]) for k in f.LEGACY_FIELDS},last_end=None)
@@ -2607,6 +2736,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.post("/api/stop",dict(contract_version=2,light="pendant",look="default"))[0],200)
         self.assertEqual(self.controller.last_end["look"],"default")
         for i,(path,value) in enumerate((("/api/settings",{"transition":25}),("/api/start",{"light":"pendant"}),
+                                      ("/api/stop",{"look":"default"}),
                                       ("/api/stop",{"look":"off","light":"pendant"}),
                                       ("/api/settings",{"contract_version":2.0}),
                                       ("/api/start",{"contract_version":2,"light":"other"}),
@@ -2614,6 +2744,8 @@ class HTTPTests(unittest.TestCase):
             operation="0123456789abcdef."+str(i+1)
             self.assertEqual(self.post(path,value,operation)[0],400)
             self.assertEqual(self.post(path,value,operation)[0],409)
+        self.assertEqual(self.post("/api/stop",{"look":"warm"})[0],200)
+        self.assertEqual(self.controller.last_end["look"],"default")
         before=self.controller.settings.copy()
         for route in ("create","update","delete","override","reset","hide","restore"):
             self.assertEqual(self.post("/api/scenes/"+route,{"contract_version":2})[0],404)

@@ -725,13 +725,14 @@
         }
         // Ideal preview only; Live always displays the captured sent pair.
         function blend(a, b, w) {
-          if (w <= 0) return a;
-          if (w >= 1) return b;
+          if (w <= 1e-9) return a;
+          if (w >= 1-1e-9) return b;
           if ("ct" in a && "ct" in b) return {ct: a.ct + (b.ct-a.ct)*w};
           if ("hue" in a && "hue" in b) {
-            let d = frac((b.hue-a.hue+180)/360)*360-180;
-            if (Math.abs(d+180) < 1e-10) d=180;
-            return {hue: frac((a.hue+d*w)/360)*360, sat:a.sat+(b.sat-a.sat)*w};
+            const norm = h => ((h%360)+360)%360, start = norm(a.hue);
+            let d = Math.round(norm(norm(b.hue)-start)*10000)/10000;
+            if (d > 180) d-=360;
+            return {hue: norm(start+d*w), sat:a.sat+(b.sat-a.sat)*w};
           }
           const xy = c => {
             if ("ct" in c) {

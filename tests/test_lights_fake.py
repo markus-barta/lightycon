@@ -208,6 +208,7 @@ class Outcomes(Requests):
         self.assertEqual(code,200)
         self.assertEqual(status["settings"]["offset"],359)
         self.assertEqual(self.farbspiel("/api/settings",{"transition":25})[0],400)
+        self.assertEqual(self.farbspiel("/api/stop",{"look":"default"})[0],400)
         self.assertEqual(self.farbspiel("/api/start",{"contract_version":2,"light":"pendant"})[0],200)
         self.assertEqual(self.farbspiel("/api/stop",{"contract_version":2,"look":"default"})[0],200)
         self.assertEqual(self.fake.controller.last_end["look"],"default")
