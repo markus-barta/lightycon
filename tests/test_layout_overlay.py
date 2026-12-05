@@ -7,15 +7,15 @@ import json
 import unittest
 from unittest.mock import patch
 
-from service.adapters.base import AdapterConfig, AdapterError, Layout, LayoutCache, Moment, revision
+from service.adapters.base import DispatchContext, AdapterConfig, AdapterError, Layout, LayoutCache, Moment, revision
 from service.adapters.memory import make_memory_adapter
 from service.layout_overlay import _points, _position, compose_layout, membership_revision, stage_layout_write, tv_path
 
 
 def device_layout(*, aspect=1, extras=True):
     adapter = make_memory_adapter("hue", light="area")
-    adapter.refresh("health")
-    adapter.refresh("layout")
+    adapter.refresh("health", context=DispatchContext(adapter.clock().mono + 2, lambda: True))
+    adapter.refresh("layout", context=DispatchContext(adapter.clock().mono + 2, lambda: True))
     layout = adapter.read_layout()
     geometry, path = deepcopy(layout.geometry), deepcopy(layout.path)
     path["aspect"] = aspect
