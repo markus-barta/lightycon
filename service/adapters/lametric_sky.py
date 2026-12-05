@@ -10,10 +10,9 @@ Approximate off (contract A8) is stop OUR stream, manual minimum, then readback.
 It is not screen power-off. A later Start/default restores the saved mode/value
 only while the observed minimum is still ours. Display validation gates on_off.
 
-Internal v2-boundary mapping (base.py remains unchanged): DispatchOutcome carries
-the five shared-rule classes, cancellation and abort evidence. The controller
-must queue accepted looks outside its HTTP handler, supply is_current/cancel,
-share one SkyBudget per physical controller, and call maintenance asynchronously.
+Interface v2 returns DispatchResult; private DispatchOutcome retains transport
+abort evidence. The controller supplies the original DispatchContext, shares one
+SkyBudget per physical controller, and calls epoch reconciliation asynchronously.
 refresh is scheduler-only; getters perform no I/O. Stop cancels before any wait.
 Construction reads private recovery metadata; defer construction until the
 registry's validation/size activation gate. Importing performs no I/O.
@@ -50,6 +49,7 @@ from __future__ import annotations
 
 import base64
 import colorsys
+import fcntl
 from collections import deque
 from contextlib import contextmanager
 from functools import wraps
@@ -72,10 +72,11 @@ import threading
 import time
 
 from .base import (
-    AdapterConfig, AdapterError, Capabilities, ColourFrame, ConnectionTruth,
+    Adapter, AdapterConfig, AdapterError, AdapterSnapshot, Capabilities, ColourFrame, ConnectionTruth,
+    DispatchContext, DispatchRecord, DispatchResult, QuarantineState, ReconciliationSnapshot,
     Effects, Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_LAYOUT_POINTS,
     MAX_RAW_BYTES, Moment, PairingReply, PlaySettings, RouteObservation, Sample,
-    Support, capabilities, connection_truth, fresh, require_fits, revision,
+    Support, capabilities, connection_truth, fresh, public_times, require_fits, revision,
 )
 
 REQUEST_SECONDS = 3.0
@@ -223,6 +224,49 @@ def _batch_outcome(components):
             "known partial result" if "accepted" in classes else
             classes[-1] if classes else "not sent")
     return BatchOutcome(kind, tuple(components))
+
+
+_OUTCOMES = {"not sent": "not-sent", "accepted": "accepted",
+             "definitely rejected": "definitely-rejected",
+             "known partial result": "known-partial", "uncertain": "uncertain"}
+
+
+def _mutation(*, passive=False, stopping=False):
+    """One receipt and per-call accounting, independent of diagnostic side channels."""
+    def decorate(function):
+        @wraps(function)
+        def call(self, *args, context=None, **kwargs):
+            previous = getattr(self._calls, "active", None)
+            operation = dict(context=context, components=[], generation=self._generation,
+                             cancelled=False, complete=False, previous_frame=self._frame,
+                             published_frame=None, quarantine_epoch=None)
+            self._calls.active = operation
+            value, error = None, None
+            try:
+                if not passive:
+                    self._listed()
+                if stopping or function.__name__ == "set_power" and kwargs.get("stop") is True:
+                    self._stop_local(end_run=True)
+                    operation["cancelled"] = True
+                self._check_context(context)
+                value = function(self, *args, context=context, **kwargs)
+                self._check_context(context)
+            except AdapterError as failure:
+                error = failure.word
+                if error == "persistence-failed":
+                    try:
+                        self._storage_recovery()
+                    except Exception:
+                        pass
+                    error = "internal"
+            except Exception:
+                error = "internal"
+            try:
+                return self._dispatch_result(operation, error=error, value=value)
+            finally:
+                self._calls.active = previous
+        return call
+    return decorate
 
 
 class _Secret:
@@ -524,9 +568,13 @@ class SkyBudget:
     def acquire(self, deadline, current, *, observation=False):
         while current():
             now = self.clock().mono
-            if now + RESPONSE_SECONDS > deadline:
+            if now + RESPONSE_SECONDS >= deadline:
                 return False
-            if self._permit.acquire(timeout=min(.02, max(0, deadline - now - RESPONSE_SECONDS))):
+            acquired = (self._permit.acquire(blocking=False) if observation else
+                        self._permit.acquire(timeout=min(.02, max(0, deadline - now - RESPONSE_SECONDS))))
+            if observation and not acquired:
+                return False  # a local read skip stays due; never waits behind a drain
+            if acquired:
                 with self._timing:
                     due = max(self._next_http, self._backoff_until)
                     reserved = not observation and now - self._last_observation >= 10
@@ -947,9 +995,9 @@ class _Operation:
             self._notify_pending()
 
     @contextmanager
-    def prioritise_stop(self):
+    def prioritise_stop(self, timeout=REQUEST_SECONDS - RESPONSE_SECONDS):
         previous = getattr(self._stop_wait, "deadline", None)
-        self._stop_wait.deadline = time.monotonic() + REQUEST_SECONDS - RESPONSE_SECONDS
+        self._stop_wait.deadline = time.monotonic() + max(0, timeout)
         with self._condition:
             self._stops += 1
         try:
@@ -996,8 +1044,11 @@ def _stop_control(function):
     @wraps(function)
     def call(self, *args, **kwargs):
         self._listed()
-        with self._operation.prioritise_stop():
-            self._stop_local(end_run=True)  # generation/frame cancellation precedes all waits
+        with self._operation.prioritise_stop(self._remaining()):
+            operation = self._calls.active
+            if not operation["cancelled"]:
+                self._stop_local(end_run=True)  # cancellation precedes all waits
+                operation["cancelled"] = True
             with self._lock:
                 context = self._active
             if context and context["observation"] and not context["finished"]:
@@ -1008,7 +1059,7 @@ def _stop_control(function):
     return call
 
 
-class LaMetricSkyAdapter:
+class LaMetricSkyAdapter(Adapter):
     def __init__(self, config: AdapterConfig, *, key_file, state_directory, transport=None,
                  clock=system_clock, budget=None, is_current=lambda: True, cancel=lambda: None,
                  warn=lambda code: None, end_foreign=lambda last_end: None,
@@ -1036,6 +1087,8 @@ class LaMetricSkyAdapter:
         self._lock = threading.RLock()
         self._recovery_lock = threading.RLock()
         self._operation = _Operation()
+        self._calls = threading.local()
+        self.events = []  # bounded value-free dispatch ordinals for conformance/diagnostics
         self._obs = RouteObservation(selected="direct", ambiguous=not self._state.trusted
                                      or self._state.data["pending"] is not None
                                      or self._state.data["owned"] is not None)
@@ -1046,6 +1099,13 @@ class LaMetricSkyAdapter:
         self._observation_serial = 0
         self._generation = 0
         self._epoch = self._state.data["recovery"]["epoch"]
+        if self._obs.ambiguous:
+            self._epoch = max(1, self._epoch)
+        self._ordinal = int(self._obs.ambiguous)
+        self._pending_ordinal = self._ordinal if self._obs.ambiguous else None
+        self._dispatches = {}
+        self._reconciliation = None
+        self._binding = (config.light, id(self))
         self._active = None
         self._recovery_after = None
         now = clock()
@@ -1075,7 +1135,8 @@ class LaMetricSkyAdapter:
                 pending = self._state.data["pending"] or dict(
                     target={"status": "stopped"}, dispatch=os.urandom(16).hex(), watch=False)
                 try:
-                    self._state.update(pending=dict(pending, aborted=True))
+                    self._state.update(pending=dict(pending, aborted=True),
+                                       recovery=dict(self._state.data["recovery"], epoch=self._epoch))
                 except AdapterError:
                     pass  # retry durability in background, never resume
 
@@ -1085,6 +1146,134 @@ class LaMetricSkyAdapter:
     def observe(self):
         with self._lock:
             return self._obs
+
+    def _check_context(self, context):
+        if (not isinstance(context, DispatchContext) or not callable(context.is_current)
+                or not _number(context.deadline, 0, 1e100)
+                or context.is_current() is not True or self.clock().mono >= context.deadline):
+            raise AdapterError("deadline-exceeded")
+
+    def _receipt(self):
+        return self._calls.active["context"]
+
+    def _remaining(self):
+        return max(0, self._receipt().deadline - self.clock().mono - RESPONSE_SECONDS)
+
+    def _result(self, outcome="accepted", **kwargs):
+        with self._lock:
+            epoch = kwargs.pop("quarantine_epoch", self._epoch if self._obs.ambiguous else None)
+            return DispatchResult(outcome, quarantine_epoch=epoch, **kwargs)
+
+    def _dispatch_result(self, operation, *, error, value):
+        if isinstance(value, dict) and operation["published_frame"] is not self._frame:
+            error = "deadline-exceeded"
+        components = tuple(_OUTCOMES[item.classification] for item in operation["components"])
+        cancelled = operation["cancelled"] or operation["generation"] != self._generation
+        if error == "deadline-exceeded":
+            cancelled |= bool(components)
+        if "uncertain" in components:
+            outcome, error, cancelled = "uncertain", "ambiguous-command", True
+        elif error:
+            if (operation["complete"] and components and all(item == "accepted" for item in components)
+                    and error in ("deadline-exceeded", "internal")):
+                outcome = "accepted"
+            else:
+                if components and components[-1] == "accepted":
+                    components += ("not-sent",)
+                outcome = ("known-partial" if "accepted" in components or "known-partial" in components else
+                           "definitely-rejected" if "definitely-rejected" in components else "not-sent")
+        else:
+            outcome = "accepted"
+        if error and components:
+            with self._lock:
+                if (self._frame is operation["published_frame"] or self._frame is operation["previous_frame"]
+                        and self._generation == operation["generation"]):
+                    self._frame = None
+        with self._lock:
+            epoch = self._epoch if self._obs.ambiguous else operation["quarantine_epoch"] if outcome == "uncertain" else None
+        return self._result(outcome, error=error, cancelled=bool(cancelled), components=components,
+            quarantine_epoch=epoch,
+            frame=deepcopy(value) if error is None and isinstance(value, dict) else None,
+            pairing=value if error is None and isinstance(value, PairingReply) else None)
+
+    @property
+    def verified_direct(self):
+        with self._lock:
+            return self._stream is not None and self._obs.direct_paired
+
+    def snapshot(self):
+        with self._lock:
+            pending = self._pending_ordinal
+            quarantine = (QuarantineState(self._epoch, "direct", ("canvas", "display", "stream"),
+                (pending,) if pending is not None else (), self._binding) if self._obs.ambiguous else None)
+            records = dict(self._dispatches)
+            if quarantine and pending not in records:
+                records[pending] = DispatchRecord(pending, self._epoch, "uncertain")
+            return deepcopy(AdapterSnapshot(self._obs, self._generation, quarantine,
+                                             self._reconciliation, tuple(records.values())[-32:]))
+
+    def connection_refusal(self, *, mode, fallback):
+        with self._lock:
+            if self.config.listed_only:
+                return "listed-only"
+            if mode not in ("direct", "home-assistant") or type(fallback) is not bool:
+                return "bad-request"
+            if mode == "home-assistant" or fallback:
+                return "ha-unbound"
+            return None
+
+    def configure_connection(self, *, mode, fallback):
+        with self._lock:
+            error = self.connection_refusal(mode=mode, fallback=fallback)
+            if error:
+                return self._result("not-sent", error=error)
+            self.config = replace(self.config, mode=mode, fallback=fallback)
+            return self._result()
+
+    def clear_frame(self):
+        with self._lock:
+            if self.config.listed_only:
+                return self._result("not-sent", error="listed-only")
+            self._frame = None
+            return self._result()
+
+    def cancel(self):
+        if self.config.listed_only:
+            return self._result("not-sent", error="listed-only")
+        try:
+            self._stop_local(end_run=True)
+        except Exception:
+            return self._result(error="internal", cancelled=True)
+        return self._result(cancelled=True)
+
+    def effect_list_valid(self, *, at):
+        return False  # A8: direct native effects remain unverified
+
+    @_mutation()
+    def publish_frame(self, frame, *, context=None):
+        with self._lock:
+            generation, previous = self._generation, deepcopy(self._frame)
+        if (previous is None or not isinstance(frame, dict) or frame.keys() != {"sent", "samples"}
+                or not isinstance(frame["sent"], dict)):
+            raise AdapterError("bad-request")
+        program = frame["sent"].get("program")
+        if not isinstance(program, str) or re.fullmatch(r"[a-z0-9-]{1,24}", program) is None:
+            raise AdapterError("bad-request")
+        expected = deepcopy(previous)
+        expected["sent"]["program"] = program
+        expected["sent"].pop("frame")
+        expected["sent"]["frame"] = revision(expected)
+        if frame != expected:
+            raise AdapterError("bad-request")
+        require_fits(dict(contract_version=3, light=self.config.light, frame=expected))
+        self._check_context(self._receipt())
+        with self._lock:
+            if generation != self._generation or previous != self._frame:
+                raise AdapterError("deadline-exceeded")
+            self._check_context(self._receipt())
+            self._frame = expected
+            self._calls.active["published_frame"] = self._frame
+            return deepcopy(expected)
 
     def truth(self, *, at=None):
         with self._lock:
@@ -1150,7 +1339,11 @@ class LaMetricSkyAdapter:
             raise
 
     def _current(self, generation):
-        return generation == self._generation and self._is_current()
+        operation = getattr(self._calls, "active", None)
+        receipt = operation["context"] if operation else None
+        return (generation == self._generation and self._is_current() is True
+                and (receipt is None or receipt.is_current() is True
+                     and self.clock().mono < receipt.deadline))
 
     def capture_intent(self):
         """Engine queues this private token with work; Stop invalidates it."""
@@ -1172,6 +1365,15 @@ class LaMetricSkyAdapter:
                 self._obs = replace(self._obs, ambiguous=True)
                 self._recovery_after = None
                 epoch = self._epoch
+                operation = getattr(self._calls, "active", None)
+                if operation is not None:
+                    operation["quarantine_epoch"] = epoch
+                active = self._active
+                if active and active["method"] == "PUT":
+                    self._pending_ordinal = active["ordinal"]
+                elif self._pending_ordinal is None:
+                    self._ordinal += 1
+                    self._pending_ordinal = self._ordinal
             pending = self._state.data["pending"]
             if pending is None:
                 pending = dict(target={"status": "stopped"}, dispatch=os.urandom(16).hex(),
@@ -1225,6 +1427,8 @@ class LaMetricSkyAdapter:
             self._run_active = False
             self._epoch += 1
             epoch = self._epoch
+            self._ordinal += 1
+            self._pending_ordinal = self._ordinal
             self._obs = replace(self._obs, ambiguous=True)
             self._generation += 1
             self._frame = self._session = self._owned_display = None
@@ -1312,7 +1516,13 @@ class LaMetricSkyAdapter:
     @_control_errors
     def _request(self, method, path, body=None, *, target=None, deadline=None,
                  generation=None, recovery=False, owned_stop=False, observation=False):
-        deadline = self.clock().mono + REQUEST_SECONDS if deadline is None else deadline
+        operation = getattr(self._calls, "active", None)
+        receipt = operation["context"] if operation else None
+        if receipt is not None:
+            self._check_context(receipt)
+            deadline = receipt.deadline if deadline is None else min(deadline, receipt.deadline)
+        elif deadline is None:
+            raise AdapterError("deadline-exceeded")
         generation = self._generation if generation is None else generation
         def recovery_current():
             return ((self._epoch if recovery else self._generation) == generation and (method == "GET" or
@@ -1322,8 +1532,11 @@ class LaMetricSkyAdapter:
                     and fresh(self._obs.direct_health, self.clock().mono, 30)))
         # An owner-change stop is controller cleanup after playback has ended;
         # it uses durable ownership and safety guards, not the ended run token.
-        route_current = recovery_current if recovery or owned_stop else (lambda: self._current(generation))
-        current = lambda: route_current() and (method != "GET" or self._operation.read_permitted())
+        route_current = recovery_current if recovery or owned_stop else (
+            lambda: generation == self._generation and self._is_current() is True)
+        current = lambda: (route_current() and (receipt is None or receipt.is_current() is True
+                          and self.clock().mono < receipt.deadline)
+                          and (method != "GET" or self._operation.read_permitted()))
         self._listed()  # listed-only never even authenticates a device
         try:
             secret = self._key.read()
@@ -1337,12 +1550,17 @@ class LaMetricSkyAdapter:
             self.last_outcome = DispatchOutcome("not sent", cancelled=not current(), error="deadline-exceeded")
             raise AdapterError("deadline-exceeded")
         job = Exchange()
+        with self._lock:
+            if method == "PUT":
+                self._ordinal += 1
+            ordinal = self._ordinal
         context = {"job": job, "method": method, "path": path, "target": target,
                    "observation": method == "GET" and (observation or recovery),
                    "generation": generation, "current": current, "late": False,
                    "finished": False, "timer": None, "deadline": deadline,
                    "decided": threading.Event(), "epoch": self._epoch,
-                   "dispatch": os.urandom(16).hex(), "batch": self._batch_components}
+                   "dispatch": os.urandom(16).hex(), "batch": self._batch_components,
+                   "ordinal": ordinal, "operation": operation}
         job.permitted = lambda: current() and self.clock().mono + RESPONSE_SECONDS <= deadline
         job.connect_timeout = lambda: max(.001, deadline - self.clock().mono - RESPONSE_SECONDS)
         try:
@@ -1408,8 +1626,12 @@ class LaMetricSkyAdapter:
                                                             error="ambiguous-command")
                         if context["batch"] is not None:
                             context["batch"].append(self.last_outcome)
+                        if operation is not None:
+                            operation["components"].append(self.last_outcome)
             if method == "PUT" and job.transmitted:
                 context["epoch"] = self._quarantine()
+                with self._lock:
+                    self._dispatches[ordinal] = DispatchRecord(ordinal, context["epoch"], "uncertain", draining=True)
             else:
                 self._stop_local() if method == "PUT" else None
             if method == "GET":
@@ -1433,7 +1655,7 @@ class LaMetricSkyAdapter:
             job.done.set()
         if job.error:
             raise AdapterError("ambiguous-command" if method == "PUT" and
-                               self.last_outcome.classification == "uncertain"
+                               context["outcome"].classification == "uncertain"
                                else job.error) from None
         classification, error = self._validate(method, path, job.reply)
         if error:
@@ -1451,9 +1673,10 @@ class LaMetricSkyAdapter:
             error = job.error or "device-unreachable"
         cancelled = context["late"] or not context["current"]()
         uncertain = method == "PUT" and classification == "uncertain"
+        outcome = DispatchOutcome(classification, cancelled, error, context["late"], job.evidence)
         with self._lock:
             context["finished"] = True
-            self.last_outcome = DispatchOutcome(classification, cancelled, error, context["late"], job.evidence)
+            self.last_outcome = context["outcome"] = outcome
             if error == "needs-secret":
                 self._obs = replace(self._obs, direct_paired=False)
                 self._pin_mismatch = False
@@ -1491,7 +1714,16 @@ class LaMetricSkyAdapter:
                 self._storage_recovery()
                 job.error = "persistence-failed"
             if context["batch"] is not None:
-                context["batch"].append(self.last_outcome)
+                context["batch"].append(outcome)
+            if context["operation"] is not None and not context["late"]:
+                context["operation"]["components"].append(outcome)
+            with self._lock:
+                self._dispatches[context["ordinal"]] = DispatchRecord(context["ordinal"], context["epoch"],
+                    _OUTCOMES[classification], late_reply=context["late"])
+                self.events.append(context["ordinal"])
+                del self.events[:-32]
+                while len(self._dispatches) > 32:
+                    self._dispatches.pop(next(iter(self._dispatches)))
         self._budget.result(classification == "accepted",
                             job.reply.retry_after if job.reply else None)
         if job.reply and isinstance(job.reply.body, dict) and job.reply.body.get("warnings"):
@@ -1522,10 +1754,14 @@ class LaMetricSkyAdapter:
     def invalidate(self, surface):
         """Explicit device/config invalidation permits an early scheduler read."""
         if surface not in ("health", "layout", "effect-list", "current"):
-            raise AdapterError("bad-request")
+            return self._result("not-sent", error="bad-request")
+        if self.config.listed_only:
+            return self._result("not-sent", error="listed-only")
         self._last_attempt.pop(surface, None)
+        return self._result()
 
-    def refresh(self, surface):
+    @_mutation(passive=True)
+    def refresh(self, surface, *, context=None):
         if surface not in ("health", "layout", "effect-list", "current"):
             raise AdapterError("bad-request")
         if self.config.listed_only or surface == "effect-list":
@@ -1536,7 +1772,7 @@ class LaMetricSkyAdapter:
         if not self._operation.acquire(blocking=False):
             self.observation_skipped = True
             self._warning("observation-skipped")
-            return
+            raise AdapterError("deadline-exceeded")
         try:
             return self._refresh(surface)
         finally:
@@ -1548,14 +1784,14 @@ class LaMetricSkyAdapter:
         self.observation_skipped = False
         if surface in self._last_attempt and started.mono - self._last_attempt[surface] < 5:
             self.observation_skipped = True
-            return
+            raise AdapterError("deadline-exceeded")
         self._last_attempt[surface] = started.mono
         try:
             if surface == "health":
                 reply = self._request("GET", "/api/v2/device", generation=generation, observation=True)
                 # Commit TOFU only for an authenticated, validated SKY device.
                 if not self._current(generation):
-                    return
+                    raise AdapterError("deadline-exceeded")
                 if self._pin.data["pin"] is None:
                     if not reply.fingerprint or not re.fullmatch(r"[0-9a-f]{64}", reply.fingerprint):
                         raise AdapterError("not-paired")
@@ -1567,7 +1803,7 @@ class LaMetricSkyAdapter:
                                             checked_at=started.wall, supported=True)
             else:
                 if not self.observe().direct_paired:
-                    return
+                    raise AdapterError("needs-secret")
                 stream = _stream(self._request("GET", "/api/v2/device/stream", generation=generation,
                                                observation=True).body)
                 try:
@@ -1587,7 +1823,7 @@ class LaMetricSkyAdapter:
                         layout_reason = "size-limit"
                 with self._lock:
                     if not self._current(generation):
-                        return
+                        raise AdapterError("deadline-exceeded")
                     changed = self._stream is not None and any(
                         self._stream[k] != stream[k] for k in ("width", "height"))
                     self._stream, self._display = stream, display
@@ -1609,7 +1845,7 @@ class LaMetricSkyAdapter:
                 self._last_attempt.pop(surface, None)
                 self.observation_skipped = True
                 self._warning("observation-skipped")
-                return
+                raise AdapterError("deadline-exceeded") from None
             with self._lock:
                 if not self._current(generation) and error.word not in ("needs-secret", "not-paired"):
                     return
@@ -1625,6 +1861,7 @@ class LaMetricSkyAdapter:
                     self._layout = replace(self._layout, failed=True)
             if surface == "health" and error.word in ("unsupported", "device-unreachable"):
                 self._stop_local()
+            raise
 
     def _check_ownership(self, stream, display, *, recovery=False):
         state = dict(status=stream["status"], **(display or {}))
@@ -1691,14 +1928,30 @@ class LaMetricSkyAdapter:
                 self._owned_display = None
             self._warning("ownership-lost")
 
-    def maintenance(self):
-        """Background tick, including while offline/stopped. Never resumes output."""
-        if self.config.listed_only:
-            return False
+    def maintenance(self, *, context=None):
+        """Compatibility scheduler hook; clearance is consumed via snapshot()."""
+        return self.reconcile(epoch=self._epoch, context=context)
+
+    @_mutation()
+    def reconcile(self, *, epoch, context=None):
+        """Only a matching epoch can enter the existing A7 recovery procedure."""
+        if type(epoch) is not int or epoch < 1:
+            raise AdapterError("bad-request")
+        with self._lock:
+            if not self._obs.ambiguous:
+                return
+            if epoch != self._epoch:
+                raise AdapterError("ambiguous-command")
         if not self._operation.acquire(blocking=False):
-            return False
+            raise AdapterError("deadline-exceeded")
         try:
-            return self._maintenance()
+            cleared = self._maintenance()
+            if not cleared and self.observe().ambiguous:
+                components = self._calls.active["components"]
+                if components and all(item.classification == "accepted" for item in components):
+                    self._calls.active["complete"] = True  # accepted owned recovery stop; still quarantined
+                else:
+                    raise AdapterError("ambiguous-command")
         finally:
             self._operation.release()
 
@@ -1732,6 +1985,7 @@ class LaMetricSkyAdapter:
                 # remains foreign; repair never invents permission to stop it.
                 self._state.data["pending"] = dict(target={"status": "stopped"}, aborted=True,
                                                    dispatch=os.urandom(16).hex(), watch=False)
+                self._state.data["recovery"]["epoch"] = epoch
                 self._state.rebuild()
             elif self._state.needs_repair:
                 self._state.update()
@@ -1784,11 +2038,16 @@ class LaMetricSkyAdapter:
                     if (epoch != self._epoch or observation_serial != self._observation_serial
                             or not self._obs.direct_paired):
                         return False
+                    self._check_context(self._receipt())
                     if not self._state.update(expected_epoch=epoch,
                             expected_dispatch=pending["dispatch"], pending=None):
                         return False
                     with self._lock:
                         stable = epoch == self._epoch and observation_serial == self._observation_serial
+                        try:
+                            self._check_context(self._receipt())
+                        except Exception:
+                            stable = False
                         if stable:
                             self._obs = replace(self._obs, ambiguous=False,
                                                 external_sync=stream["status"] == "receiving")
@@ -1798,6 +2057,13 @@ class LaMetricSkyAdapter:
                             self._stream_observed = self.clock().mono
                             self._recovery_after = None
                             self._observation_serial += 1
+                            self._run_active = False
+                            self._reconciliation = ReconciliationSnapshot(epoch, self.clock(),
+                                self._ordinal, dict(stream=deepcopy(stream), display=deepcopy(display)),
+                                ordered=False, control_complete=True, ownership_complete=True,
+                                device_derived=True, cleared_by_relaxation=True)
+                            self._dispatches = {ordinal: replace(record, cleared_by_relaxation=True)
+                                if record.epoch == epoch else record for ordinal, record in self._dispatches.items()}
                     if not stable:
                         if epoch == self._epoch:
                             self._quarantine()
@@ -1812,7 +2078,7 @@ class LaMetricSkyAdapter:
         except AdapterError:
             if self._state.needs_repair:
                 self._storage_recovery()
-            return False
+            raise
 
     def _start_stream(self, generation, deadline):
         self._allow()
@@ -1854,22 +2120,23 @@ class LaMetricSkyAdapter:
                 self._desired["status"] = "stopped"
                 self._stream = dict(self._stream, status="stopped")
 
+    @_mutation()
     @_control_errors
-    def start_stream(self, *, intent: SkyIntent | None = None):
+    def start_stream(self, *, intent: SkyIntent | None = None, context=None):
         """Scheduler Start preparation: restore brightness, then start, no pixels.
 
-        Multi-component preparation runs after intent acceptance, outside the
-        original HTTP handler. Each component retains its own three-second cap.
-        The engine subsequently hands off its complete evaluated colour frame.
+        Preparation retains the scheduler's one bounded receipt across restore
+        and start. The engine subsequently supplies its evaluated colour frame.
         """
         generation = self._generation if intent is None else intent.generation
         self._allow()
         if not self._current(generation):
             raise AdapterError("deadline-exceeded")
-        if not self._operation.acquire(timeout=REQUEST_SECONDS - RESPONSE_SECONDS):
+        if not self._operation.acquire(timeout=self._remaining()):
             raise AdapterError("deadline-exceeded")
         try:
-            self._start_stream(generation, None)
+            self._start_stream(generation, self._receipt().deadline)
+            self._calls.active["complete"] = True
             with self._lock:
                 if not self._current(generation):
                     raise AdapterError("deadline-exceeded")
@@ -1877,26 +2144,30 @@ class LaMetricSkyAdapter:
         finally:
             self._operation.release()
 
+    @_mutation(stopping=True)
     @_control_errors
     @_stop_control
-    def stop_stream(self):
+    def stop_stream(self, *, context=None):
         """Scheduler playback-end hook, without a display/default look."""
         self._allow()
         generation = self._generation
-        if not self._operation.acquire(timeout=REQUEST_SECONDS - RESPONSE_SECONDS, priority=True):
+        if not self._operation.acquire(timeout=self._remaining(), priority=True):
             raise AdapterError("deadline-exceeded")
         try:
             self._stop_stream(generation)
+            self._calls.active["complete"] = True
         finally:
             self._operation.release()
 
-    def _write_display(self, brightness, generation, deadline, *, mode="manual"):
+    def _write_display(self, brightness, generation, deadline, *, mode="manual", complete=False):
         if self._display is None:
             raise AdapterError("unsupported")
         brightness = max(self._display["minimum"], min(self._display["maximum"], brightness))
         target = {"brightness": brightness, "brightness_mode": mode}
         self._request("PUT", "/api/v2/device/display", target, target=target,
                       generation=generation, deadline=deadline)
+        if complete:
+            self._calls.active["complete"] = True
         try:
             display = _display(self._request("GET", "/api/v2/device/display", generation=generation,
                                              deadline=deadline).body)
@@ -1907,7 +2178,7 @@ class LaMetricSkyAdapter:
                 with self._lock:
                     if not self._current(generation):
                         raise AdapterError("deadline-exceeded") from None
-                    if self.last_outcome.classification == "definitely rejected":
+                    if self._active["outcome"].classification == "definitely rejected":
                         self._display = None
             raise
         with self._lock:
@@ -1921,8 +2192,9 @@ class LaMetricSkyAdapter:
             if self._session is not None:
                 self._owned_display = deepcopy(display)
 
+    @_mutation()
     @_control_errors
-    def apply_colours(self, frame: ColourFrame, *, intent: SkyIntent | None = None):
+    def apply_colours(self, frame: ColourFrame, *, intent: SkyIntent | None = None, context=None):
         generation = self._generation if intent is None else intent.generation
         self._allow()
         if not self._current(generation):
@@ -1941,8 +2213,8 @@ class LaMetricSkyAdapter:
             raise AdapterError("cache-stale")
         if [s.point for s in frame.samples] != [p["id"] for p in layout.path["points"]]:
             raise AdapterError("bad-request")
-        sent = dict(at=self.clock().wall, route="direct", **asdict(frame.settings),
-                    effect=None, confirmation="handoff")
+        sent = public_times(dict(at=self.clock().wall, route="direct", **asdict(frame.settings),
+                                effect=None, confirmation="handoff"))
         public = [asdict(s) for s in frame.samples]
         result = dict(sent=dict(sent, frame=revision(dict(sent=sent, samples=public))), samples=public)
         require_fits(dict(contract_version=3, light=self.config.light, frame=result))
@@ -1952,7 +2224,7 @@ class LaMetricSkyAdapter:
             raise AdapterError("cache-stale")
         data = b"".join(rgb888(by_point[f"pixel:{x}:{y}"], frame.settings.brightness)
                         for y in range(height) for x in range(width))
-        deadline = self.clock().mono + REQUEST_SECONDS
+        deadline = self._receipt().deadline
         if not self._operation.acquire(timeout=max(0, deadline-self.clock().mono-RESPONSE_SECONDS)):
             raise AdapterError("deadline-exceeded")
         components = self._batch_components = []
@@ -1971,17 +2243,23 @@ class LaMetricSkyAdapter:
             if self._session is None:
                 raise AdapterError("device-unreachable")
             session, port = self._session
+            packet = lmsp_packet(session, width, height, data)
+            if not self._current(generation):
+                raise AdapterError("deadline-exceeded")
             try:
-                handed_off = self._transport.send(port, lmsp_packet(session, width, height, data))
+                handed_off = self._transport.send(port, packet)
             except Exception:
                 handed_off = False
             if not handed_off:
                 self.last_outcome = DispatchOutcome("not sent", error="device-unreachable")
                 raise AdapterError("device-unreachable")
+            self._calls.active["components"].append(DispatchOutcome("accepted"))
+            self._calls.active["complete"] = True
             with self._lock:
                 if not self._current(generation):
                     raise AdapterError("deadline-exceeded")
                 self._frame = deepcopy(result)
+                self._calls.active["published_frame"] = self._frame
                 self.last_outcome = DispatchOutcome("accepted")
                 components.append(self.last_outcome)
             return deepcopy(result)
@@ -1994,29 +2272,26 @@ class LaMetricSkyAdapter:
             self._batch_components = None
             self._operation.release()
 
+    @_mutation()
     @_control_errors
-    def play_effect(self, effect, settings):
+    def play_effect(self, effect, settings, *, context=None):
         self._allow()
         raise AdapterError("unsupported")
 
+    @_mutation()
     @_control_errors
     @_stop_control
-    def set_power(self, on, *, colour=None, brightness=200, transition=2):
-        """Scheduler-owned physical look; queue accepted HTTP intent externally.
-
-        Each HTTP component has its own <=3s deadline; this multi-step readback
-        sequence belongs to the background engine, not a blocking HTTP handler.
-        SKY has no documented fade; transition is accepted but not fabricated.
-        """
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, context=None):
+        """Approximate off/default under one receipt; SKY has no documented fade."""
         self._allow()
-        if (type(on) is not bool or not _integer(brightness, 1, 254)
+        if (type(on) is not bool or type(stop) is not bool or not _integer(brightness, 1, 254)
                 or not _number(transition, 0, 3600)
                 or colour is not None and not _colour(dict(colour))):
             raise AdapterError("bad-request")
         if self._display is None:
             raise AdapterError("unsupported")
         generation = self._generation
-        if not self._operation.acquire(timeout=REQUEST_SECONDS - RESPONSE_SECONDS, priority=True):
+        if not self._operation.acquire(timeout=self._remaining(), priority=True):
             raise AdapterError("deadline-exceeded")
         components = self._batch_components = []
         try:
@@ -2033,19 +2308,24 @@ class LaMetricSkyAdapter:
                     # The API's brightness value is stored in auto mode too;
                     # changing it only takes effect when manual mode is set.
                     self._state.update(saved={k: display[k] for k in ("brightness", "brightness_mode")})
-                self._write_display(display["minimum"], generation, None)
+                self._write_display(display["minimum"], generation, self._receipt().deadline, complete=True)
             else:
                 # Default look is uniform, independent of the public spatial cache.
-                self._start_stream(generation, None)
+                self._start_stream(generation, self._receipt().deadline)
                 stream = self._stream
                 data = rgb888(dict(colour) if colour else {"ct": 370},
                               brightness / 254 * 100) * (stream["width"] * stream["height"])
                 if not self._current(generation) or not self._budget.datagram():
                     raise AdapterError("deadline-exceeded")
                 session, port = self._session
-                if not self._transport.send(port, lmsp_packet(session, stream["width"], stream["height"], data)):
+                packet = lmsp_packet(session, stream["width"], stream["height"], data)
+                if not self._current(generation):
+                    raise AdapterError("deadline-exceeded")
+                if not self._transport.send(port, packet):
                     raise AdapterError("device-unreachable")
                 components.append(DispatchOutcome("accepted"))
+                self._calls.active["components"].append(DispatchOutcome("accepted"))
+                self._calls.active["complete"] = True
         except AdapterError as error:
             if not components or components[-1].error is None:
                 components.append(DispatchOutcome("not sent", error=error.word))
@@ -2055,7 +2335,8 @@ class LaMetricSkyAdapter:
             self._batch_components = None
             self._operation.release()
 
-    def pairing_start(self):
+    @_mutation()
+    def pairing_start(self, *, context=None):
         self._listed()
         if self.pairing_status():
             return PairingReply(200, True)
@@ -2063,3 +2344,111 @@ class LaMetricSkyAdapter:
 
     def pairing_status(self):
         return self.observe().direct_paired
+
+    def close(self):
+        """Fence unsent work and abort retained sockets before releasing runtime custody."""
+        result = self.cancel()
+        with self._lock:
+            active = self._active
+        if active and not active["job"].done.is_set():
+            try:
+                self._abort_context(active)
+            except Exception:
+                return self._result("not-sent", error="internal", cancelled=True)
+            if not active["job"].done.wait(2):
+                return self._result("not-sent", error="internal", cancelled=True)
+        descriptor = getattr(self, "_runtime_lock", None)
+        if descriptor is not None:
+            os.close(descriptor)
+            self._runtime_lock = None
+        return result
+
+
+class _RuntimeBinding(PrivateState):
+    """Reuse private atomic custody; never adopt an unbound recovery directory."""
+    filename = "sky-binding.json"
+
+    def __init__(self, directory, binding):
+        self._directory = os.fspath(directory)
+        self._lock = threading.RLock()
+        self.trusted, self.needs_repair = True, False
+        self.data = {"binding": binding}
+        descriptor = self._dirfd()
+        try:
+            raw = _private_read(self.filename, 256, missing=True, dir_fd=descriptor)
+            if raw is not None:
+                if _decode_json(raw) != self.data:
+                    raise ValueError()
+            else:
+                for name in (PrivateState.filename, PrivatePin.filename):
+                    try:
+                        os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    raise ValueError()
+                self.update()
+        finally:
+            os.close(descriptor)
+
+
+def build_runtime_adapter(row):
+    """Private optional-module seam: RuntimeLight.public/endpoint/credential/options.
+
+    options.state_directory is an explicit pre-created 0700 per-output directory;
+    row.end_foreign is the runtime's deferred foreign-end callback. The runtime
+    lane must admit those fields before activation. Optional reset_pin
+    preserves the owner-operated one-shot re-pair latch. The credential object
+    supplies only .path; material is loaded by OwnerKeyFile at guarded I/O time.
+    Sky binds one MAC/canvas, with no Hue bridge/entertainment-area semantics.
+    Construction does no network I/O; no inline authority or implicit state path.
+    """
+    descriptor = None
+    try:
+        config, options = row.public.adapter, row.options
+        if config.listed_only:
+            raise AdapterError("listed-only")
+        if config.adapter != "lametric-sky" or config.mode != "direct":
+            raise AdapterError("ha-unbound")
+        row.public.validate()
+        if (not isinstance(options, dict) or not {"state_directory"} <= options.keys()
+                or not options.keys() <= {"state_directory", "reset_pin"}
+                or type(options.get("reset_pin", False)) is not bool):
+            raise AdapterError("bad-request")
+        end_foreign = getattr(row, "end_foreign", None)
+        if not callable(end_foreign):
+            raise AdapterError("bad-request")
+        directory = os.fspath(options["state_directory"])
+        credential = os.fspath(row.credential.path)
+        if not os.path.isabs(directory) or not os.path.isabs(credential):
+            raise AdapterError("bad-request")
+        transport = HTTPSTransport(row.endpoint.address, port=row.endpoint.port)
+        binding = revision(dict(identity=asdict(row.public), credential=credential,
+                                address=row.endpoint.address, port=row.endpoint.port))
+        root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(root)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError()
+            descriptor = os.open("sky-runtime.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                 0o600, dir_fd=root)
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise ValueError()
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(root)
+        _RuntimeBinding(directory, binding)
+        adapter = LaMetricSkyAdapter(config, key_file=credential, state_directory=directory,
+                                    transport=transport, end_foreign=end_foreign,
+                                    reset_pin=options.get("reset_pin", False))
+        adapter._binding, adapter._runtime_lock = binding, descriptor
+        return adapter
+    except AdapterError:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise
+    except Exception:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise AdapterError("bad-request") from None
