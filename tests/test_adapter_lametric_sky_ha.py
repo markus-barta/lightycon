@@ -12,6 +12,7 @@ from service.adapters.base import (
 )
 from service.adapters.lametric_sky_ha import LaMetricSkyHAAdapter
 from service.adapters.home_assistant import HABinding, HomeAssistantClient, HTTPReply
+from fakes.ha_fake import SYNTHETIC_PROFILE, MemoryRecoveryStore
 from fakes.ha_fake import ImmediateBudget
 from service.adapters.memory import FakeHACore, ManualClock
 from test_adapter_interface import AdapterConformance, ErrorAssertions
@@ -96,7 +97,8 @@ def make_adapter(clock=None, listed_only=False, *, ha=None, entities=ENTITIES,
                  authorized=True, mode="home-assistant", is_current=lambda: True):
     clock = clock or ManualClock()
     ha = ha or FixtureHA(entities)
-    client = HomeAssistantClient(HABinding(entities, reviewed=True), ha, clock=clock, budget=ImmediateBudget())
+    client = HomeAssistantClient(HABinding(entities, reviewed=True, profile=SYNTHETIC_PROFILE), ha, clock=clock, budget=ImmediateBudget(),
+        recovery_store=MemoryRecoveryStore(), observe_recovery=lambda **kwargs: None)
     client.authorized = authorized  # synthetic previously validated fixture authority
     adapter = CapturingSky(
         AdapterConfig("sky", "lametric-sky", mode=mode, listed_only=listed_only),
@@ -467,7 +469,7 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         ha.state(supported_color_modes=["color_temp"])
         adapter, _, _ = make_adapter(ha=ha)
         adapter.refresh("health")
-        adapter.apply_colours(self.frame(colour=dict(ct=153)))
+        adapter.set_power(True, colour=dict(ct=153))
         self.assertEqual(ha.calls[-1].fields["color_temp_kelvin"], 6535)  # HA's native default ceiling
         self.assertRefused("unsupported", lambda: adapter.apply_colours(self.frame()))
         ha.services = {"light": ["turn_on"]}
@@ -544,10 +546,13 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         self.adapter.apply_colours(self.frame())
         before = list(self.adapter.events)
         self.ha.after = lambda *args: self.adapter.invalidate()
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(self.adapter.events, before)
         self.assertEqual(len(self.ha.calls), 2)  # accepted once, never retried
+        self.assertEqual(self.adapter.last_dispatch.outcome, "accepted")
+        self.assertTrue(self.adapter.last_dispatch.cancelled)
+        self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_stale_controller_lease_prevents_dispatch_and_refresh_publication(self):
         current = [True]
@@ -575,8 +580,8 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
 
     def test_total_request_deadline_and_late_accepted_write(self):
         self.ha.after = lambda *args: self.clock.advance(3)
-        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(False))
-        self.assertTrue(self.adapter.observe().ambiguous)
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False))
+        self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(len(self.ha.calls), 1)
         adapter, ha, clock = make_adapter()
         ha.after = lambda *args: clock.advance(10)
@@ -584,6 +589,9 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(adapter.truth().state, "offline")
         self.assertEqual(ha.reads, ["/api/"])
         self.assertIsNone(adapter.observe().ha_health)
+        self.assertEqual(self.adapter.last_dispatch.outcome, "accepted")
+        self.assertTrue(self.adapter.last_dispatch.cancelled)
+        self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_four_entity_background_refresh_can_obey_one_call_per_second(self):
         entities = tuple(f"light.reference_{i}" for i in range(4))
@@ -608,7 +616,11 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         def reenter(*args):
             self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False))
         self.ha.before = reenter
-        self.adapter.apply_colours(self.frame())
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertEqual(self.adapter.last_dispatch.outcome, "accepted")
+        self.assertTrue(self.adapter.last_dispatch.cancelled)
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(len(self.ha.calls), 1)
 
     def test_response_bounds_and_safe_errors_have_no_raw_context(self):
@@ -648,9 +660,12 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
 
     def test_external_takeover_during_acceptance_cancels_publication(self):
         self.ha.after = lambda *args: self.adapter.update_guard(external_sync=True)
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
         self.assertEqual(self.adapter.truth().state, "syncing")
         self.assertIsNone(self.adapter.read_frame()["frame"])
+        self.assertEqual(self.adapter.last_dispatch.outcome, "accepted")
+        self.assertTrue(self.adapter.last_dispatch.cancelled)
+        self.assertFalse(self.adapter.observe().ambiguous)
         self.assertRefused("syncing", lambda: self.adapter.set_power(False))
         self.assertEqual(len(self.ha.calls), 1)
 
@@ -705,7 +720,8 @@ class SharedBudgetFixtureTests(ErrorAssertions, unittest.TestCase):
                 return super().request(method, path, body)
         ha = BudgetHA()
         adapters = [LaMetricSkyHAAdapter(AdapterConfig(f"sky-{i}", "lametric-sky", mode="home-assistant"),
-                    ha=HomeAssistantClient(HABinding((entity,), True), ha, clock=clock, budget=ImmediateBudget()),
+                    ha=HomeAssistantClient(HABinding((entity,), True, profile=SYNTHETIC_PROFILE), ha, clock=clock, budget=ImmediateBudget(),
+        recovery_store=MemoryRecoveryStore(), observe_recovery=lambda **kwargs: None),
                     clock=clock) for i, entity in enumerate(entities)]
         for adapter in adapters:
             adapter.refresh("health")

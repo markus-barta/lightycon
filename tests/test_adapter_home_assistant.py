@@ -40,12 +40,14 @@ def fixture(clock=None, *, adapter="wled", listed_only=False, count=1, guard=Non
     if adapter == "hue" and guard is None:
         guard = "binary_sensor.reference_guard"
     core = core or FakeHA(entities, guard)
-    binding = HABinding(entities, reviewed, guard, verified)
+    core.clock = clock
+    binding = HABinding(entities, reviewed, guard, verified, profile=core.profile)
     client = HomeAssistantClient(binding, core, light="pendant" if adapter == "pendant" else "reference",
-        clock=clock, budget=budget or ImmediateBudget())
+        clock=clock, budget=budget or ImmediateBudget(), recovery_store=core.recovery_store,
+        observe_recovery=core.observe_recovery, dedicated_user="reference_user")
     config = AdapterConfig("pendant" if adapter == "pendant" else "reference", adapter,
                            "home-assistant", listed_only=listed_only)
-    instance = HomeAssistantAdapter(config, client, clock=clock, **kwargs)
+    instance = HomeAssistantAdapter(config, client, clock=clock, hue_guard=core if verified else None, **kwargs)
     return instance, client, core, clock
 
 
@@ -328,7 +330,9 @@ class GuardAndGenerationTests(ErrorAssertions, unittest.TestCase):
         adapter, client, core, clock = fixture(adapter="hue")
         adapter.refresh("health")
         clock.advance(2.0001)
-        self.assertRefused("sync-unknown", lambda: adapter.set_power(True))
+        adapter.set_power(True)  # idle Start refreshes the approved direct guard
+        self.assertEqual(adapter.truth().state, "ready")
+        accepted_before_busy = list(core.calls)
         clock.advance(3)
         core._states[client.binding.guard]["state"] = "on"
         adapter.refresh("health")
@@ -337,7 +341,7 @@ class GuardAndGenerationTests(ErrorAssertions, unittest.TestCase):
                        lambda: adapter.apply_colours(frame(adapter)),
                        lambda: adapter.play_effect("invalid", PlaySettings())):
             self.assertRefused("syncing", action)
-        self.assertEqual(core.calls, [])
+        self.assertEqual(core.calls, accepted_before_busy)
 
     def test_authoritative_guard_change_between_preflight_and_dispatch(self):
         adapter, client, core, _ = fixture(adapter="hue")
@@ -356,15 +360,19 @@ class GuardAndGenerationTests(ErrorAssertions, unittest.TestCase):
                 elif len(core.calls) == 2:
                     raise TimeoutError("synthetic response failure")
             core.after = after
-            self.assertRefused("ambiguous-command", lambda: adapter.apply_colours(frame(adapter,
+            self.assertRefused("deadline-exceeded" if late else "ambiguous-command", lambda: adapter.apply_colours(frame(adapter,
                 colours=[dict(hue=0, sat=100), dict(hue=120, sat=100)])))
             count = len(core.calls)
             self.assertIsNone(adapter._frame)
-            self.assertTrue(adapter.observe().ambiguous)
-            self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
+            self.assertEqual(adapter.observe().ambiguous, not late)
+            if not late:
+                self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
+            else:
+                self.assertEqual(adapter.last_dispatch.outcome, "partial")
+                self.assertTrue(adapter.last_dispatch.cancelled)
             core.after = None
             adapter.refresh("health")
-            self.assertTrue(adapter.observe().ambiguous)  # successful health is not reconciliation
+            self.assertEqual(adapter.observe().ambiguous, not late)  # successful health is not reconciliation
             self.assertEqual(len(core.calls), count)
 
     def test_cancellation_before_send_and_close_fence(self):
@@ -380,12 +388,15 @@ class GuardAndGenerationTests(ErrorAssertions, unittest.TestCase):
         self.assertFalse(adapter.client.subscribe())
         self.assertRefused("device-unreachable", lambda: adapter.client.request("GET", "/api/"))
 
-    def test_expired_response_and_cancel_before_publication_quarantine(self):
+    def test_expired_accepted_response_and_cancel_before_publication_stay_accepted(self):
         adapter, _, core, clock = fixture()
         adapter.refresh("health")
         core.after = lambda *args: clock.advance(3)
-        self.assertRefused("ambiguous-command", lambda: adapter.apply_colours(frame(adapter)))
+        self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(frame(adapter)))
         self.assertIsNone(adapter.read_frame()["frame"])
+        self.assertEqual(adapter.last_dispatch.outcome, "accepted")
+        self.assertTrue(adapter.last_dispatch.cancelled)
+        self.assertFalse(adapter.observe().ambiguous)
         adapter, _, core, _ = fixture()
         adapter.refresh("health")
         dispatch = adapter._dispatch
@@ -394,8 +405,11 @@ class GuardAndGenerationTests(ErrorAssertions, unittest.TestCase):
             adapter.cancel()
             return current
         adapter._dispatch = finish_then_cancel
-        self.assertRefused("ambiguous-command", lambda: adapter.apply_colours(frame(adapter)))
+        self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(frame(adapter)))
         self.assertIsNone(adapter.read_frame()["frame"])
+        self.assertEqual(adapter.last_dispatch.outcome, "accepted")
+        self.assertTrue(adapter.last_dispatch.cancelled)
+        self.assertFalse(adapter.observe().ambiguous)
         self.assertEqual(len(core.calls), 1)
 
     def test_guard_rechecked_after_rate_wait_before_write(self):
@@ -405,7 +419,7 @@ class GuardAndGenerationTests(ErrorAssertions, unittest.TestCase):
         def wait(seconds):
             clock.advance(seconds)
             waits.append(seconds)
-            if len(waits) == 2:
+            if len(waits) == 1:
                 adapter._guard = ("on", clock())  # ordered verified takeover
         budget = HABudget(clock=clock, wait=wait)
         budget.perform(lambda _: None, light="other", controller="other", spacing=.5,
@@ -526,7 +540,7 @@ class WebSocketTests(ErrorAssertions, unittest.TestCase):
         before = len(core.calls)
         core.emit(entity=client.binding.guard, state=dict(entity_id=client.binding.guard, state="on", attributes={}))
         adapter.poll_events()
-        self.assertEqual(adapter.truth().state, "syncing")
+        self.assertEqual(adapter.truth().connection["blocked"], "sync-unknown")
         self.assertIsNone(adapter.read_frame()["frame"])
         self.assertEqual((len(core.calls), foreign), (before, [True]))
         core._wire.close()
@@ -552,8 +566,9 @@ class WebSocketTests(ErrorAssertions, unittest.TestCase):
                 connector = patch("socket.create_connection", side_effect=server.connect)
                 connector.start()
             clock = ManualClock()
-            client = HomeAssistantClient(HABinding(server.core._entities, True), server.transport(),
-                clock=clock, budget=ImmediateBudget())
+            client = HomeAssistantClient(HABinding(server.core._entities, True, profile=server.core.profile), server.transport(),
+                clock=clock, budget=ImmediateBudget(), recovery_store=server.core.recovery_store,
+                observe_recovery=server.core.observe_recovery)
             adapter = HomeAssistantAdapter(AdapterConfig("reference", "wled", "home-assistant"), client, clock=clock)
             self.addCleanup(client.close)
             self.assertTrue(client.subscribe())
@@ -593,7 +608,7 @@ class WebSocketTests(ErrorAssertions, unittest.TestCase):
                 connector = patch("socket.create_connection", side_effect=server.connect)
                 connector.start()
             server.core.unauthorized = True
-            client = HomeAssistantClient(HABinding(server.core._entities, True), server.transport())
+            client = HomeAssistantClient(HABinding(server.core._entities, True, profile=server.core.profile), server.transport())
             with redirect_stdout(output), redirect_stderr(output):
                 self.assertFalse(client.subscribe())
                 self.assertFalse(client.authorized)

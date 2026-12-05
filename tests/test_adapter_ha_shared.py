@@ -24,12 +24,14 @@ def fixture(*, sky=False, hue=False, count=1, real_budget=False, verifier=None, 
     entities = tuple(f"light.reference_{i}" for i in range(count))
     guard = "binary_sensor.reference_guard" if hue else None
     core = FakeHA(entities, guard)
+    core.clock = clock
     budget = HABudget(clock=clock, wait=clock.advance) if real_budget else ImmediateBudget()
-    client = HomeAssistantClient(HABinding(entities, True, guard, bool(guard)), core,
-        clock=clock, budget=budget, verify_observation=verifier)
+    client = HomeAssistantClient(HABinding(entities, True, guard, bool(guard), profile=core.profile), core,
+        clock=clock, budget=budget, verify_observation=verifier, recovery_store=core.recovery_store,
+        observe_recovery=core.observe_recovery, dedicated_user="reference_user")
     config = AdapterConfig("reference", "hue" if hue else "lametric-sky" if sky else "wled",
                            "home-assistant")
-    kwargs = dict(clock=clock, on_foreign=lambda: ended.append(True) if ended is not None else None)
+    kwargs = dict(clock=clock, on_foreign=lambda: ended.append(True) if ended is not None else None, hue_guard=core if hue else None)
     adapter = LaMetricSkyHAAdapter(config, ha=client, **kwargs) if sky else HomeAssistantAdapter(config, client, **kwargs)
     adapter.refresh("health")
     return adapter, client, core, clock
@@ -110,6 +112,13 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
         core._wire.push(dict(type="event", id=sid, event={"c": {entity: {
             "+": {"c": {"id": "different_reference", "parent_id": None}}}}}))
         adapter.poll_events()
+        # A partial id/parent update preserves the dedicated user association;
+        # it supplies no exact dispatch attribution and cannot reconcile.
+        self.assertEqual(adapter.read_frame()["frame"], accepted)
+        self.assertEqual(client._states[entity][0]["context"]["user_id"], "reference_user")
+        core._wire.push(dict(type="event", id=sid, event={"c": {entity: {
+            "+": {"s": "off", "c": "off_reference"}}}}))
+        adapter.poll_events()
         self.assertIsNone(adapter.read_frame()["frame"])
 
     def test_rest_foreign_observations_and_self_contexts(self):
@@ -135,9 +144,9 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
                 core.state(0, supported_color_modes=modes)
                 clock.advance(5)
                 adapter.refresh("health")
-                self.assertTrue(adapter.capabilities().colour)
+                self.assertEqual(adapter.capabilities().colour, modes != ["color_temp"])
                 colour = dict(ct=370) if modes == ["color_temp"] else dict(hue=90, sat=100)
-                adapter.apply_colours(frame(adapter, colour))
+                adapter.set_power(True, colour=colour) if modes == ["color_temp"] else adapter.apply_colours(frame(adapter, colour))
                 self.assertIn(selector, core.calls[-1].fields)
                 if modes == ["color_temp"]:
                     self.assertRefused("unsupported", lambda: adapter.apply_colours(frame(adapter)))
@@ -220,7 +229,7 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
             self.assertEqual(adapter.read_effects().reason, "size-limit")
             self.assertFalse(adapter.capabilities().effects)
 
-    def test_real_hue_budget_can_dispatch_and_retains_guard_floor(self):
+    def test_real_hue_budget_uses_direct_guard_and_never_ha_guard_poll(self):
         adapter, client, core, clock = fixture(hue=True, real_budget=True)
         starts = []
         original = core.http
@@ -231,12 +240,13 @@ class SharedHARegressions(ErrorAssertions, unittest.TestCase):
         for _ in range(2):
             adapter.apply_colours(frame(adapter))
         writes = [at for method, path, at in starts if method == "POST"]
-        guards = [at for method, path, at in starts if path.endswith("reference_guard")]
+        guards = core.guard_reads
+        self.assertFalse(any(path.endswith("reference_guard") for method, path, at in starts))
         self.assertEqual(len(core.calls), 2)
         self.assertGreaterEqual(writes[1] - writes[0], 1)
-        self.assertGreaterEqual(guards[1] - guards[0], 1)
+        self.assertGreaterEqual(len(guards), len(writes))
         self.assertTrue(all(b[2] - a[2] >= .5 for a, b in zip(starts, starts[1:])))
-        self.assertTrue(all(0 <= at - guard <= 2 for at, guard in zip(writes, guards)))
+        self.assertTrue(all(any(0 <= at - guard <= 2 for guard in guards) for at in writes))
 
     def test_overlapping_refresh_skips_without_offline_or_lost_playback(self):
         for sky in (False, True):

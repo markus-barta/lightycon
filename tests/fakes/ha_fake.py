@@ -22,6 +22,24 @@ import threading
 
 from service.adapters.base import AdapterError, MAX_RESPONSE_BYTES
 from service.adapters.home_assistant import HAHTTPTransport, HTTPReply
+from service.adapters.base import Moment
+from service.adapters.ha_profiles import HARecoveryProfile
+from service.adapters.ha_recovery import empty_journal, HADeviceEvidence
+
+
+SYNTHETIC_PROFILE = HARecoveryProfile("synthetic", "fixture-v1", "fixture", 0, 1, 1, 0, 0, 3, 60, True)
+
+
+class MemoryRecoveryStore:
+    def __init__(self):
+        self.value = empty_journal()
+
+    def load(self):
+        return deepcopy(self.value)
+
+    def save(self, value):
+        # Exercise the production journal's JSON boundary, including Moments.
+        self.value = json.loads(json.dumps(value, allow_nan=False))
 
 
 @dataclass(frozen=True)
@@ -48,7 +66,8 @@ class FakeHA:
         self._states = {entity: dict(entity_id=entity, state="on", attributes=dict(
             supported_color_modes=["hs", "rgb", "color_temp"], supported_features=36,
             min_color_temp_kelvin=2000, max_color_temp_kelvin=6536,
-            effect_list=["Reference"], effect=None)) for entity in entities}
+            effect_list=["Reference"], effect=None, brightness=204,
+            color_mode="hs", hs_color=[0, 0])) for entity in entities}
         if guard:
             self._states[guard] = dict(entity_id=guard, state="off", attributes={})
         fields = {key: {} for key in ("brightness_pct", "transition", "rgb_color", "color_temp_kelvin", "effect")}
@@ -71,6 +90,30 @@ class FakeHA:
         self.echoes = True
         self.admin = False
         self._context_number = 0
+        self.profile = SYNTHETIC_PROFILE
+        self.clock = None
+        self.guard_reads = []
+        self.push_after_reply = False
+        self._deferred = []
+        self._emitted = {}
+        self.recovery_store = MemoryRecoveryStore()
+        self.qualifying_reports = False
+
+    def observe_recovery(self, *, epoch, binding, profile, after, deadline, is_current):
+        if (not self.qualifying_reports or self.clock is None or not is_current()
+                or not after <= self.clock().mono < deadline):
+            return None
+        return HADeviceEvidence(epoch, binding, profile.version, self.clock(), self.clock(),
+                                {e: deepcopy(self._states[e]) for e in self._entities})
+
+    def read_guard(self, *, deadline, is_current):
+        if self.clock is None or not is_current() or self.clock().mono >= deadline:
+            raise AdapterError("sync-unknown")
+        self.guard_reads.append(self.clock().mono)
+        raw = self._states.get(self._guard, {})
+        if raw.get("state") not in ("on", "off"):
+            raise AdapterError("sync-unknown")
+        return raw["state"] == "on", self.clock(), True
 
     def state(self, index, **attributes):
         """Private test configuration, no control request or call capture."""
@@ -138,7 +181,7 @@ class FakeHA:
         changed = []
         if self.echoes:
             self._context_number += 1
-            context = dict(id=f"reference_{self._context_number}", parent_id=None, user_id=None)
+            context = dict(id=f"reference_{self._context_number}", parent_id=None, user_id="reference_user")
             for entity in selected:
                 state = self._states[entity]
                 state["state"] = "on" if service == "turn_on" else "off"
@@ -149,11 +192,19 @@ class FakeHA:
                 if "brightness_pct" in fields:
                     state["attributes"]["brightness"] = round(fields["brightness_pct"] * 255 / 100)
                 changed.append(deepcopy(state))
-                self.emit(entity=entity, state=deepcopy(state))
+                if self.push_after_reply:
+                    self._deferred.append((entity, deepcopy(state)))
+                else:
+                    self.emit(entity=entity, state=deepcopy(state))
         if self.after:
             self.after(method, path, body)
         # HA context-linked optimistic echoes are NOT physical observations.
-        return HTTPReply(200, changed)
+        return HTTPReply(200, [] if self.push_after_reply else changed)
+
+    def flush_push(self):
+        queued, self._deferred = self._deferred, []
+        for entity, state in queued:
+            self.emit(entity=entity, state=state)
 
     def websocket(self, timeout):
         self.auth_attempts += 1
@@ -181,6 +232,7 @@ class FakeHA:
                     self._initial = dict(id=sid, type="event", event={"a": {
                         e: dict(s=self._states[e]["state"], a=deepcopy(self._states[e]["attributes"]),
                                 c=self._states[e].get("context", {})) for e in selected}})
+                    self._emitted = {e: deepcopy(self._states[e]) for e in selected}
                     result = {"entity_ids": ["*"]} if self.bad_filter else None
                     return dict(id=sid, type="result", success=True, result=result)
                 return dict(id=sid, type="result", success=False, error={"code": "unauthorized"})
@@ -209,9 +261,30 @@ class FakeHA:
         # An injected contradictory identity is represented as an unbound add;
         # real compressed messages carry identity only as the dictionary key.
         key = state.get("entity_id", entity)
-        message = dict(id=sid if subscription is None else subscription, type="event",
-                       event={"a": {key: dict(s=state["state"], a=state["attributes"],
-                                                   c=state.get("context", {}))}})
+        previous = self._emitted.get(key)
+        if previous is None:
+            event = {"a": {key: dict(s=state["state"], a=state["attributes"], c=state.get("context", {}))}}
+        else:
+            plus = {}
+            if previous["state"] != state["state"]:
+                plus["s"] = state["state"]
+            changed = {k: v for k, v in state["attributes"].items() if previous["attributes"].get(k) != v}
+            if changed:
+                plus["a"] = changed
+            old_context, context = previous.get("context", {}), state.get("context", {})
+            if old_context != context:
+                # HA's common shape is just a new id when the other fields agree.
+                rest = {k: v for k, v in context.items() if k != "id"}
+                old_rest = {k: v for k, v in old_context.items() if k != "id"}
+                plus["c"] = context["id"] if rest == old_rest and context.get("id") else {
+                    k: context.get(k) for k in set(context) | set(old_context) if context.get(k) != old_context.get(k)}
+            delta = {"+": plus}
+            removed = list(previous["attributes"].keys() - state["attributes"].keys())
+            if removed:
+                delta["-"] = {"a": removed}
+            event = {"c": {key: delta}}
+        self._emitted[key] = deepcopy(state)
+        message = dict(id=sid if subscription is None else subscription, type="event", event=event)
         if self._wire:
             self._wire.push(message)
 
@@ -357,7 +430,8 @@ class FakeHAServer:
         return self
 
     def transport(self):
-        return HAHTTPTransport(endpoint=self.endpoint, token_file=self.token_file)
+        return HAHTTPTransport(endpoint=self.endpoint, token_file=self.token_file,
+                               socket_factory=self.connect if self._socketpairs else None)
 
     def connect(self, address, timeout=None, source_address=None, **kwargs):
         """Test-only socketpair connector: never opens a network destination."""
