@@ -7,8 +7,8 @@ Canvas RGB888 is row-major, top-left first: VERIFY AT COMMISSIONING. Physical
 tiles and native effects are unverified and are never invented.
 
 Approximate off (contract A8) is stop OUR stream, manual minimum, then readback.
-It is not screen power-off. A later Start/default restores the saved manual
-brightness before starting a stream. Display validation gates on_off separately.
+It is not screen power-off. A later Start/default restores the saved mode/value
+only while the observed minimum is still ours. Display validation gates on_off.
 
 Internal v2-boundary mapping (base.py remains unchanged): DispatchOutcome carries
 the five shared-rule classes, cancellation and abort evidence. The controller
@@ -27,7 +27,14 @@ Suspicions start A9's persisted, bounded exponential wait; unchanged observation
 never repeat an incident. The scheduler's end_foreign callback records the
 existing foreign/none playback end, while cancel invalidates queued output.
 recovery_log receives only bounded code/light/k/epoch entries, also journaled.
-Receiving without our known session is unowned: no stop/claim or clearance.
+Stream intent/session is private and durable BEFORE start transmission. Recovery
+may stop that owned stream after the close/window/observation guards, then wait
+and observe again. Receiving with no durable ownership is foreign, never stopped.
+Restart is the close origin for an unretired write (sockets default to RST).
+Recovery corruption fails closed for one window, then rebuilds from observation;
+it never discards the separate certificate pin. Private re-pair: stop the service,
+verify the device identity, construct once with reset_pin=True, validate health,
+then remove that flag. This clears only the pin, never the recovery journal.
 Status cannot prove pixel delivery or distinguish an undetectable second client;
 installed-firmware ownership and approximate-off remain commissioning gates.
 
@@ -40,6 +47,7 @@ from __future__ import annotations
 
 import base64
 import colorsys
+from functools import wraps
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
@@ -268,29 +276,44 @@ class OwnerKeyFile:
 class PrivateState:
     """One fixed private filename, atomic file+directory fsync, no public data.
 
-    A bad/untrusted recovery record is never silently overwritten. A caller must
-    arrange commissioning repair. The independent disk mutex is not a cache lock.
+    Invalid bytes can be rebuilt after a guarded recovery cycle; unsafe file or
+    directory metadata can never be replaced. The disk mutex is not a cache lock.
     """
+    filename = "sky-state.json"
+
     def __init__(self, directory):
         self._directory = os.fspath(directory)
         self._lock = threading.RLock()
         self.trusted = True
-        self.data = {"version": 1, "pin": None, "pending": None, "saved": None,
+        self.needs_repair = False
+        self.legacy_pin = None
+        self.data = {"version": 2, "owned": None, "pending": None, "saved": None,
                      "monitor": [], "recovery": {"k": 0, "last_suspicion": None,
                                                   "epoch": 0, "journal": []}}
         try:
             fd = self._dirfd()
             try:
-                raw = _private_read("sky-state.json", MAX_PRIVATE_STATE_BYTES, missing=True, dir_fd=fd)
+                raw = _private_read(self.filename, MAX_PRIVATE_STATE_BYTES, missing=True, dir_fd=fd)
             finally:
                 os.close(fd)
             if raw is not None:
                 candidate = _decode_json(raw)
+                if isinstance(candidate, dict) and candidate.get("version") == 1:
+                    # Preserve continuity when separating the old combined file.
+                    legacy_pin = candidate.get("pin")
+                    if legacy_pin is not None and (not isinstance(legacy_pin, str) or
+                            re.fullmatch(r"[0-9a-f]{64}", legacy_pin) is None):
+                        raise ValueError()
+                    candidate = dict(candidate)
+                    candidate.pop("pin")
+                    candidate.update(version=2, owned=None)
+                    if candidate.get("saved") is not None:
+                        candidate["saved"] = dict(brightness=candidate["saved"], brightness_mode="manual")
+                    self.legacy_pin = legacy_pin
                 if (not isinstance(candidate, dict) or candidate.keys() != self.data.keys()
-                        or not _integer(candidate["version"], 1, 1)
-                        or candidate["pin"] is not None and
-                        re.fullmatch(r"[0-9a-f]{64}", candidate["pin"]) is None
-                        or candidate["saved"] is not None and not _integer(candidate["saved"], 0, 100)
+                        or not _integer(candidate["version"], 2, 2)
+                        or candidate["owned"] is not None and not _valid_owned(candidate["owned"])
+                        or candidate["saved"] is not None and not _valid_display_target(candidate["saved"])
                         or not _valid_recovery(candidate["recovery"])
                         or not isinstance(candidate["monitor"], list)
                         or len(candidate["monitor"]) > MAX_MONITORS
@@ -325,7 +348,7 @@ class PrivateState:
                 directory = self._dirfd()
                 # Refuse an unexpected destination, including a symlink.
                 try:
-                    info = os.stat("sky-state.json", dir_fd=directory, follow_symlinks=False)
+                    info = os.stat(self.filename, dir_fd=directory, follow_symlinks=False)
                     if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
                             or info.st_uid != os.getuid() or info.st_nlink != 1):
                         raise ValueError()
@@ -343,12 +366,16 @@ class PrivateState:
                     os.fsync(temporary)
                 os.close(temporary)
                 temporary = None
-                os.replace(name, "sky-state.json", src_dir_fd=directory, dst_dir_fd=directory)
+                os.replace(name, self.filename, src_dir_fd=directory, dst_dir_fd=directory)
                 os.fsync(directory)
                 self.data = candidate
+                self.needs_repair = False
                 return True
             except (OSError, ValueError, TypeError):
-                self.trusted = False
+                # The candidate may already be on disk. Retain the conservative
+                # journal/ownership in memory and retry durability in recovery.
+                self.data = candidate
+                self.needs_repair = True
                 raise AdapterError("persistence-failed") from None
             finally:
                 if temporary is not None:
@@ -360,6 +387,58 @@ class PrivateState:
                     except OSError:
                         pass
                     os.close(directory)
+
+    def rebuild(self):
+        with self._lock:
+            self.trusted = True
+            try:
+                self.update()
+            except AdapterError:
+                self.trusted = False
+                raise
+
+
+class PrivatePin(PrivateState):
+    """Independent TOFU continuity; recovery repair never changes this file."""
+    filename = "sky-pin.json"
+
+    def __init__(self, directory):
+        self._directory = os.fspath(directory)
+        self._lock = threading.RLock()
+        self.trusted, self.needs_repair = True, False
+        self.data = {"version": 1, "pin": None}
+        try:
+            fd = self._dirfd()
+            try:
+                raw = _private_read(self.filename, 1024, missing=True, dir_fd=fd)
+            finally:
+                os.close(fd)
+            if raw is not None:
+                value = _decode_json(raw)
+                if (not isinstance(value, dict) or value.keys() != self.data.keys()
+                        or not _integer(value["version"], 1, 1)
+                        or value["pin"] is not None and (not isinstance(value["pin"], str)
+                        or re.fullmatch(r"[0-9a-f]{64}", value["pin"]) is None)):
+                    raise ValueError()
+                self.data = value
+        except (OSError, ValueError, TypeError, RecursionError):
+            self.trusted = False
+
+
+def _valid_display_target(value):
+    return (isinstance(value, dict) and value.keys() == {"brightness", "brightness_mode"}
+            and _integer(value["brightness"], 0, 100)
+            and value["brightness_mode"] in ("manual", "auto"))
+
+
+def _valid_owned(value):
+    return (isinstance(value, dict) and value.keys() == {"dispatch", "session_id", "port"}
+            and isinstance(value["dispatch"], str)
+            and re.fullmatch(r"[0-9a-f]{32}", value["dispatch"]) is not None
+            and (value["session_id"] is None and value["port"] is None
+                 or isinstance(value["session_id"], str)
+                 and re.fullmatch(r"[0-9a-fA-F]{32}", value["session_id"]) is not None
+                 and _integer(value["port"], 1, 65535)))
 
 
 def _valid_pending(value):
@@ -373,8 +452,7 @@ def _valid_pending(value):
 def _valid_target(value):
     return (isinstance(value, dict) and
             (value.keys() == {"status"} and value["status"] in ("stopped", "receiving")
-             or value.keys() == {"brightness", "brightness_mode"}
-             and _integer(value["brightness"], 0, 100) and value["brightness_mode"] == "manual"))
+             or _valid_display_target(value)))
 
 
 def _valid_monitor(value):
@@ -413,7 +491,7 @@ def recovery_window(k, settle=None):
 class SkyBudget:
     """Share per physical controller. Capacity one, no burst; draining holds it.
 
-    Reserve one HTTP slot per five seconds for due observations: a writer cannot
+    Reserve one HTTP slot per ten seconds for due observations: a writer cannot
     pass that point until a scheduler read is admitted. A skipped read stays due.
     Waiting and network I/O never hold a controller/cache mutex.
     """
@@ -434,7 +512,7 @@ class SkyBudget:
             if self._permit.acquire(timeout=min(.02, max(0, deadline - now - RESPONSE_SECONDS))):
                 with self._timing:
                     due = max(self._next_http, self._backoff_until)
-                    reserved = not observation and now - self._last_observation >= 5
+                    reserved = not observation and now - self._last_observation >= 10
                 if not reserved and due <= now and current():
                     with self._timing:
                         self._next_http = now + 1
@@ -451,7 +529,6 @@ class SkyBudget:
 
     def result(self, ok, retry_after=None):
         with self._timing:
-            self._next_http = max(self._next_http, self.clock().mono + 1)
             if ok:
                 self._failures = 0
             else:
@@ -468,6 +545,13 @@ class SkyBudget:
                 return False
             self._next_udp = now + .1
             return True
+
+    def fits(self, count, deadline):
+        if deadline is None:
+            return True
+        with self._timing:
+            first = max(self.clock().mono, self._next_http, self._backoff_until)
+            return first + count - 1 + RESPONSE_SECONDS <= deadline
 
 
 @dataclass(frozen=True)
@@ -502,13 +586,22 @@ class Exchange:
         with self.lock:
             self.wire = wire
             wire.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            self.linger_zero = struct.unpack("ii", wire.getsockopt(
-                socket.SOL_SOCKET, socket.SO_LINGER, struct.calcsize("ii"))) == (1, 0)
             if self.aborted:
                 raise OSError()
 
-    def close(self, *, fallback=False):
+    def close(self, *, fallback=False, completed=False):
         with self.lock:
+            if self.wire is not None and self.wire.fileno() != -1:
+                try:
+                    # Preserve crash RST until the completed exchange's final
+                    # close. An abort which wins this mutex keeps zero linger.
+                    if completed and not self.aborted:
+                        self.wire.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                             struct.pack("ii", 0, 0))
+                    self.linger_zero = struct.unpack("ii", self.wire.getsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.calcsize("ii"))) == (1, 0)
+                except OSError:
+                    self.linger_zero = False
             try:
                 if self.response is not None:
                     self.response.close()
@@ -633,6 +726,9 @@ class HTTPSTransport:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE  # replaced by explicit TOFU pin check below
+        # SHUT_RD wakes the reader without emitting OpenSSL's fatal EOF alert.
+        # Abort must put zero TLS bytes on the wire before the TCP RST.
+        context.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
         wire = context.wrap_socket(raw, server_hostname=None, do_handshake_on_connect=False)
         exchange.attach(wire)
         wire.do_handshake()
@@ -680,7 +776,7 @@ class HTTPSTransport:
 
 def _display(value):
     try:
-        limits = value.get("brightness_limit", value["brightness_range"])
+        limits = value["brightness_limit"] if "brightness_limit" in value else value["brightness_range"]
         low, high = limits["min"], limits["max"]
         if (not _integer(low, 0, 100) or not _integer(high, low, 100)
                 or not _integer(value["brightness"], low, high)
@@ -729,16 +825,39 @@ def _layout(stream, now, light):
     return cache
 
 
+def _control_errors(function):
+    @wraps(function)
+    def call(self, *args, **kwargs):
+        try:
+            return function(self, *args, **kwargs)
+        except AdapterError as error:
+            if error.word != "persistence-failed":
+                raise
+            self._storage_recovery()
+            self.last_outcome = replace(self.last_outcome, error="internal")
+            raise AdapterError("internal") from None
+    return call
+
+
 class LaMetricSkyAdapter:
     def __init__(self, config: AdapterConfig, *, key_file, state_directory, transport=None,
                  clock=system_clock, budget=None, is_current=lambda: True, cancel=lambda: None,
                  warn=lambda code: None, end_foreign=lambda last_end: None,
-                 recovery_log=lambda entry: None):
+                 recovery_log=lambda entry: None, reset_pin=False):
+        if type(reset_pin) is not bool:
+            raise AdapterError("bad-request")
         if config.adapter != "lametric-sky" or config.mode != "direct":
             raise AdapterError("ha-unbound" if config.mode == "home-assistant" else "bad-request")
         self.config, self.clock = config, clock
         self._key = OwnerKeyFile(key_file)
         self._state = PrivateState(state_directory)
+        self._pin = PrivatePin(state_directory)
+        if not config.listed_only:
+            if reset_pin:
+                self._pin.trusted = True
+                self._pin.update(pin=None)
+            elif self._state.trusted and self._state.legacy_pin and self._pin.trusted and self._pin.data["pin"] is None:
+                self._pin.update(pin=self._state.legacy_pin)
         self._transport = transport or HTTPSTransport()
         self._budget = budget or SkyBudget(clock)
         self._is_current, self._cancel, self._warn = is_current, cancel, warn
@@ -747,7 +866,8 @@ class LaMetricSkyAdapter:
         self._recovery_lock = threading.RLock()
         self._operation = threading.Lock()
         self._obs = RouteObservation(selected="direct", ambiguous=not self._state.trusted
-                                     or self._state.data["pending"] is not None)
+                                     or self._state.data["pending"] is not None
+                                     or self._state.data["owned"] is not None)
         self._layout = self._frame = self._display = self._stream = None
         self._layout_reason = None
         self._session = None
@@ -775,8 +895,17 @@ class LaMetricSkyAdapter:
         self.last_batch = BatchOutcome()
         self._batch_components = None
         self.observation_skipped = False
-        if self._state.data["pending"] and self._state.data["pending"]["aborted"]:
+        if self._obs.ambiguous:
+            # A new process proves the old descriptor is closed. Monotonic
+            # restart time is the new close origin, never an old wall timestamp.
             self._recovery_after = now.mono + recovery_window(self._state.data["recovery"]["k"])
+            if self._state.trusted and not config.listed_only:
+                pending = self._state.data["pending"] or dict(
+                    target={"status": "stopped"}, dispatch=os.urandom(16).hex(), watch=False)
+                try:
+                    self._state.update(pending=dict(pending, aborted=True))
+                except AdapterError:
+                    pass  # retry durability in background, never resume
 
     def __repr__(self):
         return "<LaMetricSkyAdapter>"
@@ -805,7 +934,9 @@ class LaMetricSkyAdapter:
     def read_layout(self, *, at=None):
         now = at or self.clock()
         with self._lock:
-            if not self.truth(at=now).paired:
+            if self.config.listed_only:
+                value = Layout("unavailable", reason="listed-only")
+            elif not self.truth(at=now).paired:
                 value = Layout("unavailable", reason="not-paired")
             elif self._layout_reason:
                 value = Layout("unavailable", reason=self._layout_reason)
@@ -867,13 +998,36 @@ class LaMetricSkyAdapter:
                 self._obs = replace(self._obs, ambiguous=True)
                 self._recovery_after = None
                 epoch = self._epoch
+            pending = self._state.data["pending"]
+            if pending is None:
+                pending = dict(target={"status": "stopped"}, dispatch=os.urandom(16).hex(),
+                               aborted=True, watch=False)
+            if pending["aborted"]:
+                self._recovery_after = self.clock().mono + recovery_window(self._state.data["recovery"]["k"])
             if self._state.trusted:
                 try:
-                    self._state.update(recovery=dict(self._state.data["recovery"], epoch=epoch))
+                    self._state.update(pending=pending,
+                                       recovery=dict(self._state.data["recovery"], epoch=epoch))
                 except AdapterError:
                     pass  # untrusted persistence remains quarantined
         self._stop_local()
         return epoch
+
+    def _storage_recovery(self):
+        """Retry a failed journal locally; never require a process restart."""
+        with self._recovery_lock:
+            self._quarantine()
+            pending = self._state.data["pending"] or dict(
+                target={"status": "stopped"}, dispatch=os.urandom(16).hex(), watch=False, aborted=True)
+            active = self._active
+            live = (active and active["method"] == "PUT" and not active["finished"]
+                    and not active["job"].done.is_set())
+            if not live:
+                pending = dict(pending, aborted=True)
+                self._recovery_after = self.clock().mono + recovery_window(self._state.data["recovery"]["k"])
+            # Keep the repair candidate even while the disk is unavailable.
+            self._state.data["pending"] = pending
+            self._state.needs_repair = True
 
     def _reset_backoff(self):
         with self._recovery_lock:
@@ -952,7 +1106,7 @@ class LaMetricSkyAdapter:
                     else:
                         display = body
                     if (not _integer(display["brightness"], 0, 100)
-                            or display["brightness_mode"] != "manual"):
+                            or display["brightness_mode"] not in ("manual", "auto")):
                         raise ValueError()
                 else:
                     success = body["success"]
@@ -963,7 +1117,8 @@ class LaMetricSkyAdapter:
                         if (data["status"] != "receiving" or
                                 re.fullmatch(r"[0-9a-fA-F]{32}", data["session_id"]) is None
                                 or not _integer(data["port"], 1, 65535)
-                                or data["canvas"] != START_BODY["canvas"]):
+                                or data["canvas"]["render_mode"] != "pixel"
+                                or data["canvas"]["fill_type"] != "scale"):
                             raise ValueError()
                     elif data["status"] != "stopped":
                         raise ValueError()
@@ -977,11 +1132,18 @@ class LaMetricSkyAdapter:
         # undocumented. Neither a 400/429 nor an arbitrary error body proves no write.
         return ("uncertain" if method == "PUT" else "definitely rejected"), "device-unreachable"
 
+    @_control_errors
     def _request(self, method, path, body=None, *, target=None, deadline=None,
                  generation=None, recovery=False):
         deadline = self.clock().mono + REQUEST_SECONDS if deadline is None else deadline
         generation = self._generation if generation is None else generation
-        current = (lambda: self._epoch == generation) if recovery else (lambda: self._current(generation))
+        def recovery_current():
+            return (self._epoch == generation and (method == "GET" or
+                    self._state.data["owned"] is not None and self._state.trusted
+                    and not self._state.needs_repair and self._obs.direct_paired
+                    and self._obs.guard_known and not self._obs.external_sync
+                    and fresh(self._obs.direct_health, self.clock().mono, 30)))
+        current = recovery_current if recovery else (lambda: self._current(generation))
         self._listed()  # listed-only never even authenticates a device
         try:
             secret = self._key.read()
@@ -1004,16 +1166,27 @@ class LaMetricSkyAdapter:
         try:
             if not current():
                 raise AdapterError("deadline-exceeded")
-            pin = self._state.data["pin"]
+            if not self._pin.trusted:
+                raise AdapterError("not-paired")
+            if self._pin.needs_repair:
+                self._pin.update()
+            pin = self._pin.data["pin"]
             if pin is None and path != "/api/v2/device":
                 raise AdapterError("not-paired")
             if method == "PUT":
-                self._state.update(pending={"target": target, "aborted": False,
-                                            "dispatch": context["dispatch"], "watch": True})
+                changes = dict(pending={"target": target, "aborted": False,
+                                        "dispatch": context["dispatch"], "watch": True})
+                if path.endswith("/start"):
+                    changes["owned"] = dict(dispatch=context["dispatch"], session_id=None, port=None)
+                self._state.update(**changes)
             with self._lock:
                 self._active = context
         except AdapterError as error:
             self.last_outcome = DispatchOutcome("not sent", error=error.word)
+            if error.word == "not-paired":
+                with self._lock:
+                    self._obs = replace(self._obs, direct_paired=False)
+                    self._pin_mismatch = True
             self._budget.release()
             raise
 
@@ -1028,7 +1201,7 @@ class LaMetricSkyAdapter:
                 # Never retain/rethrow a raw upstream exception, payload or credential.
                 job.error = "device-unreachable"
             finally:
-                job.close()
+                job.close(completed=job.reply is not None)
                 job.received.set()
                 # The caller settles the deadline before the drainer is allowed
                 # to retire a journal. This prevents a just-completed reply from
@@ -1055,6 +1228,12 @@ class LaMetricSkyAdapter:
                 context["epoch"] = self._quarantine()
             else:
                 self._stop_local() if method == "PUT" else None
+            if method == "GET":
+                # Reads cannot mutate the device: close promptly rather than
+                # holding the controller permit through a write drain window.
+                context["decided"].set()
+                job.abort()
+                raise AdapterError("deadline-exceeded")
             timer = threading.Timer(DRAIN_SECONDS, lambda: self._abort_context(context))
             timer.daemon = True
             context["timer"] = timer
@@ -1103,8 +1282,18 @@ class LaMetricSkyAdapter:
             self._stop_local()
         if method == "PUT":
             try:
+                if classification == "accepted":
+                    if context["path"].endswith("/start"):
+                        owned = self._state.data["owned"]
+                        if owned and owned["dispatch"] == context["dispatch"]:
+                            data = job.reply.body["success"]["data"]
+                            self._state.update(owned=dict(owned, session_id=data["session_id"], port=data["port"]))
+                    elif context["path"].endswith("/stop"):
+                        self._state.update(owned=None)
                 if self.observe().ambiguous:
-                    if job.evidence.verified and context["epoch"] == self._epoch:
+                    closed = (job.evidence.verified or job.reply is not None
+                              and job.evidence.descriptor_closed and job.evidence.wrappers_closed)
+                    if closed and context["epoch"] == self._epoch:
                         changed = self._state.update(expected_dispatch=context["dispatch"],
                             expected_epoch=context["epoch"],
                             pending={"target": context["target"], "aborted": True,
@@ -1115,7 +1304,7 @@ class LaMetricSkyAdapter:
                 else:
                     self._state.update(expected_dispatch=context["dispatch"], pending=None)
             except AdapterError:
-                self._quarantine()
+                self._storage_recovery()
                 job.error = "persistence-failed"
             if context["batch"] is not None:
                 context["batch"].append(self.last_outcome)
@@ -1170,10 +1359,10 @@ class LaMetricSkyAdapter:
                 # Commit TOFU only for an authenticated, validated SKY device.
                 if not self._current(generation):
                     return
-                if self._state.data["pin"] is None:
+                if self._pin.data["pin"] is None:
                     if not reply.fingerprint or not re.fullmatch(r"[0-9a-f]{64}", reply.fingerprint):
                         raise AdapterError("not-paired")
-                    self._state.update(pin=reply.fingerprint)
+                    self._pin.update(pin=reply.fingerprint)
                 with self._lock:
                     if self._current(generation):
                         self._pin_mismatch = False
@@ -1214,6 +1403,8 @@ class LaMetricSkyAdapter:
                     self.invalidate("layout")
                 self._check_ownership(stream, display)
         except AdapterError as error:
+            if error.word == "persistence-failed":
+                self._storage_recovery()
             if error.word == "deadline-exceeded":
                 self._last_attempt.pop(surface, None)
                 self.observation_skipped = True
@@ -1235,7 +1426,7 @@ class LaMetricSkyAdapter:
             if surface == "health" and error.word in ("unsupported", "device-unreachable"):
                 self._stop_local()
 
-    def _check_ownership(self, stream, display):
+    def _check_ownership(self, stream, display, *, recovery=False):
         state = dict(status=stream["status"], **(display or {}))
         with self._recovery_lock:
             changed, suspicions = False, []
@@ -1259,21 +1450,42 @@ class LaMetricSkyAdapter:
                 return
             if changed:
                 self._save_monitors()
-        foreign = stream["status"] == "receiving" and self._session is None
+        owned = self._state.data["owned"] is not None
+        foreign = stream["status"] == "receiving" and not owned
         lost = stream["status"] == "stopped" and self._session is not None
         diverged = (self._session is not None and display is not None and self._owned_display is not None
                     and any(display[k] != self._owned_display[k]
                             for k in ("brightness", "brightness_mode")))
+        saved = self._state.data["saved"]
+        changed_off = (saved is not None and display is not None
+                       and (display["brightness"] != display["minimum"] or display["brightness_mode"] != "manual"))
+        if changed_off:
+            self._state.update(saved=None)
+        if stream["status"] == "stopped" and owned:
+            active = self._active
+            pending = self._state.data["pending"]
+            settled = (pending is None or recovery and pending["aborted"]
+                       and self._recovery_after is not None and self.clock().mono >= self._recovery_after)
+            if settled and not (active and active["method"] == "PUT" and not active["finished"]):
+                self._state.update(owned=None)
         with self._lock:
+            new_foreign = foreign and not self._obs.external_sync
             self._obs = replace(self._obs, external_sync=foreign)
             if lost:
                 self._session = None
-        if foreign or lost or diverged:
+        if new_foreign or lost or diverged or changed_off:
+            self.last_end = {"reason": "foreign", "look": "none"}
             self._stop_local()
+            self._end_foreign(deepcopy(self.last_end))
+            if diverged:
+                self._session = self._owned_display = None
+                self._storage_recovery()
             self._warning("ownership-lost")
 
     def maintenance(self):
         """Background tick, including while offline/stopped. Never resumes output."""
+        if self.config.listed_only:
+            return False
         try:
             self._reset_backoff()
         except AdapterError:
@@ -1289,19 +1501,28 @@ class LaMetricSkyAdapter:
             eligible = (self._obs.ambiguous and self._recovery_after is not None
                         and self.clock().mono >= self._recovery_after
                         and self._obs.direct_paired
-                        and self._state.trusted and self._state.data["pending"] is not None
-                        and self._state.data["pending"]["aborted"])
+                        and (not self._state.trusted or self._state.data["pending"] is not None
+                             and self._state.data["pending"]["aborted"]))
         if not eligible:
             return False
         try:
             stream = _stream(self._request("GET", "/api/v2/device/stream", recovery=True, generation=epoch).body)
             display = _display(self._request("GET", "/api/v2/device/display", recovery=True, generation=epoch).body)
-            self._check_ownership(stream, display)
-            if stream["status"] != "stopped":
-                return False  # no observable ownership of a surviving/foreign session
+            if epoch != self._epoch:
+                return False
+            if not self._state.trusted:
+                # The pin has been validated independently. Unknown ownership
+                # remains foreign; repair never invents permission to stop it.
+                self._state.data["pending"] = dict(target={"status": "stopped"}, aborted=True,
+                                                   dispatch=os.urandom(16).hex(), watch=False)
+                self._state.rebuild()
+            elif self._state.needs_repair:
+                self._state.update()
+            self._check_ownership(stream, display, recovery=True)
             pending = self._state.data["pending"]
             if epoch != self._epoch or pending is None:
                 return False
+            stop_owned = False
             with self._recovery_lock:
                 # Persist the watch while the dispatch is STILL unretired.
                 # A suspicion recovery never creates a second watch for the
@@ -1327,26 +1548,53 @@ class LaMetricSkyAdapter:
                 if not self._save_monitors(expected_epoch=epoch, expected_dispatch=pending["dispatch"],
                                            monitors=monitors):
                     return False
-                with self._lock:
+                if stream["status"] == "receiving" and self._state.data["owned"] is not None:
+                    # The reviewed owned-stream recovery stop is the ONLY
+                    # quarantine write. Auth/pin, fresh health and complete
+                    # observation, epoch, budget and journal guards all apply.
+                    if (epoch != self._epoch or observation_serial != self._observation_serial
+                            or not fresh(self._obs.direct_health, self.clock().mono, 30)
+                            or not self._obs.guard_known or self._obs.external_sync):
+                        return False
+                    self._monitors = monitors
+                    with self._lock:
+                        self._desired["status"] = "stopped"
+                        self._session = self._owned_display = None
+                    stop_owned = True
+                else:
+                    # Durable retirement precedes publishing clearance. A disk
+                    # failure must leave the output visibly quarantined.
                     if (epoch != self._epoch or observation_serial != self._observation_serial
                             or not self._obs.direct_paired):
                         return False
-                    self._obs = replace(self._obs, ambiguous=False, external_sync=False)
-                    self._monitors = monitors
-                    self._stream, self._display = stream, display
-                    self._session = self._owned_display = self._frame = None
-                    self._stream_observed = self.clock().mono
-                    self._recovery_after = None
-                    self._observation_serial += 1
-                # Both comparisons are required: an older epoch may carry the
-                # same pending dispatch when a suspicion superseded its wait.
-                self._state.update(expected_epoch=epoch,
-                                   expected_dispatch=pending["dispatch"], pending=None)
+                    if not self._state.update(expected_epoch=epoch,
+                            expected_dispatch=pending["dispatch"], pending=None):
+                        return False
+                    with self._lock:
+                        stable = epoch == self._epoch and observation_serial == self._observation_serial
+                        if stable:
+                            self._obs = replace(self._obs, ambiguous=False,
+                                                external_sync=stream["status"] == "receiving")
+                            self._monitors = monitors
+                            self._stream, self._display = stream, display
+                            self._session = self._owned_display = self._frame = None
+                            self._stream_observed = self.clock().mono
+                            self._recovery_after = None
+                            self._observation_serial += 1
+                    if not stable:
+                        if epoch == self._epoch:
+                            self._quarantine()
+                        return False
+            if stop_owned:
+                # Never hold the recovery or cache mutex over network I/O.
+                self._request("PUT", "/api/v2/device/stream/stop", {}, target={"status": "stopped"},
+                              recovery=True, generation=epoch)
+                return False  # S and another complete observation follow
             self._warning("cleared-by-relaxation")
             return True
         except AdapterError:
-            if not self._state.trusted:
-                self._quarantine()
+            if self._state.needs_repair:
+                self._storage_recovery()
             return False
 
     def _start_stream(self, generation, deadline):
@@ -1359,10 +1607,15 @@ class LaMetricSkyAdapter:
             raise AdapterError("syncing")
         saved = self._state.data["saved"]
         if saved is not None:
-            self._write_display(saved, generation, deadline)
-            self._state.update(saved=None)
+            # Do neither write if even the nominal, start-spaced preparation
+            # cannot leave room for stream/start and the response margin.
+            if not self._budget.fits(3, deadline):
+                raise AdapterError("deadline-exceeded")
+            self._write_display(saved["brightness"], generation, deadline, mode=saved["brightness_mode"])
         reply = self._request("PUT", "/api/v2/device/stream/start", deepcopy(START_BODY),
                               target={"status": "receiving"}, generation=generation, deadline=deadline)
+        if saved is not None:
+            self._state.update(saved=None)
         data = reply.body["success"]["data"]
         with self._lock:
             if self._current(generation):
@@ -1384,6 +1637,7 @@ class LaMetricSkyAdapter:
                 self._desired["status"] = "stopped"
                 self._stream = dict(self._stream, status="stopped")
 
+    @_control_errors
     def start_stream(self, *, intent: SkyIntent | None = None):
         """Scheduler Start preparation: restore brightness, then start, no pixels.
 
@@ -1402,6 +1656,7 @@ class LaMetricSkyAdapter:
         finally:
             self._operation.release()
 
+    @_control_errors
     def stop_stream(self):
         """Scheduler playback-end hook, without a display/default look."""
         self._listed()
@@ -1415,11 +1670,11 @@ class LaMetricSkyAdapter:
         finally:
             self._operation.release()
 
-    def _write_display(self, brightness, generation, deadline):
+    def _write_display(self, brightness, generation, deadline, *, mode="manual"):
         if self._display is None:
             raise AdapterError("unsupported")
         brightness = max(self._display["minimum"], min(self._display["maximum"], brightness))
-        target = {"brightness": brightness, "brightness_mode": "manual"}
+        target = {"brightness": brightness, "brightness_mode": mode}
         self._request("PUT", "/api/v2/device/display", target, target=target,
                       generation=generation, deadline=deadline)
         try:
@@ -1440,6 +1695,7 @@ class LaMetricSkyAdapter:
                 if self._session is not None:
                     self._owned_display = deepcopy(display)
 
+    @_control_errors
     def apply_colours(self, frame: ColourFrame, *, intent: SkyIntent | None = None):
         generation = self._generation if intent is None else intent.generation
         self._allow()
@@ -1508,10 +1764,12 @@ class LaMetricSkyAdapter:
             self._batch_components = None
             self._operation.release()
 
+    @_control_errors
     def play_effect(self, effect, settings):
         self._allow()
         raise AdapterError("unsupported")
 
+    @_control_errors
     def set_power(self, on, *, colour=None, brightness=200, transition=2):
         """Scheduler-owned physical look; queue accepted HTTP intent externally.
 
@@ -1541,7 +1799,7 @@ class LaMetricSkyAdapter:
                 if self._state.data["saved"] is None:
                     # The API's brightness value is stored in auto mode too;
                     # changing it only takes effect when manual mode is set.
-                    self._state.update(saved=self._display["brightness"])
+                    self._state.update(saved={k: self._display[k] for k in ("brightness", "brightness_mode")})
                 self._write_display(self._display["minimum"], generation, None)
             else:
                 # Default look is uniform, independent of the public spatial cache.

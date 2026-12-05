@@ -183,6 +183,31 @@ Contract changes still go through the agreed review and rollout gates. Producer
 v2 requires two consecutive dual-reader releases and the contract review group’s
 readiness signal; local integration does not authorize rollout.
 
+The staged direct SKY adapter uses HTTPS with a private certificate pin and
+owner-provisioned key, plus LMSP pixel frames at at most 10 fps. Its `on_off`
+capability means verified **minimum brightness**, not screen power-off: stop our
+stream, set manual minimum, then read back. Start restores the saved brightness
+mode and value only if observations still show our minimum; an owner change
+cancels restoration. Physical pixel order and approximate-off behavior require
+commissioning evidence before activation. Native effects remain unsupported.
+
+SKY recovery stores stream intent/session before transmission in a private 0600
+atomic journal under a 0700 directory. After restart or uncertainty, it waits
+for closure and the settlement window, observes the device, stops only a stream
+recorded as ours, then waits and observes again. An unknown receiving stream is
+foreign and is never stopped. Recovery never resumes playback. The certificate
+pin is stored separately from recovery metadata; malformed recovery bytes cause
+one guarded recovery cycle before reconstruction, while unsafe file metadata
+remain refused. Transient storage failures are retried during recovery.
+
+Private SKY re-pairing after a legitimate certificate change: stop the service,
+verify the configured device's identity privately, construct the adapter once
+with `reset_pin=True`, run the authenticated health validation, then remove the
+flag before subsequent starts. This resets only certificate trust and preserves
+stream ownership and uncertain-write recovery. No public pairing endpoint or
+reader control resets trust. The staged adapter is not wired into the v2 service;
+its controller interface migration remains a separate integration gate.
+
 Deployment is owned by nixcfg through an immutable pinned lightycon input.
 That module supplies deployment-specific network options, lamp topics,
 credentials, state-directory provisioning and packaged assets. Update and review

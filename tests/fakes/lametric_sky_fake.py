@@ -26,9 +26,12 @@ class FakeWire:
         self.closed = False
         self.events = []
         self.woken = threading.Event()
+        self.linger = (0, 0)
 
     def setsockopt(self, level, option, value):
-        assert (level, option, struct.unpack("ii", value)) == (socket.SOL_SOCKET, socket.SO_LINGER, (1, 0))
+        assert (level, option) == (socket.SOL_SOCKET, socket.SO_LINGER)
+        self.linger = struct.unpack("ii", value)
+        assert self.linger in ((1, 0), (0, 0))
         self.events.append(("linger", threading.get_ident()))
 
     def shutdown(self, direction):
@@ -38,7 +41,7 @@ class FakeWire:
 
     def getsockopt(self, level, option, size):
         assert (level, option, size) == (socket.SOL_SOCKET, socket.SO_LINGER, struct.calcsize("ii"))
-        return struct.pack("ii", 1, 0)
+        return struct.pack("ii", *self.linger)
 
     def close(self):
         self.events.append(("close", threading.get_ident()))
@@ -103,7 +106,7 @@ class SkyFake:
         elif operation == "write-start":
             assert body == START_BODY
             self.stream["status"] = "receiving"
-            value = {"success": {"path": path, "data": {"canvas": deepcopy(START_BODY["canvas"]),
+            value = {"success": {"path": path, "data": {"canvas": {"fill_type": "scale", "render_mode": "pixel"},
                      "port": self.stream["port"], "session_id": self.session, "status": "receiving"}}}
         elif operation == "write-stop":
             self.stream["status"] = "stopped"

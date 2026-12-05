@@ -18,6 +18,7 @@ import struct
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -153,21 +154,31 @@ class CustodyTests(SkyFixture, unittest.TestCase):
         adapter.invalidate("health")
         adapter.refresh("health")
         self.assertTrue(adapter.pairing_status())
-        path = self.state_path / "sky-state.json"
+        path = self.state_path / "sky-pin.json"
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(path.read_text())["pin"], self.fake.fingerprint)
 
-    def test_corrupt_or_untrusted_state_quarantines_and_never_overwrites(self):
+    def test_corrupt_state_keeps_pin_and_rebuilds_after_one_recovery_cycle(self):
         adapter = self.ready()
+        adapter._state.update()
         path = self.state_path / "sky-state.json"
         path.write_text('{"version":2}')
         restored = self.make_restored()
         self.assertTrue(restored.observe().ambiguous)
         self.assertRefused("ambiguous-command", lambda: restored.set_power(False))
         self.assertEqual(path.read_text(), '{"version":2}')
+        restored.refresh("health")
+        self.assertFalse(restored.maintenance())
+        self.clock.advance(5)
+        self.assertTrue(restored.maintenance())
+        self.assertFalse(restored.observe().ambiguous)
+        self.assertTrue(PrivateState(self.state_path).trusted)
+        pin = json.loads((self.state_path / "sky-pin.json").read_text())
+        self.assertEqual(pin["pin"], self.fake.fingerprint)
 
     def test_duplicate_recovery_keys_are_not_trusted(self):
         self.ready()
+        self.adapter._state.update()
         path = self.state_path / "sky-state.json"
         original = path.read_text()
         path.write_text(original[:-1] + ',"pending":null}')
@@ -223,8 +234,13 @@ class CustodyTests(SkyFixture, unittest.TestCase):
         adapter = self.ready()
         count = len(self.fake.commands)
         with patch("service.adapters.lametric_sky.os.fsync", side_effect=OSError("synthetic")):
-            self.assertRefused("persistence-failed", self.mutation)
+            self.assertRefused("internal", self.mutation)
         self.assertEqual(len(self.fake.commands), count)
+        self.clock.advance(5)
+        self.assertTrue(adapter.maintenance())
+        self.assertFalse(adapter.observe().ambiguous)
+        adapter.start_stream()
+        self.assertEqual(self.fake.commands[-1].operation, "write-start")
 
 
 class ProtocolTests(SkyFixture, unittest.TestCase):
@@ -288,6 +304,12 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         frame = self.frame()
         adapter.apply_colours(frame)
         self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(frame))
+        self.clock.advance(.05)
+        self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(frame))
+        self.clock.advance(.049)
+        self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(frame))
+        self.clock.advance(.001)
+        adapter.apply_colours(frame)
         self.assertFalse(adapter.observe().ambiguous)
         for _ in range(10):
             self.clock.advance(.1)
@@ -309,7 +331,7 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         self.assertEqual(self.fake.stream["status"], "stopped")
         self.assertEqual(self.fake.display["brightness"], 5)
         self.assertEqual(self.fake.display["brightness_mode"], "manual")
-        self.assertEqual(adapter._state.data["saved"], 67)
+        self.assertEqual(adapter._state.data["saved"], {"brightness": 67, "brightness_mode": "manual"})
         operations = [c.operation for c in self.fake.commands]
         off = operations.index("write-stop")
         self.assertEqual(operations[off:off+3], ["write-stop", "write-display", "read-display"])
@@ -337,9 +359,10 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         adapter.set_power(False)
         self.assertEqual(self.fake.display["brightness_mode"], "manual")
         self.assertEqual(self.fake.display["brightness"], 1)
-        self.assertEqual(adapter._state.data["saved"], 67)
+        self.assertEqual(adapter._state.data["saved"], {"brightness": 67, "brightness_mode": "auto"})
         adapter.set_power(True)
         self.assertEqual(self.fake.display["brightness"], 67)
+        self.assertEqual(self.fake.display["brightness_mode"], "auto")
 
     def test_scheduled_start_restores_brightness_before_first_evaluated_frame(self):
         adapter = self.ready()
@@ -417,6 +440,7 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         self.assertIsNone(adapter.read_frame()["frame"])
         self.assertTrue(self.cancellations)
         self.assertFalse(any(c.operation == "write-display" for c in self.fake.commands))
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
 
     def test_cancelled_intent_cannot_dispatch_a_queued_frame(self):
         adapter = self.ready()
@@ -466,6 +490,7 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         self.assertRefused("syncing", lambda: adapter.apply_colours(self.frame()))
         self.assertEqual(len(self.fake.commands), count)
         self.assertTrue(self.cancellations)
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
 
     def test_observed_stopped_cancels_without_compensating_write(self):
         adapter = self.ready()
@@ -476,6 +501,7 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         self.assertIsNone(adapter._session)
         self.assertIsNone(adapter.read_frame()["frame"])
         self.assertEqual([c.operation for c in self.fake.commands][-2:], ["read-stream", "read-display"])
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
 
     def test_effects_unsupported_and_warning_allowlist(self):
         adapter = self.ready()
@@ -500,6 +526,7 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
             adapter.refresh(surface)
         self.assertRefused("listed-only", lambda: adapter.set_power(False))
         self.assertEqual((self.fake.commands, self.fake.packets, self.cancellations), ([], [], []))
+        self.assertEqual(adapter.read_layout().reason, "listed-only")
 
 
 class RecoveryTests(SkyFixture, unittest.TestCase):
@@ -697,6 +724,16 @@ class RecoveryTests(SkyFixture, unittest.TestCase):
         self.assertEqual([command.operation for command in self.fake.commands[before[0]:]],
                          ["read-stream", "read-display"])
         self.assertEqual(len(self.fake.packets), before[1])
+        self.assertIsNotNone(PrivateState(self.state_path).data["owned"])
+        self.clock.advance(max(0, adapter._recovery_after - self.clock().mono))
+        adapter.invalidate("health")
+        adapter.refresh("health")
+        self.assertFalse(adapter.maintenance())  # recovery stop, never a look
+        self.assertEqual(self.fake.commands[-1].operation, "write-stop")
+        self.assertEqual(len(self.fake.packets), before[1])
+        self.clock.advance(max(0, adapter._recovery_after - self.clock().mono))
+        self.assertTrue(adapter.maintenance())
+        self.assertEqual(adapter._state.data["recovery"]["k"], 1)
 
     def test_suspicion_preserves_unfinished_effective_work_until_verified_close(self):
         adapter = self.ready()
@@ -836,12 +873,34 @@ class RecoveryTests(SkyFixture, unittest.TestCase):
         self.assertFalse(evidence.linger_zero)
         self.assertFalse(evidence.verified)
 
+    def test_abort_evidence_reads_linger_at_close_not_attach(self):
+        wire = FakeWire()
+        exchange = Exchange()
+        exchange.worker_id = threading.get_ident()
+        exchange.attach(wire)
+        wire.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0))
+        evidence = exchange.abort()
+        self.assertTrue(evidence.descriptor_closed)
+        self.assertFalse(evidence.verified)
+        self.assertFalse(evidence.linger_zero)
+
     def test_abort_from_request_thread_never_waits_on_itself(self):
         exchange = Exchange()
         exchange.worker_id = threading.get_ident()
         exchange.attach(FakeWire())
         with patch.object(exchange.done, "wait", side_effect=AssertionError("self-wait")):
             self.assertTrue(exchange.abort().verified)
+
+    def test_abort_on_real_descriptor_without_network_requires_zero_linger(self):
+        # No bind/connect: still pins the real-socket-only graceful-FIN mutant.
+        wire = socket.socket()
+        exchange = Exchange()
+        exchange.worker_id = threading.get_ident()
+        exchange.attach(wire)
+        evidence = exchange.abort()
+        self.assertTrue(evidence.verified)
+        self.assertTrue(evidence.linger_zero)
+        self.assertTrue(evidence.descriptor_closed)
 
     def test_not_sent_failure_never_quarantines(self):
         adapter = self.ready()
@@ -930,12 +989,15 @@ class RecoveryTests(SkyFixture, unittest.TestCase):
         self.assertIn("cleared-by-relaxation", self.warnings)
         self.assertEqual([c.operation for c in self.fake.commands][-2:], ["read-stream", "read-display"])
 
-    def test_unowned_receiving_stream_cannot_clear_or_be_stopped(self):
+    def test_unowned_receiving_stream_is_never_stopped_during_recovery(self):
         adapter = self.uncertain_closed()
+        adapter._state.update(owned=None)  # confirmed prior stop, now a foreign client
         self.fake.stream["status"] = "receiving"
         self.clock.advance(5)
-        self.assertFalse(adapter.maintenance())
-        self.assertTrue(adapter.observe().ambiguous)
+        count = len(self.fake.commands)
+        self.assertTrue(adapter.maintenance())
+        self.assertEqual(adapter.truth().state, "syncing")
+        self.assertFalse(any(c.operation.startswith("write-") for c in self.fake.commands[count:]))
 
     def test_stale_epoch_cannot_clear_newer_quarantine(self):
         adapter = self.uncertain_closed()
@@ -1082,6 +1144,372 @@ class RecoveryTests(SkyFixture, unittest.TestCase):
         self.assertFalse(adapter.observation_skipped)
 
 
+class RoundThreeTests(SkyFixture, unittest.TestCase):
+    def restart(self):
+        self.clock = ManualClock(wall=self.clock().wall + 1, mono=0)
+        self.fake.clock = self.clock
+        self.adapter = LaMetricSkyAdapter(AdapterConfig("sky", "lametric-sky"), key_file=self.key,
+            state_directory=self.state_path, transport=self.fake, clock=self.clock,
+            budget=SkyBudget(self.clock, self.clock.advance))
+        return self.adapter
+
+    def recover_owned(self, adapter):
+        self.fake.fault = None
+        adapter.invalidate("health")
+        adapter.refresh("health")
+        self.clock.advance(max(0, adapter._recovery_after - self.clock().mono))
+        count = len(self.fake.commands)
+        self.assertFalse(adapter.maintenance())  # guarded recovery stop, then S
+        self.assertEqual([c.operation for c in self.fake.commands[count:]],
+                         ["read-stream", "read-display", "write-stop"])
+        self.assertIsNone(adapter._state.data["owned"])
+        self.assertTrue(adapter.observe().ambiguous)
+        self.clock.advance(max(0, adapter._recovery_after - self.clock().mono))
+        self.assertTrue(adapter.maintenance())
+        self.assertFalse(adapter.observe().ambiguous)
+        self.assertIsNone(adapter.read_frame()["frame"])
+        self.assertIsNone(adapter._session)
+
+    def test_documented_start_reply_does_not_echo_post_process(self):
+        adapter = self.ready()
+        original = self.fake.run
+        def documented(*args):
+            reply = original(*args)
+            if args[2].endswith("/start"):
+                reply.body["success"]["data"]["canvas"] = {"fill_type": "scale", "render_mode": "pixel"}
+            return reply
+        self.fake.run = documented
+        adapter.apply_colours(self.frame())
+        self.assertFalse(adapter.observe().ambiguous)
+        self.assertEqual(len(self.fake.packets), 1)
+
+    def test_stream_intent_and_session_are_durable_until_confirmed_stop(self):
+        adapter = self.ready()
+        run = self.fake.run
+        records = []
+        def inspect(*args):
+            if args[2].endswith("/start"):
+                records.append(json.loads((self.state_path / "sky-state.json").read_text()))
+            return run(*args)
+        self.fake.run = inspect
+        adapter.start_stream()
+        self.assertEqual(records[0]["owned"], dict(dispatch=records[0]["pending"]["dispatch"],
+                                                  session_id=None, port=None))
+        state = PrivateState(self.state_path)
+        self.assertEqual(state.data["owned"]["session_id"], self.fake.session)
+        self.assertEqual((self.state_path / "sky-state.json").stat().st_mode & 0o777, 0o600)
+        adapter.stop_stream()
+        self.assertIsNone(PrivateState(self.state_path).data["owned"])
+
+    def test_restart_during_playback_recovers_only_our_stream_without_replay(self):
+        adapter = self.ready()
+        adapter.apply_colours(self.frame())
+        packets = len(self.fake.packets)
+        restored = self.restart()
+        self.assertTrue(restored.observe().ambiguous)
+        self.recover_owned(restored)
+        self.assertEqual(len(self.fake.packets), packets)
+        restored.refresh("layout")
+        restored.apply_colours(self.frame())  # fresh intent only
+        self.assertEqual(len(self.fake.packets), packets + 1)
+
+    def test_uncertain_stop_not_applied_can_stop_our_persisted_stream(self):
+        adapter = self.ready()
+        adapter.start_stream()
+        run = self.fake.run
+        def dropped(*args):
+            reply = run(*args)
+            if args[2].endswith("/stop"):
+                self.fake.stream["status"] = "receiving"
+                return Reply(200, {"success": "invalid"}, reply.fingerprint)
+            return reply
+        self.fake.run = dropped
+        self.assertRefused("ambiguous-command", adapter.stop_stream)
+        self.assertIsNotNone(PrivateState(self.state_path).data["owned"])
+        self.fake.run = run
+        self.recover_owned(adapter)
+
+    def test_pre_window_stopped_observation_does_not_forget_pending_start(self):
+        adapter = self.ready()
+        self.fake.fault, self.fake.fault_operation = "malformed", "write-start"
+        self.assertRefused("ambiguous-command", self.mutation)
+        self.fake.fault = None
+        self.fake.stream["status"] = "stopped"
+        adapter.refresh("current")
+        self.assertLess(self.clock().mono, adapter._recovery_after)
+        self.assertIsNotNone(PrivateState(self.state_path).data["owned"])
+        self.fake.stream["status"] = "receiving"  # delayed start after that observation
+        self.recover_owned(adapter)
+
+    def test_restart_pending_write_uses_new_process_close_origin(self):
+        adapter = self.ready()
+        adapter._state.update(pending=dict(target={"brightness": 10, "brightness_mode": "manual"},
+                                          aborted=False, dispatch="a" * 32, watch=True))
+        restored = self.restart()
+        self.assertTrue(restored._state.data["pending"]["aborted"])
+        self.assertEqual(restored._recovery_after, 5)
+        restored.refresh("health")
+        self.clock.advance(4.999)
+        self.assertFalse(restored.maintenance())
+        self.clock.advance(.001)
+        self.assertTrue(restored.maintenance())
+        self.assertIsNone(PrivateState(self.state_path).data["pending"])
+
+    def test_due_observation_reservation_uses_ten_seconds_and_blocks_starvation(self):
+        clock = ManualClock()
+        budget = SkyBudget(clock, clock.advance)
+        for at in (5, 6, 7.5, 9.5):
+            clock.advance(at - clock().mono)
+            self.assertTrue(budget.acquire(at + .3, lambda: True))
+            budget.release()
+        clock.advance(10.5 - clock().mono)
+        self.assertFalse(budget.acquire(10.8, lambda: True))
+        self.assertTrue(budget.acquire(clock().mono + 1, lambda: True, observation=True))
+        budget.release()
+        self.assertTrue(budget.acquire(clock().mono + 2, lambda: True))
+        budget.release()
+
+    def test_restore_and_start_share_start_spaced_deadline_on_slow_device(self):
+        for latency in (.3, .6):
+            with self.subTest(latency=latency):
+                adapter = self.ready()
+                adapter.set_power(False)
+                self.clock.advance(5)
+                adapter.refresh("current")
+                self.clock.advance(1)
+                run = self.fake.run
+                def slow(*args):
+                    self.clock.advance(latency)
+                    return run(*args)
+                self.fake.run = slow
+                start = self.clock().mono
+                adapter.apply_colours(self.frame())
+                self.assertLessEqual(self.clock().mono - start, 3)
+                self.assertEqual([c.operation for c in self.fake.commands][-3:],
+                                 ["write-display", "read-display", "write-start"])
+                self.assertIsNone(adapter._state.data["saved"])
+
+    def test_too_little_start_budget_writes_neither_restore_nor_stream(self):
+        adapter = self.ready()
+        adapter.set_power(False)
+        before = len(self.fake.commands)
+        saved = deepcopy(adapter._state.data["saved"])
+        self.assertRefused("deadline-exceeded", lambda: adapter._start_stream(
+            adapter._generation, self.clock().mono + 1.5))
+        self.assertEqual(len(self.fake.commands), before)
+        self.assertEqual(adapter._state.data["saved"], saved)
+
+    def test_owner_brightness_change_while_off_cancels_saved_restore(self):
+        adapter = self.ready()
+        adapter.set_power(False)
+        self.fake.display.update(brightness=30, brightness_mode="auto")
+        self.clock.advance(5)
+        adapter.refresh("current")
+        count = len(self.fake.commands)
+        adapter.start_stream()
+        self.assertEqual(self.fake.display["brightness"], 30)
+        self.assertEqual(self.fake.display["brightness_mode"], "auto")
+        self.assertFalse(any(c.operation == "write-display" for c in self.fake.commands[count:]))
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+
+    def test_limit_without_range_supports_approximate_off(self):
+        adapter = self.ready()
+        self.fake.display.pop("brightness_range")
+        self.fake.display["brightness_limit"] = {"min": 5, "max": 100}
+        adapter.refresh("current")
+        self.assertTrue(adapter.capabilities().on_off)
+        adapter.set_power(False)
+        self.assertEqual(self.fake.display["brightness"], 5)
+
+    def test_hung_read_releases_permit_without_write_drain(self):
+        adapter = self.ready()
+        self.clock.advance(1)
+        self.fake.fault, self.fake.fault_operation = "wait", "read-stream"
+        self.assertRefused("deadline-exceeded", lambda: adapter._request(
+            "GET", "/api/v2/device/stream", deadline=self.clock().mono + .3))
+        self.assertTrue(self.fake.entered.is_set())
+        self.assertTrue(adapter._active["job"].done.is_set())
+        self.assertTrue(adapter._budget._permit.acquire(blocking=False))
+        adapter._budget.release()
+        self.assertFalse(adapter.observe().ambiguous)
+        self.fake.fault = None
+        adapter.set_power(False)
+
+    def test_private_repair_flag_changes_pin_without_erasing_recovery(self):
+        adapter = self.ready()
+        adapter.start_stream()
+        recovery = PrivateState(self.state_path).data
+        self.fake.fingerprint = "a" * 64
+        adapter.invalidate("health")
+        adapter.refresh("health")
+        self.assertEqual(adapter.truth().connection["blocked"], "not-paired")
+        restored = LaMetricSkyAdapter(AdapterConfig("sky", "lametric-sky"), key_file=self.key,
+            state_directory=self.state_path, transport=self.fake, clock=self.clock,
+            budget=SkyBudget(self.clock, self.clock.advance), reset_pin=True)
+        self.assertEqual(restored._state.data["owned"], recovery["owned"])
+        restored.refresh("health")
+        self.assertTrue(restored.pairing_status())
+        self.assertEqual(json.loads((self.state_path / "sky-pin.json").read_text())["pin"], "a" * 64)
+        self.assertTrue(restored.observe().ambiguous)
+
+    def test_bad_separate_pin_refuses_tofu_until_explicit_private_reset(self):
+        self.ready()
+        (self.state_path / "sky-pin.json").write_text("invalid pin record")
+        adapter = self.restart()
+        before = len(self.fake.commands)
+        adapter.refresh("health")
+        self.assertEqual(adapter.truth().connection["blocked"], "not-paired")
+        self.assertEqual(len(self.fake.commands), before)
+        with self.assertRaises(AdapterError):
+            LaMetricSkyAdapter(AdapterConfig("sky", "lametric-sky"), key_file=self.key,
+                state_directory=self.state_path, reset_pin="true")
+
+    def test_recovery_stop_rechecks_guard_after_transport_preparation(self):
+        adapter = self.ready()
+        adapter.start_stream()
+        adapter = self.restart()
+        adapter.refresh("health")
+        self.clock.advance(5)
+        run = self.fake.run
+        def delayed(*args):
+            if args[2].endswith("/stop"):
+                self.clock.advance(31)  # health expires during TLS preparation
+            return run(*args)
+        self.fake.run = delayed
+        self.assertFalse(adapter.maintenance())
+        self.assertTrue(adapter.observe().ambiguous)
+        self.assertEqual(self.fake.stream["status"], "receiving")
+        self.assertFalse(any(c.operation == "write-stop" for c in self.fake.commands))
+        self.fake.run = run
+        self.recover_owned(adapter)
+
+    def test_legacy_pin_migrates_separately_and_survives_recovery_corruption(self):
+        self.ready()
+        (self.state_path / "sky-pin.json").rename(self.state_path / "prior-test-only-pin")
+        legacy = dict(version=1, pin=self.fake.fingerprint, pending=None, saved=67,
+                      monitor=[], recovery=dict(k=0, last_suspicion=None, epoch=0, journal=[]))
+        path = self.state_path / "sky-state.json"
+        path.write_text(json.dumps(legacy))
+        path.chmod(0o600)
+        restored = self.restart()
+        self.assertEqual(restored._state.data["saved"], dict(brightness=67, brightness_mode="manual"))
+        self.assertEqual(restored._pin.data["pin"], self.fake.fingerprint)
+        path.write_text("corrupt recovery")
+        restored = self.restart()
+        restored.refresh("health")
+        self.clock.advance(5)
+        self.assertTrue(restored.maintenance())
+        self.assertEqual(restored._pin.data["pin"], self.fake.fingerprint)
+
+    def test_corrupt_state_with_foreign_stream_rebuilds_without_stopping_it(self):
+        self.ready()
+        path = self.state_path / "sky-state.json"
+        path.write_text("corrupt recovery")
+        path.chmod(0o600)
+        self.fake.stream["status"] = "receiving"
+        restored = self.restart()
+        restored.refresh("health")
+        self.clock.advance(5)
+        self.assertTrue(restored.maintenance())
+        self.assertFalse(restored.observe().ambiguous)
+        self.assertEqual(restored.truth().state, "syncing")
+        self.assertFalse(any(c.operation == "write-stop" for c in self.fake.commands))
+
+    def test_failed_clearance_stays_quarantined_then_retries_durability(self):
+        adapter = self.ready()
+        adapter._state.update(pending=dict(target={"status": "stopped"}, aborted=False,
+                                          dispatch="a" * 32, watch=True))
+        adapter = self.restart()
+        adapter.refresh("health")
+        self.clock.advance(5)
+        update = adapter._state.update
+        def fail_retirement(**changes):
+            if "pending" in changes and changes["pending"] is None:
+                with patch("service.adapters.lametric_sky.os.fsync", side_effect=OSError("synthetic")):
+                    return update(**changes)
+            return update(**changes)
+        with patch.object(adapter._state, "update", side_effect=fail_retirement):
+            self.assertFalse(adapter.maintenance())
+        self.assertTrue(adapter.observe().ambiguous)
+        self.clock.advance(5)
+        self.assertTrue(adapter.maintenance())
+        self.assertFalse(adapter.observe().ambiguous)
+
+    def test_observation_racing_retirement_keeps_a_recoverable_journal(self):
+        adapter = self.ready()
+        adapter._state.update(pending=dict(target={"status": "stopped"}, aborted=False,
+                                          dispatch="a" * 32, watch=True))
+        adapter = self.restart()
+        adapter.refresh("health")
+        self.clock.advance(5)
+        update = adapter._state.update
+        def race(**changes):
+            result = update(**changes)
+            if "pending" in changes and changes["pending"] is None:
+                adapter._observation_serial += 1
+            return result
+        with patch.object(adapter._state, "update", side_effect=race):
+            self.assertFalse(adapter.maintenance())
+        self.assertTrue(adapter.observe().ambiguous)
+        self.assertIsNotNone(PrivateState(self.state_path).data["pending"])
+        self.clock.advance(5)
+        self.assertTrue(adapter.maintenance())
+
+    def test_production_transport_fence_and_eof_policy_without_socket_access(self):
+        # Exercise HTTPSTransport itself. The firmware fake's duplicate permit
+        # check cannot hide a missing production fence (the K8 mutant).
+        self.ready()
+        wire = FakeWire()
+        wire.settimeout = lambda *_: None
+        wire.connect = lambda *_: None
+        wire.do_handshake = lambda: None
+        wire.getpeercert = lambda **_: b"test-only-certificate"
+        wire.makefile = lambda *_: io.BufferedReader(io.BytesIO(
+            b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{"model":"sa5"}'))
+        sent = []
+        wire.sendall = sent.append
+        context = SimpleNamespace(options=0, wrap_socket=lambda *args, **kwargs: wire)
+        with patch("service.adapters.lametric_sky.socket.socket", return_value=wire), \
+             patch("service.adapters.lametric_sky.ssl.SSLContext", return_value=context):
+            exchange = Exchange()
+            exchange.permitted = lambda: False
+            try:
+                self.assertRefused("deadline-exceeded", lambda: HTTPSTransport().run(
+                    exchange, "GET", "/api/v2/device", None, self.adapter._key.read(), None, 2))
+            finally:
+                exchange.close()
+        self.assertFalse(sent)
+        self.assertTrue(context.options & ssl.OP_IGNORE_UNEXPECTED_EOF)
+
+    def test_completed_close_disables_linger_without_abort_evidence(self):
+        wire = FakeWire()
+        exchange = Exchange()
+        exchange.attach(wire)
+        exchange.close(completed=True)
+        self.assertEqual(wire.linger, (0, 0))
+        self.assertTrue(exchange.evidence.descriptor_closed)
+        self.assertTrue(exchange.evidence.wrappers_closed)
+        self.assertFalse(exchange.evidence.verified)
+
+    def test_all_control_disk_errors_use_contract_words_and_recover_without_restart(self):
+        for operation in ("start", "stop", "off"):
+            with self.subTest(operation=operation):
+                adapter = self.ready()
+                if operation == "stop":
+                    adapter.start_stream()
+                call = {"start": adapter.start_stream, "stop": adapter.stop_stream,
+                        "off": lambda: adapter.set_power(False)}[operation]
+                with patch("service.adapters.lametric_sky.os.fsync", side_effect=OSError("synthetic")):
+                    self.assertRefused("internal", call)
+                self.assertTrue(adapter.observe().ambiguous)
+                if operation == "stop":
+                    self.recover_owned(adapter)
+                else:
+                    self.clock.advance(5)
+                    self.assertTrue(adapter.maintenance())
+                self.assertFalse(adapter.observe().ambiguous)
+
+
 class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1128,6 +1556,77 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
         path.chmod(0o600)
         return OwnerKeyFile(path).read()
 
+    def raw_tls_server(self, handler, version):
+        """MemoryBIO TLS: inspect every TCP byte after the complete request.
+
+        SSLSocket.recv can hide TLS alerts/EOF; it cannot prove RST-only.
+        """
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(3)
+        self.addCleanup(listener.close)
+        fixture = Path(__file__).parent / "fixtures" / "lametric-sky-test-only"
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(fixture / "cert.pem", fixture / "key.pem")
+        context.minimum_version = context.maximum_version = version
+        completed, request_read = threading.Event(), threading.Event()
+        failures, peer = [], []
+        def serve():
+            try:
+                raw, _ = listener.accept()
+                with raw:
+                    raw.settimeout(3)
+                    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+                    tls = context.wrap_bio(incoming, outgoing, server_side=True)
+                    def flush():
+                        data = outgoing.read()
+                        if data:
+                            raw.sendall(data)
+                    while True:
+                        try:
+                            tls.do_handshake()
+                            flush()
+                            break
+                        except ssl.SSLWantReadError:
+                            flush()
+                            incoming.write(raw.recv(65536))
+                    request = b""
+                    while True:
+                        try:
+                            request += tls.read(65536)
+                            if b"\r\n\r\n" in request:
+                                headers, body = request.split(b"\r\n\r\n", 1)
+                                length = next(int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n")
+                                              if line.lower().startswith(b"content-length:"))
+                                if len(body) == length:
+                                    break
+                        except ssl.SSLWantReadError:
+                            flush()
+                            incoming.write(raw.recv(65536))
+                    flush()
+                    handler(tls, flush)
+                    request_read.set()
+                    post = b""
+                    try:
+                        while True:
+                            data = raw.recv(65536)
+                            if not data:
+                                peer.append(("FIN", post))
+                                break
+                            post += data
+                    except ConnectionResetError:
+                        peer.append(("RST", post))
+            except Exception as error:
+                failures.append(type(error).__name__)
+            finally:
+                completed.set()
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        self.addCleanup(lambda: worker.join(4))
+        return (HTTPSTransport("127.0.0.1", port=listener.getsockname()[1]),
+                request_read, completed, failures, peer)
+
     def test_real_self_signed_tls_and_no_plaintext_or_retry(self):
         captured = []
         def handler(wire):
@@ -1140,13 +1639,14 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
         try:
             reply = transport.run(exchange, "GET", "/api/v2/device", None, self.secret(), None, 2)
         finally:
-            exchange.close()
+            exchange.close(completed=True)
         self.assertTrue(complete.wait(2))
         self.assertFalse(failures)
         self.assertEqual(reply.body, {"model": "sa5"})
         self.assertIn(b"Authorization: Basic ", captured[0])
         self.assertIn(b"GET /api/v2/device HTTP/1.1", captured[0])
-        self.assertTrue(exchange.evidence.verified)
+        self.assertFalse(exchange.evidence.verified)
+        self.assertFalse(exchange.evidence.linger_zero)
         self.assertEqual(exchange.wire.fileno(), -1)
         self.assertTrue(exchange.response_file.closed)
 
@@ -1161,11 +1661,11 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
             self.assertEqual(reply.status, 401)
             self.assertFalse(exchange.response_file.closed)
         finally:
-            exchange.close()
+            exchange.close(completed=True)
         self.assertTrue(complete.wait(2))
         self.assertFalse(failures)
         self.assertTrue(exchange.response_file.closed)
-        self.assertTrue(exchange.evidence.verified)
+        self.assertFalse(exchange.evidence.verified)
 
     def test_real_chunked_response_uses_bounded_file_and_closes(self):
         def handler(wire):
@@ -1177,12 +1677,51 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
         try:
             reply = transport.run(exchange, "GET", "/api/v2/device", None, self.secret(), None, 2)
         finally:
-            exchange.close()
+            exchange.close(completed=True)
         self.assertEqual(reply.body, {"model": "sa5"})
         self.assertTrue(complete.wait(2))
         self.assertFalse(failures)
         self.assertTrue(exchange.response_file.closed)
-        self.assertTrue(exchange.evidence.verified)
+        self.assertFalse(exchange.evidence.verified)
+
+    def test_completed_exchange_closes_gracefully_on_the_wire(self):
+        def handler(tls, flush):
+            tls.write(b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{"model":"sa5"}')
+            flush()
+        transport, _, complete, failures, peer = self.raw_tls_server(handler, ssl.TLSVersion.TLSv1_3)
+        exchange = Exchange()
+        try:
+            reply = transport.run(exchange, "GET", "/api/v2/device", None, self.secret(), None, 2)
+        finally:
+            exchange.close(completed=True)
+        self.assertEqual(reply.body, {"model": "sa5"})
+        self.assertTrue(complete.wait(2))
+        self.assertFalse(failures)
+        self.assertEqual(peer, [("FIN", b"")])
+        self.assertFalse(exchange.evidence.verified)
+
+    def test_real_transport_rechecks_permit_before_any_auth_bytes(self):
+        captured = []
+        def handler(wire):
+            try:
+                data = wire.recv(8192)
+            except ConnectionResetError:
+                data = b""
+            captured.append(data)
+            if data:
+                wire.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{"model":"sa5"}')
+        transport, complete, failures = self.server(handler)
+        exchange = Exchange()
+        exchange.permitted = lambda: False
+        try:
+            self.assertRefused("deadline-exceeded", lambda: transport.run(
+                exchange, "GET", "/api/v2/device", None, self.secret(), None, 2))
+        finally:
+            exchange.close()
+        self.assertTrue(complete.wait(2))
+        self.assertFalse(failures)
+        self.assertEqual(captured, [b""])
+        self.assertFalse(exchange.transmitted)
 
     def test_pin_mismatch_transmits_zero_http_auth_bytes(self):
         captured = []
@@ -1213,17 +1752,9 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
             self.assertEqual(received, packet)
 
     def test_abort_race_twenty_consecutive_tls_requests(self):
-        for _ in range(20):
-            request_read = threading.Event()
-            peer_reset = []
-            def handler(wire):
-                wire.recv(8192)
-                request_read.set()
-                try:
-                    peer_reset.append(wire.recv(8192))
-                except (ConnectionResetError, ssl.SSLError):
-                    peer_reset.append("reset")
-            transport, completed, failures = self.server(handler)
+        for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3) * 20:
+            transport, request_read, completed, failures, peer = self.raw_tls_server(
+                lambda tls, flush: None, version)
             exchange = Exchange()
             def request():
                 exchange.worker_id = threading.get_ident()
@@ -1244,7 +1775,7 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
             worker.join(1)
             self.assertTrue(completed.wait(2))
             self.assertFalse(failures)
-            self.assertEqual(peer_reset, ["reset"])
+            self.assertEqual(peer, [("RST", b"")])
 
 
 if __name__ == "__main__":
