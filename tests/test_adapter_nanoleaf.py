@@ -5,17 +5,43 @@ from dataclasses import replace
 import math
 from pathlib import Path
 import threading
-import traceback
 import unittest
+import weakref
 
 from service.adapters.base import (
-    AdapterConfig, AdapterError, ColourFrame, MAX_RAW_BYTES, PlaySettings,
+    AdapterConfig, AdapterError, ColourFrame, DispatchContext, DispatchResult, MAX_RAW_BYTES, PlaySettings,
     Sample, revision,
 )
 from service.adapters.memory import ManualClock
 from service.adapters.nanoleaf import ControllerLane, NanoleafAdapter, colour_rgb, panel_layout
 from fakes.nanoleaf_fake import NanoleafFake, canvas_layout
-from test_adapter_interface import AdapterConformance, ErrorAssertions
+from test_adapter_interface import AdapterConformance
+
+
+def _call(adapter, method, *args, received_at=None, **kwargs):
+    """Explicit test-controller receipt; production never invents a context."""
+    receipt = adapter.clock().mono if received_at is None else received_at
+    context = DispatchContext(receipt + 3, lambda: True)
+    if method == 'reconcile' and 'epoch' not in kwargs:
+        kwargs['epoch'] = adapter.snapshot().quarantine.epoch if adapter.snapshot().quarantine else 1
+    if method == 'set_power':
+        kwargs.setdefault('stop', True)
+    return getattr(adapter, method)(*args, context=context, **kwargs)
+
+
+class ErrorAssertions:
+    def assertRefused(self, word, action):
+        try:
+            result = action()
+        except AdapterError as error:  # pure validators still raise fixed words
+            self.assertEqual(error.word, word)
+            self.assertEqual(error.body(), {'error': word})
+            self.assertEqual(str(error), word)
+        else:
+            self.assertIsInstance(result, DispatchResult)
+            self.assertEqual(result.error, word)
+            self.assertIsNone(result.frame)
+            self.assertIsNone(result.pairing)
 
 
 def adapter_fixture(*, clock=None, listed=False, authorized=True, verified=True,
@@ -33,7 +59,7 @@ def adapter_fixture(*, clock=None, listed=False, authorized=True, verified=True,
 
 def warm(adapter):
     for surface in ("health", "layout", "effect-list", "current"):
-        adapter.refresh(surface)
+        _call(adapter, 'refresh', surface)
 
 
 def frame(adapter, *, settings=None, colour=None):
@@ -47,15 +73,54 @@ class NanoleafConformance(AdapterConformance, unittest.TestCase):
     @staticmethod
     def make_adapter(clock, listed_only):
         # Generic conformance scripts hold observation time at each boundary.
-        # The independent virtual wire clock drains paced I/O between script
-        # steps. Dedicated tests below use one clock for both and prove pacing.
+        # Dedicated tests below use one clock for observation and wire pacing.
         wire_clock = ManualClock()
         fake = NanoleafFake(wire_clock)
-        return NanoleafAdapter(AdapterConfig("panels", "nanoleaf", listed_only=listed_only),
+        class ConformanceLane(ControllerLane):
+            """Translate the fixture's two clock coordinates, retaining pacing.
+
+            Each operation's fence shares one absolute wire deadline across
+            its barrier/components. Observation time stays fixed for the shared
+            mixin's exact freshness boundaries. Production uses one clock.
+            """
+            def __init__(self):
+                super().__init__(wire_clock, wire_clock.advance)
+                self.deadlines = weakref.WeakKeyDictionary()
+
+            def call(self, operation, *, deadline, is_current, **kwargs):
+                wire_deadline = self.deadlines.setdefault(is_current,
+                    wire_clock().mono + max(0, deadline - clock().mono))
+                return super().call(operation, deadline=wire_deadline, is_current=is_current, **kwargs)
+        lane = ConformanceLane()
+        adapter = NanoleafAdapter(AdapterConfig("panels", "nanoleaf", listed_only=listed_only),
                                transport=fake, clock=clock, load_credential=fake.load,
                                recovery_store=fake.recovery_store,
-                               lane=ControllerLane(wire_clock, wire_clock.advance),
+                               lane=lane,
                                reviewed_panels=(11, 12), verified_canvas=True)
+        adapter.events = fake.commands
+        # Shared conformance's outcome-injection hook models an abstract batch
+        # at the dispatch seam. Dedicated suites exercise the real HTTP mapping,
+        # pacing, component ordering, drain and journal paths without this hook.
+        queued = []
+        adapter.queue_dispatch = lambda outcome, components=(): queued.append((outcome, components))
+        dispatch = adapter._dispatch
+        def scripted(commands, result, *, operation, **kwargs):
+            if not queued:
+                return dispatch(commands, result, operation=operation, **kwargs)
+            outcome, components = queued.pop(0)
+            components = components or (() if outcome == 'not-sent' else (outcome,))
+            operation['expected'] = len(components)
+            for state in components:
+                adapter._ordinal += 1
+                operation['components'].append((adapter._ordinal, state))
+                if state == 'uncertain':
+                    operation['kinds'].add('power')
+                    adapter._work[adapter._ordinal] = dict(ordinal=adapter._ordinal, kind='power', target={'on': False})
+            if outcome == 'uncertain':
+                adapter._quarantine(operation)
+            raise AdapterError('ambiguous-command' if outcome == 'uncertain' else 'device-unreachable')
+        adapter._dispatch = scripted
+        return adapter
 
 
 class LayoutTests(ErrorAssertions, unittest.TestCase):
@@ -92,7 +157,7 @@ class LayoutTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(detail.revision, revision(dict(geometry=detail.geometry, path=detail.path)))
         self.assertTrue(adapter.capabilities().spatial)
         fake.layout["layout"]["positionData"].reverse()
-        adapter.refresh("layout")
+        _call(adapter, 'refresh', 'layout')
         self.assertEqual(adapter.read_layout().revision, detail.revision)
 
     def test_irregular_rotated_control_squares_and_independent_geometry(self):
@@ -133,10 +198,10 @@ class LayoutTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(layout.path["aspect"], .5)
         self.assertEqual([p["side_source"] for p in layout.geometry["panels"]], ["nominal", "nominal", "placeholder"])
         fake.layout["layout"]["positionData"][2]["shapeType"] = 65535
-        adapter.refresh("layout")
+        _call(adapter, 'refresh', 'layout')
         self.assertEqual(adapter.read_layout().geometry["panels"][2]["shape"], "unknown")
         self.assertFalse(adapter.capabilities().spatial)
-        self.assertRefused("unsupported", lambda: adapter.apply_colours(frame(adapter)))
+        self.assertRefused("unsupported", lambda: _call(adapter, 'apply_colours', frame(adapter)))
         self.assertEqual(fake.commands, [])
 
     def test_unknown_only_layout_stays_informational(self):
@@ -155,10 +220,10 @@ class LayoutTests(ErrorAssertions, unittest.TestCase):
                 fake.layout["layout"]["positionData"][1]["panelId"] = 99
             warm(adapter)
             self.assertFalse(adapter.capabilities().spatial)
-            self.assertRefused("unsupported", lambda: adapter.apply_colours(frame(adapter)))
+            self.assertRefused("unsupported", lambda: _call(adapter, 'apply_colours', frame(adapter)))
             self.assertEqual(fake.commands, [])
             # Native effects are independent of spatial fixture acceptance.
-            adapter.play_effect(adapter.read_effects().items[0].id, PlaySettings())
+            _call(adapter, 'play_effect', adapter.read_effects().items[0].id, PlaySettings())
             self.assertEqual(fake.commands[-1].operation, "effect")
 
     def test_invalid_and_oversize_layout_no_partial_cache(self):
@@ -183,24 +248,24 @@ class LayoutTests(ErrorAssertions, unittest.TestCase):
                 else:
                     fake.layout["layout"].update(numPanels=257, positionData=[
                         dict(panelId=i, x=i, y=0, o=0, shapeType=2) for i in range(257)])
-                adapter.refresh("layout")
+                _call(adapter, 'refresh', 'layout')
                 detail = adapter.read_layout()
                 self.assertEqual((detail.status, detail.reason, detail.observed_at, detail.geometry),
                                  ("unavailable", reason, None, None))
                 self.assertRefused("layout-size-limit" if reason == "size-limit" else "cache-stale",
-                                   lambda: adapter.apply_colours(old))
+                                   lambda: _call(adapter, 'apply_colours', old))
                 self.assertEqual(fake.commands, [])
 
     def test_layout_change_invalidates_inflight_frame_without_enrollment(self):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
         old = frame(adapter)
-        adapter.apply_colours(old)
+        _call(adapter, 'apply_colours', old)
         fake.layout["layout"]["positionData"][1]["x"] = 50
-        adapter.refresh("layout")
+        _call(adapter, 'refresh', 'layout')
         self.assertIsNone(adapter.read_frame()["frame"])
         before = list(fake.commands)
-        self.assertRefused("cache-stale", lambda: adapter.apply_colours(old))
+        self.assertRefused("cache-stale", lambda: _call(adapter, 'apply_colours', old))
         self.assertEqual(fake.commands, before)
 
     def test_transient_failure_preserves_cache_but_revocation_drops_authority(self):
@@ -208,16 +273,16 @@ class LayoutTests(ErrorAssertions, unittest.TestCase):
         warm(adapter)
         digest = adapter.read_layout().revision
         fake.fault = "offline"
-        adapter.refresh("layout")
+        _call(adapter, 'refresh', 'layout')
         self.assertEqual((adapter.read_layout().status, adapter.read_layout().reason,
                           adapter.read_layout().revision), ("stale", "device-unreachable", digest))
         self.assertTrue(adapter.pairing_status())
         fake.fault = "unauthorized"
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         self.assertFalse(adapter.pairing_status())
         self.assertEqual(adapter.read_layout().reason, "not-paired")
         fake.fault = None
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         self.assertFalse(adapter.pairing_status())  # no reload or automatic pairing
 
 
@@ -242,7 +307,7 @@ class RoundTwoLayoutTests(ErrorAssertions, unittest.TestCase):
                 self.assertEqual(adapter.read_layout().status, "ready")
                 self.assertFalse(adapter.capabilities().spatial)
                 self.assertFalse(adapter.capabilities().colour)
-                self.assertRefused("unsupported", lambda: adapter.apply_colours(frame(adapter)))
+                self.assertRefused("unsupported", lambda: _call(adapter, 'apply_colours', frame(adapter)))
                 self.assertEqual(fake.commands, [])
 
     def test_colour_capability_matches_available_frame_path(self):
@@ -250,7 +315,7 @@ class RoundTwoLayoutTests(ErrorAssertions, unittest.TestCase):
         warm(adapter)
         self.assertTrue(adapter.capabilities().on_off)
         self.assertFalse(adapter.capabilities().colour)
-        self.assertRefused("unsupported", lambda: adapter.apply_colours(frame(adapter)))
+        self.assertRefused("unsupported", lambda: _call(adapter, 'apply_colours', frame(adapter)))
         adapter, fake, clock = adapter_fixture(verified=True)
         warm(adapter)
         self.assertTrue(adapter.capabilities().colour)
@@ -266,7 +331,7 @@ class RoundTwoLayoutTests(ErrorAssertions, unittest.TestCase):
         original = adapter.read_layout()
         self.assertEqual([p["side_length"] for p in original.geometry["panels"]], [100, 100, 100])
         rows[0]["sideLength"] = 999  # not a vendor field; cannot override parent
-        adapter.refresh("layout")
+        _call(adapter, 'refresh', 'layout')
         self.assertEqual(adapter.read_layout().revision, original.revision)
 
 
@@ -274,7 +339,7 @@ class OutputTests(ErrorAssertions, unittest.TestCase):
     def test_exact_temporary_bulk_rgb_master_brightness_and_numeric_order(self):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
-        result = adapter.apply_colours(frame(adapter, settings=PlaySettings(brightness=37)))
+        result = _call(adapter, 'apply_colours', frame(adapter, settings=PlaySettings(brightness=37))).frame
         bulk = next(command for command in fake.commands if command.points)
         self.assertEqual(bulk.fields, ((11, 255, 0, 0), (12, 255, 0, 0)))
         self.assertEqual(bulk.points, ("panel:11", "panel:12"))
@@ -293,7 +358,7 @@ class OutputTests(ErrorAssertions, unittest.TestCase):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
         good = frame(adapter)
-        saved = adapter.apply_colours(good)
+        saved = _call(adapter, 'apply_colours', good).frame
         calls = list(fake.requests)
         for invalid, word in ((replace(good, samples=good.samples[::-1]), "bad-request"),
                               (replace(good, samples=good.samples[:1]), "bad-request"),
@@ -303,7 +368,7 @@ class OutputTests(ErrorAssertions, unittest.TestCase):
                               (replace(good, phase=float("nan")), "bad-request"),
                               (replace(good, samples=(object(),)), "bad-request"),
                               (replace(good, samples=(Sample("panel:11", dict(hue=.01, sat=100)),)), "bad-request")):
-            self.assertRefused(word, lambda: adapter.apply_colours(invalid))
+            self.assertRefused(word, lambda: _call(adapter, 'apply_colours', invalid))
         self.assertEqual(fake.requests, calls)
         self.assertEqual(adapter.read_frame()["frame"], saved)
 
@@ -314,9 +379,9 @@ class OutputTests(ErrorAssertions, unittest.TestCase):
         # Health is refreshed close to layout expiry; only the layout ages out
         # while the reserved wire slot waits. No illumination is allowed.
         clock.advance(adapter._layout.observed.mono + 899.9 - clock().mono)
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         calls = list(fake.commands)
-        self.assertRefused("cache-stale", lambda: adapter.apply_colours(good))
+        self.assertRefused("cache-stale", lambda: _call(adapter, 'apply_colours', good))
         self.assertEqual(fake.commands, calls)
 
     def test_partial_batch_definite_answers_never_quarantine(self):
@@ -327,13 +392,13 @@ class OutputTests(ErrorAssertions, unittest.TestCase):
                 warm(adapter)
                 generation = adapter._generation
                 fake.after = lambda *_: setattr(fake, "reply_status", status)
-                self.assertRefused(word, lambda: adapter.apply_colours(frame(adapter)))
+                self.assertRefused(word, lambda: _call(adapter, 'apply_colours', frame(adapter)))
                 self.assertEqual(len(fake.commands), 1)
                 self.assertIsNone(adapter.read_frame()["frame"])
                 self.assertEqual(adapter.observe().ambiguous, status != 400)
                 self.assertEqual(adapter._generation, generation + (status != 400))
                 self.assertEqual(adapter.dispatch_status().outcome,
-                                 "known-partial-result" if status == 400 else "uncertain")
+                                 "known-partial" if status == 400 else "uncertain")
 
     def test_sync_and_lease_guards_are_rechecked_after_pacing(self):
         adapter, fake, clock = adapter_fixture()
@@ -343,9 +408,9 @@ class OutputTests(ErrorAssertions, unittest.TestCase):
             clock.advance(seconds)
             adapter._obs = replace(adapter._obs, external_sync=True)
         adapter._lane.wait = wait
-        self.assertRefused("syncing", lambda: adapter.apply_colours(good))
+        self.assertRefused("syncing", lambda: _call(adapter, 'apply_colours', good))
         self.assertEqual(fake.commands, [])
-        self.assertRefused("syncing", lambda: adapter.set_power(False))
+        self.assertRefused("syncing", lambda: _call(adapter, 'set_power', False))
 
     def test_fake_rejects_persistent_and_malformed_bulk_commands(self):
         fake = NanoleafFake(ManualClock())
@@ -376,34 +441,34 @@ class OutputTests(ErrorAssertions, unittest.TestCase):
                 ambiguous = fault == "timeout-after-write"
                 word = ("ambiguous-command" if ambiguous else "device-unreachable"
                         if fault == "timeout-before-write" else "deadline-exceeded")
-                self.assertRefused(word, lambda: adapter.apply_colours(good))
+                self.assertRefused(word, lambda: _call(adapter, 'apply_colours', good))
                 self.assertIsNone(adapter.read_frame()["frame"])
                 self.assertEqual(adapter.observe().ambiguous, ambiguous)
                 before = list(fake.commands)
                 if ambiguous:
-                    self.assertRefused("ambiguous-command", lambda: adapter.apply_colours(good))
-                    self.assertRefused("ambiguous-command", lambda: adapter.set_power(True))
+                    self.assertRefused("ambiguous-command", lambda: _call(adapter, 'apply_colours', good))
+                    self.assertRefused("ambiguous-command", lambda: _call(adapter, 'set_power', True))
                 fake.fault = None
-                adapter.refresh("health")
+                _call(adapter, 'refresh', 'health')
                 if ambiguous:
                     self.assertTrue(adapter.observe().ambiguous)  # bulk pixels remain unobserved
                     adapter._bulk_reconciler = lambda *_a, **_k: good.samples
-                    adapter.refresh("health")
+                    _call(adapter, 'reconcile')
                 self.assertFalse(adapter.observe().ambiguous)
                 self.assertEqual(adapter._state, (fake.state["on"]["value"], fake.state["brightness"]["value"]))
                 self.assertEqual(fake.commands, before)
                 self.assertIsNone(adapter.read_frame()["frame"])
-                adapter.apply_colours(good)  # explicit new intent, no automatic resume
+                _call(adapter, 'apply_colours', good)  # explicit new intent, no automatic resume
 
     def test_power_ignores_unrelated_caches_and_obeys_closed_state_surface(self):
         adapter, fake, clock = adapter_fixture()
-        adapter.refresh("health")
-        adapter.set_power(False)
+        _call(adapter, 'refresh', 'health')
+        _call(adapter, 'set_power', False)
         self.assertEqual(fake.commands[-1].operation, "off")
         before = list(fake.commands)
-        self.assertRefused("unsupported", lambda: adapter.set_power(True, colour=dict(ct=370)))
+        self.assertRefused("unsupported", lambda: _call(adapter, 'set_power', True, colour=dict(ct=370)))
         self.assertEqual(fake.commands, before)
-        adapter.set_power(True)
+        _call(adapter, 'set_power', True)
         self.assertEqual(fake.state["brightness"], dict(value=79, duration=2))
         self.assertEqual(fake.state.keys(), {"on", "brightness", "colorMode", "hue", "sat", "ct"})
         self.assertIsNone(adapter.read_frame()["frame"])
@@ -413,11 +478,11 @@ class OutputTests(ErrorAssertions, unittest.TestCase):
         listed, second, _ = adapter_fixture(clock=clock, listed=True, store=lambda *_a, **_k: True)
         warm(active)
         warm(listed)
-        active.apply_colours(frame(active))
+        _call(active, 'apply_colours', frame(active))
         before = list(second.requests)
-        for action in (listed.pairing_start, lambda: listed.set_power(False), lambda: listed.set_power(True),
-                       lambda: listed.apply_colours(frame(listed)),
-                       lambda: listed.play_effect(listed.read_effects().items[0].id, PlaySettings())):
+        for action in (listed.pairing_start, lambda: _call(listed, 'set_power', False), lambda: _call(listed, 'set_power', True),
+                       lambda: _call(listed, 'apply_colours', frame(listed)),
+                       lambda: _call(listed, 'play_effect', listed.read_effects().items[0].id, PlaySettings())):
             self.assertRefused("listed-only", action)
         listed.pairing_tick()
         self.assertEqual(second.requests, before)
@@ -436,7 +501,7 @@ class RoundTwoOutputTests(ErrorAssertions, unittest.TestCase):
         warm(adapter)
         good = frame(adapter, settings=PlaySettings(brightness=100))
         fake.after = lambda *_: adapter.invalidate()
-        self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(good))
+        self.assertRefused("deadline-exceeded", lambda: _call(adapter, 'apply_colours', good))
         self.assertEqual(len(fake.commands), 1)
         self.assertTrue(fake.commands[0].points)  # cancellation during LAST command
         self.assertIsNone(adapter.read_frame()["frame"])
@@ -456,13 +521,15 @@ class RoundTwoOutputTests(ErrorAssertions, unittest.TestCase):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
         fake.fault = "timeout-after-write"
-        self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
+        self.assertRefused("ambiguous-command", lambda: _call(adapter, 'set_power', False))
         fake.fault = None
         clock.advance(31)
         before = list(fake.commands)
-        self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
+        self.assertRefused("ambiguous-command", lambda: _call(adapter, 'set_power', False))
         self.assertEqual(fake.commands, before)
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
+        self.assertTrue(adapter.observe().ambiguous)
+        _call(adapter, 'reconcile')
         self.assertFalse(adapter.observe().ambiguous)
         self.assertFalse(fake.state["on"]["value"])
         self.assertFalse(adapter._state[0])
@@ -472,16 +539,16 @@ class RoundTwoOutputTests(ErrorAssertions, unittest.TestCase):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
         fake.fault = "timeout-after-write"
-        self.assertRefused("ambiguous-command", lambda: adapter.apply_colours(frame(adapter)))
+        self.assertRefused("ambiguous-command", lambda: _call(adapter, 'apply_colours', frame(adapter)))
         fake.fault = None
-        adapter.refresh("layout")
-        adapter.refresh("current")
+        _call(adapter, 'refresh', 'layout')
+        _call(adapter, 'refresh', 'current')
         self.assertTrue(adapter.observe().ambiguous)
         fake.raw_reply = b'{"on":{"value":true}}'
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         self.assertTrue(adapter.observe().ambiguous)
         fake.raw_reply = None
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         self.assertTrue(adapter.observe().ambiguous)  # state/current are not per-panel evidence
 
     def test_power_native_minimum_integer_fade_and_no_colour_writes(self):
@@ -489,9 +556,9 @@ class RoundTwoOutputTests(ErrorAssertions, unittest.TestCase):
         warm(adapter)
         for colour in (dict(ct=370), dict(hue=270, sat=100)):
             before = list(fake.commands)
-            self.assertRefused("unsupported", lambda: adapter.set_power(True, brightness=1, transition=1.5, colour=colour))
+            self.assertRefused("unsupported", lambda: _call(adapter, 'set_power', True, brightness=1, transition=1.5, colour=colour))
             self.assertEqual(fake.commands, before)
-            adapter.set_power(True, brightness=1, transition=1.5)
+            _call(adapter, 'set_power', True, brightness=1, transition=1.5)
             fields = dict(fake.commands[-1].fields)
             self.assertEqual(set(fields), {"on", "brightness"})
             self.assertEqual(dict(fields["brightness"]), dict(value=1, duration=2))
@@ -500,31 +567,31 @@ class RoundTwoOutputTests(ErrorAssertions, unittest.TestCase):
     def test_stable_frames_free_poll_capacity_and_install_before_on(self):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
-        adapter.set_power(False)
+        _call(adapter, 'set_power', False)
         before = len(fake.requests)
         good = frame(adapter)
-        adapter.apply_colours(good, intent_on=True)
+        _call(adapter, 'apply_colours', good, intent_on=True)
         self.assertEqual([r[:2] for r in fake.requests[before:]],
                          [("PUT", "/effects"), ("PUT", "/state")])
         before = len(fake.requests)
         for _ in range(3):
-            adapter.apply_colours(good)
-            adapter.refresh("health")
+            _call(adapter, 'apply_colours', good)
+            _call(adapter, 'refresh', 'health')
         calls = fake.requests[before:]
         self.assertEqual([r[:2] for r in calls], [("PUT", "/effects"), ("GET", "/state")] * 3)
         bulk_times = [at for method, resource, at in calls if method == "PUT"]
         self.assertEqual([b - a for a, b in zip(bulk_times, bulk_times[1:])], [1, 1])
         changed = replace(good, settings=PlaySettings(brightness=23))
-        adapter.apply_colours(changed)
+        _call(adapter, 'apply_colours', changed)
         self.assertEqual(fake.state["brightness"]["value"], 23)
 
     def test_confirmed_off_cannot_leave_cached_on_for_next_frame(self):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
         good = frame(adapter, settings=PlaySettings(brightness=100))
-        adapter.apply_colours(good)
-        adapter.set_power(False)
-        adapter.apply_colours(good, intent_on=True)  # explicit new Start, not a queued old frame
+        _call(adapter, 'apply_colours', good)
+        _call(adapter, 'set_power', False)
+        _call(adapter, 'apply_colours', good, intent_on=True)  # explicit new Start, not a queued old frame
         self.assertTrue(fake.state["on"]["value"])
         self.assertEqual(fake.commands[-1].points, ())
         self.assertEqual(dict(dict(fake.commands[-1].fields)["on"]), dict(value=True))
@@ -539,7 +606,7 @@ class RoundTwoOutputTests(ErrorAssertions, unittest.TestCase):
             clock.advance(3)
             return result
         adapter._publish = delayed
-        self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(good))
+        self.assertRefused("deadline-exceeded", lambda: _call(adapter, 'apply_colours', good))
         self.assertEqual(fake.commands, [])
 
 
@@ -552,13 +619,13 @@ class EffectsTests(ErrorAssertions, unittest.TestCase):
                     warm(adapter)
                     items = adapter.read_effects().items
                     fake.current = selector
-                    adapter.refresh(surface)
+                    _call(adapter, 'refresh', surface)
                     detail = adapter.read_effects()
                     self.assertEqual((detail.status, detail.reason, detail.current),
                                      ("ready", "unknown-current", ()))
                     self.assertEqual(detail.items, items)
                     self.assertTrue(adapter.capabilities().effects)
-                    adapter.play_effect(items[0].id, PlaySettings())
+                    _call(adapter, 'play_effect', items[0].id, PlaySettings())
     def test_ids_exact_selectors_unknown_unlisted_and_known_none_current(self):
         adapter, fake, clock = adapter_fixture()
         fake.effects = ["Case", "case", "Same ", "Same"]
@@ -566,21 +633,21 @@ class EffectsTests(ErrorAssertions, unittest.TestCase):
         effects = adapter.read_effects()
         self.assertEqual([item.id for item in effects.items], sorted(item.id for item in effects.items))
         expected = "nanoleaf:" + revision(["nanoleaf", "Same "])
-        adapter.play_effect(expected, PlaySettings(brightness=23))
+        _call(adapter, 'play_effect', expected, PlaySettings(brightness=23))
         self.assertEqual(fake.commands[-1].fields, ("Same ",))
         for current, reason, count in (("Unlisted", None, 1), ("*Solid*", None, 1),
                                        ("*Static*", None, 1), (None, "unknown-current", 0),
                                        ("*Unknown*", "unknown-current", 0),
                                        ("*Dynamic*", "unknown-current", 0)):
             fake.current = current
-            adapter.refresh("current")
+            _call(adapter, 'refresh', 'current')
             detail = adapter.read_effects()
             self.assertEqual((detail.reason, len(detail.current)), (reason, count))
             if current == "Unlisted":
                 self.assertNotIn(detail.current[0].effect, detail.items)
-                self.assertRefused("bad-request", lambda: adapter.play_effect(detail.current[0].effect.id, PlaySettings()))
-        adapter.refresh('health')  # scheduler reservation remains independent of current/list
-        adapter.play_effect(expected, PlaySettings())  # unknown current does not block list
+                self.assertRefused("bad-request", lambda: _call(adapter, 'play_effect', detail.current[0].effect.id, PlaySettings()))
+        _call(adapter, 'refresh', 'health')  # scheduler reservation remains independent of current/list
+        _call(adapter, 'play_effect', expected, PlaySettings())  # unknown current does not block list
 
     def test_unsafe_oversize_duplicate_lists_disable_effects_without_truncation(self):
         for selectors in (["x" * 97], ["\u202eUnsafe"], ["*Random*"], ["Repeated", "Repeated"],
@@ -588,7 +655,7 @@ class EffectsTests(ErrorAssertions, unittest.TestCase):
             adapter, fake, clock = adapter_fixture()
             warm(adapter)
             fake.effects = selectors
-            adapter.refresh("effect-list")
+            _call(adapter, 'refresh', 'effect-list')
             detail = adapter.read_effects()
             self.assertEqual((detail.status, detail.reason, detail.items, detail.revision),
                              ("unavailable", "size-limit", (), None))
@@ -610,23 +677,23 @@ class EffectsTests(ErrorAssertions, unittest.TestCase):
         listed = adapter._effects.listed
         layout_time = adapter._layout.observed
         clock.advance(901)
-        adapter.refresh("health")
-        adapter.refresh("current")
+        _call(adapter, 'refresh', 'health')
+        _call(adapter, 'refresh', 'current')
         self.assertEqual(adapter._effects.listed, listed)
         self.assertEqual(adapter._layout.observed, layout_time)
         self.assertEqual(adapter.read_effects().status, "stale")
-        self.assertRefused("cache-stale", lambda: adapter.play_effect(adapter._effects.items[0].id, PlaySettings()))
+        self.assertRefused("cache-stale", lambda: _call(adapter, 'play_effect', adapter._effects.items[0].id, PlaySettings()))
 
     def test_expired_effect_list_refuses_before_any_lane_wait(self):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
         effect = adapter.read_effects().items[0].id
         clock.advance(901)
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         before, calls = clock().mono, list(fake.requests)
         # Health just used the lane. An expired-list refusal must be cached
         # preflight; entering the lane would spend another .5s before refusing.
-        self.assertRefused("cache-stale", lambda: adapter.play_effect(effect, PlaySettings()))
+        self.assertRefused("cache-stale", lambda: _call(adapter, 'play_effect', effect, PlaySettings()))
         self.assertEqual(clock().mono, before)
         self.assertEqual(fake.requests, calls)
 
@@ -635,7 +702,7 @@ class PairingTests(ErrorAssertions, unittest.TestCase):
     def test_pairing_state_validation_does_not_clear_old_quarantine(self):
         adapter, fake, clock = adapter_fixture(authorized=False, store=lambda *_a, **_k: True)
         adapter._obs = replace(adapter.observe(), ambiguous=True)
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         fake.button()
         adapter.pairing_tick()
         self.assertTrue(adapter.pairing_status())
@@ -647,7 +714,7 @@ class PairingTests(ErrorAssertions, unittest.TestCase):
     def test_actual_poll_spacing_includes_shared_lane_wait(self):
         adapter, fake, clock = adapter_fixture(authorized=False, store=lambda *_a, **_k: True)
         adapter._lane.call(lambda _: None, deadline=3, is_current=lambda: True)
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         adapter.pairing_tick()  # POST after .5s pacing wait, button window closed
         self.assertEqual(clock().mono, .5)
         clock.advance(1.5)
@@ -665,21 +732,21 @@ class PairingTests(ErrorAssertions, unittest.TestCase):
             saved.append(owner)  # never retain material
             return True
         adapter, fake, clock = adapter_fixture(authorized=False, store=store)
-        self.assertEqual(adapter.pairing_start().body(), dict(contract_version=3, paired=False))
+        self.assertEqual(_call(adapter, 'pairing_start').pairing.body(), dict(contract_version=3, paired=False))
         deadline = adapter._job[0]
         adapter.pairing_tick()  # button not yet held
         self.assertFalse(adapter.pairing_status())
         adapter.pairing_tick()
         self.assertEqual(fake.auth_requests, 1)
         clock.advance(2)
-        self.assertEqual(adapter.pairing_start().status, 202)
+        self.assertEqual(_call(adapter, 'pairing_start').pairing.status, 202)
         self.assertEqual(adapter._job[0], deadline)
         fake.button()
         adapter.pairing_tick()
         self.assertTrue(adapter.pairing_status())
         self.assertEqual(saved, ["reference"])
         before = fake.auth_requests
-        self.assertEqual(adapter.pairing_start().status, 200)
+        self.assertEqual(_call(adapter, 'pairing_start').pairing.status, 200)
         self.assertEqual(fake.auth_requests, before)
         self.assertEqual(fake.commands, [])
 
@@ -695,11 +762,11 @@ class PairingTests(ErrorAssertions, unittest.TestCase):
                         adapter.invalidate()
                     return failure != "false"
                 adapter, fake, clock = adapter_fixture(authorized=False, store=store)
-                adapter.pairing_start()
+                _call(adapter, 'pairing_start')
                 fake.button()
                 if failure == "expiry":
                     clock.advance(29)
-                    adapter.pairing_start()
+                    _call(adapter, 'pairing_start')
                     clock.advance(1)
                 if failure == "validate":
                     fake.fault = "unauthorized"
@@ -713,7 +780,7 @@ class PairingTests(ErrorAssertions, unittest.TestCase):
     def test_late_network_completion_cannot_store_or_accept_authority(self):
         stored = []
         adapter, fake, clock = adapter_fixture(authorized=False, store=lambda *_a, **_k: stored.append(True) or True)
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         fake.button()
         fake.after = lambda *_: clock.advance(30)
         adapter.pairing_tick()
@@ -722,7 +789,7 @@ class PairingTests(ErrorAssertions, unittest.TestCase):
 
     def test_uncertain_authorization_post_never_retries_creation(self):
         adapter, fake, clock = adapter_fixture(authorized=False, store=lambda *_a, **_k: True)
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         def lose_reply(*_):
             raise TimeoutError("synthetic lost authorization response")
         fake.button()
@@ -742,7 +809,7 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
                 adapter, fake, clock = adapter_fixture()
                 warm(adapter)
                 good = frame(adapter, settings=PlaySettings(brightness=100))
-                saved = adapter.apply_colours(good)
+                saved = _call(adapter, 'apply_colours', good).frame
                 observation, layout, effects = adapter.observe(), adapter.read_layout(), adapter.read_effects()
                 generation = adapter._generation
                 entered, release = threading.Event(), threading.Event()
@@ -762,7 +829,7 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
                     fake.after = barrier
                 def worker():
                     try:
-                        outcomes.append(adapter.apply_colours(good))
+                        outcomes.append(_call(adapter, 'apply_colours', good))
                     except Exception as error:
                         outcomes.append(type(error).__name__)
                 thread = threading.Thread(target=worker)
@@ -771,7 +838,7 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
                     self.assertTrue(entered.wait(5))
                     calls = len(fake.requests)
                     for surface in ("health", "layout", "effect-list", "current"):
-                        adapter.refresh(surface)
+                        _call(adapter, 'refresh', surface)
                     self.assertEqual(len(fake.requests), calls)
                     self.assertEqual(adapter.observe(), observation)
                     self.assertEqual(adapter.read_layout(), layout)
@@ -784,20 +851,22 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
                     thread.join(5)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(len(outcomes), 1)
-                self.assertIsInstance(outcomes[0], dict)
+                self.assertIsInstance(outcomes[0], DispatchResult)
+                self.assertEqual((outcomes[0].outcome, outcomes[0].error), ('accepted', None))
+                self.assertIsInstance(outcomes[0].frame, dict)
                 self.assertFalse(adapter.observe().ambiguous)
-                adapter.refresh("health")  # reserved observation capacity drains before output
-                adapter.set_power(False)
+                _call(adapter, 'refresh', 'health')  # reserved observation capacity drains before output
+                _call(adapter, 'set_power', False)
 
     def test_throttled_poll_does_not_cancel_or_poison_caches(self):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
-        adapter.apply_colours(frame(adapter))
+        _call(adapter, 'apply_colours', frame(adapter))
         generation, saved = adapter._generation, adapter.read_frame()["frame"]
         layout, effects, health = adapter.read_layout(), adapter.read_effects(), adapter.observe().direct_health
         fake.reply_status, fake.retry_after = 429, 7
         for surface in ("health", "layout", "effect-list", "current"):
-            adapter.refresh(surface)
+            _call(adapter, 'refresh', surface)
         self.assertEqual(adapter._generation, generation)
         self.assertEqual(adapter.read_frame()["frame"], saved)
         self.assertEqual(adapter.read_layout(), layout)
@@ -809,17 +878,17 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
     def test_first_definitive_health_failure_marks_offline_and_cancels(self):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
-        adapter.apply_colours(frame(adapter))
+        _call(adapter, 'apply_colours', frame(adapter))
         generation, saved = adapter._generation, adapter.read_frame()["frame"]
         fake.fault = "offline"
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         self.assertEqual(adapter.truth().state, "offline")
         self.assertTrue(adapter.pairing_status())
         self.assertFalse(adapter.observe().ambiguous)
         self.assertEqual(adapter._generation, generation + 1)
         self.assertIsNone(adapter.read_frame()["frame"])
         fake.fault = None
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         self.assertEqual(adapter.truth().state, "ready")
 
     def test_transient_credential_load_is_retried_without_repairing(self):
@@ -831,9 +900,9 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
                 raise OSError("synthetic private-store failure")
             return fake.load()
         adapter._load = load
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         self.assertFalse(adapter.pairing_status())
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         self.assertTrue(adapter.pairing_status())
         self.assertEqual(len(attempts), 2)
         self.assertEqual(fake.auth_requests, 0)
@@ -869,7 +938,7 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
 
     def test_pending_pairing_tick_listed_guard_keeps_job_inert(self):
         adapter, fake, clock = adapter_fixture(authorized=False, store=lambda *_a, **_k: True)
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         pending = adapter._job
         adapter.config = replace(adapter.config, listed_only=True)
         adapter.pairing_tick()
@@ -884,7 +953,7 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
             validate(value)
             adapter.invalidate()
         adapter._validate_state = cancel
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         fake.button()
         adapter.pairing_tick()
         self.assertEqual(stored, [])
@@ -940,8 +1009,8 @@ class TransportTests(ErrorAssertions, unittest.TestCase):
     def test_shared_rate_lane_bulk_spacing_and_no_bursts(self):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
-        adapter.apply_colours(frame(adapter))
-        adapter.apply_colours(frame(adapter))
+        _call(adapter, 'apply_colours', frame(adapter))
+        _call(adapter, 'apply_colours', frame(adapter))
         times = [at for _, _, at in fake.requests]
         self.assertTrue(all(b - a >= .5 for a, b in zip(times, times[1:])))
         bulk_times = [command.at for command in fake.commands if command.points]
@@ -961,13 +1030,13 @@ class TransportTests(ErrorAssertions, unittest.TestCase):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
         fake.reply_status, fake.retry_after = 429, 7
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         attempts = len(fake.requests)
         fake.reply_status = None
-        adapter.refresh("health")  # cannot fit the cooldown inside its 3s budget
+        _call(adapter, 'refresh', 'health')  # cannot fit the cooldown inside its 3s budget
         self.assertEqual(len(fake.requests), attempts)
         clock.advance(7)
-        adapter.refresh("health")
+        _call(adapter, 'refresh', 'health')
         self.assertEqual(adapter.truth().state, "ready")
         lane = ControllerLane(clock, clock.advance)
         for delay in (1, 2, 4, 8, 16, 30, 30):
@@ -980,7 +1049,7 @@ class TransportTests(ErrorAssertions, unittest.TestCase):
             adapter, fake, clock = adapter_fixture()
             warm(adapter)
             fake.raw_reply = raw
-            adapter.refresh("effect-list")
+            _call(adapter, 'refresh', 'effect-list')
             self.assertEqual(adapter.read_effects().reason, "size-limit")
             self.assertFalse(adapter.capabilities().effects)
 
@@ -996,7 +1065,7 @@ class TransportTests(ErrorAssertions, unittest.TestCase):
             self.assertNotIn("synthetic-fixture-only", repr(value))
             self.assertNotIn("auth_token", repr(value))
         fake.fault = "timeout-after-write"
-        self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
+        self.assertRefused("ambiguous-command", lambda: _call(adapter, 'set_power', False))
         self.assertFalse(adapter.read_frame()["frame"])
 
     def test_transport_traceback_is_sanitized_before_formatting(self):
@@ -1005,15 +1074,11 @@ class TransportTests(ErrorAssertions, unittest.TestCase):
         def fail(*_):
             raise OSError("synthetic-sensitive-error-payload")
         fake.before = fail
-        try:
-            adapter.set_power(False)
-        except AdapterError as error:
-            rendered = "".join(traceback.format_exception(error))
-            self.assertNotIn("synthetic-sensitive-error-payload", rendered)
-            self.assertEqual(error.body(), dict(error="ambiguous-command"))
-            self.assertIsNone(error.__context__)
-        else:
-            self.fail("expected fixed error")
+        result = _call(adapter, 'set_power', False)
+        self.assertIsInstance(result, DispatchResult)
+        self.assertEqual((result.outcome, result.error), ('uncertain', 'ambiguous-command'))
+        self.assertNotIn('synthetic-sensitive-error-payload', repr(result))
+        self.assertFalse(hasattr(result, '__context__'))
 
 
 if __name__ == "__main__":

@@ -138,12 +138,19 @@ Keep its path private, separate per reviewed physical output binding, and retain
 it across restarts. `RecoveryJournal` holds an exclusive nonblocking OS lock on
 a stable `.lock` sidecar for the process lifetime, including adapter replacement;
 overlapping processes cannot open the same journal. Use one journal owner per
-physical binding. Never remove/replace the sidecar while an owner is alive.
+physical binding. In-process adapter reconstruction must reuse the existing
+`RecoveryJournal` instance; constructing another instance for the same path is
+also refused. Never remove/replace the sidecar while an owner is alive.
 A corrupt journal or unretired work starts quarantined. An acknowledged write
-retires its marker in memory; the next pre-send save, idle `tick()`, or `close()`
+retires its marker in memory; the next pre-send save, `tick()` after three idle
+seconds without a retirement, or `close()`
 durably replaces the disk marker (file and directory fsync). Quiesce controls,
 call `close()` before clean exit, then let the process exit to release its lock.
 Retirement failure blocks output and preserves the previous crash marker.
+`tick()` catches journal-save failures after quarantining, so the scheduler
+continues safely. A storage-only quarantine clears on the next successful save
+only when no potentially effective request remains; uncertain output still
+requires the complete epoch recovery procedure.
 A crash before retirement is durable may conservatively quarantine an
 acknowledged write. A completed idle flush or clean close prevents its revival
 as pending work or a diagnostic target on restart.
@@ -199,13 +206,23 @@ playback, observed power, brightness or current-effect divergence cancels withou
 restoration. A queued frame cannot turn the panels back on after that cancellation;
 the controller supplies `intent_on=True` only for an explicitly accepted new
 Start. Frame refreshes never reassert power or brightness because an observation
-differs. These private hooks await migration to the shared adapter outcome type;
-they do not change HTTP/JSON/MQTT contracts or establish firmware commissioning.
+differs. The adapter implements interface v2: callers pass the original
+`DispatchContext` and inspect the returned `DispatchResult` outcome, error,
+cancellation and quarantine epoch, then explicitly unwrap frame/pairing data.
+Missing contexts refuse `deadline-exceeded`; Stop still cancels locally first.
+Refresh never clears quarantine; recovery explicitly supplies the matching epoch
+to `reconcile(epoch=..., context=...)`. `snapshot()` exposes detached observation,
+dispatch/drain accounting and normalized reconciliation evidence; relaxation is
+identified separately from an ordering proof. Local frame remaps can change only
+the program of the current complete receipt, with a recomputed canonical hash.
+Connection changes are prechecked without I/O; this direct-only adapter refuses
+unbound HA routes/fallback. These interfaces preserve HTTP/JSON/MQTT contracts
+and do not establish firmware commissioning.
 The controller wires `end_playback(generation, end)` to the matching owning run
 and records the supplied foreign/none end without scheduling a look; cancellation
-hooks run outside snapshot locks. Its synchronous error mapping uses dispatch
-outcomes: uncertain writes surface `ambiguous-command` on their own caller too,
-under truth precedence; a proven pre-send deadline refusal is `deadline-exceeded`.
+hooks run outside snapshot locks. Uncertain results always carry the fixed
+`ambiguous-command` word; public truth retains its ordered guard precedence.
+A proven pre-send deadline refusal is `deadline-exceeded`.
 Installed-firmware review must verify the temporary display's current selector
 (`*Static*` versus `*Dynamic*`), T=0, version fields, parent reads, Lines connectors,
 and tolerance of client RST on every exchange. An unreviewed reserved selector

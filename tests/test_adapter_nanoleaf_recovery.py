@@ -22,7 +22,7 @@ from service.adapters.nanoleaf import (
     SocketHTTPTransport, TransportFailure,
 )
 from fakes.nanoleaf_fake import CompletedRequest
-from test_adapter_interface import ErrorAssertions
+from test_adapter_nanoleaf import ErrorAssertions, _call
 from test_adapter_nanoleaf import adapter_fixture, frame, warm
 
 
@@ -41,14 +41,14 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
         clock.advance(1)
         adapter.tick()
         self.assertEqual(adapter.truth().state, 'ready')
-        adapter.set_power(False)
+        _call(adapter, 'set_power', False)
         self.assertEqual(fake.commands[-1].operation, 'off')
 
     def test_default_is_uniform_including_control_square_without_orientation(self):
         adapter, fake, _ = adapter_fixture(irregular=True)
         warm(adapter)
         self.assertEqual(adapter.read_layout().reason, 'orientation-unconfirmed')
-        adapter.set_power(True, colour={'hue': 120, 'sat': 100})
+        _call(adapter, 'set_power', True, colour={'hue': 120, 'sat': 100})
         bulk = next(c for c in fake.commands if c.points)
         self.assertEqual(bulk.points, ('panel:11', 'panel:12', 'panel:19'))
         self.assertEqual(bulk.fields, ((11, 0, 255, 0), (12, 0, 255, 0), (19, 0, 255, 0)))
@@ -58,12 +58,12 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
         adapter, fake, _ = adapter_fixture()
         warm(adapter)
         good = frame(adapter)
-        adapter.apply_colours(good)
+        _call(adapter, 'apply_colours', good)
         fake.state['on']['value'] = False
-        adapter.refresh('health')
+        _call(adapter, 'refresh', 'health')
         writes = list(fake.commands)
         self.assertIsNone(adapter.read_frame()['frame'])
-        self.assertRefused('deadline-exceeded', lambda: adapter.apply_colours(good))
+        self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'apply_colours', good))
         self.assertEqual(fake.commands, writes)
 
     def test_cancel_hook_runs_without_snapshot_lock_on_every_safety_path(self):
@@ -81,11 +81,11 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
             self.assertFalse(thread.is_alive())
         adapter._cancel_pending = cancel
         warm(adapter)
-        adapter.apply_colours(frame(adapter))
+        _call(adapter, 'apply_colours', frame(adapter))
         fake.fault = 'timeout-after-write'
-        self.assertRefused('ambiguous-command', lambda: adapter.set_power(False))
+        self.assertRefused('ambiguous-command', lambda: _call(adapter, 'set_power', False))
         fake.fault = 'unauthorized'
-        adapter.refresh('layout')
+        _call(adapter, 'refresh', 'layout')
         self.assertTrue(acquired)
         self.assertTrue(all(acquired), acquired)
 
@@ -94,8 +94,8 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
         warm(adapter)
         generation = adapter._generation
         fake.after = lambda *_: adapter._lane._observation_waiting.set()
-        self.assertRefused('deadline-exceeded', lambda: adapter.apply_colours(frame(adapter)))
-        self.assertEqual(adapter.dispatch_status().outcome, 'known-partial-result')
+        self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'apply_colours', frame(adapter)))
+        self.assertEqual(adapter.dispatch_status().outcome, 'known-partial')
         self.assertFalse(adapter.dispatch_status().cancelled)
         self.assertEqual(adapter._generation, generation)
         self.assertFalse(adapter.observe().ambiguous)
@@ -105,11 +105,10 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
         adapter.tick()
         good = frame(adapter, settings=PlaySettings(brightness=100))
         for _ in range(65):
-            try:
-                adapter.apply_colours(good)
-            except AdapterError as error:
-                self.assertEqual(error.word, 'deadline-exceeded')
-                self.assertFalse(error.dispatch.cancelled)
+            result = _call(adapter, 'apply_colours', good)
+            if result.error:
+                self.assertEqual(result.error, 'deadline-exceeded')
+                self.assertFalse(result.cancelled)
             adapter.tick()
             self.assertEqual(adapter.truth().state, 'ready')
             clock.advance(1)
@@ -125,71 +124,71 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
         clock.advance(6)
         before = list(fake.commands)
         self.assertFalse(adapter._lane._observation_waiting.is_set())
-        self.assertRefused('deadline-exceeded', lambda: adapter.apply_colours(good))
+        self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'apply_colours', good))
         self.assertEqual(fake.commands, before)
         adapter.tick()
-        adapter.apply_colours(good)
+        _call(adapter, 'apply_colours', good)
         self.assertEqual(adapter.truth().state, 'ready')
 
     def test_running_frame_does_not_reassert_power_after_a_local_component_failure(self):
         adapter, fake, _ = adapter_fixture()
         warm(adapter)
         good = frame(adapter, settings=PlaySettings(brightness=100))
-        adapter.apply_colours(good)
+        _call(adapter, 'apply_colours', good)
         fake.fault = 'timeout-before-write'
-        self.assertRefused('device-unreachable', lambda: adapter.apply_colours(good))
+        self.assertRefused('device-unreachable', lambda: _call(adapter, 'apply_colours', good))
         self.assertIsNone(adapter._state)
         fake.fault = None
         before = len(fake.requests)
-        adapter.apply_colours(good)
+        _call(adapter, 'apply_colours', good)
         self.assertEqual([row[:2] for row in fake.requests[before:]], [('PUT', '/effects')])
 
     def test_brightness_takeover_cancels_without_restoring_and_explicit_start_can_resume(self):
         adapter, fake, _ = adapter_fixture()
         warm(adapter)
         good = frame(adapter)
-        adapter.apply_colours(good)
+        _call(adapter, 'apply_colours', good)
         fake.state['brightness']['value'] = 7
         before = list(fake.commands)
-        adapter.refresh('health')
+        _call(adapter, 'refresh', 'health')
         self.assertIsNone(adapter.read_frame()['frame'])
-        self.assertRefused('deadline-exceeded', lambda: adapter.apply_colours(good))
+        self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'apply_colours', good))
         self.assertEqual(fake.commands, before)
-        adapter.apply_colours(good, intent_on=True)
+        _call(adapter, 'apply_colours', good, intent_on=True)
         self.assertEqual(fake.state['brightness']['value'], good.settings.brightness)
 
     def test_refused_new_intent_cannot_rearm_queued_power_on_frames(self):
         adapter, fake, _ = adapter_fixture()
         warm(adapter)
         good = frame(adapter)
-        adapter.apply_colours(good)
+        _call(adapter, 'apply_colours', good)
         fake.state['on']['value'] = False
-        adapter.refresh('health')
-        self.assertRefused('bad-request', lambda: adapter.apply_colours(None, intent_on=True))
+        _call(adapter, 'refresh', 'health')
+        self.assertRefused('bad-request', lambda: _call(adapter, 'apply_colours', None, intent_on=True))
         self.assertTrue(adapter._ownership_lost)
         adapter._lane._lock.acquire()
         try:
-            self.assertRefused('deadline-exceeded', lambda: adapter.set_power(True))
+            self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'set_power', True))
         finally:
             adapter._lane._lock.release()
         self.assertTrue(adapter._ownership_lost)
-        self.assertRefused('deadline-exceeded', lambda: adapter.apply_colours(good))
+        self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'apply_colours', good))
 
     def test_effect_takeover_cancels_without_reasserting_temporary_display(self):
         for surface in ('current', 'effect-list', 'current-without-catalogue'):
             adapter, fake, _ = adapter_fixture()
             if surface == 'current-without-catalogue':
-                adapter.refresh('health')
-                adapter.refresh('layout')
+                _call(adapter, 'refresh', 'health')
+                _call(adapter, 'refresh', 'layout')
             else:
                 warm(adapter)
             good = frame(adapter)
-            adapter.apply_colours(good)
+            _call(adapter, 'apply_colours', good)
             fake.current = 'Second'
             before = list(fake.commands)
-            adapter.refresh('current' if surface == 'current-without-catalogue' else surface)
+            _call(adapter, 'refresh', 'current' if surface == 'current-without-catalogue' else surface)
             self.assertIsNone(adapter.read_frame()['frame'])
-            self.assertRefused('deadline-exceeded', lambda: adapter.apply_colours(good))
+            self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'apply_colours', good))
             self.assertEqual(fake.commands, before)
 
     def test_unverified_default_membership_and_expired_layout_refuse_after_local_cancel(self):
@@ -199,13 +198,13 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
             if kind == 'membership':
                 fake.layout['layout']['positionData'].pop()
                 fake.layout['layout']['numPanels'] = 1
-                adapter.refresh('layout')
+                _call(adapter, 'refresh', 'layout')
             if kind == 'expired':
                 clock.advance(901)
-                adapter.refresh('health')
+                _call(adapter, 'refresh', 'health')
             generation = adapter._generation
             self.assertRefused('cache-stale' if kind == 'expired' else 'unsupported',
-                               lambda: adapter.set_power(True, colour={'hue': 0, 'sat': 100}))
+                               lambda: _call(adapter, 'set_power', True, colour={'hue': 0, 'sat': 100}))
             self.assertGreater(adapter._generation, generation)
             self.assertEqual(fake.commands, [])
 
@@ -215,13 +214,13 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
             warm(adapter)
             fake.request = lambda *a, **k: HTTPReply(status, b'{"error":"fixture"}', controller_response=True)
             word = 'not-paired' if status in (401, 403) else 'bad-request' if status == 400 else 'unsupported'
-            self.assertRefused(word, lambda: adapter.set_power(False))
+            self.assertRefused(word, lambda: _call(adapter, 'set_power', False))
             self.assertEqual(adapter.dispatch_status().outcome, 'definitely-rejected')
             self.assertFalse(adapter.observe().ambiguous)
         adapter, fake, _ = adapter_fixture()
         warm(adapter)
         fake.request = lambda *a, **k: HTTPReply(422, b'{}', controller_response=True)
-        self.assertRefused('ambiguous-command', lambda: adapter.apply_colours(frame(adapter)))
+        self.assertRefused('ambiguous-command', lambda: _call(adapter, 'apply_colours', frame(adapter)))
         self.assertEqual(adapter.dispatch_status().outcome, 'uncertain')
 
     def test_transport_and_durable_journal_are_both_required_before_writing(self):
@@ -234,7 +233,7 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
             else:
                 adapter._recovery_store = None
             self.assertFalse(adapter.capabilities().on_off)
-            self.assertRefused('unsupported', lambda: adapter.set_power(False))
+            self.assertRefused('unsupported', lambda: _call(adapter, 'set_power', False))
             self.assertEqual(adapter.dispatch_status().outcome, 'not-sent')
             self.assertEqual(fake.commands, [])
 
@@ -250,10 +249,9 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
                 raise AssertionError('test barrier')
         adapter._lane.wait = wait
         def stop():
-            try:
-                adapter.set_power(False)
-            except AdapterError as error:
-                errors.append(error)
+            result = _call(adapter, 'set_power', False)
+            if result.error:
+                errors.append(result)
         worker = threading.Thread(target=stop)
         worker.start()
         try:
@@ -267,14 +265,14 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
             worker.join(2)
             self.assertFalse(worker.is_alive())
             self.assertGreater(adapter._generation, generation)
-            self.assertEqual([e.word for e in errors], ['deadline-exceeded'])
-            self.assertEqual(errors[0].dispatch.outcome, 'not-sent')
+            self.assertEqual([e.error for e in errors], ['deadline-exceeded'])
+            self.assertEqual(errors[0].outcome, 'not-sent')
             self.assertEqual(fake.commands, [])
         finally:
             release.set()
             worker.join(2)
         adapter._lane.wait = clock.advance
-        adapter.set_power(True)
+        _call(adapter, 'set_power', True)
         self.assertEqual(fake.commands[-1].operation, 'colour')
 
 
@@ -311,7 +309,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         fake.begin_request = request
         receipt = clock().mono
         command = frame(adapter, settings=PlaySettings(brightness=100)) if bulk else None
-        self.assertRefused('ambiguous-command', lambda: adapter.apply_colours(command) if bulk else adapter.set_power(on))
+        self.assertRefused('ambiguous-command', lambda: _call(adapter, 'apply_colours', command) if bulk else _call(adapter, 'set_power', on))
         self.assertEqual(clock().mono, receipt + 3)
         self.assertEqual(adapter.dispatch_status().outcome, 'uncertain')
         self.assertTrue(adapter.dispatch_status().cancelled)
@@ -340,18 +338,18 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.assertTrue(adapter.observe().ambiguous)
             self.assertEqual(fake.requests, requests)
         self.assertEqual(pending.aborts, [])
-        self.assertRefused('ambiguous-command', lambda: adapter.set_power(True))
+        self.assertRefused('ambiguous-command', lambda: _call(adapter, 'set_power', True))
         clock.advance(1)
         adapter.tick()
         self.assertFalse(adapter._lane._lock.locked())
         self.assertEqual(pending.aborts, [receipt + 33])
         self.assertEqual(fake.requests, requests)
         clock.advance(4.999)
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertTrue(adapter.observe().ambiguous)
         self.assertEqual(fake.requests, requests)
         clock.advance(.001)
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertFalse(adapter.observe().ambiguous)
         reads = [r for r in fake.requests[len(requests):] if r[0] == 'GET']
         self.assertEqual([r[1] for r in reads], ['/state', '/effects/select'])
@@ -372,7 +370,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.assertIsNone(adapter.read_frame()['frame'])
             self.assertFalse(adapter._lane._lock.locked())
             clock.advance(5)
-            adapter.reconcile()
+            _call(adapter, 'reconcile')
             self.assertFalse(adapter.observe().ambiguous)
             self.assertEqual(len(fake.commands), 1)
 
@@ -384,7 +382,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         adapter.tick()
         self.assertTrue(adapter.observe().ambiguous)
         fake.state['hue'] = {'value': 0}
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertFalse(adapter.observe().ambiguous)
         self.assertEqual(adapter._reconciled['clearance'], 'proof-based')
         self.assertIsNone(adapter.read_frame()['frame'])
@@ -396,19 +394,19 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             adapter.tick()
             clock.advance(5)
             fake.current = value
-            adapter.reconcile()
+            _call(adapter, 'reconcile')
             self.assertTrue(adapter.observe().ambiguous)
 
     def test_accepted_partial_batch_clears_previous_complete_frame(self):
         adapter, fake, _ = adapter_fixture()
         warm(adapter)
         good = frame(adapter)
-        adapter.apply_colours(good)
+        _call(adapter, 'apply_colours', good)
         self.assertIsNotNone(adapter.read_frame()['frame'])
         changed = replace(good, settings=PlaySettings(brightness=23))
         fake.after = lambda *_: setattr(fake, 'reply_status', 400)
-        self.assertRefused('bad-request', lambda: adapter.apply_colours(changed))
-        self.assertEqual(adapter.dispatch_status().outcome, 'known-partial-result')
+        self.assertRefused('bad-request', lambda: _call(adapter, 'apply_colours', changed))
+        self.assertEqual(adapter.dispatch_status().outcome, 'known-partial')
         self.assertIsNone(adapter.read_frame()['frame'])
 
     def test_every_abort_property_is_required_and_no_elapsed_time_substitutes(self):
@@ -428,13 +426,13 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         clock.advance(35)
         adapter.tick()
         clock.advance(5)
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertTrue(adapter.observe().ambiguous)
         adapter._bulk_reconciler = lambda *a, **k: good.samples[:1]
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertTrue(adapter.observe().ambiguous)
         adapter._bulk_reconciler = lambda *a, **k: good.samples
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertFalse(adapter.observe().ambiguous)
         self.assertIsNone(adapter.read_frame()['frame'])
 
@@ -446,7 +444,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             clock.advance(5)
             adapter._obs = replace(adapter._obs, **fields)
             before = list(fake.requests)
-            adapter.reconcile()
+            _call(adapter, 'reconcile')
             self.assertTrue(adapter.observe().ambiguous)
             self.assertEqual(fake.requests, before)
         adapter, fake, clock, _, _, _ = self.pending()
@@ -455,7 +453,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         clock.advance(5)
         old = adapter._epoch
         fake.after = lambda *_: adapter._quarantine(dict(components=[], kinds={'power'}, cancelled=False))
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertTrue(adapter.observe().ambiguous)
         self.assertGreater(adapter._epoch.number, old.number)
 
@@ -470,7 +468,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         adapter._quarantine(dict(components=[], kinds={'effect'}, cancelled=False))
         adapter._closed_for_relaxation(pending, clock().mono, through)
         clock.advance(5)
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertTrue(adapter.observe().ambiguous)
 
     def test_suspected_late_write_requarantines_then_recovers_with_persisted_backoff(self):
@@ -501,7 +499,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         # matches the old lost off; coincidence establishes no provenance.
         fake.begin_request = lambda m, r, **k: CompletedRequest(
             lambda: fake.request(m, r, **k))
-        adapter.set_power(False)
+        _call(adapter, 'set_power', False)
         clock.advance(5)
         adapter.tick()
         self.assertFalse(adapter.observe().ambiguous)
@@ -527,7 +525,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
     def test_diagnostic_off_cancels_before_waiting_for_current_effect_evidence(self):
         adapter, fake, clock = self.clear_by_relaxation()
         fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
-        adapter.apply_colours(frame(adapter))
+        _call(adapter, 'apply_colours', frame(adapter))
         fake.state['on']['value'] = False
         clock.advance(5)
         original = fake.request
@@ -553,13 +551,13 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
         effect = adapter.read_effects().items[0].id
         settings = PlaySettings(brightness=79)
-        adapter.play_effect(effect, settings)
-        adapter.apply_colours(frame(adapter, settings=settings))
+        _call(adapter, 'play_effect', effect, settings)
+        _call(adapter, 'apply_colours', frame(adapter, settings=settings))
         self.assertEqual(adapter._intent['effect'], '*Static*')
         clock.advance(5)
         adapter.tick()
         self.assertFalse(adapter.observe().ambiguous)
-        adapter.play_effect(effect, settings)
+        _call(adapter, 'play_effect', effect, settings)
         self.assertNotIn('pixels', adapter._intent)
 
     def test_crash_before_response_classification_preserves_potential_work(self):
@@ -579,7 +577,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.assertTrue(restarted.observe().ambiguous)
             captured.append(restarted)
         fake.before = crash_boundary
-        adapter.set_power(False)
+        _call(adapter, 'set_power', False)
         restarted = captured[0]
         restarted.clock.advance(3600)
         restarted.tick()
@@ -596,7 +594,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         adapter, fake, _ = adapter_fixture()
         warm(adapter)
         fake.recovery_store.save = lambda _: False
-        self.assertRefused('ambiguous-command', lambda: adapter.set_power(False))
+        self.assertRefused('ambiguous-command', lambda: _call(adapter, 'set_power', False))
         self.assertEqual(fake.commands, [])
         self.assertEqual(adapter.dispatch_status().outcome, 'not-sent')
 
@@ -606,7 +604,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.assertIsNone(journal.load())
             adapter, fake, _ = adapter_fixture(recovery_store=journal)
             warm(adapter)
-            adapter.set_power(False)
+            _call(adapter, 'set_power', False)
             saved = journal.load()
             self.assertEqual(saved['work'][0]['target'], {'on': False})
             self.assertEqual(adapter._work, {})  # retirement is in memory only
@@ -619,7 +617,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         save = fake.recovery_store.save
         fake.recovery_store.save = lambda value: save(value) if value['work'] else False
         with patch.object(fake.recovery_store, 'save', wraps=fake.recovery_store.save) as persist:
-            adapter.apply_colours(frame(adapter, settings=PlaySettings(brightness=100)))
+            _call(adapter, 'apply_colours', frame(adapter, settings=PlaySettings(brightness=100)))
         self.assertEqual(persist.call_count, 1)
         self.assertEqual(adapter.dispatch_status().outcome, 'accepted')
         self.assertFalse(adapter.dispatch_status().cancelled)
@@ -640,7 +638,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         save = fake.recovery_store.save
         fake.recovery_store.save = lambda value: save(value) if value['epoch'] is None else False
         fake.fault = 'timeout-after-write'
-        self.assertRefused('ambiguous-command', lambda: adapter.set_power(False))
+        self.assertRefused('ambiguous-command', lambda: _call(adapter, 'set_power', False))
         self.assertEqual(adapter.dispatch_status().outcome, 'uncertain')
         self.assertTrue(adapter.observe().ambiguous)
         self.assertEqual(len(fake.commands), 1)
@@ -653,12 +651,12 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         clock.advance(5)
         adapter._bulk_reconciler = lambda *a, **k: good.samples
         fake.recovery_store.save = lambda _: False
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertTrue(adapter.observe().ambiguous)
         self.assertIn('bulk', adapter._epoch.kinds)
         self.assertTrue(adapter._work)
         fake.recovery_store.save = lambda _: True
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertFalse(adapter.observe().ambiguous)
 
     def test_monitor_survives_reconstruction_without_old_monotonic_time(self):
@@ -675,7 +673,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(restarted.observe().ambiguous)
         self.assertEqual(restarted._suspicions, 1)
         clock.advance(10)
-        restarted.reconcile()
+        _call(restarted, 'reconcile')
         self.assertFalse(restarted.observe().ambiguous)
 
     def test_restore_rejects_wrong_membership_and_untrusted_command_targets(self):
@@ -728,7 +726,7 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
             return pending
         fake.begin_request = delayed
         with patch.object(fake, 'begin_request', wraps=delayed) as sent:
-            self.assertRefused('deadline-exceeded', lambda: adapter.set_power(False, received_at=receipt))
+            self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'set_power', False, received_at=receipt))
         sent.assert_not_called()
         self.assertEqual(adapter.dispatch_status().outcome, 'not-sent')
         self.assertFalse(adapter.observe().ambiguous)
@@ -748,7 +746,7 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
                     clock.advance(2.01)
                     return result
                 fake.recovery_store.save = slow_save
-            self.assertRefused('deadline-exceeded', lambda: adapter.set_power(False))
+            self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'set_power', False))
             self.assertEqual(adapter.dispatch_status().outcome, 'not-sent')
             self.assertEqual(fake.commands, [])
             self.assertFalse(adapter.observe().ambiguous)
@@ -758,7 +756,7 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
         warm(adapter)
         receipt = clock().mono
         clock.advance(3 - MIN_RESPONSE_ALLOWANCE)
-        adapter.set_power(False, received_at=receipt)
+        _call(adapter, 'set_power', False, received_at=receipt)
         self.assertEqual(adapter.dispatch_status().outcome, 'accepted')
         self.assertEqual(len(fake.commands), 1)
 
@@ -766,8 +764,8 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
         adapter, fake, clock = adapter_fixture()
         warm(adapter)
         clock.advance(899.9)
-        adapter.refresh('health')
-        adapter.refresh('layout')
+        _call(adapter, 'refresh', 'health')
+        _call(adapter, 'refresh', 'layout')
         # Move only this cache's successful observation to the age boundary.
         adapter._layout = replace(adapter._layout,
                                   observed=replace(clock(), mono=clock().mono - 899.9))
@@ -777,7 +775,7 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
             clock.advance(.2)
             return result
         fake.recovery_store.save = delayed
-        self.assertRefused('cache-stale', lambda: adapter.set_power(True, colour={'hue': 0, 'sat': 100}))
+        self.assertRefused('cache-stale', lambda: _call(adapter, 'set_power', True, colour={'hue': 0, 'sat': 100}))
         self.assertEqual(adapter.dispatch_status().outcome, 'not-sent')
         self.assertEqual(fake.commands, [])
 
@@ -788,10 +786,10 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
             health = adapter.observe().direct_health
             clock.advance(age - clock().mono)
             if age <= 30:
-                adapter.set_power(False)
+                _call(adapter, 'set_power', False)
                 self.assertEqual(fake.commands[-1].operation, 'off')
             else:
-                self.assertRefused('device-unreachable', lambda: adapter.set_power(False))
+                self.assertRefused('device-unreachable', lambda: _call(adapter, 'set_power', False))
                 self.assertEqual(fake.commands, [])
             self.assertEqual(adapter.observe().direct_health, health)
 
@@ -799,18 +797,18 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
         for surface in ('current', 'effect-list'):
             adapter, fake, _ = adapter_fixture()
             warm(adapter)
-            adapter.apply_colours(frame(adapter))
+            _call(adapter, 'apply_colours', frame(adapter))
             generation = adapter._generation
             before = list(fake.commands)
             fake.current = '*Dynamic*'
-            adapter.refresh(surface)
+            _call(adapter, 'refresh', surface)
             self.assertEqual(adapter._generation, generation)
             self.assertIsNotNone(adapter.read_frame()['frame'])
             self.assertEqual(adapter.read_effects().reason, 'unknown-current')
-            adapter.refresh('current')
+            _call(adapter, 'refresh', 'current')
             self.assertEqual(adapter._generation, generation)
             fake.current = 'Second'
-            adapter.refresh('current')
+            _call(adapter, 'refresh', 'current')
             self.assertGreater(adapter._generation, generation)
             self.assertIsNone(adapter.read_frame()['frame'])
             self.assertEqual(fake.commands, before)
@@ -825,21 +823,21 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
         writes, reads = list(fake.commands), list(fake.requests)
         restarted.tick()
         new_clock.advance(4.999)
-        restarted.reconcile()
+        _call(restarted, 'reconcile')
         self.assertTrue(restarted.observe().ambiguous)
         self.assertEqual(fake.requests, reads)
         new_clock.advance(.001)
         fake.state.pop('hue')
-        restarted.reconcile()
+        _call(restarted, 'reconcile')
         self.assertTrue(restarted.observe().ambiguous)
         fake.state['hue'] = {'value': 0}
-        restarted.reconcile()
+        _call(restarted, 'reconcile')
         self.assertFalse(restarted.observe().ambiguous)
         self.assertEqual(restarted._reconciled['clearance'], 'cleared by relaxation')
         self.assertIsNone(restarted.read_frame()['frame'])
         self.assertEqual(fake.commands, writes)
         fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
-        restarted.set_power(False)
+        _call(restarted, 'set_power', False)
         self.assertEqual(len(fake.commands), len(writes) + 1)
 
     def test_new_process_cannot_infer_abortive_close_from_unreviewed_transport(self):
@@ -900,7 +898,7 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
                 newer.append((adapter._epoch.number, adapter._relax_after))
             return False
         fake.recovery_store.save = fail_clearance
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertEqual(len(newer), 1)
         self.assertGreater(newer[0][0], old_epoch)
         self.assertEqual((adapter._epoch.number, adapter._relax_after), newer[0])
@@ -915,11 +913,11 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
         writes, epoch = list(fake.commands), adapter._epoch.number
         before = list(fake.requests)
         clock.advance(adapter._relax_after - clock().mono - .001)
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertTrue(adapter.observe().ambiguous)
         self.assertEqual(fake.requests, before)
         clock.advance(.001)
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertFalse(adapter.observe().ambiguous)
         for _ in range(3):
             clock.advance(5)
@@ -930,7 +928,7 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
         self.assertEqual(fake.commands, writes)
         self.assertIsNone(adapter.read_frame()['frame'])
         fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
-        adapter.apply_colours(frame(adapter), intent_on=True)
+        _call(adapter, 'apply_colours', frame(adapter), intent_on=True)
         self.assertIsNotNone(adapter.read_frame()['frame'])
 
     def test_running_suspicion_records_foreign_none_without_look(self):
@@ -943,7 +941,7 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
             ends.append(generation)
         adapter._end_playback = ended
         fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
-        adapter.apply_colours(frame(adapter))
+        _call(adapter, 'apply_colours', frame(adapter))
         writes = list(fake.commands)
         fake.state['on']['value'] = False
         clock.advance(5)
@@ -969,7 +967,7 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
         self.assertGreater(adapter._epoch.number, old_epoch)
         self.assertEqual(adapter._relax_after, adapter._last_suspicion_mono + 20)
         clock.advance(max(0, old_deadline - clock().mono))
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertTrue(adapter.observe().ambiguous)
 
     def test_suspicion_epoch_counter_baseline_and_backoff_survive_restart(self):
@@ -1069,11 +1067,14 @@ class RoundEightRegressions(ErrorAssertions, unittest.TestCase):
     clear_by_relaxation = RecoveryTests.clear_by_relaxation
 
     def test_idle_tick_retires_acknowledged_marker_once(self):
-        adapter, fake, _ = adapter_fixture()
+        adapter, fake, clock = adapter_fixture()
         warm(adapter)
-        adapter.set_power(False)
+        _call(adapter, 'set_power', False)
         self.assertTrue(fake.recovery_store.value['work'])
         with patch.object(fake.recovery_store, 'save', wraps=fake.recovery_store.save) as save:
+            adapter.tick()
+            self.assertEqual(save.call_count, 0)
+            clock.advance(3)
             adapter.tick()
             self.assertEqual(fake.recovery_store.value['work'], [])
             self.assertEqual(save.call_count, 1)
@@ -1083,12 +1084,16 @@ class RoundEightRegressions(ErrorAssertions, unittest.TestCase):
     def test_retirement_failure_keeps_durable_marker_and_blocks_output(self):
         for flush in ('tick', 'close'):
             with self.subTest(flush=flush):
-                adapter, fake, _ = adapter_fixture()
+                adapter, fake, clock = adapter_fixture()
                 warm(adapter)
-                adapter.set_power(False)
+                _call(adapter, 'set_power', False)
                 marker = deepcopy(fake.recovery_store.value)
                 fake.recovery_store.save = lambda _: False
-                self.assertRefused('ambiguous-command', getattr(adapter, flush))
+                if flush == 'tick':
+                    clock.advance(3)
+                    self.assertIsNone(adapter.tick())
+                else:
+                    self.assertRefused('ambiguous-command', adapter.close)
                 self.assertEqual(fake.recovery_store.value, marker)
                 self.assertTrue(adapter.observe().ambiguous)
                 self.assertEqual(len(fake.commands), 1)
@@ -1096,12 +1101,12 @@ class RoundEightRegressions(ErrorAssertions, unittest.TestCase):
     def test_close_flushes_acknowledged_marker_and_fences_controls(self):
         adapter, fake, _ = adapter_fixture()
         warm(adapter)
-        adapter.set_power(False)
+        _call(adapter, 'set_power', False)
         self.assertTrue(fake.recovery_store.value['work'])
         adapter.close()
         self.assertEqual(fake.recovery_store.value['work'], [])
         self.assertIsNone(fake.recovery_store.value['monitor'])
-        self.assertRefused('deadline-exceeded', lambda: adapter.set_power(True))
+        self.assertRefused('deadline-exceeded', lambda: _call(adapter, 'set_power', True))
         self.assertEqual(len(fake.commands), 1)
 
     def test_idle_flush_never_discards_an_inflight_dispatch(self):
@@ -1122,7 +1127,7 @@ class RoundEightRegressions(ErrorAssertions, unittest.TestCase):
         self.assertEqual(fake.recovery_store.value['work'], [])
         self.assertTrue(adapter.observe().ambiguous)
         clock.advance(5)
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertFalse(adapter.observe().ambiguous)
         self.assertEqual(adapter._monitor['targets'], [])
 
@@ -1137,7 +1142,7 @@ class RoundEightRegressions(ErrorAssertions, unittest.TestCase):
                 self.assertIsNone(adapter._relax_after)
                 self.assertEqual(adapter._close_through, 0)
                 clock.advance(600)
-                adapter.reconcile()
+                _call(adapter, 'reconcile')
                 self.assertTrue(adapter.observe().ambiguous)
 
     def test_real_journal_clean_close_and_idle_flush_survive_process_exit(self):
@@ -1146,19 +1151,17 @@ import os, sys
 sys.path.insert(0, 'tests')
 from service.adapters.base import AdapterError
 from service.adapters.nanoleaf import RecoveryJournal
-from test_adapter_nanoleaf import adapter_fixture, warm
+from test_adapter_nanoleaf import adapter_fixture, warm, _call
 a, fake, clock = adapter_fixture(recovery_store=RecoveryJournal(sys.argv[1]))
 warm(a)
 if sys.argv[2] == 'uncertain':
     fake.fault = 'timeout-after-write'
-try:
-    a.set_power(False)
-except AdapterError:
-    if sys.argv[2] != 'uncertain':
-        raise
+result = _call(a, 'set_power', False)
+assert result.error == ('ambiguous-command' if sys.argv[2] == 'uncertain' else None)
 if sys.argv[2] == 'close':
     a.close()
 elif sys.argv[2] == 'idle':
+    clock.advance(3)
     a.tick()
 os._exit(0)  # no Python cleanup can make retirement durable for this test
 '''
@@ -1180,7 +1183,7 @@ os._exit(0)  # no Python cleanup can make retirement durable for this test
                 self.assertIsNone(adapter._epoch)
                 self.assertIsNone(adapter._monitor)
                 warm(adapter)
-                adapter.play_effect(adapter.read_effects().items[0].id, PlaySettings())
+                _call(adapter, 'play_effect', adapter.read_effects().items[0].id, PlaySettings())
                 fake.state['on']['value'] = False
                 for _ in range(12):
                     clock.advance(1)
@@ -1247,7 +1250,7 @@ sys.stdin.read()
         entries = []
         adapter._recovery_sink = entries.append
         clock.advance(2)
-        adapter.refresh('current')
+        _call(adapter, 'refresh', 'current')
         self.assertNotEqual(adapter._attempted['current'], adapter._attempted['health'])
         start = clock().mono
         # Drive only the public scheduler, with a genuine uncertain off marker.
@@ -1278,7 +1281,7 @@ sys.stdin.read()
     def test_pixel_only_suspicion_ends_running_playback_without_r4_takeover(self):
         adapter, fake, clock = self.clear_by_relaxation()
         fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
-        adapter.apply_colours(frame(adapter))
+        _call(adapter, 'apply_colours', frame(adapter))
         # Power, brightness and selector still match the running light. Only
         # the reviewed per-panel provider sees the old pixels return.
         target = [[11, 0, 0, 255], [12, 0, 0, 255]]
