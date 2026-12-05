@@ -3,11 +3,11 @@
     "original": "96825eb43",
     "refactor": "892e41c3b",
     "base": "175c5b6",
-    "v2": "0cb0c2f + uncommitted r2 corrections; patch SHA256 in builder report",
+    "v2": "3dec335 + uncommitted r3 corrections; patch SHA256 in builder report",
     "v2_source_sha256": {
-      "service/farbspiel.py": "935102b03b929c35f4d1d1f6e0d321a4093a65ae5dcb90d09a4545215b06b58f",
+      "service/farbspiel.py": "af75fd3a81035a6e5f125be3136cee543b27d2d3c9df114606021d30d2e48fc5",
       "service/farbspiel-page.html": "fa771d0c97423efe4641434fddf51754e4ebbda68e0ea22f7ba798cce4123b4f",
-      "scripts/capture-v2-goldens.py": "7283443a14548ff1430596c95234cce627805899bea8f8c29aff68b965809512"
+      "scripts/capture-v2-goldens.py": "663510ae9d4747aff4f3e9f6497f77610f1f9b87026eff2352ea63b8b7e458d1"
     },
     "command": "python3 -B scripts/capture-v2-goldens.py"
   },
@@ -35051,7 +35051,7 @@
           "old": 168.7,
           "new": 168.8,
           "category": "substantive",
-          "reason": "segment-aware target stops at the shared boundary (\u00a74.2)"
+          "reason": "wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (\u00a73 diagnostic, \u00a74)"
         },
         {
           "field": "down.color.saturation",
@@ -35583,7 +35583,7 @@
           "old": 168.7,
           "new": 168.8,
           "category": "substantive",
-          "reason": "segment-aware target stops at the shared boundary (\u00a74.2)"
+          "reason": "wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (\u00a73 diagnostic, \u00a74)"
         },
         {
           "field": "down.color.saturation",
@@ -36115,7 +36115,7 @@
           "old": 168.7,
           "new": 168.8,
           "category": "substantive",
-          "reason": "segment-aware target stops at the shared boundary (\u00a74.2)"
+          "reason": "wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (\u00a73 diagnostic, \u00a74)"
         },
         {
           "field": "down.color.saturation",
@@ -36575,7 +36575,7 @@
           "old": 168.7,
           "new": 168.8,
           "category": "substantive",
-          "reason": "segment-aware target stops at the shared boundary (\u00a74.2)"
+          "reason": "wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (\u00a73 diagnostic, \u00a74)"
         },
         {
           "field": "down.color.saturation",
@@ -37100,7 +37100,7 @@
           "old": 168.7,
           "new": 168.8,
           "category": "substantive",
-          "reason": "segment-aware target stops at the shared boundary (\u00a74.2)"
+          "reason": "wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (\u00a73 diagnostic, \u00a74)"
         },
         {
           "field": "down.color.saturation",
@@ -37625,7 +37625,7 @@
           "old": 168.7,
           "new": 168.8,
           "category": "substantive",
-          "reason": "segment-aware target stops at the shared boundary (\u00a74.2)"
+          "reason": "wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (\u00a73 diagnostic, \u00a74)"
         },
         {
           "field": "down.color.saturation",
@@ -57365,7 +57365,7 @@
           "old": 168.7,
           "new": 168.8,
           "category": "substantive",
-          "reason": "segment-aware target stops at the shared boundary (\u00a74.2)"
+          "reason": "wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (\u00a73 diagnostic, \u00a74)"
         },
         {
           "field": "down.color.saturation",
@@ -57753,7 +57753,7 @@
           "old": 168.7,
           "new": 168.8,
           "category": "substantive",
-          "reason": "segment-aware target stops at the shared boundary (\u00a74.2)"
+          "reason": "wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (\u00a73 diagnostic, \u00a74)"
         },
         {
           "field": "down.color.saturation",

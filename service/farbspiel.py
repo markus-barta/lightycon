@@ -480,22 +480,27 @@ def interpolate(a, b, weight):
 def track(scene, phase, settings):
     """Return the unrounded ideal colour and whether this track point blends."""
     stops = scene["colours"]
+    pairs = list(zip(stops, stops[1:]))
+    if settings["plays"] == "loop":
+        pairs.append((stops[-1], dict(stops[0], position=stops[0]["position"] + 1)))
+    points = [c["position"] for c in stops]
+    points += [a["position"] + (b["position"]-a["position"])*(1-settings["transition"]/100) for a,b in pairs]
+    points += [b["position"] for _, b in pairs]
     q = phase % 1
     if min(q, 1-q) < 5e-11:
         q = 0.0
     if settings["direction"] == "reverse":
         q = (-q) % 1
+    # Scheduler boundaries round phase to ten decimals (up to 5e-11 error).
+    # Snap in phase space with a small float margin before pingpong doubles it.
+    phases = points if settings["plays"] == "loop" else [v for p in points for v in (p/2, 1-p/2)]
+    q = next((p % 1 for p in phases if abs((q-p+.5) % 1-.5) < 1e-10), q)
     x = q if settings["plays"] == "loop" else 1 - abs(2*q - 1)
     # Snap boundary noise only; rounding every ideal coordinate biases hue
     # half-ties (for example the agreed sea 168.75 -> 168.8 diagnostic).
-    pairs = list(zip(stops, stops[1:]))
     if settings["plays"] == "loop":
-        pairs.append((stops[-1], dict(stops[0], position=stops[0]["position"] + 1)))
         if x < stops[0]["position"] and stops[0]["position"]-x >= 5e-11:
             x += 1
-    points = [c["position"] for c in stops]
-    points += [a["position"] + (b["position"]-a["position"])*(1-settings["transition"]/100) for a,b in pairs]
-    points += [b["position"] for _, b in pairs]
     x = next((p for p in points if abs(x-p) < 5e-11), x)
     if settings["plays"] == "pingpong":
         if x <= stops[0]["position"]:

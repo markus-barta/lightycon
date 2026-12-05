@@ -2,13 +2,14 @@
 
 Generated offline with `python3 -B scripts/capture-v2-goldens.py`.
 Old source: `96825eb43`; refactor: `892e41c3b`; capture base: `175c5b6`.
-V2 source: commit `0cb0c2f` plus the uncommitted r2 corrections; the builder report binds the delivered patch SHA256. Exact source-file SHA256 values are in the manifest provenance.
+V2 source: commit `3dec335` plus the uncommitted r3 corrections; the builder report binds the delivered patch SHA256. Exact source-file SHA256 values are in the manifest provenance.
 
 The immutable v1.1 pin is test evidence only. Production has one v2 engine.
 The full machine-readable manifest, including every unchanged case, is [payloads-v2.json](../tests/fixtures/payloads-v2.json).
 The original input product and old serialized payloads remain in [payloads-v1_1.json](../tests/fixtures/payloads-v1_1.json).
 
 R2 normalizes hue endpoints before rounding the forward difference to four decimals and resolving 180° ties positively. Blend weights within 1e-9 of an endpoint preserve its exact colour form, including CT. Decimal ties, reverse/ping-pong CT hold ends, captured sent status and a two-round scheduler sweep are pinned in [test_farbspiel.py](../tests/test_farbspiel.py).
+R3 snaps stop/hold boundaries in phase space before ping-pong folding can double scheduler rounding error. The sweep covers all CT-stop built-ins at softness 1/2/5/10/25/50/100, offsets 0/45/90/180/240/359, loop/ping-pong and forward/reverse, with rounds 24/60 (still scenes send once).
 
 | Scene | Pairs | Changed / unchanged pairs | Changed / unchanged lamps | Old SHA256 | V2 SHA256 |
 | --- | --- | --- | --- | --- | --- |
@@ -1635,7 +1636,7 @@ Each case records scene, round, offset, brightness, phase and every differing la
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 467, legacy-756: sea, round 48, offset 90, brightness 5, phase 0.75:
-  - `down.color.hue`: `168.7` → `168.8`; substantive: segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.hue`: `168.7` → `168.8`; substantive: wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (§3 diagnostic, §4).
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 468, legacy-756: sea, round 48, offset 90, brightness 5, phase 0.99:
@@ -1660,7 +1661,7 @@ Each case records scene, round, offset, brightness, phase and every differing la
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 474, legacy-756: sea, round 48, offset 90, brightness 80, phase 0.75:
-  - `down.color.hue`: `168.7` → `168.8`; substantive: segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.hue`: `168.7` → `168.8`; substantive: wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (§3 diagnostic, §4).
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 475, legacy-756: sea, round 48, offset 90, brightness 80, phase 0.99:
@@ -1685,7 +1686,7 @@ Each case records scene, round, offset, brightness, phase and every differing la
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 481, legacy-756: sea, round 48, offset 90, brightness 100, phase 0.75:
-  - `down.color.hue`: `168.7` → `168.8`; substantive: segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.hue`: `168.7` → `168.8`; substantive: wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (§3 diagnostic, §4).
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 482, legacy-756: sea, round 48, offset 90, brightness 100, phase 0.99:
@@ -1707,7 +1708,7 @@ Each case records scene, round, offset, brightness, phase and every differing la
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 487, legacy-756: sea, round 48, offset 180, brightness 5, phase 0.5:
-  - `down.color.hue`: `168.7` → `168.8`; substantive: segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.hue`: `168.7` → `168.8`; substantive: wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (§3 diagnostic, §4).
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 488, legacy-756: sea, round 48, offset 180, brightness 5, phase 0.75:
@@ -1731,7 +1732,7 @@ Each case records scene, round, offset, brightness, phase and every differing la
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 494, legacy-756: sea, round 48, offset 180, brightness 80, phase 0.5:
-  - `down.color.hue`: `168.7` → `168.8`; substantive: segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.hue`: `168.7` → `168.8`; substantive: wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (§3 diagnostic, §4).
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 495, legacy-756: sea, round 48, offset 180, brightness 80, phase 0.75:
@@ -1755,7 +1756,7 @@ Each case records scene, round, offset, brightness, phase and every differing la
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 501, legacy-756: sea, round 48, offset 180, brightness 100, phase 0.5:
-  - `down.color.hue`: `168.7` → `168.8`; substantive: segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.hue`: `168.7` → `168.8`; substantive: wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (§3 diagnostic, §4).
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 502, legacy-756: sea, round 48, offset 180, brightness 100, phase 0.75:
@@ -2274,7 +2275,7 @@ Each case records scene, round, offset, brightness, phase and every differing la
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 802, both-lamps-all-offsets: sea, round 24, offset 90, brightness 80, phase 0.75:
-  - `down.color.hue`: `168.7` → `168.8`; substantive: segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.hue`: `168.7` → `168.8`; substantive: wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (§3 diagnostic, §4).
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 803, both-lamps-all-offsets: sea, round 24, offset 90, brightness 80, phase 0.99:
@@ -2293,7 +2294,7 @@ Each case records scene, round, offset, brightness, phase and every differing la
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 807, both-lamps-all-offsets: sea, round 24, offset 180, brightness 80, phase 0.5:
-  - `down.color.hue`: `168.7` → `168.8`; substantive: segment-aware target stops at the shared boundary (§4.2).
+  - `down.color.hue`: `168.7` → `168.8`; substantive: wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (§3 diagnostic, §4).
   - `down.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
   - `up.color.saturation`: `100` → `100.0`; representation: JSON numeric formatting only; equal numeric value.
 - Case 808, both-lamps-all-offsets: sea, round 24, offset 180, brightness 80, phase 0.75:

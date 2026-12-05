@@ -44,7 +44,9 @@ def fields(a, b, prefix="", scene=None):
             and math.isclose(a, b, rel_tol=0, abs_tol=1e-12)):
         return [dict(field=prefix, old=a, new=b, category="float-noise",
                      reason="floating-point arithmetic noise (absolute difference <= 1e-12)")]
-    reason = ("shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2)" if prefix.endswith("transition") else
+    reason = ("wire half-tie rounding: exact hue 168.75 rounds to 168.8; old float undershoot gave 168.7 (§3 diagnostic, §4)" if
+              scene == "sea" and prefix.endswith("color.hue") and a == 168.7 and b == 168.8 else
+              "shared fade horizon clipped at next stop/hold/turn of either lamp (§4.2)" if prefix.endswith("transition") else
               "continuous degree offset and rounded positioned hard boundaries (§3, §4.3)" if scene in ("party", "disco", "nikolaus", "christmas", "halloween", "austria") else
               "segment-aware target stops at the shared boundary (§4.2)")
     return [dict(field=prefix, old=a, new=b, category="substantive", reason=reason)]
@@ -199,7 +201,7 @@ def main():
                 for p in old.PROGRAMS if p["kind"]=="steps" for k in range(len(p["colours"]))
                 if k/len(p["colours"]) != new.PROGRAM_BY_ID[p["id"]]["colours"][k]["position"]]
     result = dict(provenance=dict(original="96825eb43",refactor="892e41c3b",base="175c5b6",
-                                 v2="0cb0c2f + uncommitted r2 corrections; patch SHA256 in builder report",
+                                 v2="3dec335 + uncommitted r3 corrections; patch SHA256 in builder report",
                                  v2_source_sha256={path:hashlib.sha256((ROOT/path).read_bytes()).hexdigest()
                                                    for path in ("service/farbspiel.py", "service/farbspiel-page.html", "scripts/capture-v2-goldens.py")},
                                  command="python3 -B scripts/capture-v2-goldens.py"),
@@ -208,12 +210,13 @@ def main():
     (ROOT/"tests/fixtures/payloads-v2.json").write_text(json.dumps(result,indent=2,ensure_ascii=True)+"\n")
     lines=["# V2 wire capture diff", "", "Generated offline with `python3 -B scripts/capture-v2-goldens.py`.",
            "Old source: `96825eb43`; refactor: `892e41c3b`; capture base: `175c5b6`.",
-           "V2 source: commit `0cb0c2f` plus the uncommitted r2 corrections; the builder report binds the delivered patch SHA256. Exact source-file SHA256 values are in the manifest provenance.",
+           "V2 source: commit `3dec335` plus the uncommitted r3 corrections; the builder report binds the delivered patch SHA256. Exact source-file SHA256 values are in the manifest provenance.",
            "", "The immutable v1.1 pin is test evidence only. Production has one v2 engine.",
            "The full machine-readable manifest, including every unchanged case, is [payloads-v2.json](../tests/fixtures/payloads-v2.json).",
            "The original input product and old serialized payloads remain in [payloads-v1_1.json](../tests/fixtures/payloads-v1_1.json).",
            "",
            "R2 normalizes hue endpoints before rounding the forward difference to four decimals and resolving 180° ties positively. Blend weights within 1e-9 of an endpoint preserve its exact colour form, including CT. Decimal ties, reverse/ping-pong CT hold ends, captured sent status and a two-round scheduler sweep are pinned in [test_farbspiel.py](../tests/test_farbspiel.py).",
+           "R3 snaps stop/hold boundaries in phase space before ping-pong folding can double scheduler rounding error. The sweep covers all CT-stop built-ins at softness 1/2/5/10/25/50/100, offsets 0/45/90/180/240/359, loop/ping-pong and forward/reverse, with rounds 24/60 (still scenes send once).",
            "", "| Scene | Pairs | Changed / unchanged pairs | Changed / unchanged lamps | Old SHA256 | V2 SHA256 |",
            "| --- | --- | --- | --- | --- | --- |"]
     for pid,s in summaries.items():

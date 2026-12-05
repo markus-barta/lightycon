@@ -80,7 +80,7 @@ class LegacyPayloadTests(unittest.TestCase):
         self.assertEqual(capture.counts([same,formatting,noise,formatting+noise,changed,changed+noise]),
                          dict(changed=2,unchanged=4,identical=1,representation_only=1,float_noise_only=2))
         manifest = json.loads((ROOT / "tests/fixtures/payloads-v2.json").read_text())
-        self.assertIn("0cb0c2f", manifest["provenance"]["v2"])
+        self.assertIn("3dec335", manifest["provenance"]["v2"])
         for path, digest in manifest["provenance"]["v2_source_sha256"].items():
             self.assertEqual(hashlib.sha256((ROOT/path).read_bytes()).hexdigest(), digest)
         for pid, summary in manifest["summaries"].items():
@@ -2165,6 +2165,11 @@ class V2ContractTests(unittest.TestCase):
         payload=f.step_payloads(pingpong,10833/20000)["down"]
         self.assertEqual(payload["color_temp"],200)
         self.assertNotIn("color",payload)
+        pingpong=play_settings(program="nikolaus",round=24,transition=1,plays="pingpong",offset=240)
+        payload=f.step_payloads(pingpong,16/24)["down"]
+        self.assertEqual(payload.get("color_temp"),370)
+        self.assertNotIn("color",payload)
+        self.assertAlmostEqual(payload["transition"],.0004)
         self.c.configure(dict(reverse,contract_version=2))
         self.c.start()
         self.clock.now=1
@@ -2175,11 +2180,12 @@ class V2ContractTests(unittest.TestCase):
     def test_ct_scheduler_sweep_never_sends_endpoint_hs_approximations(self):
         # Fixed xy-srgb-d65-v1 endpoint vectors, independently calculated.
         approximations=((299.0,2.428414),(28.4,18.511995),(30.3,65.002996))
+        programs=tuple(p["id"] for p in f.PROGRAMS if any("ct" in c for c in p["colours"]))
         hits=[]
         total=0
         for pid,soft,plays,direction,offset,period in itertools.product(
-                ("nikolaus","new-year","austria"),(25,50,100),("loop","pingpong"),
-                ("forward","reverse"),(0,45,90),(24,60)):
+                programs,(1,2,5,10,25,50,100),("loop","pingpong"),
+                ("forward","reverse"),(0,45,90,180,240,359),(24,60)):
             clock=Clock()
             client=Client(clock)
             c=f.Controller(client,self.root,clock)
@@ -2192,6 +2198,14 @@ class V2ContractTests(unittest.TestCase):
                 c.tick()
                 c.dirty=False
                 wait=c._wait_timeout()
+                if f.PROGRAM_BY_ID[pid]["kind"]=="still":
+                    self.assertIsNone(wait)
+                    self.assertEqual(len(client.sent),2)
+                    for (_,_,payload),stop in zip(client.sent,f.PROGRAM_BY_ID[pid]["colours"]):
+                        if "ct" in stop:
+                            self.assertEqual(payload.get("color_temp"),stop["ct"])
+                            self.assertNotIn("color",payload)
+                    break
                 self.assertIsNotNone(wait)
                 clock.now+=max(wait,1e-6)
             for _,_,payload in client.sent:
@@ -2200,7 +2214,7 @@ class V2ContractTests(unittest.TestCase):
                 if colour and any(abs((colour["hue"]-h+180)%360-180)<=.1
                                   and abs(colour["saturation"]-s)<2e-6 for h,s in approximations):
                     hits.append((pid,soft,plays,direction,offset,period,payload))
-        self.assertGreater(total,20000)
+        self.assertGreater(total,100000)
         self.assertEqual(hits,[])
 
     def test_uneven_holds_loop_wrap_and_pingpong_endpoints(self):
