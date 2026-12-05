@@ -2,17 +2,20 @@
 
 from copy import deepcopy
 from dataclasses import replace
+import inspect
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from service.adapters.base import Adapter, AdapterConfig, AdapterError, DispatchContext, DispatchResult, Moment, revision
-from service.adapters.ha_recovery import HARecoveryJournal
-from service.adapters.home_assistant import HomeAssistantAdapter, HomeAssistantClient
+from service.adapters.ha_recovery import HARecoveryFile, HARecoveryJournal
+from service.adapters.home_assistant import HomeAssistantAdapter, HomeAssistantClient, HTTPReply
+from service.adapters.lametric_sky_ha import LaMetricSkyHAAdapter
 from fakes.ha_fake import MemoryRecoveryStore
 from ha_test_support import bounded_abort_tests
 from test_adapter_ha_shared import fixture, frame
@@ -40,6 +43,30 @@ def cleared_fixture(**kwargs):
 
 
 class InterfaceV2Tests(unittest.TestCase):
+    def test_mutator_signatures_expose_keyword_context_and_original_arguments(self):
+        for sky in (False, True):
+            adapter, client, core, clock = fixture(sky=sky)
+            calls = (
+                ("refresh", ("health",), {}),
+                ("apply_colours", (frame(adapter),), {}),
+                ("play_effect", ("invalid", frame(adapter).settings), {}),
+                ("set_power", (False,), dict(stop=True, brightness=100)),
+                ("pairing_start", (), {}),
+                ("reconcile", (), dict(epoch=1)),
+                ("publish_frame", ({},), {}),
+            )
+            for name, args, kwargs in calls:
+                with self.subTest(sky=sky, method=name):
+                    signature = inspect.signature(getattr(adapter, name))
+                    parameter = signature.parameters["context"]
+                    self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+                    self.assertIsNone(parameter.default)
+                    bound = signature.bind(*args, context=context(adapter), **kwargs)
+                    self.assertIsInstance(bound.arguments["context"], DispatchContext)
+                    unbound = inspect.signature(getattr(type(adapter), name))
+                    self.assertEqual(next(iter(unbound.parameters)), "self")
+                    self.assertIn("context", unbound.parameters)
+
     def test_all_mutators_require_context_and_return_classified_results(self):
         for sky in (False, True):
             adapter, client, core, clock = fixture(sky=sky)
@@ -187,6 +214,67 @@ class InterfaceV2Tests(unittest.TestCase):
 
 
 class ReviewRegressions(unittest.TestCase):
+    def test_missing_or_corrupt_recovery_journal_projects_quarantine_and_refuses_output(self):
+        for sky in (False, True):
+            for kind in ("missing", "corrupt"):
+                with self.subTest(sky=sky, journal=kind), tempfile.TemporaryDirectory() as directory:
+                    adapter, old, core, clock = fixture(sky=sky)
+                    path = Path(directory) / "ha-recovery.json"
+                    if kind == "corrupt":
+                        path.write_bytes(b"not-json")
+                        path.chmod(0o600)
+                    client = HomeAssistantClient(old.binding, core, clock=clock, budget=old._budget,
+                        recovery_store=HARecoveryFile(path), observe_recovery=core.observe_recovery,
+                        dedicated_user="reference_user")
+                    other = (LaMetricSkyHAAdapter(adapter.config, ha=client, clock=clock) if sky else
+                             HomeAssistantAdapter(adapter.config, client, clock=clock))
+                    self.assertTrue(client.recovery.failed)
+                    epoch = other.snapshot().quarantine.epoch
+                    self.assertGreaterEqual(epoch, 1)
+                    core.qualifying_reports = True
+                    clock.advance(10000)
+                    refresh(other)
+                    self.assertTrue(other.observe().ambiguous)
+                    self.assertEqual(other.truth().state, "offline")
+                    self.assertEqual(other.truth().connection["blocked"], "ambiguous-command")
+                    for action in (lambda: other.apply_colours(frame(other), context=context(other)),
+                                   lambda: other.set_power(False, context=context(other))):
+                        result = action()
+                        self.assertEqual((result.outcome, result.error, result.quarantine_epoch),
+                                         ("not-sent", "ambiguous-command", epoch))
+                    self.assertIsNone(other.read_frame()["frame"])
+                    self.assertEqual(core.calls, [])
+                    if kind == "corrupt":
+                        self.assertEqual(path.read_bytes(), b"not-json")
+                    else:
+                        self.assertFalse(path.exists())
+
+    def test_relaxation_requires_verified_closure_for_every_pending_dispatch(self):
+        adapter, client, core, clock = fixture()
+        exchange = uncertain(adapter, client, core, clock)
+        unclosed = next(iter(client.recovery.value["pending"]))
+        # Another dispatch is closed; that cannot stand in for this one.
+        client.recovery.mark("closed-reference", "turn_on", dict(entity_id=list(client.binding.entities)))
+        client._closed_dispatches["closed-reference"] = clock().mono
+        exchange.reply = HTTPReply(200, [])
+        exchange.completed_mono = clock().mono
+        exchange.done.set()
+        client.drain_replies()
+        self.assertEqual(client._drains, {})
+        self.assertNotIn(unclosed, client._closed_dispatches)
+        self.assertEqual(set(client._closed_dispatches), {"closed-reference"})
+        pending = deepcopy(client.recovery.value["pending"])
+        core.qualifying_reports = True
+        clock.advance(client.binding.profile.window)
+        # Call directly: an incidental KeyError is a failure, not a refusal.
+        with patch.object(client, "_device_evidence", wraps=client._device_evidence) as observe:
+            evidence = client.relaxed_observation(client.recovery.value["epoch"],
+                deadline=clock().mono + 10, is_current=lambda: True)
+        self.assertIsNone(evidence)
+        observe.assert_not_called()
+        self.assertEqual(client.recovery.value["pending"], pending)
+        self.assertTrue(adapter.observe().ambiguous)
+
     def test_hue_guard_only_provider_cannot_bind_select_or_dispatch(self):
         adapter, old, core, clock = profiled("hue")
         client = HomeAssistantClient(old.binding, core, clock=clock, budget=old._budget,
@@ -255,6 +343,52 @@ class BackoffTests(unittest.TestCase):
         result = refresh(adapter)
         self.assertIsNone(result.error)
         self.assertTrue(adapter.observe().ambiguous)
+
+    def test_unchanged_control_matching_old_command_is_not_a_new_transition(self):
+        adapter, client, core, clock = fixture()
+        uncertain(adapter, client, core, clock, done=True)
+        core.qualifying_reports = True
+        clock.advance(client.binding.profile.window)
+        self.assertIsNone(refresh(adapter).error)
+        self.assertFalse(adapter.observe().ambiguous)
+        record = deepcopy(client.recovery.value["cleared"])
+        epoch = record["epoch"]
+        # A newer intent differs, while the observation still equals the
+        # clearance baseline and matches the unconsumed old command.
+        result = adapter.apply_colours(frame(adapter, dict(hue=120, sat=100)), context=context(adapter))
+        self.assertIsNone(result.error)
+        core.state(0, hs_color=[90, 100])
+        entity = client.binding.entities[0]
+        state = core._states[entity]
+        self.assertEqual(client._control(record["baseline"][entity]), client._control(state))
+        command = record["commands"][0]
+        self.assertTrue(client._matches(command["service"], command["body"], state))
+        self.assertFalse(client._matches(*client._intent[entity], state))
+        check = lambda: client.suspected_late_write(deadline=clock().mono + 10, is_current=lambda: True)
+        for _ in range(2):
+            self.assertFalse(check())
+        self.assertEqual(client.recovery.value["epoch"], epoch)
+        self.assertEqual(client.recovery.value["incidents"], [])
+        self.assertEqual(client.recovery.value["cleared"]["commands"], record["commands"])
+        # A real intervening transition makes the same old command eligible.
+        core.availability(0, "off")
+        self.assertFalse(check())
+        core.availability(0, "on")
+        with self.assertLogs("service.adapters.home_assistant", level="WARNING"):
+            self.assertTrue(check())
+        self.assertEqual(client.recovery.value["epoch"], epoch + 1)
+
+    def test_idle_adapter_suspicion_skips_foreign_callback(self):
+        for sky in (False, True):
+            with self.subTest(sky=sky):
+                ended = []
+                adapter, client, core, clock = cleared_fixture(sky=sky, ended=ended)
+                self.assertIsNone(adapter.read_frame()["frame"])
+                with self.assertLogs("service.adapters.home_assistant", level="WARNING"):
+                    self.suspect(adapter, core)
+                self.assertEqual(ended, [])
+                self.assertIsNone(adapter.read_frame()["frame"])
+                self.assertTrue(client.recovery.value["quarantined"])
 
     def test_suspicion_without_pending_dispatch_recovers_and_deduplicates(self):
         adapter, client, core, clock = cleared_fixture()

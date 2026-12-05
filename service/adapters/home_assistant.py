@@ -16,6 +16,7 @@ from collections import deque
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from functools import wraps
+from inspect import Parameter, signature
 import logging
 import hashlib
 import http.client
@@ -773,8 +774,13 @@ class HomeAssistantClient:
 
     @property
     def recovery_capable(self):
+        return not self.recovery.failed and self._binding_reviewed
+
+    @property
+    def _binding_reviewed(self):
+        """Binding eligibility independent of the recovery journal's health."""
         user = self.dedicated_user
-        return (not self.recovery.failed and user == self._bound_user and isinstance(user, str)
+        return (user == self._bound_user and isinstance(user, str)
                 and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", user) is not None
                 and self.binding.bound
                 and (callable(self._hue_recovery) if self.binding.profile.observation_rule == "direct-hue" else
@@ -1685,6 +1691,9 @@ def _mutation(*, passive=False):
                     cancelled=operation.cancelled or sent, components=parts)
             finally:
                 self._operations.current = previous
+        original = signature(method)
+        run.__signature__ = original.replace(parameters=[*original.parameters.values(),
+            Parameter("context", Parameter.KEYWORD_ONLY, default=None, annotation=DispatchContext)])
         return run
     return decorate
 
@@ -1736,8 +1745,8 @@ class HomeAssistantAdapter:
         self._intent_serial = 0
         client._recovery_event_drain = self._drain_recovery_events
         recovery = getattr(client, "recovery", None)
-        if recovery is not None and not recovery.failed:
-            self._quarantine_epoch = recovery.value["epoch"]
+        if recovery is not None and (not recovery.failed or client._binding_reviewed):
+            self._quarantine_epoch = max(1, recovery.value["epoch"]) if recovery.failed else recovery.value["epoch"]
             if recovery.failed or recovery.value["pending"] or recovery.value["quarantined"]:
                 self._obs = replace(self._obs, ambiguous=True)
                 # Startup cannot reuse a previous process's close/timing state.
