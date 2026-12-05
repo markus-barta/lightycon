@@ -835,17 +835,65 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
     def test_real_tls_loopback_complete_response_peer_sees_graceful_eof(self):
         self._loopback_abort(tls=True, abort=False)
 
+    def test_abort_flag_overrides_graceful_close_after_shutdown_eof(self):
+        local, peer = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(peer.close)
+        local.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        exchange = _Exchange()
+        exchange.sock, exchange.socket_descriptor = local, local.fileno()
+        exchange.linger_verified = True
+        linger_options = []
+        socket_option = socket.socket.setsockopt
+        def option(sock, level, name, value):
+            if level == socket.SOL_SOCKET and name == socket.SO_LINGER:
+                linger_options.append(struct.unpack("ii", value))
+            return socket_option(sock, level, name, value)
+        class Done:
+            def wait(inner, timeout):
+                self.assertTrue(exchange.cancelled.is_set())
+                self.assertEqual(local.recv(1), b"")
+                # Model a reader treating shutdown EOF as a complete reply.
+                exchange._close(graceful=True)
+                return True
+        exchange.done = Done()
+        with patch("socket.socket.setsockopt", option):
+            exchange.abort()
+        self.assertEqual(linger_options, [])
+        self.assertTrue(exchange.closed_verified)
+        self.assertFalse(exchange.abort_fallback)
+
     def test_real_tls_abort_wakes_backpressured_writer_without_fallback(self):
+        self._backpressured_tls_abort(loopback=False)
+
+    def test_real_tls_loopback_backpressured_abort_peer_sees_rst(self):
+        self._backpressured_tls_abort(loopback=True)
+
+    def _backpressured_tls_abort(self, *, loopback):
         server_context, client_context = self._tls_contexts()
         client_context.sslsocket_class = _AbortableSSLSocket
-        local, remote = socket.socketpair()
+        if loopback:
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.addCleanup(listener.close)
+            try:
+                listener.bind(("127.0.0.1", 0))
+            except PermissionError as exc:
+                if os.environ.get("CI") or exc.errno not in (errno.EPERM, errno.EACCES):
+                    raise
+                self.skipTest("sandbox denies TCP loopback bind; deterministic socketpair abort test runs")
+            listener.listen(1)
+            listener.settimeout(3)
+            local = socket.create_connection(listener.getsockname(), timeout=3)
+            remote = listener.accept()[0]
+        else:
+            local, remote = socket.socketpair()
         self.addCleanup(local.close)
         self.addCleanup(remote.close)
         local.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         local.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
         local.settimeout(33)
         release, waiting = threading.Event(), threading.Event()
-        errors, cancelled = [], []
+        errors, cancelled, closures, write_abort_flags = [], [], [], []
         def serve():
             try:
                 with server_context.wrap_socket(remote, server_side=True) as sock:
@@ -855,8 +903,15 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
                     # queued bytes without the peer generating its own alert.
                     with socket.socket(fileno=sock.detach()) as raw:
                         raw.settimeout(3)
-                        while raw.recv(65536):
-                            pass
+                        while True:
+                            try:
+                                block = raw.recv(65536)
+                            except ConnectionResetError:
+                                closures.append("reset")
+                                break
+                            if not block:
+                                closures.append("eof")
+                                break
             except BaseException as exc:
                 errors.append(type(exc).__name__)
         peer = threading.Thread(target=serve)
@@ -869,6 +924,14 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
             exchange.sock, exchange.socket_descriptor = wire, wire.fileno()
             exchange.linger_verified = wire.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8) == struct.pack("ii", 1, 0)
             wire._exchange = exchange
+            ssl_send = ssl.SSLSocket.send
+            def send(sock, *args):
+                # Observe entry into OpenSSL without replacing the production
+                # cancellation guard. Queued bytes may drain after abort, but
+                # no new write may reach OpenSSL after the flag is set.
+                if sock is wire:
+                    write_abort_flags.append(exchange.cancelled.is_set())
+                return ssl_send(sock, *args)
             def write():
                 exchange.worker_ident = threading.get_ident()
                 try:
@@ -883,7 +946,7 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
                 if any(key.events & selectors.EVENT_WRITE for key in selector.get_map().values()):
                     waiting.set()
                 return select_ready(selector, timeout)
-            with patch.object(selectors.DefaultSelector, "select", wait):
+            with patch.object(selectors.DefaultSelector, "select", wait), patch.object(ssl.SSLSocket, "send", send):
                 worker = threading.Thread(target=write)
                 worker.start()
                 self.assertTrue(waiting.wait(3))
@@ -900,6 +963,14 @@ class AbortTests(ErrorAssertions, unittest.TestCase):
         self.assertFalse(peer.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(cancelled, [True])
+        self.assertEqual(set(write_abort_flags), {False})
+        if loopback:
+            self.assertEqual(closures, ["reset"])
+        else:
+            # AF_UNIX has no TCP reset contract. Linux may report ECONNRESET
+            # while macOS reports EOF after the same abortive close.
+            self.assertEqual(len(closures), 1)
+            self.assertIn(closures[0], ("reset", "eof"))
 
     def _tls_contexts(self):
         # PUBLIC TEST MATERIAL: this committed self-signed certificate/key pair

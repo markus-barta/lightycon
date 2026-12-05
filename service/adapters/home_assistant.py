@@ -210,8 +210,11 @@ class _Exchange:
     def _close(self, *, graceful=False):
         with self._close_lock:
             sock = self.sock
+            # SHUT_RD can turn a pending read into EOF. A later successful
+            # parse must never override an abort already requested here.
+            abortive = self.cancelled.is_set() or not graceful
             try:
-                if graceful and sock is not None and not self.cancelled.is_set():
+                if sock is not None and not abortive:
                     # Serialize normal completion with abort. Only a fully
                     # consumed exchange turns off its crash-abort policy.
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0))
