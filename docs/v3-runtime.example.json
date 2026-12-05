@@ -10,7 +10,7 @@
         {"mac": "02:00:00:00:00:02"}
       ],
       "physical_outputs": ["reference-upper", "reference-lower"],
-      "listed_only": false,
+      "listed_only": true,
       "house_enabled": false
     },
     {

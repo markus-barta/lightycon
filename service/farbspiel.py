@@ -1239,7 +1239,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_error(self, code, message=None, explain=None):
         if getattr(self.server, "v3_runtime", None) is not None:
-            self.reply_v3(dict(error="bad-request"), 400 if code == 414 else code)
+            # Older parsers can fail before replacing their HTTP/0.9 default,
+            # which would suppress the status line and headers of this error.
+            if self.request_version == "HTTP/0.9":
+                self.request_version = "HTTP/1.0"
+            self.reply_v3(dict(error="bad-request"), 400 if code in (414, 431, 505) else code)
             return
         self.reply(dict(error="bad_request"), code)
 
@@ -1277,7 +1281,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             remaining = 3 if deadline is None else deadline - self.server.v3_runtime.clock().mono
             if remaining <= 0:
-                body, code = b'{"error":"deadline-exceeded"}', 503
+                # Acceptance has already happened. A slow reply must preserve
+                # that result; 503 deadline-exceeded means pre-acceptance only.
                 remaining = .01
             self.connection.settimeout(remaining)
             self.send_response(code)

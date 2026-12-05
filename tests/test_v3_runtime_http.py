@@ -283,7 +283,7 @@ class InProcessCompositionTests(unittest.TestCase):
         ha_authority = files.root / "ha-authority"
         ha_authority.write_bytes(b"synthetic-ha-authority")
         os.chmod(ha_authority, 0o600)
-        rows = [support.light(), support.light("panels", "nanoleaf", index=2),
+        rows = [support.light(listed=True), support.light("panels", "nanoleaf", index=2),
                 support.light("strip", "wled", index=3), support.light("via-ha", "wled", route="ha", index=4)]
         rows[1].update(credential_file=str(authority), options=dict(panels=[11, 12]))
         rows[3].update(credential_file=str(ha_authority),
@@ -374,7 +374,7 @@ class LoopbackTests(unittest.TestCase):
         nano_file = self.files.root / "nano-authority"
         nano_file.write_bytes(nanoleaf.load())
         os.chmod(nano_file, 0o600)
-        rows = [support.light(), support.light("panels", "nanoleaf", index=2),
+        rows = [support.light(listed=True), support.light("panels", "nanoleaf", index=2),
                 support.light("strip", "wled", index=3), support.light("via-ha", "wled", route="ha", index=4)]
         rows[1].update(endpoint=nano_server.endpoint, credential_file=str(nano_file), options=dict(panels=[11, 12]))
         rows[2].update(endpoint=wled_server.endpoint)

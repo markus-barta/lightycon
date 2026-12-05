@@ -35,7 +35,7 @@ class Files:
         self.state = self.root / "state"
         self.state.mkdir(mode=0o700)
         self.path = self.root / "config.json"
-        self.value = dict(lights=[light(), light("strip", "wled", index=2)])
+        self.value = dict(lights=[light(listed=True), light("strip", "wled", index=2)])
         self.environ = {v3.SWITCH: "1", v3.CONFIG: str(self.path), v3.STATE: str(self.state)}
 
     def write(self, value=None, *, raw=None):
@@ -210,7 +210,7 @@ class ConfigurationTests(unittest.TestCase):
         base = dict(lights=[light(), row])
         config = self.files.config(base)
         self.assertTrue(config.lights[1].ha_binding.bound)
-        for ha in (None, {}, dict(row["ha"], reviewed=False), dict(row["ha"], profile="unknown"),
+        for ha in (None, {},
                    dict(row["ha"], entities=[]), dict(row["ha"], entities=["all"]),
                    dict(row["ha"], entities=["light.reference"] * 2),
                    dict(row["ha"], token="inline")):
@@ -408,7 +408,11 @@ class SchedulerTests(unittest.TestCase):
         self.adapter.skip = False
         self.clock.advance(1)
         self.runtime.scheduler.work("strip")
-        self.assertEqual(self.adapter.observe().direct_health, 1)
+        self.assertEqual(self.adapter.observe().direct_health, 0)
+        self.clock.advance(4)
+        for _ in range(4):
+            self.runtime.scheduler.work("strip")
+        self.assertEqual(self.adapter.observe().direct_health, 5)
 
     def test_reconcile_stopped_offline_epoch_and_relaxation_without_qualifies(self):
         self.adapter.quarantine = QuarantineState(7, "direct", ("output:0",), (1,), "opaque")
@@ -486,10 +490,10 @@ class InertTests(unittest.TestCase):
     def test_optional_modules_absent_are_visible_unsupported_without_io(self):
         files = Files()
         self.addCleanup(files.close)
-        files.value["lights"] = [light(), light("area", "hue", index=2), light("sky", "lametric-sky", index=3)]
+        files.value["lights"] = [light(listed=True), light("area", "hue", index=2), light("sky", "lametric-sky", index=3)]
         runtime = v3.Runtime(files.config(), producer=farbspiel)
         self.addCleanup(runtime.close)
-        self.assertEqual([entry["state"] for entry in runtime.api.status()["lights"]], ["unsupported"] * 3)
+        self.assertEqual([entry["state"] for entry in runtime.api.status()["lights"]], ["listed-only", "unsupported", "unsupported"])
         self.assertFalse((files.state / "lights").exists())
 
 
