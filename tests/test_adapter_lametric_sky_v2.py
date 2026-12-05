@@ -142,6 +142,24 @@ class InterfaceV2Tests(SkyFixture, unittest.TestCase):
         self.assertFalse(adapter._run_active)
         self.assertIsNone(adapter.read_frame()["frame"])
 
+    def test_wrong_epoch_after_recovery_window_keeps_quarantine(self):
+        adapter, quarantine = self.uncertain_off()
+        self.clock.advance(5)
+        before = adapter.snapshot(), deepcopy(adapter._state.data), list(self.fake.commands)
+        result = adapter.reconcile(epoch=quarantine.epoch + 1, context=self.context())
+        self.assertEqual((result.outcome, result.error, result.quarantine_epoch, result.components, result.frame),
+                         ("not-sent", "ambiguous-command", quarantine.epoch, (), None))
+        self.assertEqual((adapter.snapshot(), adapter._state.data, self.fake.commands), before)
+        self.assertEqual(adapter.snapshot().quarantine, quarantine)
+        self.assertIsNone(adapter.snapshot().reconciliation)
+        self.assertIsNone(adapter.read_frame()["frame"])
+        # A matching call can clear immediately: the refusal above was not
+        # caused by an unelapsed recovery window or another recovery guard.
+        cleared = adapter.reconcile(epoch=quarantine.epoch, context=self.context())
+        self.assertEqual((cleared.outcome, cleared.error), ("accepted", None))
+        self.assertIsNone(adapter.snapshot().quarantine)
+        self.assertEqual(adapter.snapshot().reconciliation.epoch, quarantine.epoch)
+
     def test_old_relaxation_record_cannot_clear_a_new_a9_epoch(self):
         adapter, quarantine = self.uncertain_off()
         self.clock.advance(5)
@@ -293,6 +311,38 @@ class InterfaceV2Tests(SkyFixture, unittest.TestCase):
         self.assertEqual(len(self.fake.packets), 1)
         self.assertIsNone(result.frame)
         self.assertIsNone(adapter.read_frame()["frame"])
+
+    def test_stop_after_frame_publication_fences_returned_acceptance(self):
+        adapter = self.ready()
+        dispatch_result = adapter._dispatch_result
+        stops = []
+        def stop_after_publication(operation, *, error, value):
+            if operation["published_frame"] is not None:
+                self.assertIsNone(error)
+                self.assertEqual(adapter.read_frame()["frame"], value)
+                self.assertIsNotNone(value)
+                self.assertTrue(adapter._run_active)
+                # Stop cancels locally even without a receipt for device I/O.
+                # This lands after publication and before result construction.
+                before = adapter.snapshot().generation, list(self.fake.commands)
+                stopped = adapter.set_power(False, stop=True)
+                stops.append(stopped)
+                self.assertEqual((stopped.outcome, stopped.error, stopped.cancelled),
+                                 ("not-sent", "deadline-exceeded", True))
+                self.assertGreater(adapter.snapshot().generation, before[0])
+                self.assertEqual(self.fake.commands, before[1])
+                self.assertIsNone(adapter.read_frame()["frame"])
+            return dispatch_result(operation, error=error, value=value)
+        with patch.object(adapter, "_dispatch_result", side_effect=stop_after_publication):
+            result = adapter.apply_colours(self.frame(), context=self.context())
+        self.assertEqual(len(stops), 1)
+        self.assertEqual((result.outcome, result.error, result.cancelled, result.components),
+                         ("accepted", "deadline-exceeded", True, ("accepted", "accepted")))
+        self.assertEqual(len(self.fake.packets), 1)
+        self.assertIsNone(result.frame)
+        self.assertIsNone(adapter.read_frame()["frame"])
+        self.assertFalse(adapter._run_active)
+        self.assertIsNone(adapter.snapshot().quarantine)
 
     def test_old_failed_completion_cannot_erase_a_new_reentrant_accepted_frame(self):
         adapter = self.ready()
