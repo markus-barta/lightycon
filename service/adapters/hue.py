@@ -11,6 +11,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, ROUND_HALF_EVEN
+from functools import wraps
 import colorsys
 import fcntl
 import http.client
@@ -30,10 +31,11 @@ import weakref
 from urllib.parse import urlsplit
 
 from .base import (
-    AdapterConfig, AdapterError, ColourFrame, Effects, GUARD_VALID_SECONDS,
+    Adapter, AdapterConfig, AdapterError, AdapterSnapshot, ColourFrame, DispatchContext,
+    DispatchRecord, DispatchResult, Effects, GUARD_VALID_SECONDS,
     Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_RAW_BYTES, Moment, PairingReply,
-    PlaySettings, RouteObservation, Sample, Support, canonical_bytes,
-    capabilities, connection_truth, fresh, require_fits, revision, valid_text,
+    PlaySettings, QuarantineState, ReconciliationSnapshot, RouteObservation, Sample, Support, canonical_bytes,
+    capabilities, connection_truth, fresh, public_times, require_fits, revision, valid_text,
 )
 
 
@@ -144,8 +146,8 @@ class ClipReply:
 
 
 @dataclass(frozen=True)
-class HueDispatch:
-    """Value-free adapter/controller result, separate from the HTTP error word.
+class _DispatchAccounting:
+    """Private operation/journal accounting; controllers consume DispatchResult.
 
     Counts include every dispatched batch component, including uncertain work.
     This is internal evidence, never a public sent-frame receipt.
@@ -160,12 +162,48 @@ class HueDispatch:
     partial: int = 0
     serial: int = 0
     end_reason: str | None = None
+    components: tuple[str, ...] = ()
+    generation: int | None = None
 
 
-class HueCommandError(AdapterError):
+class _CommandFailure(AdapterError):
     def __init__(self, word, dispatch):
         super().__init__(word)
         self.dispatch = dispatch
+
+
+def _mutation(*, passive=False):
+    """Keep private transport failures and accounting inside the v2 boundary."""
+    def decorate(method):
+        @wraps(method)
+        def call(self, *args, context=None, **kwargs):
+            if not passive and self.config.listed_only:
+                return self._result("not-sent", error="listed-only")
+            on = args[0] if args else kwargs.get("on")
+            stopping = method.__name__ == "set_power" and (kwargs.get("stop") is True or on is False)
+            previous = getattr(self._calls, "active", None)
+            operation = dict(context=context, dispatch=None, cancelled=stopping,
+                             generation=self._generation)
+            self._calls.active = operation
+            try:
+                if stopping:
+                    stopped = self.cancel()
+                    if stopped.error:
+                        return stopped
+                self._check_context(context)
+                value = method(self, *args, context=context, **kwargs)
+                self._check_context(context)
+                return self._completion(operation, value=value)
+            except AdapterError as error:
+                if isinstance(error, _CommandFailure):
+                    operation["dispatch"] = error.dispatch
+                return self._completion(operation, error=error.word)
+            except Exception:
+                return self._completion(operation, error="internal")
+            finally:
+                self._calls.active = previous
+        return call
+    return decorate
 
 
 @dataclass(frozen=True)
@@ -1068,6 +1106,7 @@ class _PairJob:
     deadline: float
     next_poll: float
     saving: bool = False
+    is_current: object = field(default=lambda: True, repr=False)
 
 
 class HueBridge:
@@ -1254,6 +1293,8 @@ class HueBridge:
 
     def _cancel(self, adapter, *, ambiguous=False, kind="light", fields=(), queued=True, end_reason=None):
         with self._lock:
+            if not adapter._cancel_pending:
+                adapter._cancel_generation = adapter._generation
             adapter._generation += 1
             adapter._look_epoch += 1
             if queued:
@@ -1272,6 +1313,9 @@ class HueBridge:
                                  | {int(s) for s in adapter._pending_work})),
                     frozenset((old.kinds if old else frozenset()) | {kind}),
                     frozenset((old.fields if old else frozenset()) | set(fields)))
+                adapter._dispatch_records = [replace(record, epoch=adapter._quarantine_epoch)
+                    if record.ordinal in adapter._quarantine.dispatches else record
+                    for record in adapter._dispatch_records]
             adapter._dispatch_cancelled = True
             if end_reason is not None or not adapter._cancel_pending:
                 adapter._cancel_reason = end_reason
@@ -1361,6 +1405,7 @@ class HueBridge:
                         adapter._drain_until[dispatch] = deadline + 30
                     adapter._persist_uncertainty()
                 elif dispatch is not None:
+                    adapter._record_write("not-sent")
                     adapter._forget_command(dispatch)
                     adapter._retire(dispatch)
                 word = "ambiguous-command" if uncertain else (
@@ -1490,6 +1535,8 @@ class HueBridge:
                     self._guard_epoch += 1
                     self._cancel_all()
             raise
+        if not fence():
+            raise AdapterError("deadline-exceeded")
         with self._lock:
             if epoch[0] != self._guard_epoch:
                 raise AdapterError("sync-unknown")
@@ -1521,8 +1568,10 @@ class HueBridge:
     def authoritative(self, adapter, deadline, token):
         start = self.clock().mono
         remaining = adapter._guard_remaining if adapter._guard_remaining is not None else 2
+        if adapter._guard_deadline is None:
+            adapter._guard_deadline = min(deadline, start + 2)
         try:
-            self._read_areas(min(deadline, start + remaining),
+            self._read_areas(min(deadline, adapter._guard_deadline, start + remaining),
                              fence=lambda: adapter._current(token))
         except AdapterError as error:
             if error.word in ("not-paired", "deadline-exceeded") or self.clock().mono >= deadline:
@@ -1673,18 +1722,20 @@ class HueBridge:
             for adapter in self._adapters:
                 self._notify_cancellation(adapter)
 
-    def pairing_start(self):
+    def pairing_start(self, *, context=None):
         if self._closed:
             raise AdapterError("device-unreachable")
         with self._lock:
             if self._paired:
                 return PairingReply(200, True)
             now = self.clock().mono
+            if context is not None and (now >= context.deadline or context.is_current() is not True):
+                raise AdapterError("deadline-exceeded")
             if self._job is not None and now < self._job.deadline:
                 return PairingReply(202, False)
-            if max(self._next_rest, self._backoff_until) >= now + 3:
+            if max(self._next_rest, self._backoff_until) >= (context.deadline if context else now + 3):
                 raise AdapterError("device-unreachable")
-            self._job = _PairJob(now + 30, now)
+            self._job = _PairJob(now + 30, now, is_current=context.is_current if context else lambda: True)
             return PairingReply(202, False)
 
     def poll_pairing(self):
@@ -1693,7 +1744,7 @@ class HueBridge:
             job = self._job
             if job is None:
                 return False
-            current = lambda: self._job is job and self.clock().mono < job.deadline
+            current = lambda: self._job is job and self.clock().mono < job.deadline and job.is_current() is True
             if not current():
                 self._job = None
                 return False
@@ -1765,7 +1816,7 @@ def _xy(colour):
     return dict(x=_rounded(xyz[0] / sum(xyz)), y=_rounded(xyz[1] / sum(xyz)))
 
 
-class HueAdapter:
+class HueAdapter(Adapter):
     """Direct Hue implementation of base.Adapter; HA uses its separate adapter.
 
     Private configuration fixes every output and local index. No light name,
@@ -1802,10 +1853,16 @@ class HueAdapter:
         self._accepted = self._rejected = self._uncertain = self._partial = 0
         self._dispatch_cancelled = self._cancel_pending = False
         self._cancel_reason = None
+        self._cancel_generation = None
         self._dispatch_complete = False
         self._guard_remaining = None
+        self._guard_deadline = None
+        self._calls = threading.local()
+        self._components = []
+        self._expected_writes = 0
+        self._dispatch_records = []
+        self._reconciliation = None
         self._health = None
-        self._last_dispatch = HueDispatch()
         self._control_ticket = 0
         self._pending_looks = 0
         self._queue_epoch = 0
@@ -2009,10 +2066,15 @@ class HueAdapter:
                     continue
                 if dispatch not in self._processed_exchanges:
                     self._processed_exchanges.add(dispatch)
-                    self._late_results.append(HueDispatch(outcome, True, self._quarantine_epoch,
+                    self._late_results.append(_DispatchAccounting(outcome, True, self._quarantine_epoch,
                         accepted=int(outcome == "accepted"), rejected=int(outcome == "definitely-rejected"),
                         uncertain=int(outcome == "uncertain"), partial=int(outcome == "known-partial-result"), serial=dispatch))
                     self._late_results = self._late_results[-16:]
+                    self._dispatch_records = [replace(record,
+                        outcome="known-partial" if outcome == "known-partial-result" else outcome,
+                        late_reply=exchange.reply is not None and outcome != "uncertain",
+                        draining=False) if record.ordinal == dispatch else record
+                        for record in self._dispatch_records]
                 if exchange.closed and (outcome != "uncertain" or self.clock().mono >= self._drain_until.get(dispatch, math.inf)):
                     # A healthy late reply needn't add a scheduler polling
                     # interval to S. Incomplete replies still wait the full D.
@@ -2024,21 +2086,22 @@ class HueAdapter:
                     self.bridge._draining = None
             self._save_recovery()
 
-    @property
-    def dispatch_outcome(self):
-        with self.bridge._lock:
-            return self._last_dispatch
-
     def _dispatch_snapshot(self):
+        complete = self._dispatch_complete or self._expected_writes > 0 and self._accepted == self._expected_writes
         outcome = ("uncertain" if self._uncertain else "known-partial-result"
-                   if self._partial or self._accepted and (self._rejected or not self._dispatch_complete) else
+                   if self._partial or self._accepted and (self._rejected or not complete) else
                    "accepted" if self._accepted else "definitely-rejected" if self._rejected else "not-sent")
-        return HueDispatch(outcome, self._dispatch_cancelled, self._quarantine_epoch,
+        return _DispatchAccounting(outcome, self._dispatch_cancelled, self._quarantine_epoch,
                            self._accepted, self._rejected, self._uncertain, self._partial,
-                           end_reason=self._cancel_reason)
+                           end_reason=self._cancel_reason, components=tuple(self._components),
+                           generation=self._cancel_generation)
 
     def _record_write(self, outcome):
         with self.bridge._lock:
+            self._components.append(outcome)
+            self._dispatch_records.append(DispatchRecord(self._write_serial, self._quarantine_epoch,
+                "known-partial" if outcome == "known-partial-result" else outcome))
+            self._dispatch_records = self._dispatch_records[-32:]
             if outcome == "accepted":
                 self._accepted += 1
             elif outcome == "definitely-rejected":
@@ -2219,19 +2282,79 @@ class HueAdapter:
         if not valid:
             self.bridge._cancel(self)
 
-    def _deadline(self, supplied):
-        self._listed()
-        arrival = self.clock().mono
-        if supplied is not None and not _number(supplied, 0, math.inf):
-            raise AdapterError("bad-request")
-        return min(arrival + 3, supplied) if supplied is not None else arrival + 3
+    def _check_context(self, context):
+        try:
+            valid = (isinstance(context, DispatchContext) and callable(context.is_current)
+                     and _number(context.deadline, 0, math.inf)
+                     and context.is_current() is True and self.clock().mono < context.deadline)
+        except Exception:
+            valid = False
+        if not valid:
+            raise AdapterError("deadline-exceeded")
+
+    def _context_current(self):
+        operation = getattr(self._calls, "active", None)
+        if operation is None:
+            return True  # private bridge scheduler, not controller admission
+        try:
+            self._check_context(operation["context"])
+            return True
+        except AdapterError:
+            return False
+
+    def _result(self, outcome="accepted", **kwargs):
+        with self.bridge._lock:
+            return DispatchResult(outcome, quarantine_epoch=self._quarantine.epoch if self._quarantine else None,
+                                  **kwargs)
+
+    def _completion(self, operation, *, value=None, error=None):
+        if isinstance(value, DispatchResult) and error is None:
+            return value
+        dispatch = operation["dispatch"]
+        components = tuple("known-partial" if c == "known-partial-result" else c
+                           for c in dispatch.components) if dispatch else ()
+        outcome = ("known-partial" if dispatch.outcome == "known-partial-result" else dispatch.outcome
+                   ) if dispatch else "not-sent" if error else "accepted"
+        cancelled = (operation["cancelled"] or bool(dispatch and dispatch.cancelled)
+                     or operation["generation"] != self._generation)
+        if isinstance(value, dict):
+            with self.bridge._lock:
+                if operation.get("publication_generation") != self._generation or value != self._frame:
+                    error, cancelled = "deadline-exceeded", True
+        if operation.get("local_commit") and error is not None:
+            outcome = "accepted"
+        if error is not None and not self._context_current():
+            error = "deadline-exceeded"
+        if error is not None and dispatch:
+            components += ("not-sent",) * max(0, operation.get("expected", 0) - len(components))
+        if outcome == "known-partial" and components and all(c == "accepted" for c in components):
+            components += ("not-sent",)
+        if error in ("stale", "persistence-failed"):
+            error = "deadline-exceeded" if error == "stale" else "internal"
+        if outcome == "uncertain":
+            known, external = self.bridge._guard(self, self.clock())
+            error = "syncing" if external else "sync-unknown" if not known else "ambiguous-command"
+            cancelled = True
+        elif outcome == "accepted" and error is not None:
+            error = "internal" if error == "internal" else "deadline-exceeded"
+        if error is not None and (dispatch and dispatch.accepted or operation.get("local_commit")) and not cancelled:
+            self.cancel()
+            cancelled = True
+        with self.bridge._lock:
+            if isinstance(value, dict) and error is None and (
+                    operation.get("publication_generation") != self._generation or value != self._frame):
+                error, cancelled = "deadline-exceeded", True
+            epoch = dispatch.epoch if dispatch and dispatch.epoch else self._quarantine.epoch if self._quarantine else None
+            return DispatchResult(outcome, cancelled, epoch, error, components,
+                frame=deepcopy(value) if error is None and isinstance(value, dict) else None,
+                pairing=value if error is None and isinstance(value, PairingReply) else None)
 
     @contextmanager
     def _operation(self, deadline, *, look=False):
         self._listed()
         with self.bridge._lock:
             if not look and self._pending_looks:
-                raise HueCommandError("deadline-exceeded", HueDispatch(cancelled=self._dispatch_cancelled,
+                raise _CommandFailure("deadline-exceeded", _DispatchAccounting(cancelled=self._dispatch_cancelled,
                                                                      epoch=self._quarantine_epoch))
             self._control_ticket += 1
             ticket = self._control_ticket
@@ -2248,13 +2371,16 @@ class HueAdapter:
         if not acquired or ticket != self._control_ticket or queue_epoch != self._queue_epoch:
             if acquired:
                 self._control_lock.release()
-            raise HueCommandError("deadline-exceeded", HueDispatch(cancelled=self._dispatch_cancelled,
+            raise _CommandFailure("deadline-exceeded", _DispatchAccounting(cancelled=self._dispatch_cancelled,
                                                                  epoch=self._quarantine_epoch))
         with self.bridge._lock:
             self._accepted = self._rejected = self._uncertain = self._partial = 0
+            self._components = []
+            self._expected_writes = 0
             self._dispatch_cancelled = self._dispatch_complete = False
             self._cancel_reason = None
             self._guard_remaining = 2
+            self._guard_deadline = None
         try:
             yield
             if self.clock().mono >= deadline:
@@ -2264,17 +2390,23 @@ class HueAdapter:
             with self.bridge._lock:
                 result = self._dispatch_snapshot()
             word = error.word
+            if not self._context_current():
+                word = "deadline-exceeded"
             if word == "persistence-failed":
                 word = "ambiguous-command" if result.uncertain else "internal"
             if word in ("ambiguous-command", "sync-unknown"):
                 known, external = self.bridge._guard(self, self.clock())
                 if external or not known:
                     word = "syncing" if external else "sync-unknown"
-            raise HueCommandError(word, result) from None
+            raise _CommandFailure(word, result) from None
         finally:
             with self.bridge._lock:
-                self._last_dispatch = self._dispatch_snapshot()
+                operation = getattr(self._calls, "active", None)
+                if operation is not None:
+                    operation["dispatch"] = self._dispatch_snapshot()
+                    operation["expected"] = self._expected_writes
                 self._guard_remaining = None
+                self._guard_deadline = None
             self._control_lock.release()
             for adapter in self.bridge._adapters:
                 self.bridge._notify_cancellation(adapter)
@@ -2294,7 +2426,7 @@ class HueAdapter:
     def _current(self, token):
         try:
             current = self._look_epoch == token.epoch if isinstance(token, _LookToken) else self._generation == token
-            return (current and self._is_current() is True
+            return (current and self._context_current() and self._is_current() is True
                     and self._is_binding_current() is True)
         except Exception:
             return False
@@ -2309,6 +2441,91 @@ class HueAdapter:
     def observe(self):
         with self.bridge._lock:
             return self._observation(self.clock())
+
+    def snapshot(self):
+        with self.bridge._lock:
+            pending = self._quarantine
+            quarantine = (QuarantineState(pending.epoch, "direct",
+                tuple(f"element:{e.id}" for e in self.binding.elements), pending.dispatches, pending.binding)
+                if pending else None)
+            records = {record.ordinal: record for record in self._dispatch_records}
+            if pending:
+                for ordinal in pending.dispatches:
+                    records.setdefault(ordinal, DispatchRecord(ordinal, pending.epoch, "uncertain"))
+                    records[ordinal] = replace(records[ordinal], epoch=pending.epoch)
+            for ordinal, exchange in self._exchanges.items():
+                if ordinal in records:
+                    records[ordinal] = replace(records[ordinal], draining=not exchange.done.is_set())
+            return deepcopy(AdapterSnapshot(self._observation(self.clock()), self._generation,
+                quarantine, self._reconciliation, tuple(records.values())[-32:]))
+
+    @property
+    def verified_direct(self):
+        return False  # direct-Sky display verification is not a Hue capability
+
+    def connection_refusal(self, *, mode, fallback):
+        with self.bridge._lock:
+            if self.config.listed_only:
+                return "listed-only"
+            if mode not in ("direct", "home-assistant") or type(fallback) is not bool:
+                return "bad-request"
+            if mode != "direct" or fallback:
+                return "ha-unbound"
+            return None
+
+    def configure_connection(self, *, mode, fallback):
+        with self.bridge._lock:
+            refusal = self.connection_refusal(mode=mode, fallback=fallback)
+            if refusal:
+                return self._result("not-sent", error=refusal)
+            self.config = replace(self.config, mode=mode, fallback=fallback)
+            return self._result()
+
+    def effect_list_valid(self, *, at):
+        return False
+
+    def clear_frame(self):
+        with self.bridge._lock:
+            if self.config.listed_only:
+                return self._result("not-sent", error="listed-only")
+            self._frame = None
+            return self._result()
+
+    def cancel(self):
+        if self.config.listed_only:
+            return self._result("not-sent", error="listed-only")
+        self.bridge._cancel(self)
+        try:
+            self.bridge._notify_cancellation(self)
+        except Exception:
+            return self._result(error="internal", cancelled=True)
+        return self._result(cancelled=True)
+
+    @_mutation()
+    def publish_frame(self, frame, *, context=None):
+        with self.bridge._lock:
+            generation, previous = self._generation, deepcopy(self._frame)
+        candidate = deepcopy(frame)
+        if (previous is None or not isinstance(candidate, dict) or candidate.keys() != {"sent", "samples"}
+                or not isinstance(candidate["sent"], dict)):
+            raise AdapterError("bad-request")
+        program = candidate["sent"].get("program")
+        if not isinstance(program, str) or not re.fullmatch(r"[a-z0-9-]{1,24}", program):
+            raise AdapterError("bad-request")
+        expected = deepcopy(previous)
+        expected["sent"]["program"] = program
+        sent = {key: value for key, value in expected["sent"].items() if key != "frame"}
+        expected["sent"]["frame"] = revision(dict(sent=sent, samples=expected["samples"]))
+        if candidate != expected:
+            raise AdapterError("bad-request")
+        require_fits(dict(contract_version=3, light=self.config.light, frame=candidate))
+        self._check_context(context)
+        with self.bridge._lock:
+            if generation != self._generation or previous != self._frame:
+                raise AdapterError("deadline-exceeded")
+            self._frame = candidate
+            self._calls.active.update(local_commit=True, publication_generation=generation)
+            return deepcopy(candidate)
 
     def truth(self, *, at=None):
         with self.bridge._lock:
@@ -2390,7 +2607,13 @@ class HueAdapter:
                                    self.bridge._events_healthy and guard_epoch == self.bridge._guard_epoch
                                    and self.bridge._guard(self, self.clock()) == (True, False))
                 safe = clearance == "proof" or self.bridge._guard(self, self.clock()) == (True, False)
-                if (complete and stream_evidence and safe and self._quarantine is quarantine
+                self._reconciliation = ReconciliationSnapshot(quarantine.epoch, self.clock(), serial,
+                    dict(lights=deepcopy(states), ownership=dict(
+                        guard_known=self.bridge._guard(self, self.clock())[0],
+                        external_sync=self.bridge._guard(self, self.clock())[1])),
+                    clearance == "proof", complete, stream_evidence, True)
+                if (clearance in ("proof", "relaxation")
+                        and complete and stream_evidence and safe and self._quarantine is quarantine
                         and serial == self._write_serial and not self._active_writes
                         and quarantine.binding == self.binding and not self._recovery_bad):
                     if clearance == "relaxation":
@@ -2406,6 +2629,10 @@ class HueAdapter:
                         self._monitors = self._monitors[-16:]
                     self._recovery_record = dict(epoch=quarantine.epoch, result=(
                         "cleared by relaxation" if clearance == "relaxation" else "cleared by proof"))
+                    self._reconciliation = replace(self._reconciliation,
+                                                   cleared_by_relaxation=clearance == "relaxation")
+                    self._dispatch_records = [replace(record, cleared_by_relaxation=clearance == "relaxation")
+                        if record.ordinal in quarantine.dispatches else record for record in self._dispatch_records]
                     self._pending_work.clear()
                     retained = {m["dispatch"] for m in self._monitors}
                     self._exchanges.clear()
@@ -2483,16 +2710,19 @@ class HueAdapter:
         normal = self.RELAXATION_WINDOW
         return max(normal, min(normal * 2 ** min(self._suspicion_k, 63), 600))
 
-    def _reconciliation_tickets(self):
+    def _reconciliation_tickets(self, epoch):
         tickets = {}
         # A playback generation has been cancelled. Reconciliation instead
         # uses its own immutable epoch and a separate route/binding fence.
-        for adapter in self.bridge._adapters:
+        for adapter in (self,):
             adapter._poll_recovery()
             with self.bridge._lock:
                 quarantine, serial = adapter._quarantine, adapter._write_serial
                 active = bool(adapter._active_writes)
-            if quarantine is None or active:
+            if quarantine is None or quarantine.epoch != epoch:
+                continue
+            tickets[adapter] = (quarantine, serial, None)
+            if active:
                 continue
             try:
                 barrier = getattr(self.bridge._transport, "reconciliation_fence", None)
@@ -2520,11 +2750,13 @@ class HueAdapter:
         with self.bridge._lock:
             observations = {a: (a._write_serial, a.binding, a._topology_epoch) for a in self.bridge._adapters}
             guard_epoch = self.bridge._guard_epoch
-        lights = self.bridge._read("light", deadline)
-        # A collection read observes every configured area's actual outputs.
-        # Reconcile each complete binding at this first fresh observation.
+        lights = self.bridge._read("light", deadline, fence=self._context_current)
+        # A collection read observes every configured area's actual outputs;
+        # clearance requires that area's explicit matching-epoch ticket.
         for adapter in self.bridge._adapters:
             try:
+                if not self._context_current():
+                    raise AdapterError("deadline-exceeded")
                 ticket = (*tickets[adapter], guard_epoch) if adapter in tickets else None
                 if ticket is not None and adapter._is_binding_current() is not True:
                     ticket = None
@@ -2569,29 +2801,36 @@ class HueAdapter:
         return any(previous.get(key) != value
                    for key, value in self._topology_values(kind, update).items())
 
-    def refresh(self, surface):
+    @_mutation(passive=True)
+    def refresh(self, surface, *, context=None):
+        return self._refresh(surface, context=context)
+
+    def _refresh(self, surface, *, context, epoch=None):
         if surface not in ("health", "layout", "effect-list", "current"):
             raise AdapterError("bad-request")
         if self.bridge._closed:
-            return
+            raise AdapterError("device-unreachable")
         if surface in ("current", "health"):
             self.bridge._due_current.add(self)
-        if surface == "effect-list" or not self._refresh_lock.acquire(blocking=False):
-            return
+        if surface == "effect-list":
+            return self._result()
+        if not self._refresh_lock.acquire(blocking=False):
+            raise AdapterError("deadline-exceeded")
         attempt = self.clock()
-        deadline, topology_epoch = attempt.mono + 3, self._topology_epoch
+        deadline, topology_epoch = context.deadline, self._topology_epoch
         try:
+            self._poll_recovery()
             # Ordering proof must precede BOTH ownership/configuration and
             # member observations, including for uncertain claim/release work.
-            tickets = self._reconciliation_tickets()
-            areas = self.bridge._read_areas(deadline)
+            tickets = self._reconciliation_tickets(epoch) if epoch is not None else {}
+            areas = self.bridge._read_areas(deadline, fence=self._context_current)
             with self.bridge._lock:
                 self.bridge._paired = True
             if surface in ("health", "current"):
                 self._observe_lights(deadline, tickets=tickets, renew_health=True)
                 self.bridge._due_current.discard(self)
                 if self._is_binding_current() is not True:
-                    return
+                    raise AdapterError("deadline-exceeded")
                 with self.bridge._lock:
                     self._health = self.bridge._health = self.clock().mono
                     self.bridge._checked = _rounded(attempt.wall)
@@ -2603,16 +2842,17 @@ class HueAdapter:
                 if self._membership is not None and membership != self._membership:
                     raise AdapterError("bad-request")
                 lights = self._observe_lights(deadline, tickets=tickets)
-                services = self.bridge._read("entertainment", deadline)
-                devices = self.bridge._read("device", deadline)
+                services = self.bridge._read("entertainment", deadline, fence=self._context_current)
+                devices = self.bridge._read("device", deadline, fence=self._context_current)
                 geometry, path = build_layout(self.binding, area, lights, services, devices)
                 cache = LayoutCache(geometry, path, self.clock())
                 require_fits(cache.read(self.clock()).envelope(self.config.light))
                 if self._is_binding_current() is not True:
-                    return
+                    raise AdapterError("deadline-exceeded")
+                self._check_context(context)
                 with self.bridge._lock:
                     if topology_epoch != self._topology_epoch:
-                        return  # an event invalidated the work while I/O was in flight
+                        raise AdapterError("deadline-exceeded")
                     if self._layout is not None and cache.read(self.clock()).revision != self._layout.read(self.clock()).revision:
                         self.bridge._cancel(self)
                     self._layout, self._membership = cache, membership
@@ -2639,10 +2879,12 @@ class HueAdapter:
                     self.bridge._cancel(self)
                 elif surface == "layout" and self._layout is None and error.word != "deadline-exceeded":
                     self._layout_reason = "not-paired" if error.word == "not-paired" else "device-unreachable"
+            raise
         except Exception:
             with self.bridge._lock:
                 self._layout, self._layout_invalid, self._layout_reason = None, True, "invalid-layout"
                 self.bridge._cancel(self)
+            raise AdapterError("internal") from None
         finally:
             self._refresh_lock.release()
             try:
@@ -2652,13 +2894,33 @@ class HueAdapter:
             for adapter in self.bridge._adapters:
                 self.bridge._notify_cancellation(adapter)
 
-    def reconcile(self):
+    @_mutation()
+    def reconcile(self, *, epoch, context=None):
         """Scheduler hook: run under shared budgets even while stopped/offline.
 
         Production ordering must be established by a reviewed transport fence;
         HueHTTPS intentionally supplies none for unresolved timed-out requests.
         """
-        self.refresh("current")
+        if not _integer(epoch, 1, 2**63 - 1):
+            raise AdapterError("bad-request")
+        with self.bridge._lock:
+            pending = self._quarantine
+            if pending is None or pending.epoch != epoch:
+                raise AdapterError("ambiguous-command")
+        original = context
+        def current():
+            if original.is_current() is not True:
+                return False
+            with self.bridge._lock:
+                return (self._quarantine is pending or self._quarantine is None
+                        and self._reconciliation is not None and self._reconciliation.epoch == epoch)
+        context = DispatchContext(original.deadline, current)
+        self._calls.active["context"] = context
+        self._refresh("current", context=context, epoch=epoch)
+        with self.bridge._lock:
+            if self._quarantine is not None:
+                return self._result("not-sent", error="ambiguous-command")
+        return self._result()
 
     def read_layout(self, *, at=None):
         with self.bridge._lock:
@@ -2692,8 +2954,8 @@ class HueAdapter:
             raise AdapterError(truth.connection["blocked"] or "device-unreachable")
 
     def _snapshot(self, samples, settings, *, reserve=False):
-        sent = dict(at=253402300799.9999 if reserve else _rounded(self.clock().wall),
-                    route="direct", **asdict(settings), effect=None, confirmation="handoff")
+        sent = public_times(dict(at=253402300799.9999 if reserve else self.clock().wall,
+                    route="direct", **asdict(settings), effect=None, confirmation="handoff"))
         public = [asdict(s) for s in samples]
         result = dict(sent=dict(sent, frame=revision(dict(sent=sent, samples=public))), samples=public)
         require_fits(dict(contract_version=3, light=self.config.light, frame=result))
@@ -2763,8 +3025,9 @@ class HueAdapter:
                 raise AdapterError("deadline-exceeded" if self.clock().mono >= deadline else "sync-unknown")
             return True
 
-    def apply_colours(self, frame, *, deadline=None, start=False):
-        deadline = self._deadline(deadline)
+    @_mutation()
+    def apply_colours(self, frame, *, context=None, start=False):
+        deadline = context.deadline
         with self._operation(deadline):
             self._allow()
             if type(start) is not bool:
@@ -2798,9 +3061,12 @@ class HueAdapter:
                 raise AdapterError("device-unreachable")
             if self.clock().mono < self.bridge._next_stream:
                 raise AdapterError("deadline-exceeded")
+            self._expected_writes = (1 + int(self.bridge._leases.get(self.binding.area) is not self)
+                + (len(self.binding.elements) if start and any(s["on"] is False for s in self._observed_state) else 0))
             if start and self._observed_state is not None and any(s["on"] is False for s in self._observed_state):
                 with self.bridge._lock:
                     self._generation += 1
+                    self._calls.active["generation"] = self._generation
                     self._frame = self._ownership_baseline = None
                 token = self._generation
                 commands = [(element, dict(on=dict(on=True), dimming=dict(brightness=max(
@@ -2818,6 +3084,8 @@ class HueAdapter:
             area, stream = self.binding.area, self.bridge._stream
             # A continuing, verified lease may use ordered healthy events and the
             # <=2s guard (background reads <=1s). Start/claim ALWAYS uses REST.
+            if self.bridge._leases.get(area) is not self:
+                self._pace_claim(deadline)
             if self.bridge._leases.get(area) is not self or not self.bridge._events_healthy:
                 self.bridge.authoritative(self, deadline, token)
             if self.bridge._leases.get(area) is not self:
@@ -2845,10 +3113,12 @@ class HueAdapter:
                 if self._generation != token:
                     raise AdapterError("sync-unknown")
                 self._frame = deepcopy(result)
+                self._calls.active["publication_generation"] = token
                 self._needs_start = False
             return result
 
-    def play_effect(self, effect, settings):
+    @_mutation()
+    def play_effect(self, effect, settings, *, context=None):
         self._allow()
         raise AdapterError("unsupported")
 
@@ -2874,16 +3144,22 @@ class HueAdapter:
             if kind == "claim":
                 claim = now + self.bridge.CLAIM_INTERVAL
 
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, deadline=None, stop=False):
+    def _pace_claim(self, deadline):
+        # Place the authoritative two-second guard window AFTER an already
+        # known claim/release pacing wait, within the original receipt budget.
+        # The actual request still acquires its permit and consumes its slot.
+        due = max(self.clock().mono, self.bridge._next_claim, self.bridge._backoff_until)
+        if due >= deadline:
+            raise AdapterError("deadline-exceeded")
+        if due > self.clock().mono:
+            self.bridge._wait(due - self.clock().mono)
+
+    @_mutation()
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, context=None):
         self._listed()
         if type(on) is not bool or type(stop) is not bool:
             raise AdapterError("bad-request")
-        deadline = self._deadline(deadline)
-        if not on or stop:
-            # Stop/off cancellation cannot wait for an operation permit or an
-            # expired request's look. Only listed-only leaves local state alone.
-            self.bridge._cancel(self)
-            self.bridge._notify_cancellation(self)
+        deadline = context.deadline
         with self._operation(deadline, look=True):
             self._listed()
             try:
@@ -2921,10 +3197,13 @@ class HueAdapter:
                     command["dimming"]["brightness"] = max(
                         command["dimming"]["brightness"], self._brightness_min[element.light])
                 commands.append((element, command))
+            self._expected_writes = len(commands) + int(self.bridge._leases.get(self.binding.area) is self)
             self._dispatch_lights(commands, deadline, _LookToken(self._look_epoch))
 
     def _dispatch_lights(self, commands, deadline, token, *, release=True):
         self._preflight_commands(commands, deadline, release=release)
+        if release and self.bridge._leases.get(self.binding.area) is self:
+            self._pace_claim(deadline)
         self.bridge.authoritative(self, deadline, token)
         area, stream = self.binding.area, self.bridge._stream
         if release and self.bridge._leases.get(area) is self:
@@ -2944,10 +3223,117 @@ class HueAdapter:
         if not self._current(token):
             raise AdapterError("sync-unknown")
 
-    def pairing_start(self):
+    @_mutation()
+    def pairing_start(self, *, context=None):
         self._listed()
-        return self.bridge.pairing_start()
+        return self.bridge.pairing_start(context=context)
 
     def pairing_status(self):
         with self.bridge._lock:
             return bool(self.bridge._paired)
+
+    def close(self):
+        self.bridge.close()
+
+    def set_on_foreign(self, callback):
+        """Private runtime cancellation hook; invoked outside snapshot locks."""
+        self._on_cancel = lambda outcome: callback(outcome.generation)
+
+
+_runtime_bridges = weakref.WeakValueDictionary()
+_runtime_bridge_lock = threading.Lock()
+
+
+def _runtime_credentials(path):
+    """Lazy private-file authority, never configuration-inline or diagnostic data."""
+    try:
+        if not os.path.isabs(path) or os.path.normpath(path) != path:
+            return None
+        directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            parts = path.split("/")[1:]
+            for part in parts[:-1]:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            parent = os.fstat(directory)
+            if parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) != 0o700:
+                return None
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        finally:
+            os.close(directory)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                    or not 1 <= info.st_size <= 16384):
+                return None
+            raw = source.read(16385)
+        if len(raw) > 16384:
+            return None
+        value = _decode(raw)
+        if not isinstance(value, dict) or value.keys() != {"application_key", "client_key"}:
+            return None
+        return value
+    except Exception:
+        return None
+
+
+def build_runtime_adapter(row):
+    """Optional-runtime owning-lane seam; construction performs no file/network I/O.
+
+    Accept a private runtime row or its ConstructionContext (row/clock/close
+    hooks). The row has public.adapter, endpoint.address/port, credential.path
+    and options.
+    options contains bridge_id, bridge_mac, binding (HueBinding or its exact
+    dataclass JSON shape), and an absolute private recovery_directory. The host
+    must admit these options and schedule the bridge's guard/events/pairing jobs.
+    Authority is provisioned in the private credential file; this seam never
+    rewrites that deployment-owned file. No stream claim/codec is fabricated.
+    """
+    try:
+        construction = row if hasattr(row, "row") else None
+        if construction is not None:
+            row = construction.row
+        config, options = row.public.adapter, row.options
+        if config.adapter != "hue" or config.mode != "direct" or config.listed_only:
+            raise AdapterError("unsupported" if not config.listed_only else "listed-only")
+        if not isinstance(options, dict) or options.keys() != {
+                "bridge_id", "bridge_mac", "binding", "recovery_directory"}:
+            raise AdapterError("bad-request")
+        if not all(isinstance(options[key], str) for key in ("bridge_id", "bridge_mac")):
+            raise AdapterError("bad-request")
+        address = str(ipaddress.IPv4Address(row.endpoint.address))
+        if address != row.endpoint.address or not _integer(row.endpoint.port, 1, 65535):
+            raise AdapterError("bad-request")
+        endpoint = f"https://{address}:{row.endpoint.port}"
+        path, directory = os.fspath(row.credential.path), os.fspath(options["recovery_directory"])
+        if any(not os.path.isabs(p) or os.path.normpath(p) != p for p in (path, directory)):
+            raise AdapterError("bad-request")
+        binding = options["binding"]
+        if isinstance(binding, dict):
+            if binding.keys() != {"area", "elements", "channels", "strip_order"}:
+                raise AdapterError("bad-request")
+            binding = HueBinding(binding["area"], tuple(HueElement(**e) for e in binding["elements"]),
+                tuple(tuple(pair) for pair in binding["channels"]), tuple(binding["strip_order"]))
+        if not isinstance(binding, HueBinding):
+            raise AdapterError("bad-request")
+        transport = HueHTTPS(endpoint, bridge_id=options["bridge_id"], bridge_mac=options["bridge_mac"],
+                             load_credentials=lambda: _runtime_credentials(path))
+        key = (options["bridge_id"], endpoint, path, directory)
+        owner = config.credential_owner
+        with _runtime_bridge_lock:
+            bridge = _runtime_bridges.get(key)
+            if bridge is None or bridge._closed:
+                bridge = HueBridge(transport, owner=owner, recovery=HueRecoveryJournal(directory),
+                                   clock=construction.clock if construction else system_clock)
+                _runtime_bridges[key] = bridge
+            adapter = HueAdapter(config, bridge=bridge, binding=binding)
+            if construction is not None:
+                construction.register_close(bridge.close)
+                adapter.set_on_foreign(construction.on_foreign)
+            return adapter
+    except AdapterError:
+        raise
+    except Exception:
+        raise AdapterError("bad-request") from None

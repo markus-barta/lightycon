@@ -22,6 +22,7 @@ from service.adapters.hue import (
 )
 from service.adapters.memory import ManualClock
 from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake, fixture, make_hue, ref, resource_id
+from fakes.hue_calls import call as _call
 from test_adapter_interface import AdapterConformance, ErrorAssertions
 
 
@@ -34,18 +35,20 @@ def frame_for(adapter, *, colour=None):
 class HueConformance(AdapterConformance, unittest.TestCase):
     @staticmethod
     def make_adapter(clock, listed_only):
-        return make_hue(clock, listed_only)[0]
+        adapter, fake, _ = make_hue(clock, listed_only)
+        adapter.events = fake.events
+        return adapter
 
 
 class HueTests(ErrorAssertions, unittest.TestCase):
     def setUp(self):
         self.adapter, self.fake, self.bridge = make_hue()
         self.clock = self.fake.clock
-        self.adapter.refresh("health")
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'refresh', "layout")
 
     def start(self):
-        return self.adapter.apply_colours(frame_for(self.adapter))
+        return _call(self.adapter, 'apply_colours', frame_for(self.adapter))
 
     def test_exact_local_geometry_gradient_and_front_plane(self):
         layout = self.adapter.read_layout()
@@ -81,7 +84,7 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual([_rounded(v) for v in (1.23445, 1.23455, -.00001)], [1.2344, 1.2346, 0])
         for channel in self.fake.area()["channels"]:
             channel["position"]["x"] *= .00001
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         self.assertEqual((self.adapter.read_layout().status, self.adapter.read_layout().reason),
                          ("unavailable", "invalid-layout"))
 
@@ -111,8 +114,8 @@ class HueTests(ErrorAssertions, unittest.TestCase):
                     fake.resources["device"][0]["services"] = []
                 else:
                     fake.area()["channels"][0]["position"]["z"] = math.nan
-                adapter.refresh("health")
-                adapter.refresh("layout")
+                _call(adapter, 'refresh', "health")
+                _call(adapter, 'refresh', "layout")
                 self.assertEqual(adapter.read_layout().status, "unavailable")
                 self.assertFalse(adapter.capabilities().spatial)
                 self.assertEqual(fake.commands, [])
@@ -122,7 +125,7 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         first = next(c for c in channels if c["channel_id"] == 11)
         second = next(c for c in channels if c["channel_id"] == 3)
         first["members"], second["members"] = second["members"], first["members"]
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         detail = self.adapter.read_layout()
         self.assertEqual((detail.status, detail.reason, detail.revision), ("unavailable", "invalid-layout", None))
         self.assertEqual(self.fake.frames, [])
@@ -132,12 +135,12 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         for collection in self.fake.resources.values():
             collection.reverse()
         self.fake.area()["channels"].reverse()
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().revision, before)
 
     def test_vendor_segment_extras_never_enter_closed_public_geometry(self):
         self.fake.resources["entertainment"][0]["segments"]["segments"][0]["vendor_private"] = "synthetic-private"
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         geometry = self.adapter.read_layout().geometry
         self.assertTrue(all(set(s) == {"service", "index", "start", "length"} for s in geometry["segments"]))
 
@@ -166,8 +169,8 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         binding = HueBinding(area["id"], tuple(elements), tuple((i, i) for i in range(256)), tuple(range(256)))
         bridge = HueBridge(fake, clock=self.clock, wait=self.clock.advance, stream=fake)
         adapter = HueAdapter(AdapterConfig("large-area", "hue"), bridge=bridge, binding=binding)
-        adapter.refresh("health")
-        adapter.refresh("layout")
+        _call(adapter, 'refresh', "health")
+        _call(adapter, 'refresh', "layout")
         detail = adapter.read_layout()
         self.assertEqual(detail.status, "ready")
         self.assertEqual(len(detail.geometry["elements"]), 256)
@@ -175,25 +178,25 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.assertLessEqual(len(canonical_bytes(detail.envelope("large-area"))), 131072)
         # A 257th actual segment table entry is refused, not dropped to fit.
         services[0]["segments"]["segments"].append(dict(start=65535, length=1))
-        adapter.refresh("layout")
+        _call(adapter, 'refresh', "layout")
         detail = adapter.read_layout()
         self.assertEqual((detail.status, detail.reason), ("unavailable", "size-limit"))
         self.assertIsNone(detail.geometry)
         self.assertIsNone(detail.path)
         self.assertFalse(adapter.capabilities().spatial)
-        self.assertRefused("layout-size-limit", lambda: adapter.apply_colours(ColourFrame(
+        self.assertRefused("layout-size-limit", lambda: _call(adapter, 'apply_colours', ColourFrame(
             0, PlaySettings(), (Sample("channel:0", dict(ct=370)),))))
         self.assertEqual(fake.frames, [])
 
     def test_layout_failure_stale_and_recovery_without_hash_time_change(self):
         before = self.adapter.read_layout()
         self.fake.offline = True
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         after = self.adapter.read_layout()
         self.assertEqual((after.status, after.reason, after.revision), ("stale", "device-unreachable", before.revision))
         self.fake.offline = False
         self.clock.advance(1)
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().revision, before.revision)
 
     def test_complete_frame_handoff_and_wire_mapping(self):
@@ -215,16 +218,16 @@ class HueTests(ErrorAssertions, unittest.TestCase):
                 (replace(valid, samples=valid.samples * 301), "bad-request"),
                 (replace(valid, samples=(Sample(valid.samples[0].point, dict(hue=.01, sat=100)),)), "bad-request"),
                 (replace(valid, layout_revision="0" * 64), "cache-stale")):
-            self.assertRefused(word, lambda: self.adapter.apply_colours(candidate))
+            self.assertRefused(word, lambda: _call(self.adapter, 'apply_colours', candidate))
         self.assertEqual(len(self.fake.calls), before)
 
     def test_production_claim_gate_cannot_be_enabled_by_layout_alone(self):
         adapter, fake, _ = make_hue(reviewed=False)
-        adapter.refresh("health")
-        adapter.refresh("layout")
+        _call(adapter, 'refresh', "health")
+        _call(adapter, 'refresh', "layout")
         self.assertFalse(adapter.capabilities().spatial)
         before = len(fake.calls)
-        self.assertRefused("unsupported", lambda: adapter.apply_colours(frame_for(adapter)))
+        self.assertRefused("unsupported", lambda: _call(adapter, 'apply_colours', frame_for(adapter)))
         self.assertEqual(len(fake.calls), before)
 
     def test_cached_guard_boundary_is_two_seconds_inclusive(self):
@@ -241,13 +244,13 @@ class HueTests(ErrorAssertions, unittest.TestCase):
             with self.subTest(area=number):
                 adapter, fake, _ = make_hue()
                 fake.external(number)
-                adapter.refresh("health")
-                adapter.refresh("layout")
+                _call(adapter, 'refresh', "health")
+                _call(adapter, 'refresh', "layout")
                 self.assertEqual(adapter.truth().state, "syncing")
                 before = len(fake.calls)
-                for action in (lambda: adapter.set_power(False), lambda: adapter.set_power(True),
-                               lambda: adapter.apply_colours(frame_for(adapter)),
-                               lambda: adapter.play_effect("invalid", PlaySettings())):
+                for action in (lambda: _call(adapter, 'set_power', False), lambda: _call(adapter, 'set_power', True),
+                               lambda: _call(adapter, 'apply_colours', frame_for(adapter)),
+                               lambda: _call(adapter, 'play_effect', "invalid", PlaySettings())):
                     self.assertRefused("syncing", action)
                 self.assertEqual(len(fake.calls), before)
                 self.assertEqual(fake.commands, [])
@@ -287,7 +290,7 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.assertIsNone(self.adapter.read_frame()["frame"])
         before = len(self.fake.frames)
         self.fake.idle()
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertEqual(self.adapter.truth().state, "ready")
         self.assertEqual(len(self.fake.frames), before)
         self.assertFalse(any(c.kind == "release" for c in self.fake.calls))
@@ -301,11 +304,11 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertGreater(self.adapter._generation, generation)
         self.assertIs(self.bridge._leases[self.adapter.binding.area], self.adapter)
-        self.adapter.refresh("current")
+        _call(self.adapter, 'refresh', "current")
         self.assertEqual(self.adapter.truth().state, "ready")
         self.assertRefused("deadline-exceeded", self.start)
         self.assertEqual(len(self.fake.frames), 1)
-        self.adapter.apply_colours(frame_for(self.adapter), start=True)
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter), start=True)
         self.assertEqual(len(self.fake.frames), 2)
         self.assertFalse(any(c.kind == "release" for c in self.fake.calls))
 
@@ -318,7 +321,7 @@ class HueTests(ErrorAssertions, unittest.TestCase):
 
     def test_generation_change_during_handoff_never_publishes_partial_frame(self):
         self.fake.before_send = lambda: setattr(self.adapter, "_generation", self.adapter._generation + 1)
-        self.assertRefused("sync-unknown", self.start)
+        self.assertRefused("deadline-exceeded", self.start)
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertFalse(self.adapter.observe().ambiguous)
 
@@ -328,7 +331,7 @@ class HueTests(ErrorAssertions, unittest.TestCase):
             for sample in frame.samples:
                 sample.colour["hue"] = 999
         self.fake.before_request = intervene
-        result = self.adapter.apply_colours(frame)
+        result = _call(self.adapter, 'apply_colours', frame)
         self.assertTrue(all(s["colour"]["hue"] == 90 for s in result["samples"]))
         self.assertTrue(all(c["hue"] == 90 for _, c in self.fake.frames[-1].channels))
 
@@ -349,9 +352,9 @@ class HueTests(ErrorAssertions, unittest.TestCase):
 
     def test_controller_cancellation_before_dispatch_has_no_writes(self):
         adapter, fake, _ = make_hue(is_current=lambda: False)
-        adapter.refresh("health")
-        adapter.refresh("layout")
-        self.assertRefused("sync-unknown", lambda: adapter.apply_colours(frame_for(adapter)))
+        _call(adapter, 'refresh', "health")
+        _call(adapter, 'refresh', "layout")
+        self.assertRefused("sync-unknown", lambda: _call(adapter, 'apply_colours', frame_for(adapter)))
         self.assertFalse(any(c.kind in ("claim", "stream", "light") for c in fake.calls))
 
     def test_takeover_event_during_rate_wait_prevents_pending_light_write(self):
@@ -363,26 +366,26 @@ class HueTests(ErrorAssertions, unittest.TestCase):
                                              status="active", active_streamer=ref("auth_v1", 701)))
         self.bridge._wait = wait
         with self.assertRaises(AdapterError) as caught:
-            self.adapter.set_power(False)
+            _call(self.adapter, 'set_power', False)
         self.assertIn(caught.exception.word, ("syncing", "sync-unknown"))
         self.assertEqual(self.fake.commands, [])
 
     def test_shared_area_buckets_pairing_job_and_ownership_filter(self):
         second_binding = self.fake.add_disjoint_area()
         second = HueAdapter(AdapterConfig("second-area", "hue"), bridge=self.bridge, binding=second_binding)
-        second.refresh("health")
-        second.refresh("layout")
+        _call(second, 'refresh', "health")
+        _call(second, 'refresh', "layout")
         self.assertEqual(second.read_layout().status, "ready")
         rest = [c.at for c in self.fake.calls]
         self.assertTrue(all(b - a >= .125 - 1e-10 for a, b in zip(rest, rest[1:])))
         self.fake.external()
-        second.refresh("health")
+        _call(second, 'refresh', "health")
         self.assertEqual(self.adapter.truth().state, "syncing")
         self.assertEqual(second.truth().state, "ready")
         self.bridge._paired = False
-        first = self.adapter.pairing_start()
+        first = _call(self.adapter, 'pairing_start')
         job = self.bridge._job
-        self.assertEqual((first.status, second.pairing_start().status), (202, 202))
+        self.assertEqual((first.status, _call(second, 'pairing_start').status), (202, 202))
         self.assertIs(self.bridge._job, job)
 
     def test_duplicate_outputs_rejected_even_for_listed_only_alias(self):
@@ -392,8 +395,8 @@ class HueTests(ErrorAssertions, unittest.TestCase):
     def test_stop_releases_only_verified_own_lease_then_explicit_lights(self):
         self.start()
         self.clock.advance(2)
-        self.adapter.refresh("health")
-        self.adapter.set_power(True, colour=dict(ct=370))
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'set_power', True, colour=dict(ct=370))
         self.assertEqual(len(self.fake.commands), 3)
         self.assertEqual([c.element for c in self.fake.commands], [0, 1, 2])
         self.assertTrue(all(c.fields["color_temperature"] == dict(mirek=370) for c in self.fake.commands))
@@ -404,7 +407,7 @@ class HueTests(ErrorAssertions, unittest.TestCase):
 
     def test_look_independent_of_layout_and_effect_cache(self):
         self.adapter._layout = None
-        self.adapter.set_power(False)
+        _call(self.adapter, 'set_power', False)
         self.assertEqual(len(self.fake.commands), 3)
         self.assertTrue(all(c.fields["on"] == dict(on=False) for c in self.fake.commands))
         self.assertFalse(any("dimming" in c.fields for c in self.fake.commands))
@@ -413,52 +416,52 @@ class HueTests(ErrorAssertions, unittest.TestCase):
     def test_function_support_comes_from_authenticated_resources(self):
         self.fake.resources["light"][-1].pop("color")
         self.fake.resources["light"][-1].pop("color_temperature")
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertTrue(self.adapter.capabilities().on_off)
         self.assertFalse(self.adapter.capabilities().colour)
         self.assertFalse(self.adapter.capabilities().spatial)
         before = len(self.fake.calls)
-        self.assertRefused("unsupported", lambda: self.adapter.set_power(True, colour=dict(hue=90, sat=100)))
+        self.assertRefused("unsupported", lambda: _call(self.adapter, 'set_power', True, colour=dict(hue=90, sat=100)))
         self.assertEqual(len(self.fake.calls), before)
 
     def test_whole_look_preflight_refuses_hs_for_ct_only_member_before_writes(self):
         self.fake.resources["light"][-1].pop("color")
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertTrue(self.adapter.capabilities().colour)
         before = len(self.fake.calls)
-        self.assertRefused("unsupported", lambda: self.adapter.set_power(True, colour=dict(hue=90, sat=100)))
+        self.assertRefused("unsupported", lambda: _call(self.adapter, 'set_power', True, colour=dict(hue=90, sat=100)))
         self.assertEqual(len(self.fake.calls), before)
         self.assertEqual(self.fake.commands, [])
 
     def test_ct_look_uses_profile_xy_when_native_ct_absent(self):
         for light in self.fake.resources["light"]:
             light.pop("color_temperature")
-        self.adapter.refresh("health")
-        self.adapter.set_power(True, colour=dict(ct=370))
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'set_power', True, colour=dict(ct=370))
         self.assertTrue(all("color" in c.fields and "color_temperature" not in c.fields for c in self.fake.commands))
 
     def test_ambiguous_light_timeout_is_quarantined_without_retry(self):
         self.fake.timeout_after_write = True
-        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(False))
+        self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'set_power', False))
         self.assertEqual(len(self.fake.commands), 1)
         self.assertRefused("ambiguous-command", self.start)
         self.assertEqual(len(self.fake.commands), 1)
         self.fake.timeout_after_write = False
-        self.adapter.reconcile()
-        self.adapter.set_power(False)
+        _call(self.adapter, 'reconcile')
+        _call(self.adapter, 'set_power', False)
         self.assertEqual(len(self.fake.commands), 4)
         self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_passive_projections_and_listed_policy_have_zero_mutations(self):
         adapter, fake, bridge = make_hue(listed_only=True, authorized=False)
-        adapter.refresh("health")
+        _call(adapter, 'refresh', "health")
         before = list(fake.calls)
         for read in (adapter.observe, adapter.truth, adapter.capabilities, adapter.read_layout,
                      adapter.read_effects, adapter.read_frame, adapter.pairing_status):
             read()
-        for action in (adapter.pairing_start, lambda: adapter.set_power(False),
-                       lambda: adapter.set_power(True), lambda: adapter.apply_colours(None),
-                       lambda: adapter.play_effect("invalid", PlaySettings())):
+        for action in (adapter.pairing_start, lambda: _call(adapter, 'set_power', False),
+                       lambda: _call(adapter, 'set_power', True), lambda: _call(adapter, 'apply_colours', None),
+                       lambda: _call(adapter, 'play_effect', "invalid", PlaySettings())):
             self.assertRefused("listed-only", action)
         self.assertIsNone(bridge._job)
         self.assertEqual(fake.calls, before)
@@ -466,8 +469,8 @@ class HueTests(ErrorAssertions, unittest.TestCase):
     def test_aggregate_light_claim_stream_budgets_and_one_inflight(self):
         self.start()
         self.clock.advance(2)
-        self.adapter.refresh("health")
-        self.adapter.set_power(False)
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'set_power', False)
         rest = [c.at for c in self.fake.calls if c.kind != "stream"]
         self.assertTrue(all(b - a >= .125 - 1e-10 for a, b in zip(rest, rest[1:])))
         lights = [c.at for c in self.fake.calls if c.kind == "light"]
@@ -482,8 +485,8 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.start()
         self.assertRefused("deadline-exceeded", self.start)
         self.clock.advance(100)
-        self.adapter.refresh("health")
-        self.adapter.set_power(False)
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'set_power', False)
         times = [c.at for c in self.fake.calls if c.kind == "light"]
         self.assertTrue(all(b - a >= 1 / 6 for a, b in zip(times, times[1:])))
 
@@ -492,18 +495,18 @@ class HueTests(ErrorAssertions, unittest.TestCase):
             with self.subTest(retry=retry):
                 adapter, fake, bridge = make_hue()
                 fake.throttle = retry
-                adapter.refresh("health")
+                _call(adapter, 'refresh', "health")
                 first = fake.calls[-1].at
-                adapter.refresh("health")
+                _call(adapter, 'refresh', "health")
                 if expected >= 3:
                     self.assertEqual(len(fake.calls), 1)
                     fake.clock.advance(expected)
-                    adapter.refresh("health")
+                    _call(adapter, 'refresh', "health")
                 self.assertGreaterEqual(fake.calls[-1].at - first, expected)
 
     def test_foreign_identity_is_absent_from_status_capture_and_errors(self):
         self.fake.external()
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertRefused("syncing", self.start)
         public = json.dumps(dict(truth=self.adapter.truth().__dict__, capabilities=self.adapter.capabilities().public(),
                                  layout=self.adapter.read_layout().envelope("area"), frame=self.adapter.read_frame(),
@@ -516,30 +519,32 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
     def setUp(self):
         self.adapter, self.fake, self.bridge = make_hue()
         self.clock = self.fake.clock
-        self.adapter.refresh("health")
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'refresh', "layout")
 
     def second(self):
         binding = self.fake.add_disjoint_area()
         second = HueAdapter(AdapterConfig("second-area", "hue"), bridge=self.bridge, binding=binding)
-        second.refresh("health")
-        second.refresh("layout")
+        _call(second, 'refresh', "health")
+        _call(second, 'refresh', "layout")
         return second
 
     def test_ambiguous_write_only_quarantines_addressed_area_and_observation_reconciles(self):
         second = self.second()
         self.fake.timeout_after_write = True
-        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(True, colour=dict(ct=370)))
+        self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'set_power', True, colour=dict(ct=370)))
         self.assertTrue(self.adapter.observe().ambiguous)
         self.assertFalse(second.observe().ambiguous)
         self.fake.timeout_after_write = False
         before = len(self.fake.commands)
-        second.set_power(False)  # second area must actually be writable
+        _call(second, 'set_power', False)  # second area must actually be writable
         self.assertEqual(len(self.fake.commands), before + 3)
         # Guard-only reads are not an observation of the written lamps.
         self.bridge._read_areas(self.clock().mono + 2)
         self.assertTrue(self.adapter.observe().ambiguous)
-        second.refresh("current")  # its collection observes the first area's lamps too
+        _call(second, 'refresh', "current")  # its collection observes the first area's lamps too
+        self.assertTrue(self.adapter.observe().ambiguous)
+        _call(self.adapter, 'reconcile')  # only this area's explicit epoch job can clear it
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.observed_state[0]["ct"], 370)
         self.assertEqual(self.adapter.observed_state[0]["brightness"], 78.7402)
@@ -553,19 +558,19 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         for fault in (400, 404, 429, "connect"):
             with self.subTest(fault=fault):
                 adapter, fake, _ = make_hue()
-                adapter.refresh("health")
-                adapter.refresh("layout")
+                _call(adapter, 'refresh', "health")
+                _call(adapter, 'refresh', "layout")
                 if fault == "connect":
                     fake.timeout_before_write = True
                 else:
                     fake.write_reply = ClipReply(fault, dict(errors=[dict(description="synthetic-private")], data=[]), 0)
                 with self.assertRaises(AdapterError) as caught:
-                    adapter.set_power(False)
+                    _call(adapter, 'set_power', False)
                 self.assertNotEqual(caught.exception.word, "ambiguous-command")
                 self.assertFalse(adapter.observe().ambiguous)
                 self.assertEqual(fake.commands, [])
                 fake.timeout_before_write, fake.write_reply = False, None
-                adapter.set_power(False)
+                _call(adapter, 'set_power', False)
                 self.assertEqual(len(fake.commands), 3)
 
     def test_success_with_warnings_is_applied_and_logs_only_fixed_name(self):
@@ -573,7 +578,7 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
             errors=[dict(description="device (light) has communication issues, command (.on.on) may not have effect",
                          resource="synthetic-private-warning")], data=[dict(rid=identity, rtype="light")]))
         with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
-            self.adapter.set_power(True, colour=dict(ct=370))
+            _call(self.adapter, 'set_power', True, colour=dict(ct=370))
         self.assertEqual(len(self.fake.commands), 3)
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(len(logs.output), 3)
@@ -584,16 +589,16 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         for on, stop in ((False, False), (True, True)):
             with self.subTest(on=on, stop=stop):
                 adapter, fake, _ = make_hue()
-                adapter.refresh("health")
+                _call(adapter, 'refresh', "health")
                 fake.timeout_after_write = True
-                self.assertRefused("ambiguous-command", lambda: adapter.set_power(False))
+                self.assertRefused("ambiguous-command", lambda: _call(adapter, 'set_power', False))
                 fake.timeout_after_write = False
-                self.assertRefused("ambiguous-command", lambda: adapter.set_power(True))
-                self.assertRefused("ambiguous-command", lambda: adapter.set_power(on, stop=stop))
+                self.assertRefused("ambiguous-command", lambda: _call(adapter, 'set_power', True))
+                self.assertRefused("ambiguous-command", lambda: _call(adapter, 'set_power', on, stop=stop))
                 self.assertTrue(adapter.observe().ambiguous)
-                adapter.reconcile()
+                _call(adapter, 'reconcile')
                 self.assertFalse(adapter.observe().ambiguous)
-                adapter.set_power(on, stop=stop)
+                _call(adapter, 'set_power', on, stop=stop)
 
     def test_observation_started_before_ambiguous_command_cannot_clear_it(self):
         self.bridge._cancel(self.adapter, ambiguous=True)
@@ -601,31 +606,31 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
             if path.endswith("/light"):
                 self.bridge._cancel(self.adapter, ambiguous=True)
         self.fake.after_request = intervene
-        self.adapter.refresh("current")
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.fake.after_request = None
-        self.adapter.refresh("current")
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_health_failure_invalidates_its_surface_without_command_ambiguity(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         generation, before = self.adapter._generation, self.adapter.read_frame()
         self.fake.offline = True
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertIsNone(self.bridge._health)
         self.assertGreater(self.adapter._generation, generation)
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertFalse(self.adapter.observe().ambiguous)
         self.fake.offline = False
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertIsNotNone(self.bridge._health)
 
     def test_local_lane_refusal_keeps_committed_health_layout_and_playback(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         before = (self.adapter.read_layout(), self.adapter.read_frame(), self.adapter._generation, self.bridge._health)
         with self.bridge._io_lock:
             for surface in ("health", "layout", "current"):
-                self.adapter.refresh(surface)
+                _call(self.adapter, 'refresh', surface)
         after = (self.adapter.read_layout(), self.adapter.read_frame(), self.adapter._generation, self.bridge._health)
         self.assertEqual(after, before)
         self.assertFalse(self.adapter.observe().ambiguous)
@@ -639,7 +644,7 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
             if not finish.wait(5):
                 raise AssertionError("network test watchdog")
         self.fake.before_request = block
-        worker = threading.Thread(target=lambda: self.adapter.refresh("layout"))
+        worker = threading.Thread(target=lambda: _call(self.adapter, 'refresh', "layout"))
         def read():
             try:
                 for adapter in (self.adapter, second):
@@ -679,11 +684,11 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.fake.before_request = block
         def control():
             try:
-                self.adapter.set_power(False)
+                _call(self.adapter, 'set_power', False)
             except AdapterError as error:
                 errors.append(error.word)
         worker = threading.Thread(target=control)
-        poll = threading.Thread(target=lambda: (second.refresh("health"), polled.set()))
+        poll = threading.Thread(target=lambda: (_call(second, 'refresh', "health"), polled.set()))
         health = self.bridge._health
         worker.start()
         try:
@@ -704,7 +709,7 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.assertGreater(second.observe().direct_health, health)
         self.assertEqual(self.fake.max_inflight, 1)
         self.fake.before_request = None
-        second.refresh("health")
+        _call(second, 'refresh', "health")
         self.assertTrue(second.observe().guard_known)
 
     def test_controller_fence_is_never_called_under_projection_lock(self):
@@ -714,18 +719,18 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
             calls.append(self.bridge._lock._is_owned())
             return True
         self.adapter._is_current = fence
-        self.adapter.set_power(False)
+        _call(self.adapter, 'set_power', False)
         self.assertTrue(calls)
         self.assertFalse(any(calls))
 
     def test_request_deadlines_include_arrival_and_are_never_extended(self):
         arrival = self.clock().mono
         self.bridge._next_rest = arrival + .3
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False, deadline=arrival + .2))
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'set_power', False, deadline=arrival + .2))
         self.assertLess(self.clock().mono, arrival + .2)
         self.bridge._next_rest = arrival
         self.bridge._next_claim = arrival + .3
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter), deadline=arrival + .2))
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'apply_colours', frame_for(self.adapter), deadline=arrival + .2))
         self.assertLess(self.clock().mono, arrival + .2)
         self.assertEqual(self.fake.commands, [])
         self.assertEqual(self.fake.frames, [])
@@ -733,10 +738,10 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
     def test_default_three_second_deadline_on_power_and_frame(self):
         arrival = self.clock().mono
         self.bridge._next_rest = arrival + 3.01
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False))
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'set_power', False))
         self.bridge._next_rest = arrival
         self.bridge._next_claim = arrival + 3.01
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'apply_colours', frame_for(self.adapter)))
         self.assertLess(self.clock().mono, arrival + 3)
         self.assertEqual(self.fake.commands, [])
         self.assertEqual(self.fake.frames, [])
@@ -756,9 +761,9 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.assertLessEqual(self.fake.timeouts[-1], 1.5)
 
     def test_authoritative_guard_precedes_owned_lease_release(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         self.clock.advance(2)
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         release_attempts = []
         original = self.fake.release_if_owned
         def release(*args, **kwargs):
@@ -769,7 +774,7 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
             if method == "GET" and path.endswith("entertainment_configuration"):
                 self.fake.external(2)
         self.fake.before_request = foreign
-        self.assertRefused("syncing", lambda: self.adapter.set_power(False))
+        self.assertRefused("syncing", lambda: _call(self.adapter, 'set_power', False))
         self.assertEqual(release_attempts, [])
         self.assertEqual(self.fake.commands, [])
 
@@ -778,14 +783,14 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
             if method == "PUT":
                 self.fake.external(2)
         self.fake.after_request = foreign
-        self.assertRefused("syncing", lambda: self.adapter.set_power(False))
+        self.assertRefused("syncing", lambda: _call(self.adapter, 'set_power', False))
         self.assertEqual(len(self.fake.commands), 1)
 
     def test_inactive_area_with_streamer_is_unknown_not_idle(self):
         self.fake.area()["active_streamer"] = ref("auth_v1", 701)
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertFalse(self.adapter.observe().guard_known)
-        self.assertRefused("sync-unknown", lambda: self.adapter.set_power(False))
+        self.assertRefused("sync-unknown", lambda: _call(self.adapter, 'set_power', False))
         self.assertEqual(self.fake.commands, [])
 
     def test_light_bucket_is_independently_enforced_without_guard_spacing(self):
@@ -833,7 +838,7 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(self.adapter.read_layout(), before)
         for light in self.fake.resources["light"]:
             light.update(on=dict(on=False), color=dict(xy=dict(x=.6, y=.2)))
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().revision, before.revision)
 
     def test_topology_event_invalidates_layout_and_cannot_be_overwritten_by_old_poll(self):
@@ -842,16 +847,16 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
                 self.fake.event(self.bridge, dict(id=self.fake.binding.elements[0].light,
                                                  type="light", gradient=dict(points_capable=4)))
         self.fake.after_request = topology
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().status, "unavailable")
         self.fake.after_request = None
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().status, "ready")
 
     def test_unknown_active_area_without_channels_invalidates_guard(self):
         self.fake.event(self.bridge, dict(id=resource_id(7000), type="entertainment_configuration", status="active"))
         self.assertFalse(self.adapter.observe().guard_known)
-        self.assertRefused("sync-unknown", lambda: self.adapter.set_power(False))
+        self.assertRefused("sync-unknown", lambda: _call(self.adapter, 'set_power', False))
         self.assertEqual(self.fake.commands, [])
 
     def test_ha_mode_uses_public_direct_pairing_and_guard_without_io(self):
@@ -889,15 +894,15 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         for light in self.fake.resources["light"]:
             light["color_temperature"] = dict(mirek=None, mirek_schema=dict(mirek_minimum=200, mirek_maximum=454))
             light["dimming"]["min_dim_level"] = 2
-        self.adapter.refresh("health")
-        self.adapter.set_power(True, colour=dict(ct=500), brightness=1)
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'set_power', True, colour=dict(ct=500), brightness=1)
         self.assertTrue(all(command.fields["color_temperature"] == dict(mirek=454) for command in self.fake.commands))
         self.assertTrue(all(command.fields["dimming"]["brightness"] == 2 for command in self.fake.commands))
-        self.adapter.set_power(True, colour=dict(ct=153))
+        _call(self.adapter, 'set_power', True, colour=dict(ct=153))
         self.assertTrue(all(command.fields["color_temperature"] == dict(mirek=200) for command in self.fake.commands[-3:]))
 
     def test_sse_batches_reuse_connection_and_eof_cancels_without_release(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         before, generation = self.adapter.read_frame(), self.adapter._generation
         connections = []
         def events(**kwargs):
@@ -928,7 +933,7 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(self.adapter.observe().guard_known)
         self.assertGreater(self.adapter._generation, generation)
         self.assertIsNone(self.adapter.read_frame()["frame"])
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'apply_colours', frame_for(self.adapter)))
 
     def test_duplicate_bridge_objects_cannot_split_ownership_or_budgets(self):
         self.assertRefused("bad-request", lambda: HueBridge(self.fake))
@@ -959,8 +964,8 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         binding = HueBinding(fake.binding.area, tuple(elements), mapping, fake.binding.strip_order)
         bridge = HueBridge(fake, clock=fake.clock, wait=fake.clock.advance)
         adapter = HueAdapter(AdapterConfig("large-area", "hue"), bridge=bridge, binding=binding)
-        adapter.refresh("health")
-        self.assertRefused("deadline-exceeded", lambda: adapter.set_power(False))
+        _call(adapter, 'refresh', "health")
+        self.assertRefused("deadline-exceeded", lambda: _call(adapter, 'set_power', False))
         self.assertEqual(fake.commands, [])
 
 
@@ -976,23 +981,23 @@ class HuePairingTests(ErrorAssertions, unittest.TestCase):
             return fake.store(owner, material, deadline=deadline, is_current=is_current)
         bridge._store = store
         with redirect_stdout(out), redirect_stderr(out):
-            self.assertEqual(adapter.pairing_start().body(), dict(contract_version=3, paired=False))
+            self.assertEqual(_call(adapter, 'pairing_start').body(), dict(contract_version=3, paired=False))
             self.assertFalse(bridge.poll_pairing())
             self.assertFalse(adapter.pairing_status())
             fake.button = True
             fake.clock.advance(2)
             self.assertTrue(bridge.poll_pairing())
-            self.assertEqual(adapter.pairing_start().body(), dict(contract_version=3, paired=True))
+            self.assertEqual(_call(adapter, 'pairing_start').body(), dict(contract_version=3, paired=True))
         self.assertEqual(saved, [True])
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(len([c for c in fake.calls if c.kind == "pair"]), 2)
 
     def test_repeat_pending_does_not_extend_original_deadline(self):
         adapter, fake, bridge = make_hue(authorized=False)
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         first = bridge._job.deadline
         fake.clock.advance(29)
-        self.assertEqual(adapter.pairing_start().status, 202)
+        self.assertEqual(_call(adapter, 'pairing_start').status, 202)
         self.assertEqual(bridge._job.deadline, first)
         fake.button = True
         fake.clock.advance(1)
@@ -1002,7 +1007,7 @@ class HuePairingTests(ErrorAssertions, unittest.TestCase):
 
     def test_poll_spacing_and_status_never_do_pairing_work(self):
         adapter, fake, bridge = make_hue(authorized=False)
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         bridge.poll_pairing()
         for _ in range(10):
             adapter.pairing_status()
@@ -1027,7 +1032,7 @@ class HuePairingTests(ErrorAssertions, unittest.TestCase):
                     return failure != "false"
                 bridge._store = store
                 fake.button = True
-                adapter.pairing_start()
+                _call(adapter, 'pairing_start')
                 self.assertFalse(bridge.poll_pairing())
                 self.assertFalse(adapter.pairing_status())
                 self.assertIsNone(bridge._job)
@@ -1041,17 +1046,17 @@ class HuePairingTests(ErrorAssertions, unittest.TestCase):
             if method == "GET":
                 fake.clock.advance(30)
         fake.after_request = slow
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         self.assertFalse(bridge.poll_pairing())
         self.assertEqual(saved, [])
         self.assertFalse(adapter.pairing_status())
 
     def test_definitive_unauthorized_revokes_shared_validation(self):
         adapter, fake, _ = make_hue()
-        adapter.refresh("health")
+        _call(adapter, 'refresh', "health")
         self.assertTrue(adapter.pairing_status())
         fake.unauthorized = True
-        adapter.refresh("health")
+        _call(adapter, 'refresh', "health")
         self.assertFalse(adapter.pairing_status())
 
     def test_slow_storage_leaves_passive_reads_available_and_job_single(self):
@@ -1065,13 +1070,13 @@ class HuePairingTests(ErrorAssertions, unittest.TestCase):
             return fake.store(owner, material, **kwargs)
         bridge._store = store
         fake.button = True
-        adapter.pairing_start()
+        _call(adapter, 'pairing_start')
         worker = threading.Thread(target=lambda: result.append(bridge.poll_pairing()))
         worker.start()
         try:
             self.assertTrue(entered.wait(2))
             self.assertFalse(adapter.pairing_status())
-            self.assertEqual(adapter.pairing_start().status, 202)
+            self.assertEqual(_call(adapter, 'pairing_start').status, 202)
             self.assertFalse(bridge.poll_pairing())
             self.assertEqual(len([c for c in fake.calls if c.kind == "pair"]), 1)
         finally:
@@ -1153,7 +1158,7 @@ class HueTransportTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(all(checks))
         self.assertEqual(events, [("opaque-1", [dict(type="update", data=[])])])
         adapter, fake, bridge = make_hue()
-        adapter.refresh("health")
+        _call(adapter, 'refresh', "health")
         bridge.pump_events()
         self.assertTrue(adapter.observe().guard_known)  # EOF triggers an authoritative read
 

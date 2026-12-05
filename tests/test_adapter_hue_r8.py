@@ -11,6 +11,7 @@ import threading
 import unittest
 
 from fakes.hue_bridge_fake import resource_id
+from fakes.hue_calls import call as _call, last_result
 import test_adapter_hue_r5 as r5
 
 
@@ -33,7 +34,7 @@ class HueRealEchoTests(unittest.TestCase):
 
     def waiting_look(self, stream, update, *, foreign=False):
         before = len(self.fake.commands)
-        self.adapter.set_power(True, colour={"ct": 370})
+        _call(self.adapter, 'set_power', True, colour={"ct": 370})
         lock, queued, errors = threading.Lock(), threading.Event(), []
         class Lock:
             def acquire(inner, **kwargs):
@@ -44,7 +45,7 @@ class HueRealEchoTests(unittest.TestCase):
         self.adapter._control_lock = Lock()
         def look():
             try:
-                self.adapter.set_power(True, colour={"ct": 400})
+                _call(self.adapter, 'set_power', True, colour={"ct": 400})
             except Exception as error:
                 errors.append(getattr(error, "word", type(error).__name__))
         lock.acquire()
@@ -87,11 +88,11 @@ class HueRealEchoTests(unittest.TestCase):
         for repeat in range(5):
             with self.subTest(repeat=repeat):
                 before = len(self.fake.commands)
-                self.adapter.set_power(False)
+                _call(self.adapter, 'set_power', False)
                 commands = self.fake.commands[before:]
                 self.assertEqual([c.element for c in commands], [0, 1, 2])
                 self.assertTrue(all(c.fields["on"]["on"] is False for c in commands))
-                self.assertEqual(self.adapter.dispatch_outcome.outcome, "accepted")
+                self.assertEqual(last_result(self.adapter).outcome, "accepted")
 
     def test_real_ct_look_completes_all_three_members_five_times(self):
         stream = r5.LiveEvents(self, self.fake, self.bridge, 15)
@@ -103,9 +104,9 @@ class HueRealEchoTests(unittest.TestCase):
         for repeat in range(5):
             with self.subTest(repeat=repeat):
                 before = len(self.fake.commands)
-                self.adapter.set_power(True, colour={"ct": 370}, stop=True)
+                _call(self.adapter, 'set_power', True, colour={"ct": 370}, stop=True)
                 self.assertEqual([c.element for c in self.fake.commands[before:]], [0, 1, 2])
-                self.assertEqual(self.adapter.dispatch_outcome.outcome, "accepted")
+                self.assertEqual(last_result(self.adapter).outcome, "accepted")
 
     def test_real_echo_preserves_waiting_look_five_times(self):
         stream = r5.LiveEvents(self, self.fake, self.bridge, 5)
@@ -133,7 +134,7 @@ class HueRealEchoTests(unittest.TestCase):
                 stream.publish(update)
         self.fake.after_request = changed
         with self.assertRaises(r5.AdapterError) as raised:
-            self.adapter.set_power(False)
+            _call(self.adapter, 'set_power', False)
         self.assertEqual(raised.exception.word, "sync-unknown")
         self.assertEqual(len(self.fake.commands), 1)
 

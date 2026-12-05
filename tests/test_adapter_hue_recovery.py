@@ -23,6 +23,7 @@ from service.adapters.hue import (
 )
 from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake, make_hue, resource_id
 from test_adapter_hue import frame_for
+from fakes.hue_calls import call as _call, last_result
 from test_adapter_interface import ErrorAssertions
 
 
@@ -96,8 +97,8 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.bridge = HueBridge(self.transport, clock=self.model.clock, wait=self.model.clock.advance,
                                 recovery=self.journal)
         self.adapter = HueAdapter(AdapterConfig("area", "hue"), bridge=self.bridge, binding=self.model.binding)
-        self.adapter.refresh("health")
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'refresh', "layout")
 
     def tearDown(self):
         self.transport.finish.set()
@@ -116,7 +117,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.directory.cleanup()
 
     def uncertain(self):
-        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(True, colour={"ct": 370}))
+        self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'set_power', True, colour={"ct": 370}))
         self.assertTrue(self.transport.entered.is_set())
         self.assertTrue(self.adapter.observe().ambiguous)
         self.assertEqual(len(self.model.commands), 1)
@@ -127,13 +128,13 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
             self.model.clock.advance(max(self.adapter._drain_until.values()) - self.model.clock().mono)
         self.transport.finish.set()
         self.assertTrue(self.transport._exchange.done.wait(2))
-        self.adapter.reconcile()  # observes closure and starts S; no clearance
+        _call(self.adapter, 'reconcile')  # observes closure and starts S; no clearance
 
     def relaxed(self):
         self.uncertain()
         self.complete(abort=True)
         self.model.clock.advance(5)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.recovery_record["result"], "cleared by relaxation")
         self.transport.abort = False
@@ -162,14 +163,14 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.uncertain()
         self.complete(abort=True)
         self.model.clock.advance(4)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.model.clock.advance(1)
         brightness = self.model.resources["light"][1].pop("dimming")
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.model.resources["light"][1]["dimming"] = brightness
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.recovery_record["result"], "cleared by relaxation")
         self.assertEqual(len(self.model.commands), 1, "no uncertain replay or recovery look")
@@ -182,7 +183,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.uncertain()
         self.complete(abort=True)
         self.model.clock.advance(600)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def test_early_eof_cannot_shorten_the_thirty_second_drain_allowance(self):
@@ -190,15 +191,15 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.transport.abort = True
         self.transport.finish.set()
         self.assertTrue(self.transport._exchange.done.wait(2))
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.model.clock.advance(5)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.model.clock.advance(max(self.adapter._drain_until.values()) - self.model.clock().mono)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.model.clock.advance(5)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_window_observation_cannot_clear_a_newer_epoch(self):
@@ -209,7 +210,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
             if path.endswith("/light"):
                 self.bridge._cancel(self.adapter, ambiguous=True)
         self.model.after_request = race
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.assertIsNone(self.adapter.recovery_record)
 
@@ -218,26 +219,26 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.complete(abort=True)
         self.model.clock.advance(5)
         self.model.external()
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.truth().connection["blocked"], "syncing")
         self.model.idle()
         self.adapter._is_binding_current = lambda: False
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.adapter._is_binding_current = lambda: True
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_suspected_late_write_restarts_relaxation_durably(self):
         self.relaxed()
-        self.adapter.set_power(False)
-        self.adapter.reconcile()  # observe the new intent before a new transition
+        _call(self.adapter, 'set_power', False)
+        _call(self.adapter, 'reconcile')  # observe the new intent before a new transition
         # A later old command becomes observable after a new accepted off.
         light = self.model.resources["light"][0]
         light.update(on={"on": True}, dimming={"brightness": round(200 / 254 * 100, 4)},
                      color_temperature={"mirek": 370})
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter._suspicion_k, 1)
         self.assertEqual(self.adapter.recovery_record["result"], "suspected late-write violation")
@@ -245,24 +246,24 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(saved["backoff"]["k"], 1)
         self.assertEqual(saved["diagnostic"]["result"], "suspected late-write violation")
         self.model.clock.advance(9)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.model.clock.advance(1)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter._suspicion_k, 1, "unchanged observation is not another incident")
         self.assertEqual(len(self.model.commands), 4, "detector sends no compensating look")
 
     def test_monitor_requires_qualifying_match_and_expires_at_ten_minutes(self):
         self.relaxed()
-        self.adapter.set_power(False)
+        _call(self.adapter, 'set_power', False)
         self.model.resources["light"][0]["on"]["on"] = True
         self.model.resources["light"][0]["color_temperature"]["mirek"] = 400
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.model.clock.advance(601)
         self.model.resources["light"][0]["color_temperature"]["mirek"] = 370
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_marker_is_durable_before_the_transport_can_transmit(self):
@@ -275,14 +276,14 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.model.before_request = before
         self.transport.finish.set()
         with patch("service.adapters.hue.os.fsync", wraps=os.fsync) as sync:
-            self.adapter.set_power(False)
+            _call(self.adapter, 'set_power', False)
         self.assertEqual(checks, [True, True, True])
         self.assertGreaterEqual(sync.call_count, 12)  # file + directory, marking + retirement
         self.assertEqual(self.journal.load(self.adapter._recovery_key)["pending"], {})
 
     def test_journal_failure_prevents_transmission(self):
         with patch.object(self.journal, "save", side_effect=OSError()):
-            self.assertRefused("internal", lambda: self.adapter.set_power(False))
+            self.assertRefused("internal", lambda: _call(self.adapter, 'set_power', False))
         self.assertEqual(self.model.commands, [])
         self.assertEqual(self.transport.opened, [])
 
@@ -295,8 +296,8 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         with patch.object(self.journal, "save", side_effect=fail_quarantine):
             self.uncertain()
         self.assertTrue(self.adapter.observe().ambiguous)
-        self.assertTrue(self.adapter.dispatch_outcome.cancelled)
-        self.assertEqual(self.adapter.dispatch_outcome.outcome, "uncertain")
+        self.assertTrue(last_result(self.adapter).cancelled)
+        self.assertEqual(last_result(self.adapter).outcome, "uncertain")
         self.assertTrue(self.journal.load(self.adapter._recovery_key)["pending"])
 
     def test_slow_durable_mark_cannot_extend_the_original_request_deadline(self):
@@ -306,14 +307,14 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
             if record["pending"]:
                 self.model.clock.advance(3)
         with patch.object(self.journal, "save", side_effect=slow):
-            self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False))
+            self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'set_power', False))
         self.assertEqual(self.model.commands, [])
         self.assertEqual(self.transport.opened, [])
 
     def test_production_dispatch_requires_a_durable_journal(self):
         self.bridge._recovery = None
         try:
-            self.assertRefused("internal", lambda: self.adapter.set_power(False))
+            self.assertRefused("internal", lambda: _call(self.adapter, 'set_power', False))
             self.assertEqual(self.transport.opened, [])
         finally:
             self.bridge._recovery = self.journal
@@ -326,7 +327,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         record = second.load(self.adapter._recovery_key)
         record["epoch"] += 100
         second.save(self.adapter._recovery_key, record)
-        self.adapter.refresh("current")
+        _call(self.adapter, 'refresh', "current")
         self.bridge.close()  # idempotent retirement must not re-save old epochs
         self.assertEqual(second.load(self.adapter._recovery_key)["epoch"], record["epoch"])
         second.close(self.adapter._recovery_key)
@@ -340,7 +341,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         replacement = HueBridge(self.transport, clock=self.model.clock, wait=self.model.clock.advance,
                                 recovery=HueRecoveryJournal(self.directory.name))
         adapter = HueAdapter(AdapterConfig("area", "hue"), bridge=replacement, binding=binding)
-        adapter.refresh("health")
+        _call(adapter, 'refresh', "health")
         self.assertTrue(adapter.observe().ambiguous)
         self.assertTrue(adapter._recovery_bad)
         replacement.close()
@@ -359,11 +360,11 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         replacement = HueBridge(self.transport, clock=self.model.clock, wait=self.model.clock.advance,
                                 recovery=HueRecoveryJournal(self.directory.name))
         adapter = HueAdapter(AdapterConfig("area", "hue"), bridge=replacement, binding=self.model.binding)
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertTrue(adapter.observe().ambiguous)
         self.assertGreater(adapter._quarantine_epoch, old_epoch)
         self.model.clock.advance(5)
-        adapter.reconcile()
+        _call(adapter, 'reconcile')
         self.assertFalse(adapter.observe().ambiguous)
         self.assertEqual(adapter.recovery_record["result"], "cleared by relaxation")
         replacement.close()
@@ -379,7 +380,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.adapter._load_recovery()
         self.assertTrue(self.adapter.observe().ambiguous)
         self.model.clock.advance(10000)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.recovery_record["result"], "cleared by relaxation")
         self.assertIsNone(self.adapter.read_frame()["frame"])
@@ -402,8 +403,8 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
 class HueR4Regressions(ErrorAssertions, unittest.TestCase):
     def setUp(self):
         self.adapter, self.fake, self.bridge = make_hue()
-        self.adapter.refresh("health")
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'refresh', "layout")
 
     def test_every_sent_field_delivery_warning_is_allowlisted_for_on_and_off(self):
         fields = ("on.on", "dimming.brightness", "color.xy", "color_temperature.mirek", "dynamics.duration")
@@ -412,7 +413,7 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
                 f"device (light) has communication issues, command (.{field}) may not have effect"))],
                 data=[dict(rid=identity, rtype="light")]))
             with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
-                self.adapter.set_power(field != "on.on", colour={"ct": 370})
+                _call(self.adapter, 'set_power', field != "on.on", colour={"ct": 370})
             self.assertEqual(len(logs.output), 3)
             self.assertTrue(all(line.endswith(":clip-delivery-warning") for line in logs.output))
         self.assertEqual(len(self.fake.commands), 15)
@@ -420,17 +421,17 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
     def test_strip_end_tolerance_is_one_percent_of_the_height(self):
         end = next(c for c in self.fake.area()["channels"] if c["channel_id"] == 7)
         end["position"]["z"] = -.99
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().status, "ready")
         end["position"]["z"] = -.9898
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.read_layout().reason, "invalid-layout")
 
     def test_location_rendering_metadata_does_not_invalidate_geometry(self):
         area = self.fake.area()
         area["locations"] = dict(service_locations=[dict(service={"rid": resource_id(100), "rtype": "entertainment"},
                                                          positions=[dict(x=0, y=0, z=-1)], equalization_factor=1)])
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "layout")
         before = self.adapter.read_layout()
         area["locations"]["service_locations"][0].update(equalization_factor=.5, metadata={"synthetic": True})
         self.fake.event(self.bridge, dict(id=area["id"], type=area["type"], locations=area["locations"]))
@@ -443,31 +444,31 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
         self.bridge.close()
         replacement = HueBridge(self.fake)
         self.assertFalse(replacement.direct_paired)
-        self.assertRefused("device-unreachable", lambda: self.adapter.set_power(False))
+        self.assertRefused("device-unreachable", lambda: _call(self.adapter, 'set_power', False))
         self.bridge.close()  # a retired reference cannot evict its replacement
         self.assertRefused("bad-request", lambda: HueBridge(self.fake))
         replacement.close()
 
     def test_health_power_or_brightness_divergence_cancels_without_restoration(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         commands = len(self.fake.commands)
         self.fake.resources["light"][0]["on"]["on"] = False
-        self.adapter.refresh("current")
+        _call(self.adapter, 'refresh', "current")
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(len(self.fake.commands), commands)
 
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
-        self.adapter.apply_colours(frame_for(self.adapter), start=True)
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'apply_colours', frame_for(self.adapter)))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter), start=True)
         self.assertEqual(len(self.fake.commands), commands + 3)
         self.assertTrue(all(c.fields["on"]["on"] for c in self.fake.commands))
         self.fake.resources["light"][1]["dimming"]["brightness"] = 1
-        self.adapter.refresh("current")
+        _call(self.adapter, 'refresh', "current")
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(len(self.fake.commands), commands + 3)
 
 
     def test_duplicate_event_loss_notifies_the_controller_before_return(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         self.bridge.ingest_event("same-event", [])
         notifications = []
         self.adapter._on_cancel = lambda outcome: notifications.append((outcome.cancelled, self.bridge._lock._is_owned()))
@@ -484,17 +485,17 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
                 send(*args, **kwargs)
                 raise TimeoutError()
             self.fake.send = uncertain
-            self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
+            self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'apply_colours', frame_for(self.adapter)))
             self.assertTrue(self.bridge._recovery.load(self.adapter._recovery_key)["quarantined"])
             self.adapter._recovery_loaded = False
             self.adapter._load_recovery()
             self.fake.event(self.bridge, dict(id=self.adapter.binding.area,
                 type="entertainment_configuration", status="active"))
             colour = self.fake.resources["light"][0].pop("color")
-            self.adapter.reconcile()
+            _call(self.adapter, 'reconcile')
             self.assertTrue(self.adapter.observe().ambiguous)
             self.fake.resources["light"][0]["color"] = colour
-            self.adapter.reconcile()
+            _call(self.adapter, 'reconcile')
             self.assertFalse(self.adapter.observe().ambiguous)
             self.assertIsNone(self.adapter.read_frame()["frame"])
             self.bridge.close()
@@ -695,7 +696,7 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
         failures = []
         def write(on):
             try:
-                self.adapter.set_power(on)
+                _call(self.adapter, 'set_power', on)
             except AdapterError as error:
                 failures.append(error.word)
         real_lock.acquire()
@@ -739,7 +740,7 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
         self.assertEqual(order, ["observation", "mutation"])
 
     def test_waiting_stop_cancels_before_wait_then_sends_its_look(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         real_lock, queued = threading.Lock(), threading.Event()
         class Lock:
             def acquire(self, **kwargs):
@@ -751,7 +752,7 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
         failures = []
         def stop():
             try:
-                self.adapter.set_power(False)
+                _call(self.adapter, 'set_power', False)
             except AdapterError as error:
                 failures.append(error.word)
         real_lock.acquire()
@@ -761,7 +762,7 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
             self.assertTrue(queued.wait(2))
             self.assertIsNone(self.adapter.read_frame()["frame"])
             self.assertEqual(self.fake.commands, [])
-            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
+            self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'apply_colours', frame_for(self.adapter)))
         finally:
             real_lock.release()
             worker.join(2)
@@ -770,7 +771,7 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
         self.assertEqual(len(self.fake.commands), 3)
 
     def test_event_loss_discards_an_explicit_start_queued_before_the_loss(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         lock, queued = threading.Lock(), threading.Event()
         class Lock:
             def acquire(self, **kwargs):
@@ -782,7 +783,7 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
         errors = []
         def start():
             try:
-                self.adapter.apply_colours(frame_for(self.adapter), start=True)
+                _call(self.adapter, 'apply_colours', frame_for(self.adapter), start=True)
             except AdapterError as error:
                 errors.append(error.word)
         lock.acquire()
@@ -791,7 +792,7 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
         try:
             self.assertTrue(queued.wait(2))
             self.bridge.event_lost()
-            self.adapter.refresh("current")
+            _call(self.adapter, 'refresh', "current")
         finally:
             lock.release()
             worker.join(2)

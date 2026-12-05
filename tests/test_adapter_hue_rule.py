@@ -7,6 +7,7 @@ from service.adapters.base import AdapterConfig, AdapterError
 from service.adapters.hue import ClipReply, HueAdapter
 from fakes.hue_bridge_fake import make_hue, resource_id
 from test_adapter_hue import frame_for
+from fakes.hue_calls import call as _call, last_result
 from test_adapter_interface import ErrorAssertions
 
 
@@ -14,18 +15,18 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
     def setUp(self):
         self.adapter, self.fake, self.bridge = make_hue()
         self.clock = self.fake.clock
-        self.adapter.refresh("health")
-        self.adapter.refresh("layout")
+        _call(self.adapter, 'refresh', "health")
+        _call(self.adapter, 'refresh', "layout")
 
     def uncertain(self):
         self.fake.timeout_after_write = True
-        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(True, colour={"ct": 370}))
+        self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'set_power', True, colour={"ct": 370}))
         self.fake.timeout_after_write = False
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def reconcile(self):
-        # Also executes against the saved pre-rule adapter for red/green proof.
-        self.adapter.refresh("current")
+        # Interface v2 requires an explicit epoch for recovery admission.
+        _call(self.adapter, 'reconcile')
 
     def test_http_status_and_malformed_application_replies_do_not_resolve_writes(self):
         for reply in (
@@ -35,22 +36,22 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
                 ClipReply(503, {"errors": [{"description": "synthetic intermediary"}], "data": []})):
             with self.subTest(status=reply.status, body=reply.body):
                 adapter, fake, _ = make_hue()
-                adapter.refresh("health")
+                _call(adapter, 'refresh', "health")
                 fake.write_reply = reply
-                self.assertRefused("ambiguous-command", lambda: adapter.set_power(True))
+                self.assertRefused("ambiguous-command", lambda: _call(adapter, 'set_power', True))
                 self.assertTrue(adapter.observe().ambiguous)
                 self.assertIsNone(adapter.read_frame()["frame"])
 
     def test_resource_acknowledgement_must_match_the_dispatched_member(self):
         self.fake.write_reply = ClipReply(200, {"errors": [], "data": [
             {"rid": resource_id(999), "rtype": "light"}]})
-        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(True))
+        self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'set_power', True))
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def test_interface_reports_local_refusal_without_inventing_uncertainty(self):
         with self.bridge._io_lock:
             with self.assertRaises(AdapterError) as caught:
-                self.adapter.set_power(True)
+                _call(self.adapter, 'set_power', True)
         outcome = getattr(caught.exception, "dispatch", None)
         self.assertIsNotNone(outcome, "controller needs an explicit dispatch class")
         self.assertEqual(outcome.outcome, "not-sent")
@@ -65,10 +66,10 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
             return ClipReply(400, {"errors": [{"description": "synthetic refusal"}], "data": []})
         self.fake.write_reply = replies
         with self.assertRaises(AdapterError) as caught:
-            self.adapter.set_power(True)
+            _call(self.adapter, 'set_power', True)
         outcome = getattr(caught.exception, "dispatch", None)
         self.assertIsNotNone(outcome)
-        self.assertEqual((outcome.outcome, outcome.accepted, outcome.rejected), ("known-partial-result", 1, 1))
+        self.assertEqual((outcome.outcome, outcome.accepted, outcome.rejected), ("known-partial", 1, 1))
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
@@ -78,7 +79,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
                 self.fake.timeout_after_write = True
         self.fake.after_request = timeout
         with self.assertRaises(AdapterError) as caught:
-            self.adapter.set_power(True)
+            _call(self.adapter, 'set_power', True)
         outcome = getattr(caught.exception, "dispatch", None)
         self.assertIsNotNone(outcome)
         self.assertEqual((outcome.outcome, outcome.accepted, outcome.uncertain), ("uncertain", 1, 1))
@@ -91,11 +92,11 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
             "data": [{"rid": identity, "rtype": "light"}]})
         with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
             with self.assertRaises(AdapterError) as caught:
-                self.adapter.set_power(True)
+                _call(self.adapter, 'set_power', True)
         self.assertEqual(caught.exception.word, "device-unreachable")
         self.assertEqual([line.rsplit(":", 1)[-1] for line in logs.output], ["clip-warning-unknown"])
         self.assertNotIn("synthetic-private", str(logs.output))
-        self.assertEqual(self.adapter.dispatch_outcome.outcome, "known-partial-result")
+        self.assertEqual(last_result(self.adapter).outcome, "known-partial")
         self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_documented_delivery_warning_preserves_acknowledged_acceptance(self):
@@ -103,9 +104,9 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
             {"description": "device (light) has communication issues, command (.on.on) may not have effect"}],
             "data": [{"rid": identity, "rtype": "light"}]})
         with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
-            self.adapter.set_power(True)
+            _call(self.adapter, 'set_power', True)
         self.assertTrue(all(line.endswith(":clip-delivery-warning") for line in logs.output))
-        outcome = getattr(self.adapter, "dispatch_outcome", None)
+        outcome = last_result(self.adapter)
         self.assertIsNotNone(outcome)
         self.assertEqual((outcome.outcome, outcome.accepted), ("accepted", 3))
 
@@ -196,7 +197,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
             original(*args, **kwargs)
             raise TimeoutError("synthetic stream uncertainty")
         self.fake.send = uncertain_send
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
+        self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'apply_colours', frame_for(self.adapter)))
         self.fake.send = original
         self.reconcile()
         self.assertTrue(self.adapter.observe().ambiguous, "CLIP light state cannot confirm streamed pixels/ownership")
@@ -211,12 +212,12 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
     def test_stop_cancels_local_owned_output_even_when_control_permit_is_busy(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         generation, commands = self.adapter._generation, len(self.fake.commands)
         cancelled = []
         self.fake.cancel = lambda area: cancelled.append(True)
         with self.adapter._control_lock:
-            self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(True, stop=True))
+            self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'set_power', True, stop=True))
         self.assertGreater(self.adapter._generation, generation)
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertTrue(cancelled)
@@ -228,7 +229,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
             original(*args, **kwargs)
             raise TimeoutError("synthetic stream uncertainty")
         self.fake.send = uncertain_send
-        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
+        self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'apply_colours', frame_for(self.adapter)))
         self.fake.send = original
         self.bridge._events_healthy = True  # injected continuous fake event source
         self.fake.ordering_proven = False
@@ -243,9 +244,9 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
         self.assertFalse(self.adapter.observe().ambiguous)
 
     def test_stop_cancels_before_an_expired_request_can_refuse_its_look(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         generation = self.adapter._generation
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False, deadline=self.clock().mono))
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'set_power', False, deadline=self.clock().mono))
         self.assertGreater(self.adapter._generation, generation)
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
@@ -253,12 +254,12 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
         self.uncertain()
         before = len(self.fake.commands)
         for on, stop in ((False, False), (True, True)):
-            self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(on, stop=stop))
+            self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'set_power', on, stop=stop))
         self.assertEqual(len(self.fake.commands), before)
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def test_guard_failure_is_immediate_without_changing_the_health_timestamp(self):
-        self.adapter.apply_colours(frame_for(self.adapter))
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter))
         health = self.bridge._health
         self.fake.offline = True
         self.assertFalse(self.bridge.refresh_guard())
@@ -276,7 +277,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
         health = self.adapter.observe().direct_health
         self.fake.request = layout_failure
         for _ in range(3):
-            self.adapter.refresh("layout")
+            _call(self.adapter, 'refresh', "layout")
         self.assertEqual(self.adapter.observe().direct_health, health)
         self.assertEqual(self.adapter.read_layout().status, "stale")
 
@@ -287,13 +288,13 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
                 raise AdapterError("device-unreachable")
             return original(method, path, *args, **kwargs)
         self.fake.request = health_failure
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertFalse(self.adapter.truth().reachable)
         self.assertIsNone(self.adapter.observe().direct_health)
 
     def test_missing_member_is_immediate_unavailability_without_command_ambiguity(self):
         self.fake.resources["light"].pop()
-        self.adapter.refresh("current")
+        _call(self.adapter, 'refresh', "current")
         self.assertFalse(self.adapter.truth().reachable)
         self.assertFalse(self.adapter.observe().ambiguous)
 
@@ -301,7 +302,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
         health, bridge_health = self.adapter.observe().direct_health, self.bridge._health
         self.clock.advance(1)
         self.fake.unauthorized = True
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertFalse(self.adapter.pairing_status())
         self.assertEqual(self.bridge._health, bridge_health)
         self.assertEqual(self.adapter.observe().direct_health, health)
@@ -310,7 +311,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
         def missing(*args, **kwargs):
             raise AdapterError("not-paired")  # configured store reports no key before send
         self.fake.request = missing
-        self.adapter.refresh("health")
+        _call(self.adapter, 'refresh', "health")
         self.assertFalse(self.adapter.pairing_status())
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.fake.commands, [])
@@ -326,7 +327,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
             return original(method, path, *args, **kwargs)
         self.fake.request = slow_guard
         arrival = self.clock().mono
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(True))
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'set_power', True))
         self.assertLess(self.clock().mono - arrival, 3)
         self.assertLess(len(self.fake.commands), 3)
         self.assertFalse(self.adapter.observe().ambiguous)
@@ -339,7 +340,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
                 self.clock.advance(3)
             return result
         self.adapter._snapshot = serialize
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'apply_colours', frame_for(self.adapter)))
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertFalse(self.adapter.observe().ambiguous)
 
@@ -351,7 +352,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
                 timeouts.append(kwargs["timeout"])
             return original(method, path, *args, **kwargs)
         self.fake.request = capture
-        self.adapter.set_power(True)
+        _call(self.adapter, 'set_power', True)
         self.assertTrue(timeouts)
         self.assertLessEqual(max(timeouts), 1)
         # A skipped current observation reserves the next opportunity. Guard
@@ -360,7 +361,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
             self.assertRefused("deadline-exceeded", lambda: self.bridge._read("light", self.clock().mono + 2))
         reads = []
         self.fake.before_request = lambda method, path: reads.append((method, path))
-        self.adapter.set_power(True)
+        _call(self.adapter, 'set_power', True)
         first_write = next(i for i, (method, _) in enumerate(reads) if method == "PUT")
         self.assertTrue(any(path.endswith("/light") for _, path in reads[:first_write]))
         self.assertNotIn("current", self.bridge._pending_observations)
@@ -376,7 +377,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
 
     def test_binding_fence_is_revalidated_before_dispatch(self):
         self.adapter._is_binding_current = lambda: False
-        self.assertRefused("sync-unknown", lambda: self.adapter.set_power(True))
+        self.assertRefused("sync-unknown", lambda: _call(self.adapter, 'set_power', True))
         self.assertEqual(self.fake.commands, [])
 
     def test_safety_words_precede_ambiguity_even_when_uncertainty_and_takeover_race(self):
@@ -386,13 +387,13 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
                 self.fake.event(self.bridge, self.fake.area(2))
                 raise TimeoutError("synthetic ambiguous completion")
         self.fake.after_request = takeover
-        self.assertRefused("syncing", lambda: self.adapter.set_power(True))
+        self.assertRefused("syncing", lambda: _call(self.adapter, 'set_power', True))
         self.assertTrue(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter.truth().connection["blocked"], "syncing")
 
     def test_stop_deadline_includes_cancellation_work_from_method_entry(self):
         self.adapter._on_cancel = lambda outcome: self.clock.advance(3)
-        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False))
+        self.assertRefused("deadline-exceeded", lambda: _call(self.adapter, 'set_power', False))
         self.assertEqual(self.fake.commands, [])
 
     def test_observation_completion_cannot_overwrite_a_newer_write(self):
@@ -404,7 +405,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
         original = self.adapter._record_support
         def newer_write(lights, **kwargs):
             self.adapter._record_support = original  # one controlled completion race
-            self.adapter.set_power(False)
+            _call(self.adapter, 'set_power', False)
             self.adapter._observe_lights(self.clock().mono + 3, tickets={})
             return original(lights, **kwargs)
         self.adapter._record_support = newer_write
@@ -415,7 +416,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
     def test_collection_read_invalidates_only_the_missing_members_area(self):
         binding = self.fake.add_disjoint_area()
         second = HueAdapter(AdapterConfig("second-area", "hue"), bridge=self.bridge, binding=binding)
-        second.refresh("health")
+        _call(second, 'refresh', "health")
         missing = {e.light for e in binding.elements}
         self.fake.resources["light"] = [item for item in self.fake.resources["light"] if item["id"] not in missing]
         self.reconcile()
@@ -428,7 +429,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
         with self.bridge._io_lock:
             for _ in range(4):
                 for surface in ("health", "layout", "current"):
-                    self.adapter.refresh(surface)
+                    _call(self.adapter, 'refresh', surface)
                 self.clock.advance(10)
         self.assertEqual(self.adapter.observe().direct_health, health)
         self.assertFalse(self.adapter.truth().reachable)

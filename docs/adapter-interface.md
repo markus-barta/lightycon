@@ -329,12 +329,30 @@ in-process reconfiguration call `bridge.close()` first: it refuses active I/O
 or drains, cancels local work without a remote release, persists recovery and
 makes old adapters inert before retiring the registry entry.
 
-`apply_colours(..., deadline=...)` and `set_power(..., deadline=...)` accept an
-absolute monotonic deadline. The HTTP controller must pass complete request
-receipt plus three seconds, including its queue, locks and response completion.
-The adapter caps this at entry plus three seconds; omitting it is suitable only
-for internal callers without an earlier request queue. All authoritative guard
-calls in one operation share at most two seconds, inside that request budget.
+`build_runtime_adapter(row)` is the optional owning-module construction seam.
+It also accepts the runtime's private construction context, using its clock,
+close registration and generation-fenced cancellation hook. The row supplies
+`public.adapter`, numeric `endpoint.address`/`port`, `credential.path`, and exactly
+four private options: `bridge_id`, `bridge_mac`, `binding` (the `HueBinding`
+dataclass shape), and `recovery_directory`. Disjoint areas share one live bridge
+and its budgets when configured with the same credential owner; the host retains
+that owner in its controller permit table. Conflicting owners/identities or
+overlapping outputs refuse. Construction
+does no network or file I/O. Lazy authority reads require an owned 0700 parent,
+an owned single-link 0600 regular file, and no symlink in the path. The file
+contains `application_key` and `client_key`; inline authority is refused.
+The host must admit these options and schedule guard/event/pairing work. The
+seam provisions no stream claim/codec or credential writer. Explicit new Hue
+stream Starts retain the reviewed `apply_colours(..., start=True, context=...)`
+hook; ordinary frame refreshes cannot resume a cancelled stream.
+
+Hue implements Interface v2: output, pairing, refresh and reconciliation accept
+the original `DispatchContext`; missing, expired or superseded contexts refuse
+`deadline-exceeded`. The HTTP controller captures receipt plus three seconds,
+including its queue, locks and response completion; the adapter never restarts
+that budget. All authoritative guard calls in one operation share an absolute
+window ending at `min(context.deadline, guard_window_start + 2 seconds)`.
+Known claim/release pacing waits precede that window, inside the receipt budget.
 Expiry fences late acceptance, including frame serialization. The cache lock
 covers bounded snapshot/commit work, never network I/O, rate waits or controller
 callbacks. Each physical request uses a separate capacity-one permit, released
@@ -351,10 +369,13 @@ surfaces; a missing bound member, revoked authority, takeover or guard failure
 cancels immediately. There is no two-failure offline threshold. Health still
 expires after thirty seconds without a successful observation.
 
-`HueDispatch` and `HueCommandError.dispatch` explicitly report `not-sent`,
-`accepted`, `definitely-rejected`, `known-partial-result` or `uncertain`, component
-counts, cancellation, dispatch serial and a value-free epoch. `adapter.dispatch_outcome` retains
-the last operation result without changing public frame envelopes. The injected
+Every adapter mutator returns `DispatchResult`, preserving the internal outcomes
+one for one (`known-partial-result` becomes shared `known-partial`), ordered
+component classifications including skipped remainder, cancellation and epoch.
+Uncertain results retain higher-precedence `syncing` or `sync-unknown` words.
+`snapshot()` exposes detached quarantine, reconciliation and bounded late-reply
+accounting; controllers consume returned results instead of exception metadata
+or a last-dispatch side channel. The injected
 bounded `on_cancel(outcome)` callback lets the controller invalidate its own
 generation and discard unsent work; it runs outside the cache lock. The controller
 consumes `outcome.end_reason == "foreign"` by ending the current run through its
@@ -379,7 +400,9 @@ logged. Bridge acceptance with a delivery warning never proves physical delivery
 
 Uncertainty creates an immutable quarantine epoch for the binding and uncertain
 dispatch ordinals, invalidates playback and stops local stream transmission.
-Only a qualifying observation clears that exact epoch. The passive injected
+Only an explicit `reconcile(epoch=..., context=...)` job can clear that exact
+epoch; pairing and ordinary refresh never clear quarantine. Its snapshot records
+the normalized actual state and whether clearance used A7 relaxation. The passive injected
 `reconciliation_fence(binding, dispatches=...)` must attest that all potentially
 effective old writes, including transitions, have finished **before** the
 configuration and light reads start. Stream work also needs that proof from the
@@ -409,7 +432,7 @@ S = 5 seconds; then a complete evidence-row read
 started after S may clear the matching epoch, recorded as `cleared by relaxation`.
 For a slow but healthy PUT, a validated late reply closes the connection and
 starts S at that verified closure, using the adapter's current-process monotonic
-clock. The next scheduler read after S can clear it; polling does not add another
+clock. The next matching-epoch reconciliation read after S can clear it; polling does not add another
 five seconds, and a valid reply need not wait the unused part of D. The one-second
 caller PUT bound and original request deadline still apply. An unresolved or
 malformed reply still needs the full drain allowance before S; worst-case recovery

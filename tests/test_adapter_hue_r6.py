@@ -18,6 +18,7 @@ from service.adapters.hue import HueAdapter, HueBridge, HueHTTPS, HueRecoveryJou
 from service.house import House, Playback
 from fakes.hue_bridge_fake import HueTLSFake, resource_id
 from test_adapter_hue import frame_for
+from fakes.hue_calls import call as _call
 from test_adapter_interface import ErrorAssertions
 import test_adapter_hue_recovery as recovery
 
@@ -31,26 +32,26 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
         self.transport.finish.clear()
         self.transport.entered.clear()
         self.transport.abort = False
-        self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(
+        self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'set_power',
             True, colour={"ct": ct}, brightness=brightness))
         self.complete(abort=True)
         end = max(self.adapter._settled_at.values()) + self.adapter.RELAXATION_WINDOW
         if self.adapter._backoff_started is not None:
             end = max(end, self.adapter._backoff_started + self.adapter._relaxation_window())
         self.model.clock.advance(max(0, end - self.model.clock().mono))
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.transport.abort = False
-        self.adapter.set_power(False)
+        _call(self.adapter, 'set_power', False)
         if observe_intent:
-            self.adapter.reconcile()
+            _call(self.adapter, 'reconcile')
         return dict(on={"on": True}, dimming={"brightness": round(brightness / 254 * 100, 4)},
                     color_temperature={"mirek": ct})
 
     def suspect(self, state):
         self.model.resources["light"][0].update(deepcopy(state))
         with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
-            self.adapter.reconcile()
+            _call(self.adapter, 'reconcile')
         self.assertEqual(len(logs.output), 1)
         self.assertEqual(logs.records[0].getMessage(),
                          f"hue-suspected-late-write light=area k={self.adapter._suspicion_k}")
@@ -59,10 +60,10 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
     def clear_window(self, duration):
         end = self.adapter._backoff_started + duration
         self.model.clock.advance(max(0, end - self.model.clock().mono - 1))
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertTrue(self.adapter.observe().ambiguous)
         self.model.clock.advance(max(0, end - self.model.clock().mono))
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
@@ -73,11 +74,11 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
                 commands = len(self.model.commands)
                 self.suspect(state)
                 epoch = self.adapter._quarantine_epoch
-                self.adapter.reconcile()  # the triggering observation is now the baseline
+                _call(self.adapter, 'reconcile')  # the triggering observation is now the baseline
                 self.assertEqual((self.adapter._suspicion_k, self.adapter._quarantine_epoch), (k, epoch))
                 self.clear_window(window)
                 self.assertEqual(len(self.model.commands), commands)
-                self.adapter.reconcile()
+                _call(self.adapter, 'reconcile')
                 self.assertEqual(self.adapter._suspicion_k, k)
                 saved = self.journal.load(self.adapter._recovery_key)
                 self.assertEqual(saved["backoff"]["k"], k)
@@ -87,10 +88,10 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
         state = self.monitored()
         self.suspect(state)
         self.clear_window(10)
-        self.adapter.set_power(False)
-        self.adapter.reconcile()
+        _call(self.adapter, 'set_power', False)
+        _call(self.adapter, 'reconcile')
         self.model.resources["light"][0].update(state)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter._suspicion_k, 1)
 
@@ -98,7 +99,7 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
         state = self.monitored(observe_intent=False)
         self.model.resources["light"][0].update(state)
         self.model.resources["light"][0]["color"] = dict(xy=dict(x=.4, y=.4))
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter._suspicion_k, 0)
 
@@ -107,9 +108,9 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
         light = self.model.resources["light"][0]
         light.update(state)
         ct = light.pop("color_temperature")
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         light["color_temperature"] = ct
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter._suspicion_k, 0)
 
@@ -160,7 +161,7 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
         self.bridge = HueBridge(self.transport, clock=self.model.clock, wait=self.model.clock.advance,
                                 recovery=self.journal)
         self.adapter = HueAdapter(AdapterConfig("area", "hue"), bridge=self.bridge, binding=self.model.binding)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertEqual(self.adapter._suspicion_k, 1)
         self.assertEqual(self.adapter._last_suspicion_wall, last)
         self.assertGreaterEqual(self.adapter._quarantine_epoch, old_epoch)
@@ -179,14 +180,14 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
         self.bridge = HueBridge(self.transport, clock=self.model.clock, wait=self.model.clock.advance,
                                 recovery=self.journal)
         self.adapter = HueAdapter(AdapterConfig("area", "hue"), bridge=self.bridge, binding=self.model.binding)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter._last_suspicion_wall, last)
         self.assertEqual(self.adapter._suspicion_k, 1)
-        self.adapter.set_power(False)
-        self.adapter.reconcile()
+        _call(self.adapter, 'set_power', False)
+        _call(self.adapter, 'reconcile')
         self.model.resources["light"][0].update(state)
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertFalse(self.adapter.observe().ambiguous)
         self.assertEqual(self.adapter._suspicion_k, 1)
 
@@ -195,10 +196,10 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
         self.clear_window(10)
         started = self.adapter._last_suspicion_mono
         self.model.clock.wall += 7 * 86400  # a wall-clock jump cannot reset it
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertEqual(self.adapter._suspicion_k, 1)
         self.model.clock.advance(86400 - (self.model.clock().mono - started))
-        self.adapter.reconcile()
+        _call(self.adapter, 'reconcile')
         self.assertEqual(self.adapter._suspicion_k, 0)
         saved = self.journal.load(self.adapter._recovery_key)
         self.assertEqual(saved["backoff"], dict(k=0, last_suspicion=None))
@@ -218,7 +219,7 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
     def test_running_area_ends_foreign_none_and_new_start_works_after_clearance(self):
         state = self.monitored()
         self.bridge._stream = self.model  # the reviewed synthetic claim/DTLS sink
-        self.adapter.apply_colours(frame_for(self.adapter), start=True)
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter), start=True)
         playback = Playback(dict(round=100, end="off"), running=True, generation=1)
         # Wire the production cancellation callback to the existing house end
         # hook. This exercises controller last_end without introducing an engine.
@@ -242,7 +243,7 @@ class HueA9Tests(ErrorAssertions, unittest.TestCase):
         self.clear_window(10)
         self.assertEqual(len(self.model.commands), commands)
         self.assertIsNone(self.adapter.read_frame()["frame"])
-        self.adapter.apply_colours(frame_for(self.adapter), start=True)
+        _call(self.adapter, 'apply_colours', frame_for(self.adapter), start=True)
         self.assertIsNotNone(self.adapter.read_frame()["frame"])
 
 
