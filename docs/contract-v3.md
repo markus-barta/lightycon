@@ -497,7 +497,7 @@ The HA adapter enforces this **closed network call table**; all other HA endpoin
 | POST /api/services/light/turn_on | Literal nonempty explicit entity_id array drawn only from that logical light's allowlist, with supported brightness_pct, transition, and exactly one of hs_color/rgb_color/color_temp_kelvin/effect when needed. No extra selectors/fields. |
 | POST /api/services/light/turn_off | Same explicit allowlisted light entity_id array; supported transition only. |
 | WebSocket auth | Internal credential handshake; never logged/captured. |
-| WebSocket subscribe_trigger | ONLY a state trigger with explicit entity_id list containing the bound lights and optional verified guard. Validate the server filter and each incoming entity locally. Bounded reconnect; never unfiltered state_changed/subscribe_events. If server lacks filtered support, use allowlisted REST reads. |
+| WebSocket subscribe_entities (§11 A6) | ONLY an explicit, non-empty entity_ids list containing the bound lights and optional verified guard (an omitted or empty list is never sent). Validate the subscription acknowledgement and the complete initial snapshot; merge compressed additions, changes and removals correctly; filter each incoming entity locally. Missing required entities or permissions fail closed. A reconnect requires a new acknowledged subscription and initial snapshot. Never unfiltered state_changed/subscribe_events/subscribe_trigger. |
 | WebSocket unsubscribe_events / ping | Only own subscription IDs and keepalive; no service calls or state writes. |
 
 No POST states, scripts, scenes, areas, device actions, token APIs, general template queries or WS call_service. Commands use REST light services only. Select supported HS, otherwise RGB; CT converts mired to bounded nearest-even Kelvin, otherwise inherited RGB approximation. Effect selects its exact private effect_list selector, no simultaneous colour. Apply brightness/transition only when supported, never invent a fade. Distinct pendant upper/lower colours need separate explicit calls or identical-payload grouping under shared budget; the logical frame completes only after all same-generation responses. HA-shaped200 changed-state arrays acknowledge acceptance, not physical delivery. Reconcile entity state/availability; unknown current/effect_list support/failed entity are distinct. HA spatial=false, layout unsupported/home-assistant. Initial Sky HA needs no direct Sky key or fabricated topology.
@@ -568,4 +568,28 @@ The reason value itself stays `invalid-layout`, so readers can tell it apart fro
 - **Reach.** They are reachable only through the fake's `/__fake/control`. They are never part of the production service's routes, answers or configuration.
 - **Unchanged originals.** The 13 kinds of §9 keep their meaning.
 - **No new wire shapes.** Each additional kind only drives the fake into states and refusals this contract already defines.
+
+**A6. HA subscription (§8).** The HA call table's subscription row is `subscribe_entities` with an explicit, non-empty entity list, as written in §8. It replaces `subscribe_trigger`, which requires an administrator user; the HA user lightycon uses is deliberately not an administrator.
+- Guard freshness is unchanged. A WebSocket ping/pong proves transport responsiveness only and never renews a guard observation.
+- In HA mode the Hue sync guard uses the approved direct Hue guard reads (§7). Without them, Start is `sync-unknown`; `direct_paired=false` already tells the reader why.
+- The §9 fake requirements follow the same row.
+- No reader-facing field changes.
+
+**A7. Availability relaxation for uncertain writes (§7).** An uncertain write quarantines the affected output (§7: quarantine, cancel, reconcile). Strictly, no HTTP device can prove that an old write can no longer act, so this amendment permits one named recovery sequence. It is an **availability relaxation, not an ordering proof**, and it is acceptable because the worst case for lights is a briefly wrong colour or power state.
+
+The sequence, normatively specified in the repository's adapter interface document (section "Recovery relaxation, HA correlation and playback ownership"):
+1. A late reply within a drain window reclassifies the dispatch: 30 s for direct devices, 60 s for HA.
+2. Otherwise the connection is closed abortively.
+3. A device-class window follows: WLED 3 s, Nanoleaf 5 s, Hue bridge 5 s; for HA, from the bound integration's reviewed profile.
+4. A full evidence observation started after the window clears the quarantine.
+
+Constraints:
+- **Playback stays stopped.** There is no automatic resume, no replay of the uncertain command, no mid-run failover and no bypass of ownership guards.
+- **Suspected late writes.** A suspected late write within the 10-minute diagnostic period re-quarantines the output and disables the relaxation for it until commissioning review.
+- **Reader view.** The reader sees the existing words: `ambiguous-command` while quarantined, and the light becomes controllable again after clearance.
+- **HA profiles are part of the binding.** A reviewed integration profile is part of the "complete reviewed HA binding" (§2, §6).
+  - Without a reviewed profile for its integration, a light's HA route is `ha-unbound`: selecting HA mode or HA fallback is `400 ha-unbound`, and the connection shows `blocked:"ha-unbound"`.
+  - Such a light is never left quarantined without recovery, and readers can show that its HA route needs a check.
+  - lightycon ships reviewed profiles for every HA integration it binds in the reference installation: LaMetric (the Sky's default route), and Hue, Nanoleaf and WLED where HA fallback is configured.
+- **Restarts.** A device restart replaces the window only under an adapter-specific reviewed barrier. A lightycon restart preserves unresolved quarantine.
 
