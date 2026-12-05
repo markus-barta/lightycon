@@ -229,23 +229,28 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.adapter.reconcile()
         self.assertFalse(self.adapter.observe().ambiguous)
 
-    def test_suspected_late_write_cancels_and_disables_profile_durably(self):
+    def test_suspected_late_write_restarts_relaxation_durably(self):
         self.relaxed()
         self.adapter.set_power(False)
+        self.adapter.reconcile()  # observe the new intent before a new transition
         # A later old command becomes observable after a new accepted off.
         light = self.model.resources["light"][0]
         light.update(on={"on": True}, dimming={"brightness": round(200 / 254 * 100, 4)},
                      color_temperature={"mirek": 370})
         self.adapter.reconcile()
         self.assertTrue(self.adapter.observe().ambiguous)
-        self.assertTrue(self.adapter._relaxation_disabled)
+        self.assertEqual(self.adapter._suspicion_k, 1)
         self.assertEqual(self.adapter.recovery_record["result"], "suspected late-write violation")
         saved = self.journal.load(self.adapter._recovery_key)
-        self.assertTrue(saved["disabled"])
+        self.assertEqual(saved["backoff"]["k"], 1)
         self.assertEqual(saved["diagnostic"]["result"], "suspected late-write violation")
-        self.model.clock.advance(1000)
+        self.model.clock.advance(9)
         self.adapter.reconcile()
         self.assertTrue(self.adapter.observe().ambiguous)
+        self.model.clock.advance(1)
+        self.adapter.reconcile()
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertEqual(self.adapter._suspicion_k, 1, "unchanged observation is not another incident")
         self.assertEqual(len(self.model.commands), 4, "detector sends no compensating look")
 
     def test_monitor_requires_qualifying_match_and_expires_at_ten_minutes(self):
@@ -277,7 +282,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
 
     def test_journal_failure_prevents_transmission(self):
         with patch.object(self.journal, "save", side_effect=OSError()):
-            self.assertRefused("persistence-failed", lambda: self.adapter.set_power(False))
+            self.assertRefused("internal", lambda: self.adapter.set_power(False))
         self.assertEqual(self.model.commands, [])
         self.assertEqual(self.transport.opened, [])
 
@@ -308,7 +313,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
     def test_production_dispatch_requires_a_durable_journal(self):
         self.bridge._recovery = None
         try:
-            self.assertRefused("persistence-failed", lambda: self.adapter.set_power(False))
+            self.assertRefused("internal", lambda: self.adapter.set_power(False))
             self.assertEqual(self.transport.opened, [])
         finally:
             self.bridge._recovery = self.journal
@@ -337,7 +342,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         adapter = HueAdapter(AdapterConfig("area", "hue"), bridge=replacement, binding=binding)
         adapter.refresh("health")
         self.assertTrue(adapter.observe().ambiguous)
-        self.assertTrue(adapter._relaxation_disabled)
+        self.assertTrue(adapter._recovery_bad)
         replacement.close()
 
     def test_journal_lifetime_lock_follows_each_physical_output_across_groupings(self):
@@ -375,11 +380,13 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(self.adapter.observe().ambiguous)
         self.model.clock.advance(10000)
         self.adapter.reconcile()
-        self.assertTrue(self.adapter.observe().ambiguous, "restart is no close attestation")
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertEqual(self.adapter.recovery_record["result"], "cleared by relaxation")
+        self.assertIsNone(self.adapter.read_frame()["frame"])
         Path(self.directory.name, self.adapter._recovery_key + ".json").write_text("truncated")
         self.adapter._recovery_loaded = False
         self.adapter._load_recovery()
-        self.assertTrue(self.adapter._relaxation_disabled)
+        self.assertTrue(self.adapter._recovery_bad)
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def test_journal_rejects_unsafe_directory_and_torn_replacement(self):
@@ -450,14 +457,13 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
         self.assertEqual(len(self.fake.commands), commands)
 
         self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
-        self.assertRefused("device-unreachable", lambda: self.adapter.apply_colours(frame_for(self.adapter), start=True))
-        self.fake.resources["light"][0]["on"]["on"] = True
-        self.adapter.refresh("current")
         self.adapter.apply_colours(frame_for(self.adapter), start=True)
+        self.assertEqual(len(self.fake.commands), commands + 3)
+        self.assertTrue(all(c.fields["on"]["on"] for c in self.fake.commands))
         self.fake.resources["light"][1]["dimming"]["brightness"] = 1
         self.adapter.refresh("current")
         self.assertIsNone(self.adapter.read_frame()["frame"])
-        self.assertEqual(len(self.fake.commands), commands)
+        self.assertEqual(len(self.fake.commands), commands + 3)
 
 
     def test_duplicate_event_loss_notifies_the_controller_before_return(self):

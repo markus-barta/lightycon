@@ -319,7 +319,10 @@ counts, cancellation, dispatch serial and a value-free epoch. `adapter.dispatch_
 the last operation result without changing public frame envelopes. The injected
 bounded `on_cancel(outcome)` callback lets the controller invalidate its own
 generation and discard unsent work; it runs outside the cache lock. The controller
-must consume cancellation and associate quarantine with its reviewed physical
+consumes `outcome.end_reason == "foreign"` by ending the current run through its
+existing foreign-end hook, recording `last_end` foreign/none without a look.
+Recovery leaves playback stopped; only an explicit new Start resumes it. The
+controller must consume cancellation and associate quarantine with its reviewed physical
 outputs across routes. `is_current` fences playback; the independent bounded
 `is_binding_current` fences route/binding/ownership during reconciliation after
 playback has been cancelled. Neither callback may perform network I/O.
@@ -352,14 +355,27 @@ of proof-based clearance. A timed-out CLIP PUT keeps its connection and one-requ
 capacity until a validated reply or D = caller deadline + 30 seconds. Late replies
 are classified by `_write_class`, independently of the cancelled generation, and
 reported in bounded `late_results`; they never publish a frame or clear an epoch
-alone. The transport sets and verifies `SO_LINGER(1,0)` before TLS, closes response
-and file wrappers plus the original descriptor, verifies closure, and never reuses
+alone. The transport sets and verifies `SO_LINGER(1,0)` before TLS. After a fully
+consumed response it verifies `SO_LINGER(0,0)` immediately before closing and may
+send a nonblocking TLS close_notify, so the peer sees a graceful close. An
+incomplete exchange retains linger-0, uses raw-socket SHUT_RD, and never sends
+close_notify. A raw file reference retains the descriptor even when HTTP detaches
+a `Connection: close` socket or releases the response wrapper during reading.
+The worker closes response and file wrappers plus the original descriptor,
+verifies closure, and never reuses
 a connection. Direct `http.client` transport has no proxy, redirect or retry path.
 Early EOF or malformed replies cannot shorten D. A caller timeout before any
 byte is sent atomically prevents later background transmission and remains
 `not-sent`. Only verified closure after the applicable drain allowance starts
 S = 5 seconds; then a complete evidence-row read
 started after S may clear the matching epoch, recorded as `cleared by relaxation`.
+For a slow but healthy PUT, a validated late reply closes the connection and
+starts S at that verified closure, using the adapter's current-process monotonic
+clock. The next scheduler read after S can clear it; polling does not add another
+five seconds, and a valid reply need not wait the unused part of D. The one-second
+caller PUT bound and original request deadline still apply. An unresolved or
+malformed reply still needs the full drain allowance before S; worst-case recovery
+is caller deadline + 30 seconds + 5 seconds + the next qualifying observation.
 An unverified close cannot start S. Unreviewed stream completion remains ineligible
 for relaxation; it still needs the reviewed stream fence and ownership evidence.
 
@@ -370,21 +386,45 @@ fsync. Lifetime file locks cover each physical output even across changed
 groupings. A new grouping cannot hide an overlapping unresolved record. They contain converted nonsecret work, binding fingerprints, dispatch serials,
 epochs, cancellation/recovery state and diagnostic monitoring, never credentials,
 endpoints or raw replies. Every mutation is marked durably before transport entry.
-Without a journal production dispatch refuses `persistence-failed`. A missing new
+Without a journal production dispatch refuses `internal` on Start/Stop. A journal
+failure before transmission or after a known result also maps to `internal` on
+these routes; an already uncertain result retains `ambiguous-command` and the
+higher-priority sync safety words. It never escapes as `persistence-failed` on a
+control route. Identical recovery records skip replacement/fsync; every changed
+pre-send marker is still durably saved before transport entry. A missing new
 record represents an unused output; malformed state or a torn pending replacement
 is quarantined and requires review. Unretired work is quarantined on startup. A
-previously persisted verified closure starts a new five-second window; an open or
-unattested pre-crash dispatch stays quarantined until reviewed completion evidence
-exists. No previous process monotonic timestamp is reused. Restart alone is never
-a completion or device-restart barrier. The controller must keep this state with
+previously persisted verified closure starts a new five-second window. For a
+production CLIP light PUT that was open at the crash, acquiring the journal's
+exclusive lifetime output locks proves the previous owner is gone; its production
+sockets carried `SO_LINGER(1,0)` before transmission and process exit closed them
+abortively. The new bridge's startup time (conservatively no earlier than process
+start) is the verified close time for a fresh S. Only the subsequent full evidence
+observation may clear quarantine. This startup inference does not apply to an
+unknown transport or to claim/release/stream completion. No previous process
+monotonic timestamp is reused. Status never projects ready until recovery is loaded,
+including when shared guard/health caches already exist; status performs no
+journal I/O. Restart alone is never a completion or device-restart barrier.
+The controller must keep this state with
 the physical outputs across routes and must preserve sole ownership of its state
 directory.
 
 After relaxation, qualifying current reads monitor the cleared converted command
 for ten minutes. A match with that command which contradicts current intent records
 `suspected late-write violation`, cancels local work without a look, re-quarantines
-the output and durably disables its automatic relaxation pending commissioning
-review. Power comparison is exact; bounded Hue scalar/XY comparison uses 0.0001
+the output in a new epoch, and repeats automatic recovery (§11 A9). Each cleared
+command can raise at most one suspicion, on a new observed transition; the
+triggering observation becomes the baseline, so unchanged reads cannot trigger
+again. The window starts at the suspicion and is `max(S, min(2^k * S, 600 s))`,
+with Hue S = 5 s; existing sent work still needs verified settlement plus S.
+Older-epoch observations cannot clear a newer epoch. The journal retains k,
+the last suspicion's wall time, epoch, consumed monitors and observation baseline.
+On restart it retains these values and starts fresh conservative monotonic waits;
+no previous process clock is reused. After 24 hours of monotonic quiet k resets.
+Suspicions never disable relaxation. Each incident emits a bounded
+`hue-suspected-late-write` log with the output's local id and k, and a bounded
+journal diagnostic. Power comparison is exact; bounded Hue scalar/XY comparison
+uses 0.0001
 (the published conversion precision). Duration and streamed pixels are unobservable;
 no origin or detection latency beyond health cadence is asserted. Diagnostic
 monitoring restarts conservatively for ten minutes after a process restart.
@@ -423,14 +463,42 @@ owner. Reconnect and fresh guard reads never resume output. An explicit newly
 accepted Start uses the adapter-internal `apply_colours(..., start=True)` handoff;
 ordinary frame ticks cannot re-arm a cancelled run. The controller must discard
 old waiters when consuming `on_cancel`. Sparse events/heartbeats never renew complete
-guard freshness. Actual foreign ownership cancels immediately. Ordinary
+guard freshness. CLIP light echoes correlate against at most 256 converted
+commands, registered before transport entry and retained through each command's
+transition plus a bounded two-second reporting allowance. Matching uses the exact
+bound resource and all observed changed fields from one still-plausible command
+(power exact, numeric fields within 0.0001); a sparse echo can match an older
+command while a newer look waits. Definitely unsent/rejected candidates are
+removed. This limited association cannot establish physical delivery or clear
+quarantine. Fields outside the candidate, expired candidates, deletes and foreign
+changes still cancel immediately. A look has an independent cancellation token;
+playback generation changes alone do not invalidate its remaining members.
+Guard loss, takeover and foreign changes invalidate both tokens and queued work.
+The newest waiting look supersedes older waiting looks, including two on-looks
+without an intervening Stop.
+
+Member `mode: streaming` echoes require the reviewed stream's verified ownership.
+During claim/release only the corresponding mode observation may be buffered,
+bounded by the operation deadline, until its validated result and authoritative
+ownership read. Claim association is provisional and never replaces `owns()`;
+foreign ownership, authority/guard failures and contradictory light changes are
+processed immediately. Actual foreign ownership cancels immediately. Ordinary
 colour/on/off/metadata events and non-geometric location fields (including
 `equalization_factor`) never invalidate layout geometry; topology changes
 require a complete refresh. Health observations of off or changed brightness
 cancel a run without restoration. Frames never send compensating REST power or
-brightness writes; an observed off refuses further stream output. The strip ends
+brightness writes; an observed off refuses further stream ticks. A newly accepted
+explicit spatial Start may power the pinned members on under the normal guard,
+request and persistence budgets, then freshly observe every member on before
+streaming. It can reuse a still-verified own lease. It never requires a person to
+switch the members on first, and a later frame tick cannot restore an observed
+off. After cancellation, a frame without a fresh explicit Start is refused with
+the internal controller signal `deadline-exceeded`; it does not resume a run.
+The strip ends
 may differ in height by at most 0.01 of the area height, with both ends within that
-tolerance of the lower edge and ordered left to right. The TV planner retains its
+tolerance of the lower edge and ordered left to right. Each end may sit within
+0.01 of the strip's x extreme in the same aspect-corrected units (area height).
+The TV planner retains its
 reviewed vectors with a
 TODO to adopt `service/layout_overlay.py` after coordinator integration. Hue's
 closed x/z geometry has no non-zero global rotation or panel `side_source` field;
@@ -599,7 +667,8 @@ This controller drives lights. A late old write shows a wrong colour or power st
 4. **Clearance.** The existing epoch, binding, ownership and atomic-clearance checks apply. Clearance is recorded as **"cleared by relaxation"**, distinct from a proof-based clearance, and it leaves playback stopped.
 5. **Suspected late write.** For a diagnostic monitoring period of 10 minutes after a relaxation clearance, an observed state that qualifyingly matches the cleared uncertain command but not the current intent records a **suspected late-write violation**, without asserting its origin.
    - Current local output is cancelled without a look, and the output is re-quarantined.
-   - A suspected violation disables automatic relaxation for the affected profile and output until commissioning review approves revised parameters.
+   - The relaxation repeats as contract v3 §11 A9 defines: one suspicion per new transition, the triggering observation as baseline, a running output ending with last_end foreign/none and no look, and a new epoch with `W_k = max(S, min(2^k × S, 600 s))` starting at the suspicion. k, last-suspicion time and epoch persist across restarts; k resets after 24 hours without a suspicion.
+   - No suspicion disables relaxation and no state is permanent. Each suspicion and re-quarantine is logged as a bounded code with the output's local id and k, never raw values.
    - The monitoring period is diagnostic coverage, not an execution-lifetime bound.
 6. **Restarts.**
    - A restart alone never clears ambiguity.
