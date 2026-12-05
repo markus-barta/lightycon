@@ -25,10 +25,12 @@ Integration contract:
   shared evaluator first, under this lock; replan preserves the captured timer.
 * Inject the controller lock, live Playback objects, monotonic clock and pure
   read_guard(light, at=Moment). It only snapshots a verified ordered background
-  GuardObservation; it MUST NOT do I/O or wait for rate permits. Refresh at <=1s
-  outside the controller lock; house refuses observations older than 2s. The
-  transport still performs its authoritative serialized dispatch recheck outside
-  snapshot locks. Request reads share the original <=2s total budget; background
+  GuardObservation for Hue areas on either route, including reviewed HA guards;
+  other light types do not need or read one. It MUST NOT do I/O or wait for rate
+  permits. Refresh required guards at <=1s outside the controller lock; house
+  refuses required observations older than 2s. The transport still performs its
+  authoritative serialized dispatch recheck outside snapshot locks. Request reads
+  share the original <=2s total budget; background
   dispatch/replan work gets one new <=2s budget, shared by every retry.
 * A superseding member repaint advances generation through replan. Before any
   other engine invalidation report failed(intent, "ambiguous-command"), ended(),
@@ -374,22 +376,29 @@ class House:
 
     def _check_guard(self, light, route, at):
         """Bounded snapshot work only; read_guard never reads the transport."""
-        if self.read_guard is None:
-            if self.registry.get(light).config.adapter.adapter == "hue":
-                raise AdapterError("sync-unknown")
+        # Contract §§2/7/9: the required sync guard belongs to Hue areas,
+        # including HA fallback or a reviewed HA binary-sensor binding. Other
+        # adapters keep their own truth/ownership checks and polling floors.
+        if self.registry.get(light).config.adapter.adapter != "hue":
             return
+        if self.read_guard is None:
+            raise AdapterError("sync-unknown")
         try:
             observation = self.read_guard(light, at=at)
         except AdapterError:
             raise
         except Exception:
             raise AdapterError("internal") from None
-        if (not isinstance(observation, GuardObservation) or observation.ordered is not True
-                or not isinstance(observation.at, Moment) or observation.route != route
-                or not 0 <= at.mono - observation.at.mono <= 2):
-            raise AdapterError("sync-unknown")
+        try:
+            if (not isinstance(observation, GuardObservation) or observation.ordered is not True
+                    or not isinstance(observation.at, Moment) or observation.route != route
+                    or type(observation.at.mono) not in (int, float)
+                    or not 0 <= at.mono - observation.at.mono <= 2):
+                raise AdapterError("sync-unknown")
+        except (TypeError, OverflowError):
+            raise AdapterError("sync-unknown") from None
         if observation.reason is not None:
-            if observation.reason not in SAFETY:
+            if not isinstance(observation.reason, str) or observation.reason not in SAFETY:
                 raise AdapterError("sync-unknown")
             raise AdapterError(observation.reason)
 
@@ -873,7 +882,14 @@ class House:
                     if not participating:
                         look = playback.settings["end"]
                         colour = deepcopy(playback.chosen_colour) if look == "default" else None
-                        route, _ = self._preflight(light, None, look, at, deadline)
+                        try:
+                            route, _ = self._preflight(light, None, look, at, deadline)
+                        except Exception as error:
+                            if isinstance(error, AdapterError) and error.word == "deadline-exceeded":
+                                raise
+                            # The opt-out is already committed. Match the
+                            # publication path: detach, with no unsafe look.
+                            look = colour = route = None
                         # A snapshot accessor may expose a newer committed view.
                         if (self.run, playback.generation) != stamp or not self._owned(light):
                             return False

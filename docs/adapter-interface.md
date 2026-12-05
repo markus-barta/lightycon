@@ -190,8 +190,13 @@ rate permit, including Start acceptance, Stop, dispatch, every replan retry and
 participation staging/final preparation. The background owner maintains verified
 ordered observations at intervals <=1s, invalidates them on route/binding or event
 continuity changes, and never renews a timestamp on a passive read. House checks
-age <=2s inclusive, order and route; absent, stale, future, unordered or wrong-route
-observations give `sync-unknown`. The engine/transport's authoritative serialized
+age <=2s inclusive, order and route **only for required guards**: Hue areas on
+either route, including a reviewed HA binary-sensor binding (contract §§7/9).
+Absent, malformed, stale, future, unordered or wrong-route required observations
+give `sync-unknown`. Pendant, WLED, Nanoleaf and Sky do not require a snapshot and
+never call this accessor; installing it for a mixed inventory cannot impose a
+2s guard window on their ordinary observations. Their selected-route truth and
+ownership checks still apply. The engine/transport's authoritative serialized
 dispatch recheck still occurs outside controller/cache locks, under its transport
 permit, followed by generation/route/ownership revalidation (shared rule §6).
 
@@ -205,7 +210,9 @@ the engine reschedules with a new budget, coalescing obsolete frames. Never pass
 an originating HTTP deadline to work scheduled minutes later. Genuine guard/cache
 expiry retains its normal safety refusal. A missed committed opt-out discovered
 by replan captures the member's then-look and chosen default colour, checks safety
-and queues that look as Stop does; target removal/hide remains no-look detachment.
+and queues that look as Stop does. If that look is unsafe, replan and post-commit
+publication both stop local output as `detached/opt-out`, with no look queued.
+Budget expiry still defers. Target removal/hide remains no-look detachment.
 
 On an uncertain write, the engine MUST atomically report the member through
 `House.failed(intent, "ambiguous-command")` **before** any engine-side generation

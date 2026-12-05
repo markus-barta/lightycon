@@ -28,12 +28,12 @@ def settings(light):
                 duration=2, end="default", transition=20, plays="pingpong", direction="reverse")
 
 
-def config(light, number, *, adapter="wled", listed=False):
+def config(light, number, *, adapter="wled", listed=False, mode="direct"):
     kind = {"pendant": "pendant", "hue": "hue-area", "wled": "wled"}.get(adapter, "effects")
     refs = (DeviceRef("mac", f"02:00:00:00:00:{number:02x}"),)
     if adapter == "pendant":
         refs += (DeviceRef("mac", "02:00:00:00:01:00"),)
-    return LightConfig(AdapterConfig(light, adapter, listed_only=listed, house_enabled=True),
+    return LightConfig(AdapterConfig(light, adapter, mode=mode, listed_only=listed, house_enabled=True),
                        "Reference", kind, refs, (light,))
 
 
@@ -175,10 +175,20 @@ class HouseTests(ErrorCase):
     def snapshot_hook(self, callback):
         """Inject a snapshot-boundary race, with no transport reads or waits."""
         self.guards = {light: GuardObservation(self.clock(), "direct") for light in self.playbacks}
-        def read_guard(light, *, at):
-            callback(light, None, None, at, at.mono + 2)
-            return self.guards[light]
-        self.house.read_guard = read_guard
+        check_guard = self.house._check_guard
+        def snapshot(light, route, at):
+            # Race injection also covers adapters without a required sync
+            # guard; it must not make their production path need a reader.
+            try:
+                callback(light, None, None, at, at.mono + 2)
+            except AdapterError:
+                raise
+            except Exception:
+                raise AdapterError("internal") from None
+            return check_guard(light, route, at)
+        self.guard_hook = patch.object(self.house, "_check_guard", side_effect=snapshot)
+        self.guard_hook.start()
+        self.addCleanup(self.guard_hook.stop)
 
     def start(self, **changes):
         self.serial = getattr(self, "serial", 0) + 1
@@ -203,9 +213,9 @@ class HouseTests(ErrorCase):
                                    participation=dict(self.library.participation, **{edit.light: edit.enabled}))
             return self.house.publish_participation(prepared, library=self.library)
 
-    def hue_house(self):
+    def hue_house(self, *, mode="direct"):
         from test_layout_overlay import device_layout
-        self.registry = LightRegistry((config("pendant", 1, adapter="pendant"), config("area", 2, adapter="hue")),
+        self.registry = LightRegistry((config("pendant", 1, adapter="pendant"), config("area", 2, adapter="hue", mode=mode)),
                                       lambda cfg: MemoryAdapter(cfg, clock=self.clock))
         self.refresh()
         self.playbacks = {light: Playback(settings(light)) for light in ("pendant", "area")}
@@ -608,7 +618,7 @@ class HouseTests(ErrorCase):
         reply = self.start()
         self.assertEqual(reply.status, 200)
         self.assertEqual(reply.body["results"][-1]["reason"], "syncing")
-        self.house.read_guard = None
+        self.guard_hook.stop()
         intent = self.house.take_intents()[0]
         adapter = self.registry.get(intent.light).adapter
         adapter._obs = replace(adapter._obs, selected="home-assistant")
@@ -616,9 +626,10 @@ class HouseTests(ErrorCase):
         self.assertFalse(self.playbacks[intent.light].running)
 
     def test_guard_callback_failure_has_fixed_error_and_no_run_or_commands(self):
-        def guard(*args):
+        self.hue_house()
+        def guard(*args, **kwargs):
             raise RuntimeError("synthetic callback detail must stay private")
-        self.snapshot_hook(guard)
+        self.house.read_guard = guard
         self.refused("internal", self.start)
         self.assertIsNone(self.house.run)
         self.assertEqual(self.house.take_intents(), [])
@@ -1002,6 +1013,103 @@ class HouseTests(ErrorCase):
                                  "syncing" if observed is not None and observed.reason == "syncing" else "sync-unknown")
                 self.assertEqual(self.house.take_intents(), [])
 
+    def test_mixed_registry_only_hue_requires_guard_snapshots(self):
+        from test_layout_overlay import device_layout
+        self.registry = LightRegistry(
+            (config("pendant", 1, adapter="pendant"), config("area", 2, adapter="hue"),
+             config("strip", 3), config("panels", 4, adapter="nanoleaf"),
+             config("sky", 5, adapter="lametric-sky", mode="home-assistant")),
+            lambda cfg: MemoryAdapter(cfg, clock=self.clock))
+        self.refresh()
+        self.playbacks = {entry.config.adapter.light: Playback(settings(entry.config.adapter.light))
+                          for entry in self.registry}
+        self.library = replace(self.library,
+                               targets={"rainbow": {light: {"source": "self"} for light in self.playbacks}},
+                               participation={light: True for light in self.playbacks})
+        layout = device_layout()
+        self.guards = {}  # Only the Hue area has a background guard owner.
+        reads = []
+        def read_guard(light, *, at):
+            reads.append(light)
+            return self.guards.get(light)
+        self.house = House(self.registry, self.playbacks, lambda: self.library, clock=self.clock,
+                           read_guard=read_guard,
+                           read_layout=lambda light, **kwargs: layout if light == "area" else
+                           self.registry.get(light).adapter.read_layout(**kwargs))
+        events = [deepcopy(entry.adapter.events) for entry in self.registry]
+        unguarded = set(self.playbacks) - {"area"}
+        for observed in (None, GuardObservation(self.clock(), "direct")):
+            self.guards["area"] = observed
+            reply = self.start()
+            results = {result["light"]: result for result in reply.body["results"]}
+            self.assertEqual(reply.status, 200)
+            for light in unguarded:
+                self.assertEqual(results[light], dict(light=light, outcome="accepted", reason=None))
+            self.assertEqual(results["area"], dict(light="area", outcome="refused", reason="sync-unknown")
+                             if observed is None else dict(light="area", outcome="accepted", reason=None))
+            intents = {intent.light: intent for intent in self.house.take_intents()}
+        self.assertTrue(reads)
+        self.assertEqual(set(reads), {"area"})
+        # Health/layout are still fresh; only the Hue guard crosses its 2s limit.
+        self.clock.advance(2.0001)
+        for light in unguarded:
+            before = deepcopy(self.playbacks[light])
+            self.assertIs(self.house.dispatch_ready(intents[light]), DispatchDecision.READY)
+            self.assertTrue(self.house.replan(light))
+            intent = self.house.take_intents()[0]
+            self.assertIs(self.house.dispatch_ready(intent), DispatchDecision.READY)
+            self.assertEqual((self.playbacks[light].started_at, self.playbacks[light].ends_at),
+                             (before.started_at, before.ends_at))
+            edit = self.stage(light)
+            prepared = self.house.prepare_participation(edit, deadline=self.clock.mono + 3)
+            self.assertIsNone(prepared.failure)
+            self.assertFalse(prepared.repair_required)
+        self.assertIs(self.house.dispatch_ready(intents["area"]), DispatchDecision.SKIPPED)
+        self.assertFalse(self.house.replan("area"))
+        members = {member["light"]: member for member in self.house.status()["members"]}
+        self.assertEqual(members["area"], dict(light="area", state="failed", reason="sync-unknown"))
+        for light in unguarded:
+            self.assertEqual(members[light], dict(light=light, state="running", reason=None))
+        # The same stale Hue-only reader cannot refuse unrelated Stop or Start.
+        for result in self.stop().body["results"]:
+            if result["light"] in unguarded:
+                self.assertEqual(result["outcome"], "accepted")
+        for result in self.start().body["results"]:
+            self.assertEqual(result["outcome"], "refused" if result["light"] == "area" else "accepted")
+            self.assertEqual(result["reason"], "sync-unknown" if result["light"] == "area" else None)
+        self.assertEqual([entry.adapter.events for entry in self.registry], events)
+        self.assertEqual(set(reads), {"area"})
+
+    def test_hue_ha_route_still_requires_a_fresh_reviewed_guard(self):
+        self.hue_house(mode="home-assistant")
+        self.assertEqual(self.registry.get("area").adapter.truth().state, "ready")
+        self.guards["area"] = None
+        self.assertEqual(self.start().body["results"][-1]["reason"], "sync-unknown")
+        self.guards["area"] = GuardObservation(self.clock(), "home-assistant")
+        self.assertEqual(self.start().body["results"][-1]["outcome"], "accepted")
+        intent = self.house.take_intents()[0]
+        self.clock.advance(2.0001)
+        self.assertIs(self.house.dispatch_ready(intent), DispatchDecision.SKIPPED)
+        self.assertEqual(self.house.status()["members"],
+                         [dict(light="area", state="failed", reason="sync-unknown")])
+
+    def test_malformed_required_guard_snapshot_is_sync_unknown(self):
+        # P06: malformed snapshots must remain per-light refusals, never 500.
+        self.hue_house()
+        self.library.participation["pendant"] = True
+        for observed in ({}, {"ordered": True, "at": self.clock(), "route": "direct"},
+                         "invalid", object(),
+                         GuardObservation(replace(self.clock(), mono="invalid"), "direct"),
+                         GuardObservation(self.clock(), "direct", reason={}),
+                         GuardObservation(self.clock(), "direct", reason=[])):
+            with self.subTest(observed=observed):
+                self.guards["area"] = observed
+                reply = self.start()
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(reply.body["results"][0], dict(light="pendant", outcome="accepted", reason=None))
+                self.assertEqual(reply.body["results"][-1], dict(light="area", outcome="refused", reason="sync-unknown"))
+                self.assertEqual([intent.light for intent in self.house.take_intents()], ["pendant"])
+
     def test_stale_guard_refuses_each_locked_gate_without_refresh(self):
         for operation in ("start", "stop", "replan", "stage", "prepare"):
             with self.subTest(operation=operation):
@@ -1111,14 +1219,73 @@ class HouseTests(ErrorCase):
                 self.assertTrue(self.playbacks["pendant"].running)
 
     def test_replan_opt_out_never_schedules_an_unsafe_look(self):
+        for path in ("replan", "publish"):
+            with self.subTest(path=path):
+                self.setUp()
+                self.start()
+                old = next(intent for intent in self.house.take_intents() if intent.light == "strip")
+                edit = self.stage()
+                self.registry.get("strip").adapter.fault(external_sync=True)
+                if path == "replan":
+                    self.library.participation["strip"] = False
+                    self.assertFalse(self.house.replan("strip"))
+                else:
+                    result = self.commit(edit)
+                    self.assertTrue(result.committed)
+                    self.assertFalse(result.repair_required)
+                self.assertEqual(self.house.status()["members"][-1], dict(light="strip", state="detached", reason="opt-out"))
+                self.assertEqual(self.playbacks["strip"].last_end["look"], "none")
+                self.assertEqual(self.house.take_intents(), [])
+                self.assertFalse(self.playbacks["strip"].running)
+                self.assertIs(self.house.dispatch_ready(old), DispatchDecision.SKIPPED)
+                self.assertTrue(self.playbacks["pendant"].running)
+
+    def test_replan_opt_out_rechecks_library_after_look_preflight(self):
+        # P15: a newer committed opt-in supersedes the captured opt-out look.
+        self.hue_house()
         self.start()
-        self.house.take_intents()
-        self.library.participation["strip"] = False
-        self.registry.get("strip").adapter.fault(external_sync=True)
-        self.assertFalse(self.house.replan("strip"))
-        self.assertEqual(self.house.status()["members"][-1], dict(light="strip", state="failed", reason="syncing"))
+        old = self.house.take_intents()[0]
+        before = deepcopy(self.playbacks["area"])
+        self.library = replace(self.library, revision=8, participation=dict(pendant=False, area=False))
+        reads = []
+        def read_guard(light, *, at):
+            reads.append(light)
+            if len(reads) == 1:
+                self.library = replace(self.library, revision=9, participation=dict(pendant=False, area=True))
+            return self.guards[light]
+        self.house.read_guard = read_guard
+        self.assertTrue(self.house.replan("area"))
+        intents = self.house.take_intents()
+        self.assertEqual(len(intents), 1)
+        self.assertEqual(intents[0].operation, "replan")
+        self.assertEqual(intents[0].generation, old.generation + 1)
+        self.assertEqual(self.playbacks["area"].last_end, before.last_end)
+        self.assertEqual((self.playbacks["area"].started_at, self.playbacks["area"].ends_at),
+                         (before.started_at, before.ends_at))
+        self.assertEqual(self.house.status()["members"], [dict(light="area", state="running", reason=None)])
+        self.assertIs(self.house.dispatch_ready(intents[0]), DispatchDecision.READY)
+
+    def test_dispatch_triggered_replan_defers_while_member_stays_owned(self):
+        # P17: dispatch preflight succeeds, then the shared budget expires in replan.
+        layouts = self.hue_house()
+        self.start()
+        old = self.house.take_intents()[0]
+        before = deepcopy(self.playbacks["area"])
+        layouts["area"] = replace(layouts["area"], revision="f" * 64)
+        read_library = self.house.read_library
+        def exhaust_budget():
+            self.clock.advance(2)
+            return read_library()
+        with patch.object(self.house, "read_library", side_effect=exhaust_budget):
+            self.assertIs(self.house.dispatch_ready(old), DispatchDecision.DEFERRED)
+        self.assertEqual(self.playbacks["area"], before)
+        self.assertTrue(self.house._owned("area"))
         self.assertEqual(self.house.take_intents(), [])
-        self.assertFalse(self.playbacks["strip"].running)
+        # A fresh background budget can queue the repaint without new user intent.
+        self.assertIs(self.house.dispatch_ready(old), DispatchDecision.REPLAN_QUEUED)
+        intent = self.house.take_intents()[0]
+        self.assertEqual(intent.operation, "replan")
+        self.assertIs(self.house.dispatch_ready(intent), DispatchDecision.READY)
 
     def test_dispatch_distinguishes_queued_replan_from_independent_repaint(self):
         for detached in (False, True):
