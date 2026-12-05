@@ -87,6 +87,18 @@
       button:disabled {
         cursor: default;
       }
+      .library { margin-top: 24px; }
+      .library summary { cursor: pointer; font-weight: 600; }
+      .library form, .library .library-fields { display: grid; gap: 12px; margin-top: 16px; }
+      .library label { display: grid; gap: 4px; }
+      .library input, .library select { min-width: 0; width: 100%; padding: 8px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; }
+      .library button { padding: 8px 12px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--well); }
+      .library :disabled { opacity: .5; }
+      .library-row { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+      .library-row > label { flex: 1 1 100px; }
+      .library fieldset { min-width: 0; }
+      .library .stop { border: 1px solid var(--line); padding: 12px; border-radius: 8px; }
+      #library-message { min-height: 20px; color: var(--warn); }
       [hidden] {
         display: none !important;
       }
@@ -588,7 +600,7 @@
               <svg class="ic" aria-hidden="true"><use href="#i-play" /></svg><span>Farbspiel</span>
             </button>
             <button class="tile" id="b-warm" type="button" disabled>
-              <svg class="ic" aria-hidden="true"><use href="#i-sun" /></svg><span>Warmweiß</span>
+              <svg class="ic" aria-hidden="true"><use href="#i-sun" /></svg><span>Licht an</span>
             </button>
             <button class="tile" id="b-off" type="button" disabled>
               <svg class="ic" aria-hidden="true"><use href="#i-power" /></svg><span>Aus</span>
@@ -629,7 +641,7 @@
           </div>
           <fieldset><legend class="lab">Wiedergabe</legend><div class="row2" id="plays"></div></fieldset>
           <fieldset><legend class="lab">Richtung</legend><div class="row2" id="direction"></div></fieldset>
-          <p id="still-note" hidden>Dieses Programm steht still. Tempo, Versatz, Weichheit und Laufrichtung sind deaktiviert.</p>
+          <p id="still-note" hidden>Dieses Programm zeigt feste Farben. Tempo, Versatz, Weichheit und Laufrichtung sind deaktiviert.</p>
           <fieldset>
             <legend class="lab">Endet nach</legend>
             <div class="row3" id="durs"></div>
@@ -642,6 +654,39 @@
           </fieldset>
         </section>
       </div>
+      <section class="panel library" aria-label="Bibliothek">
+        <p id="library-message" role="status" aria-live="polite"></p>
+        <button id="library-reload" type="button" disabled>Stand übernehmen</button>
+        <details>
+          <summary>Szenen bearbeiten</summary>
+          <div class="library-fields"><label>Szene<select id="scene-select"><option value="new">Neue eigene Szene</option></select></label></div>
+          <form id="scene-form">
+            <label>Name<input id="scene-name" required maxlength="64" /></label>
+            <label>Art<select id="scene-kind"><option value="moving">Farbspiel</option><option value="still">Feste Farben</option></select></label>
+            <div class="library-row">
+              <label>Tempo (Sekunden)<input id="scene-tempo" type="number" min="2" max="3600" step="1" required /></label>
+              <label>Helligkeit (%)<input id="scene-bri" type="number" min="1" max="100" step="1" required /></label>
+              <label>Weichheit (%)<input id="scene-transition" type="number" min="0" max="100" step="1" required /></label>
+            </div>
+            <div class="library-row">
+              <label>Wiedergabe<select id="scene-plays"><option value="loop">Im Kreis</option><option value="pingpong">Hin und zurück</option></select></label>
+              <label>Richtung<select id="scene-direction"><option value="forward">Vorwärts</option><option value="reverse">Rückwärts</option></select></label>
+            </div>
+            <div id="scene-stops" class="library-fields"></div>
+            <button type="button" id="scene-add">Farbe hinzufügen</button>
+            <div class="library-row">
+              <button type="submit" id="scene-save">Speichern</button>
+              <button type="button" id="scene-reset">Original wiederherstellen</button>
+              <button type="button" id="scene-hide">Ausblenden</button>
+              <button type="button" id="scene-delete">Eigene Szene löschen</button>
+            </div>
+          </form>
+        </details>
+        <details>
+          <summary>Lieblingsfarben</summary>
+          <form id="favourites-form"><div id="favourite-fields" class="library-fields"></div><button type="submit">Lieblingsfarben speichern</button></form>
+        </details>
+      </section>
     </main>
 
     <script>
@@ -655,7 +700,7 @@
           foreign: "durch einen anderen Lichtbefehl beendet",
           shutdown: "beim Beenden des Dienstes gestoppt",
         };
-        const LOOK = { default: "Warmweiß", off: "Aus" };
+        const LOOK = { default: "Lieblingsfarbe", off: "Aus" };
         const ROUND_MIN = 2;
         const ROUND_MAX = 3600;
 
@@ -697,6 +742,9 @@
         let walkedAt = null; // performance.now() of the last moving paint of the preview
         let again = 0; // timer of the one early poll after a change made here
         let colours = { up: [0, 0, 0], down: [0, 0, 0] }; // shown now
+        let libraryBusy = false, libraryUncertain = false;
+        let libraryNotice = "", libraryRevision = -1, editorRevision = -1, favouriteRevision = -1;
+        let editorId = "new";
         let scene = null; // the 3D preview, once it runs
         let tried = false;
 
@@ -820,7 +868,7 @@
               .sort((a, b) => Number(inSeason(b, today)) - Number(inSeason(a, today)));
             const holder = document.createElement("div");
             options(holder, "program", choices.map((p) => ({
-              value: p.id, text: p.names.de + (inSeason(p, today) ? " · In Saison" : ""), strip: strip(p),
+              value: p.id, text: p.names.de + (p.edited ? " · bearbeitet" : "") + (inSeason(p, today) ? " · In Saison" : ""), strip: strip(p),
             })), "prog");
             box.append(...holder.children);
           }
@@ -899,7 +947,7 @@
           { value: 0, text: "ohne Ende" },
         ]);
         options($("endl"), "end", [
-          { value: "default", text: "Warmweiß" },
+          { value: "default", text: "Lieblingsfarbe" },
           { value: "off", text: "Aus" },
         ]);
         options($("plays"), "plays", [{value:"loop",text:"Im Kreis"},{value:"pingpong",text:"Hin und zurück"}]);
@@ -1068,7 +1116,7 @@
               cursor++;
             } else if(/^-?[0-9]/.test(token)) {
               if(integers.has(path.at(-1)) && /[.eE]/.test(token))throw new Error("invalid_status");
-              if(["programs","hidden_programs"].includes(path[0]) &&
+              if(["programs","hidden_programs"].includes(path[0] === "status" ? path[1] : path[0]) &&
                   (/[eE]/.test(token) || (token.split(".")[1] || "").length>4))throw new Error("invalid_status");
             }
           }
@@ -1076,13 +1124,14 @@
           return decoded;
         }
 
-        async function call(path, body) {
+        async function call(path, body, confirmed) {
           const mine = ++seq;
           const sent = performance.now();
           const abort = new AbortController();
           const limit = setTimeout(() => abort.abort(), LIMIT_MS);
           let ok = false;
           let data = null;
+          const libraryCall = path.startsWith("/api/scenes/") || ["/api/favourites", "/api/chosen"].includes(path);
           try {
             if (op === 999999999) { page = clientId(); op = 0; }
             const reply = await fetch(path, {
@@ -1100,10 +1149,15 @@
               signal: abort.signal,
             });
             const raw = await reply.text();
-            if (new TextEncoder().encode(raw).length > 131072) throw new Error("invalid_status");
+            if (new TextEncoder().encode(raw).length > (path === "/api/scenes/create" ? 131200 : 131072)) throw new Error("invalid_status");
             data = parseStatus(raw);
             if (!reply.ok) throw new Error(data && data.error ? String(data.error) : "internal");
-            if (!validStatus(data)) throw new Error("invalid_status");
+            if (path === "/api/scenes/create") {
+              if (!data || Object.keys(data).sort().join() !== "id,status" || !/^mine-[0-9a-f]{16}$/.test(data.id)
+                  || !data.status?.programs.some(p => p.id === data.id && p.group === "mine")) throw new Error("invalid_status");
+              data = data.status;
+            }
+            if (new TextEncoder().encode(JSON.stringify(data)).length > 131072 || !validStatus(data)) throw new Error("invalid_status");
             ok = true;
             if (mine > settled) {
               settled = mine;
@@ -1116,7 +1170,16 @@
               for (const [key, item] of dirty)
                 if (item.acked && mine > item.acked) dirty.delete(key);
             }
+            if (confirmed) confirmed(data);
           } catch (error) {
+            if (libraryCall) {
+              const word = error?.message;
+              libraryUncertain = !["bad_request", "stale", "persistence_failed"].includes(word);
+              libraryNotice = word === "stale" ? "Der Stand wurde geändert. Stand übernehmen und erneut bearbeiten."
+                : word === "persistence_failed" ? "Speichern fehlgeschlagen. Die Änderung wurde verworfen."
+                : word === "bad_request" ? "Eingabe ungültig. Bitte prüfen."
+                : "Ergebnis unklar. Aktuellen Stand prüfen und übernehmen.";
+            }
             if (mine > settled) {
               settled = mine;
               const code = error ? error.message : "";
@@ -1137,6 +1200,230 @@
           render();
           return ok;
         }
+
+        function element(tag, text) {
+          const el = document.createElement(tag);
+          if (text !== undefined) el.textContent = text;
+          return el;
+        }
+        function numberInput(label, value, min, max, step = "1") {
+          const wrap = element("label", label), input = element("input");
+          input.type = "number"; input.min = min; input.max = max; input.step = step;
+          input.value = value; input.required = true; wrap.append(input);
+          return {wrap, input};
+        }
+        function colourEditor(value, position) {
+          const box = element("div"); box.className = "library-row stop";
+          const typeWrap = element("label", "Farbtyp"), type = element("select");
+          for (const [id, text] of [["ct", "Weiß"], ["hs", "Farbe"]]) {
+            const opt = element("option", text); opt.value = id; type.append(opt);
+          }
+          type.value = Object.hasOwn(value, "ct") ? "ct" : "hs"; typeWrap.append(type); box.append(typeWrap);
+          // Whole Kelvin still round-trip every supported integer CT.
+          const ct = numberInput("Farbtemperatur (Kelvin)", Math.round(1000000 / (value.ct ?? 370)), 2000, 6536);
+          const hue = numberInput("Farbton (°)", value.hue ?? 30, 0, 720, "0.0001");
+          const sat = numberInput("Sättigung (%)", value.sat ?? 70, 0, 100, "0.0001");
+          box.append(ct.wrap, hue.wrap, sat.wrap);
+          let pos = null;
+          if (position !== undefined) {
+            pos = numberInput("Position (0–1)", position, 0, 1, "0.0001");
+            box.append(pos.wrap);
+          }
+          const update = () => {
+            const white = type.value === "ct";
+            ct.wrap.hidden = !white; hue.wrap.hidden = sat.wrap.hidden = white;
+            ct.input.disabled = !white; hue.input.disabled = sat.input.disabled = white;
+          };
+          type.onchange = update; update();
+          box.readColour = () => type.value === "ct" ? {ct: Math.round(1000000 / ct.input.valueAsNumber)}
+            : {hue: hue.input.valueAsNumber, sat: sat.input.valueAsNumber};
+          box.readStop = () => ({...box.readColour(), ...(pos ? {position: pos.input.valueAsNumber} : {})});
+          box.updateColour = update;
+          return box;
+        }
+        function addStop(value, position) {
+          const box = colourEditor(value, position);
+          const remove = element("button", "Entfernen"); remove.type = "button";
+          remove.onclick = () => { box.remove(); renderLibrary(); };
+          box.append(remove); $("scene-stops").append(box);
+        }
+        function openScene(id, snapshot = status) {
+          editorId = id; editorRevision = snapshot.library_revision;
+          const source = [...snapshot.programs, ...snapshot.hidden_programs].find(p => p.id === id)
+            || {names:{de:"Neue Szene"},kind:"moving",colours:[{ct:270,position:0},{ct:370,position:.5}],
+                tempo:48,bri:80,transition:100,plays:"loop",direction:"forward"};
+          $("scene-name").value = source.names.de;
+          for (const key of ["kind","tempo","bri","transition","plays","direction"]) $("scene-"+key).value = source[key] ?? 48;
+          $("scene-stops").replaceChildren();
+          for (const c of source.colours) addStop(c, source.kind === "moving" ? c.position : undefined);
+          renderLibrary();
+        }
+        function renderLibrary() {
+          const current = isLive(), locked = !current || libraryBusy || libraryUncertain || status.library_pending;
+          if (libraryRevision === -1) {
+            libraryRevision = status.library_revision;
+            openScene("new"); loadFavourites();
+          }
+          // Refresh the catalogue options, preserving drafts and their original expect.
+          const select = $("scene-select");
+          const key = JSON.stringify([status.programs, status.hidden_programs]);
+          if (select.dataset.key !== key) {
+            select.dataset.key = key; select.replaceChildren();
+            const fresh = element("option", "Neue eigene Szene"); fresh.value = "new"; select.append(fresh);
+            for (const p of [...status.programs, ...status.hidden_programs]) {
+              const hidden = status.hidden_programs.some(v => v.id === p.id);
+              const opt = element("option", p.names.de + (p.edited ? " · bearbeitet" : "") + (hidden ? " · ausgeblendet" : ""));
+              opt.value = p.id; select.append(opt);
+            }
+            select.value = editorId;
+          }
+          for (const el of document.querySelectorAll(".library input, .library select, .library button")) el.disabled = locked;
+          for (const box of document.querySelectorAll(".stop")) {
+            box.updateColour();
+            if (locked) for (const el of box.querySelectorAll("input,select,button")) el.disabled = true;
+          }
+          const still = $("scene-kind").value === "still";
+          for (const key of ["tempo","transition","plays","direction"]) $("scene-"+key).disabled = locked || still;
+          const entry = [...status.programs, ...status.hidden_programs].find(p => p.id === editorId);
+          const own = entry?.group === "mine", hidden = status.hidden_programs.some(p => p.id === editorId);
+          $("scene-reset").hidden = !entry || own; $("scene-reset").disabled = locked || !entry?.edited;
+          $("scene-hide").hidden = !entry || own; $("scene-hide").textContent = hidden ? "Wieder anzeigen" : "Ausblenden";
+          $("scene-delete").hidden = !own;
+          $("scene-add").disabled = locked || still || $("scene-stops").children.length >= 8;
+          for (const button of $("scene-stops").querySelectorAll("button")) button.disabled = locked || still || $("scene-stops").children.length <= 2;
+          for (const button of $("favourite-fields").querySelectorAll("button[data-slot]")) {
+            const chosen = button.dataset.slot === status.chosen;
+            button.textContent = chosen ? "Gewählt" : "Wählen";
+            button.setAttribute("aria-pressed", String(chosen));
+          }
+          const staleDraft = editorRevision !== status.library_revision || favouriteRevision !== status.library_revision;
+          if (staleDraft && libraryNotice === "Gespeichert.") libraryNotice = "";
+          $("scene-save").disabled = locked || editorRevision !== status.library_revision || (editorId !== "new" && !entry);
+          $("favourites-form").querySelector("button[type=submit]").disabled = locked || favouriteRevision !== status.library_revision;
+          say("library-message", libraryNotice || (status.library_pending ? "Wird gespeichert …" : staleDraft ? "Der Stand wurde geändert. Entwürfe prüfen oder Stand übernehmen." : ""));
+          $("library-reload").disabled = !current || libraryBusy || status.library_pending;
+        }
+        async function libraryWrite(path, body, expect) {
+          if (!isLive() || libraryBusy || libraryUncertain || status.library_pending) return;
+          const before = status;
+          libraryBusy = true; libraryNotice = ""; render();
+          const ok = await call(path, {...body, expect}, confirmed => {
+            // Only our next confirmed revision can advance a draft. A newer
+            // library revision keeps the explicit reconciliation lock.
+            if (confirmed.library_revision !== before.library_revision + 1
+                || status.library_revision > confirmed.library_revision) return;
+            const same = (a,b) => {
+              if (a === b) return true;
+              if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((v,i) => same(v,b[i]));
+              return a !== null && b !== null && typeof a === "object" && typeof b === "object"
+                && Object.keys(a).length === Object.keys(b).length
+                && Object.keys(a).every(k => Object.hasOwn(b,k) && same(a[k],b[k]));
+            };
+            const sceneBase = snapshot => [
+              [...snapshot.programs, ...snapshot.hidden_programs].find(p => p.id === editorId) ?? null,
+              snapshot.hidden_programs.some(p => p.id === editorId)
+            ];
+            if (editorRevision === before.library_revision) {
+              const visibilityOnly = ["/api/scenes/hide", "/api/scenes/restore"].includes(path) && body.id === editorId
+                && same(sceneBase(before)[0], sceneBase(confirmed)[0]);
+              if (same(sceneBase(before), sceneBase(confirmed)) || visibilityOnly) {
+                editorRevision = confirmed.library_revision;
+                if (editorId === "new" && path === "/api/scenes/create") {
+                  const created = confirmed.programs.find(p => !before.programs.some(old => old.id === p.id));
+                  if (created) openScene(created.id, confirmed);
+                }
+              } else if (path.startsWith("/api/scenes/") && body.id === editorId) {
+                openScene(confirmed.programs.concat(confirmed.hidden_programs).some(p => p.id === editorId) ? editorId : "new", confirmed);
+              }
+            }
+            if (favouriteRevision === before.library_revision) {
+              if (same(before.favourites, confirmed.favourites)) {
+                favouriteRevision = confirmed.library_revision;
+              } else if (path === "/api/favourites") {
+                loadFavourites(confirmed);
+              }
+            }
+          });
+          libraryBusy = false;
+          if (ok) {
+            libraryNotice = editorRevision === status.library_revision && favouriteRevision === status.library_revision ? "Gespeichert." : "";
+          }
+          render(); poll();
+          return ok;
+        }
+        function validSceneDraft(value) {
+          const name = value.name;
+          if (typeof name !== "string" || [...name].length < 1 || [...name].length > 32
+              || /^\p{White_Space}+$/u.test(name) || /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]/u.test(name)) return false;
+          const int = (v,a,b) => Number.isInteger(v) && v >= a && v <= b;
+          const dec = (v,a,b) => Number.isFinite(v) && v >= a && v <= b && !/[eE]/.test(String(v)) && (String(v).split(".")[1] || "").length <= 4;
+          if (!int(value.bri,1,100) || !Array.isArray(value.colours)) return false;
+          const still = value.kind === "still";
+          if (still ? value.colours.length !== 2 || value.tempo !== null || value.transition !== 0 || value.plays !== "loop" || value.direction !== "forward"
+              : value.kind !== "moving" || value.colours.length < 2 || value.colours.length > 8 || !int(value.tempo,2,3600)
+                || !int(value.transition,0,100) || !["loop","pingpong"].includes(value.plays) || !["forward","reverse"].includes(value.direction)) return false;
+          if (!value.colours.every(c => (Object.hasOwn(c,"ct") ? int(c.ct,153,500) : dec(c.hue,0,720) && dec(c.sat,0,100))
+              && (still ? !Object.hasOwn(c,"position") : dec(c.position,0,1)))) return false;
+          if (still) return true;
+          const positions = value.colours.map(c => c.position);
+          return positions.every((v,i) => !i || v > positions[i-1])
+            && (value.plays !== "loop" || positions.at(-1)-positions[0] < 1);
+        }
+        function readScene() {
+          const still = $("scene-kind").value === "still";
+          return {name:$("scene-name").value, kind:still ? "still" : "moving",
+            colours:[...$("scene-stops").children].map(box => box.readStop()),
+            tempo:still ? null : $("scene-tempo").valueAsNumber, bri:$("scene-bri").valueAsNumber,
+            transition:still ? 0 : $("scene-transition").valueAsNumber,
+            plays:still ? "loop" : $("scene-plays").value, direction:still ? "forward" : $("scene-direction").value};
+        }
+        function loadFavourites(snapshot = status) {
+          favouriteRevision = snapshot.library_revision;
+          $("favourite-fields").replaceChildren();
+          for (const f of snapshot.favourites) {
+            const row = element("fieldset"), legend = element("legend", "Platz " + f.id);
+            const label = element("label", "Name"), name = element("input"); name.value = f.name; name.required = true; name.maxLength = 64;
+            label.append(name);
+            const colour = colourEditor(f.colour), choose = element("button", f.id === status.chosen ? "Gewählt" : "Wählen");
+            choose.type = "button"; choose.dataset.slot = f.id;
+            choose.onclick = () => libraryWrite("/api/chosen", {chosen:f.id}, status.library_revision);
+            row.append(legend, label, colour, choose);
+            row.readFavourite = () => ({id:f.id,name:name.value,colour:colour.readColour()});
+            $("favourite-fields").append(row);
+          }
+        }
+        $("scene-select").onchange = () => openScene($("scene-select").value);
+        $("scene-kind").onchange = () => {
+          const still = $("scene-kind").value === "still";
+          const values = [...$("scene-stops").children].map(box => box.readColour());
+          $("scene-stops").replaceChildren();
+          (still ? values.slice(0,2) : values).forEach((value,i) => addStop(value, still ? undefined : Math.round(i/values.length*10000)/10000));
+          renderLibrary();
+        };
+        $("scene-add").onclick = () => { addStop({ct:370}, .75); renderLibrary(); };
+        $("scene-form").onsubmit = async event => {
+          event.preventDefault();
+          const entry = [...status.programs, ...status.hidden_programs].find(p => p.id === editorId);
+          const action = editorId === "new" ? "create" : entry?.group === "mine" ? "update" : "override";
+          const value = {scene:readScene(), ...(editorId === "new" ? {} : {id:editorId})};
+          if (!validSceneDraft(value.scene)) {
+            libraryNotice = "Name, Werte und Reihenfolge der Farben prüfen. Im Kreis sind 0 und 1 dieselbe Position.";
+            renderLibrary(); return;
+          }
+          await libraryWrite("/api/scenes/"+action, value, editorRevision);
+        };
+        $("scene-reset").onclick = () => libraryWrite("/api/scenes/reset", {id:editorId}, editorRevision);
+        $("scene-hide").onclick = () => libraryWrite("/api/scenes/"+(status.hidden_programs.some(p => p.id === editorId) ? "restore" : "hide"), {id:editorId}, editorRevision);
+        $("scene-delete").onclick = () => libraryWrite("/api/scenes/delete", {id:editorId}, editorRevision);
+        $("favourites-form").onsubmit = event => {
+          event.preventDefault();
+          return libraryWrite("/api/favourites", {favourites:[...$("favourite-fields").children].map(row => row.readFavourite())}, favouriteRevision);
+        };
+        $("library-reload").onclick = () => {
+          libraryUncertain = false; libraryNotice = ""; libraryRevision = status.library_revision;
+          const id = [...status.programs, ...status.hidden_programs].some(p => p.id === editorId) ? editorId : "new";
+          openScene(id); loadFavourites(); render();
+        };
 
         function check(name, value) {
           for (const input of document.getElementsByName(name))
@@ -1232,6 +1519,7 @@
             );
           }
           programmeOptions();
+          renderLibrary();
           check("program", setting("program"));
           check("offset", setting("offset"));
           check("duration", setting("duration"));

@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import select
+import stat
 import signal
 import socket
 import socketserver
@@ -30,13 +31,15 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVICES = ("farbspiel",)
 OUTCOMES = {
     "farbspiel": {"mqtt_disconnected", "foreign_end", "timer_end", "stale",
-                  "internal_error", "slow_reply", "connection_refused"},
+                  "internal_error", "slow_reply", "connection_refused",
+                  "file_fsync_failed", "replace_failed", "directory_fsync_failed"},
 }
 SAFE_HEADERS = frozenset(("host", "origin", "sec-fetch-site", "content-type",
                           "content-length", "accept", "x-farbspiel", "x-farbspiel-op",
                           "if-none-match"))
 SAFE_FIELDS = frozenset(("look", "contract_version", "light", "transition", "plays", "direction",
                          "program", "round", "brightness", "offset", "duration", "end"))
+LIBRARY_FAULTS = {"file_fsync_failed", "replace_failed", "directory_fsync_failed"}
 _network_guard_installed = False
 
 
@@ -127,15 +130,23 @@ def safe_path(path):
 
 
 class CapturedBody:
-    def __init__(self, source, record):
-        self.source, self.record = source, record
+    def __init__(self, source, record, contract="2"):
+        self.source, self.record, self.contract = source, record, contract
 
     def read(self, size=-1):
         body = self.source.read(size)
         try:
             value = json.loads(body)
             safe = isinstance(value, dict) and value.keys() <= SAFE_FIELDS
-            self.record["body"] = body.decode() if safe else "<redacted>"
+            if safe:
+                self.record["body"] = body.decode()
+            elif self.contract == "2" and isinstance(value, dict) and value.keys() <= SAFE_FIELDS | {"scene", "id", "expect", "favourites", "chosen"}:
+                # Record structure only; never export scene/favourite names.
+                self.record["body"] = json.dumps({
+                    key: item if key in {"contract_version", "expect"} and type(item) is int and item >= 0
+                    else "<redacted>" for key, item in value.items()})
+            else:
+                self.record["body"] = "<redacted>"
         except (ValueError, UnicodeError):
             self.record["body"] = "<unparsed>"
         return body
@@ -155,7 +166,7 @@ class Recording:
                               if key.lower() in SAFE_HEADERS], "body": ""}
         with self.server.suite.lock:
             self.server.suite.calls.append(record)
-        self.rfile = CapturedBody(self.rfile, record)
+        self.rfile = CapturedBody(self.rfile, record, self.server.suite.contract)
         self.outcome = None
         self.server.suite.local.handler = self
         return True
@@ -237,14 +248,16 @@ class ControllerBoundary:
         self.suite = suite
 
     def __getattr__(self, name):
-        if name not in {"status", "configure", "start", "stop"}:
+        if name not in {"status", "configure", "start", "stop", "library_request"}:
             raise AttributeError(name)
 
         def invoke(*args):
             suite = self.suite
             controller = suite.controller
             operation = None
-            if name == "start" and args:
+            if name == "library_request" and len(args) > 2:
+                operation = args[2]
+            elif name == "start" and args:
                 operation = args[0]
             elif len(args) > 1:
                 operation = args[1]
@@ -265,13 +278,16 @@ class ControllerBoundary:
                         suite.clock.offset += max(0, controller.end_mono - suite.clock.monotonic()) + 1
                 elif outcome == "stale":
                     client, number = operation
-                    kind = "settings" if name == "configure" else "play"
+                    kind = "library" if name == "library_request" else "settings" if name == "configure" else "play"
                     with controller.lock:
                         counters = controller.operations.setdefault(client, {})
                         counters[kind] = max(number, counters.get(kind, 0))
                 elif outcome == "internal_error":
                     raise RuntimeError("synthetic internal error")
-                return getattr(controller, name)(*args)
+                if name != "library_request":
+                    return getattr(controller, name)(*args)
+            # Library disk I/O must not serialize independent fake status/presses.
+            return controller.library_request(*args)
         return invoke
 
 
@@ -302,6 +318,26 @@ class LightsFake:
             self.f, = load_services(contract)
             self.clock = Clock()
             self.controller = self.f.Controller(MemoryMQTT(self.device_calls, self.lock), farbspiel_root, clock=self.clock)
+            if contract == "2":
+                suite = self
+                class FaultStore(self.f.lib.SnapshotStore):
+                    def fail(store, outcome):
+                        handler = getattr(suite.local, "handler", None)
+                        scenario = handler.outcome if handler is not None else None
+                        if scenario and scenario["outcome"] == outcome and not scenario.get("storage_failed"):
+                            scenario["storage_failed"] = True
+                            raise OSError("synthetic storage failure")
+
+                    def _sync(store, fd):
+                        store.fail("directory_fsync_failed" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file_fsync_failed")
+                        super()._sync(fd)
+
+                    def _replace(store, *args, **kwargs):
+                        store.fail("replace_failed")
+                        super()._replace(*args, **kwargs)
+
+                self.controller.store = FaultStore(farbspiel_root)
+                self.controller.library.store = self.controller.store
             self.controller.connection(True)
 
             class Farbspiel(Recording, self.f.Handler):
@@ -410,7 +446,7 @@ class LightsFake:
             outcome = entry.get("outcome")
             timed = {"slow_reply", "connection_refused"}
             seconds = entry.get("seconds", .1 if outcome in timed else 0)
-            if outcome not in OUTCOMES[service] or type(seconds) not in (int, float):
+            if (outcome not in OUTCOMES[service] or (self.contract == "1.1" and outcome in LIBRARY_FAULTS)) or type(seconds) not in (int, float):
                 raise ValueError()
             if (outcome in timed and not 0 < seconds <= 30) or (outcome not in timed and "seconds" in entry):
                 raise ValueError()
@@ -420,9 +456,16 @@ class LightsFake:
         if refused and len(prepared) != 1:
             raise ValueError()
         if service == "farbspiel":
+            settings = state.get("settings", {})
+            settings_valid = self.f.valid_settings(settings)
+            if self.contract == "2":
+                with self.controller.lock:
+                    visible = self.controller.library.view()["programs"]
+                    versioned = isinstance(settings, dict) and settings.get("contract_version") == 2
+                    known = {p["id"]: p for p in visible if versioned or p["group"] != "mine"}
+                    settings_valid = self.f.valid_settings(settings, programs=known)
             if (not state.keys() <= {"settings", "mqtt", "running", "lamps"}
-                    or not isinstance(state.get("settings", {}), dict)
-                    or not self.f.valid_settings(state.get("settings", {}))
+                    or not isinstance(settings, dict) or not settings_valid
                     or state.get("mqtt", "connected") not in {"connected", "disconnected"}
                     or type(state.get("running", False)) is not bool):
                 raise ValueError()
