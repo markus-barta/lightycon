@@ -1830,6 +1830,191 @@ class RoundFourTests(SkyFixture, unittest.TestCase):
                     self.assertTrue(adapter._active["job"].done.wait(2))
 
 
+class RoundSixTests(SkyFixture, unittest.TestCase):
+    def test_default_look_owner_changes_preserve_the_recorded_user_end(self):
+        for change in ("brightness", "external-stop"):
+            with self.subTest(change=change):
+                adapter = self.ready()
+                adapter.apply_colours(self.frame())
+                self.clock.advance(1)
+                adapter.set_power(True, colour={"hue": 30, "sat": 100})
+                adapter.last_end = {"reason": "user", "look": "default"}
+                count = len(self.fake.commands)
+                if change == "brightness":
+                    self.fake.display["brightness"] = 23
+                else:
+                    self.fake.stream["status"] = "stopped"
+                adapter.refresh("current")
+                self.assertEqual(adapter.last_end, {"reason": "user", "look": "default"})
+                self.assertFalse(self.foreign_ends)
+                self.assertEqual(self.fake.stream["status"], "stopped")
+                self.assertFalse(adapter.observe().ambiguous)
+                expected = ["read-stream", "read-display"]
+                if change == "brightness":
+                    expected.append("write-stop")
+                self.assertEqual([c.operation for c in self.fake.commands[count:]], expected)
+
+    def test_idle_default_look_suspicion_keeps_user_end_and_recovery_notification_order(self):
+        adapter = self.ready()
+        RecoveryTests.cleared_display(self, 10)
+        adapter.set_power(True)
+        adapter.last_end = {"reason": "user", "look": "default"}
+        notifications = []
+        def notified(name):
+            self.assertFalse(adapter._operation.locked(), name)
+            notifications.append(name)
+        adapter._cancel = lambda: notified("cancel")
+        adapter._end_foreign = lambda end: notified("end")
+        adapter._warn = lambda code: notified(code)
+        adapter._recovery_log = lambda entry: notified(entry["code"] + "-log")
+        self.fake.display["brightness"] = 10
+        adapter.refresh("current")
+        self.assertTrue(adapter.observe().ambiguous)
+        self.assertEqual(adapter.last_end, {"reason": "user", "look": "default"})
+        self.assertEqual(notifications, ["cancel", "suspected-late-write", "suspected-late-write-log"])
+
+    def test_start_reusing_default_session_is_a_run_before_its_first_frame(self):
+        adapter = self.ready()
+        adapter.set_power(True)
+        adapter.last_end = {"reason": "user", "look": "default"}
+        count = len(self.fake.commands)
+        adapter.start_stream()
+        self.assertEqual(len(self.fake.commands), count)  # reuse the owned session
+        self.assertIsNone(adapter.read_frame()["frame"])
+        self.fake.stream["status"] = "stopped"
+        adapter.refresh("current")
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+
+    def test_refused_stop_still_ends_the_run_while_its_stream_session_remains(self):
+        adapter = self.ready()
+        adapter.start_stream()
+        self.fake.fault, self.fake.fault_operation = "before-send", "write-stop"
+        self.assertRefused("device-unreachable", adapter.stop_stream)
+        self.assertIsNotNone(adapter._session)
+        adapter.last_end = {"reason": "user", "look": "none"}
+        self.fake.fault = None
+        self.fake.stream["status"] = "stopped"
+        adapter.refresh("current")
+        self.assertEqual(adapter.last_end, {"reason": "user", "look": "none"})
+        self.assertFalse(self.foreign_ends)
+
+    def test_foreign_end_callback_can_stop_synchronously_with_notifications_in_order(self):
+        adapter = self.ready()
+        adapter.start_stream()
+        notifications, stopped = [], []
+        def notified(name):
+            self.assertFalse(adapter._operation.locked(), name)
+            notifications.append(name)
+        def end(last_end):
+            notified("end")
+            self.assertEqual(last_end, {"reason": "foreign", "look": "none"})
+            adapter.stop_stream()
+            stopped.append(True)
+        adapter._cancel = lambda: notified("cancel")
+        adapter._end_foreign = end
+        adapter._warn = lambda code: notified(code)
+        self.fake.stream["status"] = "stopped"
+        adapter.refresh("current")
+        self.assertEqual(stopped, [True])
+        self.assertEqual(notifications, ["cancel", "end", "ownership-lost", "cancel"])
+
+    def test_stop_interrupts_running_refresh_and_takes_the_next_http_permit(self):
+        for action in ("stop_stream", "off", "default"):
+            with self.subTest(action=action):
+                adapter = self.ready()
+                adapter.apply_colours(self.frame())
+                self.clock.advance(1)
+                generation = adapter.capture_intent()
+                count = len(self.fake.commands)
+                self.fake.fault, self.fake.fault_operation = "wait", "read-stream"
+                failures, finished = [], threading.Event()
+                def refresh():
+                    try:
+                        adapter.refresh("current")
+                    except Exception as error:
+                        failures.append(error)
+                reader = threading.Thread(target=refresh, daemon=True)
+                reader.start()
+                self.assertTrue(self.fake.entered.wait(2))
+                job, wire = adapter._active["job"], self.fake.wires[-1]
+                def stop():
+                    try:
+                        if action == "stop_stream":
+                            adapter.stop_stream()
+                        else:
+                            adapter.set_power(action == "default")
+                    except Exception as error:
+                        failures.append(error)
+                    finally:
+                        finished.set()
+                stopper = threading.Thread(target=stop, daemon=True)
+                stopper.start()
+                try:
+                    self.assertTrue(wire.woken.wait(2), "Stop must interrupt the active read")
+                    self.assertNotEqual(adapter.capture_intent(), generation)
+                    self.assertIsNone(adapter.read_frame()["frame"])
+                    self.assertTrue(finished.wait(2), "Stop must not wait for the read deadline")
+                finally:
+                    self.fake.release.set()
+                    reader.join(4)
+                    stopper.join(4)
+                self.assertFalse(reader.is_alive())
+                self.assertFalse(stopper.is_alive())
+                self.assertFalse(failures)
+                self.assertTrue(job.done.is_set())
+                operations = [c.operation for c in self.fake.commands[count:]]
+                expected = {"stop_stream": ["read-stream", "write-stop"],
+                            "off": ["read-stream", "write-stop", "write-display", "read-display"],
+                            "default": ["read-stream"]}[action]
+                self.assertEqual(operations, expected)
+                self.assertFalse(adapter.observe().ambiguous)
+                self.assertFalse(self.foreign_ends)
+
+    def test_pending_stop_prevents_a_new_refresh_from_taking_its_permit(self):
+        adapter = self.ready()
+        adapter.start_stream()
+        self.fake.fault, self.fake.fault_operation = "wait", "read-stream"
+        reader = threading.Thread(target=lambda: adapter.refresh("current"), daemon=True)
+        reader.start()
+        self.assertTrue(self.fake.entered.wait(2))
+        job = adapter._active["job"]
+        interrupted, release = threading.Event(), threading.Event()
+        failures = []
+        abort = job.abort
+        def paused_abort():
+            result = abort()
+            interrupted.set()
+            if not release.wait(2):
+                raise AssertionError("Stop barrier timed out")
+            return result
+        def stop():
+            try:
+                adapter.stop_stream()
+            except Exception as error:
+                failures.append(error)
+        with patch.object(job, "abort", side_effect=paused_abort):
+            stopper = threading.Thread(target=stop, daemon=True)
+            stopper.start()
+            try:
+                self.assertTrue(interrupted.wait(2))
+                reader.join(2)
+                self.assertFalse(reader.is_alive())
+                self.assertFalse(adapter._operation.locked())
+                count = len(self.fake.commands)
+                adapter.refresh("current")
+                self.assertTrue(adapter.observation_skipped)
+                self.assertEqual(len(self.fake.commands), count)
+                self.assertNotIn("current", adapter._last_attempt)
+            finally:
+                release.set()
+                self.fake.release.set()
+                reader.join(4)
+                stopper.join(4)
+        self.assertFalse(stopper.is_alive())
+        self.assertFalse(failures)
+        self.assertEqual(self.fake.commands[-1].operation, "write-stop")
+
+
 class RoundFiveTests(ErrorAssertions, unittest.TestCase):
     def test_abort_cannot_win_between_final_check_and_socket_write(self):
         exchange = Exchange()

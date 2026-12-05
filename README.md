@@ -197,6 +197,25 @@ result. Auto-mode readback verifies the recorded mode rather than an exact
 brightness value, which firmware may adjust for ambient light. Commissioning
 must verify this readback behavior and the manual minimum on installed firmware.
 
+Playback lifetime is separate from the owned stream session: Start (including
+preparation before the first frame) begins a run; Stop/default/off ends it. A
+default-look stream does not begin a new run, so a later owner change preserves
+the recorded user end. Controller notifications (`cancel`, `end_foreign`,
+warnings and recovery logs) run in order after the operation guard is released;
+they may synchronously call controls on the same thread. The `is_current`
+predicate remains a synchronous, nonblocking check of controller intent.
+
+Stop invalidates the local generation and drops the frame before any wait. It
+interrupts an active scheduler read (at most 0.75 s waiting for abort completion)
+and reserves the next operation ahead of polls and ordinary waiting writers.
+Abort and operation acquisition share a 2.75 s wait allowance; a cancelled read
+stays due and cannot begin a second GET ahead of Stop. Physical requests still
+obey the shared one-per-second budget, Retry-After/backoff, freshness, ownership
+and quarantine guards. Each physical HTTP component retains its three-second
+cap; a multi-step off/default look runs in the background and has no three-second
+total completion promise. Stop cannot preempt an uncertain write's drain or
+claim success for an unreachable device.
+
 SKY recovery stores stream intent/session before transmission in a private 0600
 atomic journal under a 0700 directory. After restart or uncertainty, it waits
 for closure and the settlement window, observes the device, stops only a stream
