@@ -34,7 +34,10 @@ Restart is the close origin for an unretired write (sockets default to RST).
 Recovery corruption fails closed for one window, then rebuilds from observation;
 it never discards the separate certificate pin. Private re-pair: stop the service,
 verify the device identity, construct once with reset_pin=True, validate health,
-then remove that flag. This clears only the pin, never the recovery journal.
+then remove that flag. A durable latch consumes each reset until a construction
+with reset_pin=False rearms it; leaving True cannot clear a new pin on restart.
+This clears only the pin, never the recovery journal. Auto-mode readback verifies
+the mode, since firmware may report ambient-adjusted rather than stored brightness.
 Status cannot prove pixel delivery or distinguish an undetectable second client;
 installed-firmware ownership and approximate-off remain commissioning gates.
 
@@ -58,6 +61,7 @@ import json
 import math
 import os
 import re
+import select
 import socket
 import ssl
 import stat
@@ -406,7 +410,7 @@ class PrivatePin(PrivateState):
         self._directory = os.fspath(directory)
         self._lock = threading.RLock()
         self.trusted, self.needs_repair = True, False
-        self.data = {"version": 1, "pin": None}
+        self.data = {"version": 1, "pin": None, "reset_consumed": False}
         try:
             fd = self._dirfd()
             try:
@@ -415,8 +419,11 @@ class PrivatePin(PrivateState):
                 os.close(fd)
             if raw is not None:
                 value = _decode_json(raw)
+                if isinstance(value, dict) and value.keys() == {"version", "pin"}:
+                    value = dict(value, reset_consumed=False)
                 if (not isinstance(value, dict) or value.keys() != self.data.keys()
                         or not _integer(value["version"], 1, 1)
+                        or type(value["reset_consumed"]) is not bool
                         or value["pin"] is not None and (not isinstance(value["pin"], str)
                         or re.fullmatch(r"[0-9a-f]{64}", value["pin"]) is None)):
                     raise ValueError()
@@ -429,6 +436,14 @@ def _valid_display_target(value):
     return (isinstance(value, dict) and value.keys() == {"brightness", "brightness_mode"}
             and _integer(value["brightness"], 0, 100)
             and value["brightness_mode"] in ("manual", "auto"))
+
+
+def _display_matches(display, target):
+    # Auto brightness may be the ambient-adjusted value rather than the stored
+    # setpoint. Only manual mode has an exact, observable brightness target.
+    return (display["brightness_mode"] == target["brightness_mode"]
+            and (target["brightness_mode"] == "auto"
+                 or display["brightness"] == target["brightness"]))
 
 
 def _valid_owned(value):
@@ -581,6 +596,7 @@ class Exchange:
         self.error = None
         self.worker_id = None
         self.permitted = lambda: True
+        self.connect_timeout = lambda: REQUEST_SECONDS - RESPONSE_SECONDS
 
     def attach(self, wire):
         with self.lock:
@@ -716,13 +732,50 @@ class HTTPSTransport:
     def __repr__(self):
         return "<Sky HTTPS transport>"
 
+    @staticmethod
+    def _send_request(exchange, wire, request, timeout):
+        # A blocking sendall outside the mutex can start after abort won it.
+        # Only nonblocking writes hold the mutex; readiness waits leave abort
+        # free to set its flag and wake the request thread. Every retry checks
+        # both cancellation and the permit, including after a partial write.
+        expires = time.monotonic() + timeout
+        remaining = memoryview(request)
+        wire.settimeout(0)
+        try:
+            while remaining:
+                with exchange.lock:
+                    if exchange.aborted or not exchange.permitted():
+                        raise AdapterError("deadline-exceeded")
+                    if time.monotonic() >= expires:
+                        raise TimeoutError()
+                    exchange.transmitted = True  # a failed send may be partial
+                    try:
+                        count = wire.send(remaining)
+                    except ssl.SSLWantReadError:
+                        readers, writers = [wire], []
+                    except ssl.SSLWantWriteError:
+                        readers, writers = [], [wire]
+                    else:
+                        if count <= 0:
+                            raise OSError()
+                        remaining = remaining[count:]
+                        continue
+                wait = min(.02, max(0, expires - time.monotonic()))
+                select.select(readers, writers, [], wait)
+        finally:
+            wire.settimeout(timeout)
+
     def run(self, exchange, method, path, body, secret, pin, timeout):
         if path not in _PATHS or method not in ("GET", "PUT"):
             raise AdapterError("unsupported")
         raw = socket.socket(self._family, socket.SOCK_STREAM)
         exchange.attach(raw)
-        raw.settimeout(timeout)
+        # A TCP connect has transmitted no command and cannot use the write
+        # drain allowance. Its own timeout must release the permit before the
+        # request deadline: SHUT_RD cannot reliably wake an in-progress connect.
+        raw.settimeout(min(timeout, exchange.connect_timeout()))
         raw.connect((self._host, self._port))
+        raw.settimeout(timeout)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE  # replaced by explicit TOFU pin check below
@@ -741,11 +794,7 @@ class HTTPSTransport:
                    + b"\r\nAuthorization: " + secret.authorization()
                    + b"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "
                    + str(len(payload)).encode() + b"\r\n\r\n" + payload)
-        with exchange.lock:
-            if exchange.aborted or not exchange.permitted():
-                raise AdapterError("deadline-exceeded")
-            exchange.transmitted = True  # sendall can fail after a partial send
-        wire.sendall(request)
+        self._send_request(exchange, wire, request, timeout)
         response = http.client.HTTPResponse(_ResponseSocket(wire))
         exchange.response = response
         exchange.response_file = response.fp
@@ -853,9 +902,11 @@ class LaMetricSkyAdapter:
         self._state = PrivateState(state_directory)
         self._pin = PrivatePin(state_directory)
         if not config.listed_only:
-            if reset_pin:
+            if reset_pin and (not self._pin.trusted or not self._pin.data["reset_consumed"]):
                 self._pin.trusted = True
-                self._pin.update(pin=None)
+                self._pin.update(pin=None, reset_consumed=True)
+            elif not reset_pin and self._pin.trusted and self._pin.data["reset_consumed"]:
+                self._pin.update(reset_consumed=False)
             elif self._state.trusted and self._state.legacy_pin and self._pin.trusted and self._pin.data["pin"] is None:
                 self._pin.update(pin=self._state.legacy_pin)
         self._transport = transport or HTTPSTransport()
@@ -888,6 +939,7 @@ class LaMetricSkyAdapter:
                           if not (pending and pending["watch"] and
                                   item["dispatch"] == pending["dispatch"])]
         self.last_end = None
+        self._foreign_ended = False
         self._desired = {"status": "stopped"}
         self._owned_display = None
         self._last_attempt = {}
@@ -1047,7 +1099,7 @@ class LaMetricSkyAdapter:
         self._reset_backoff()
         now = self.clock()
         with self._lock:
-            running = self._session is not None or self._frame is not None
+            running = not self._foreign_ended and (self._session is not None or self._frame is not None)
             self._epoch += 1
             epoch = self._epoch
             self._obs = replace(self._obs, ambiguous=True)
@@ -1055,6 +1107,7 @@ class LaMetricSkyAdapter:
             self._frame = self._session = self._owned_display = None
             if running:
                 self.last_end = {"reason": "foreign", "look": "none"}
+                self._foreign_ended = True
         recovery = self._state.data["recovery"]
         k = recovery["k"] + 1
         entry = dict(code="suspected-late-write", light=self.config.light, k=k, epoch=epoch)
@@ -1134,16 +1187,18 @@ class LaMetricSkyAdapter:
 
     @_control_errors
     def _request(self, method, path, body=None, *, target=None, deadline=None,
-                 generation=None, recovery=False):
+                 generation=None, recovery=False, owned_stop=False):
         deadline = self.clock().mono + REQUEST_SECONDS if deadline is None else deadline
         generation = self._generation if generation is None else generation
         def recovery_current():
-            return (self._epoch == generation and (method == "GET" or
+            return ((self._epoch if recovery else self._generation) == generation and (method == "GET" or
                     self._state.data["owned"] is not None and self._state.trusted
                     and not self._state.needs_repair and self._obs.direct_paired
                     and self._obs.guard_known and not self._obs.external_sync
                     and fresh(self._obs.direct_health, self.clock().mono, 30)))
-        current = recovery_current if recovery else (lambda: self._current(generation))
+        # An owner-change stop is controller cleanup after playback has ended;
+        # it uses durable ownership and safety guards, not the ended run token.
+        current = recovery_current if recovery or owned_stop else (lambda: self._current(generation))
         self._listed()  # listed-only never even authenticates a device
         try:
             secret = self._key.read()
@@ -1163,6 +1218,7 @@ class LaMetricSkyAdapter:
                    "decided": threading.Event(), "epoch": self._epoch,
                    "dispatch": os.urandom(16).hex(), "batch": self._batch_components}
         job.permitted = lambda: current() and self.clock().mono + RESPONSE_SECONDS <= deadline
+        job.connect_timeout = lambda: max(.001, deadline - self.clock().mono - RESPONSE_SECONDS)
         try:
             if not current():
                 raise AdapterError("deadline-exceeded")
@@ -1346,6 +1402,19 @@ class LaMetricSkyAdapter:
             raise AdapterError("bad-request")
         if self.config.listed_only or surface == "effect-list":
             return
+        # Own off/restore/start is one operation across its HTTP requests. A
+        # scheduler read may not classify an intermediate display as foreign.
+        # Skip without consuming its poll slot; it remains due after the writer.
+        if not self._operation.acquire(blocking=False):
+            self.observation_skipped = True
+            self._warning("observation-skipped")
+            return
+        try:
+            return self._refresh(surface)
+        finally:
+            self._operation.release()
+
+    def _refresh(self, surface):
         generation = self._generation
         started = self.clock()
         self.observation_skipped = False
@@ -1453,9 +1522,9 @@ class LaMetricSkyAdapter:
         owned = self._state.data["owned"] is not None
         foreign = stream["status"] == "receiving" and not owned
         lost = stream["status"] == "stopped" and self._session is not None
+        running = not self._foreign_ended and (self._session is not None or self._frame is not None)
         diverged = (self._session is not None and display is not None and self._owned_display is not None
-                    and any(display[k] != self._owned_display[k]
-                            for k in ("brightness", "brightness_mode")))
+                    and not _display_matches(display, self._owned_display))
         saved = self._state.data["saved"]
         changed_off = (saved is not None and display is not None
                        and (display["brightness"] != display["minimum"] or display["brightness_mode"] != "manual"))
@@ -1474,18 +1543,32 @@ class LaMetricSkyAdapter:
             if lost:
                 self._session = None
         if new_foreign or lost or diverged or changed_off:
-            self.last_end = {"reason": "foreign", "look": "none"}
             self._stop_local()
-            self._end_foreign(deepcopy(self.last_end))
+            if running:
+                self.last_end = {"reason": "foreign", "look": "none"}
+                self._foreign_ended = True
+                self._end_foreign(deepcopy(self.last_end))
             if diverged:
-                self._session = self._owned_display = None
-                self._storage_recovery()
+                # This is an observed owner change, not an uncertain command
+                # or a disk failure. Retain ownership until an ordinary guarded
+                # stop is accepted; only a genuinely uncertain stop quarantines.
+                self._allow()
+                self._stop_stream(self._generation, owner_change=True)
+                self._owned_display = None
             self._warning("ownership-lost")
 
     def maintenance(self):
         """Background tick, including while offline/stopped. Never resumes output."""
         if self.config.listed_only:
             return False
+        if not self._operation.acquire(blocking=False):
+            return False
+        try:
+            return self._maintenance()
+        finally:
+            self._operation.release()
+
+    def _maintenance(self):
         try:
             self._reset_backoff()
         except AdapterError:
@@ -1620,19 +1703,20 @@ class LaMetricSkyAdapter:
         with self._lock:
             if self._current(generation):
                 self._session = (data["session_id"], data["port"])
+                self._foreign_ended = False
                 self._desired["status"] = "receiving"
                 self._owned_display = deepcopy(self._display)
                 self._stream = dict(self._stream, status="receiving")
 
-    def _stop_stream(self, generation):
+    def _stop_stream(self, generation, *, owner_change=False):
         if self._session is None:
             return
         if self._stream is None or not fresh(self._stream_observed, self.clock().mono, 30):
             raise AdapterError("cache-stale")
         self._request("PUT", "/api/v2/device/stream/stop", {},
-                      target={"status": "stopped"}, generation=generation)
+                      target={"status": "stopped"}, generation=generation, owned_stop=owner_change)
         with self._lock:
-            if self._current(generation):
+            if generation == self._generation and (owner_change or self._is_current()):
                 self._session = None
                 self._desired["status"] = "stopped"
                 self._stream = dict(self._stream, status="stopped")
@@ -1684,7 +1768,7 @@ class LaMetricSkyAdapter:
             with self._lock:
                 self._display = None
             raise
-        if any(display[k] != v for k, v in target.items()):
+        if not _display_matches(display, target):
             with self._lock:
                 self._display = None
             raise AdapterError("unsupported")

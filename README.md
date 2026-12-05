@@ -190,6 +190,12 @@ stream, set manual minimum, then read back. Start restores the saved brightness
 mode and value only if observations still show our minimum; an owner change
 cancels restoration. Physical pixel order and approximate-off behavior require
 commissioning evidence before activation. Native effects remain unsupported.
+Observations share the off/restore/start operation guard and remain due when
+skipped. A foreign change ends only active owned output; a brightness or mode
+change stops our stream without restoring the display or quarantining a known
+result. Auto-mode readback verifies the recorded mode rather than an exact
+brightness value, which firmware may adjust for ambient light. Commissioning
+must verify this readback behavior and the manual minimum on installed firmware.
 
 SKY recovery stores stream intent/session before transmission in a private 0600
 atomic journal under a 0700 directory. After restart or uncertainty, it waits
@@ -204,8 +210,15 @@ Private SKY re-pairing after a legitimate certificate change: stop the service,
 verify the configured device's identity privately, construct the adapter once
 with `reset_pin=True`, run the authenticated health validation, then remove the
 flag before subsequent starts. This resets only certificate trust and preserves
-stream ownership and uncertain-write recovery. No public pairing endpoint or
-reader control resets trust. The staged adapter is not wired into the v2 service;
+stream ownership and uncertain-write recovery. A durable one-shot latch prevents
+a retained `True` flag from resetting the replacement pin on each restart;
+constructing with `False` rearms a later deliberate private reset. TCP connect
+uses the remaining request budget, without the uncertain-write drain allowance.
+HTTP request writes are nonblocking under the abort mutex and recheck the
+permit before every partial-write retry; readiness waits leave abort unblocked.
+Once requested, abort keeps TCP reset closure even if a pending read returns EOF.
+No public pairing endpoint or reader control resets trust. The staged adapter
+is not wired into the v2 service;
 its controller interface migration remains a separate integration gate.
 
 Deployment is owned by nixcfg through an immutable pinned lightycon input.

@@ -490,7 +490,8 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         self.assertRefused("syncing", lambda: adapter.apply_colours(self.frame()))
         self.assertEqual(len(self.fake.commands), count)
         self.assertTrue(self.cancellations)
-        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+        self.assertEqual(self.foreign_ends, [])
+        self.assertIsNone(adapter.last_end)
 
     def test_observed_stopped_cancels_without_compensating_write(self):
         adapter = self.ready()
@@ -1310,7 +1311,7 @@ class RoundThreeTests(SkyFixture, unittest.TestCase):
         self.assertEqual(self.fake.display["brightness"], 30)
         self.assertEqual(self.fake.display["brightness_mode"], "auto")
         self.assertFalse(any(c.operation == "write-display" for c in self.fake.commands[count:]))
-        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+        self.assertEqual(self.foreign_ends, [])
 
     def test_limit_without_range_supports_approximate_off(self):
         adapter = self.ready()
@@ -1510,7 +1511,461 @@ class RoundThreeTests(SkyFixture, unittest.TestCase):
                 self.assertFalse(adapter.observe().ambiguous)
 
 
-class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
+class RoundFourTests(SkyFixture, unittest.TestCase):
+    def test_adapter_request_selects_graceful_completion_and_abortive_cancellation(self):
+        adapter = self.ready()
+        reply = adapter._request("GET", "/api/v2/device")
+        self.assertEqual(reply.body, {"model": "sa5"})
+        job = adapter._active["job"]
+        self.assertTrue(job.done.is_set())
+        self.assertEqual(self.fake.wires[-1].linger, (0, 0))
+        self.assertTrue(job.evidence.descriptor_closed)
+        self.assertFalse(job.evidence.verified)
+        self.clock.advance(1)
+        self.fake.fault, self.fake.fault_operation = "wait", "read-stream"
+        self.assertRefused("deadline-exceeded", lambda: adapter._request(
+            "GET", "/api/v2/device/stream", deadline=self.clock().mono + .3))
+        job = adapter._active["job"]
+        self.assertTrue(self.fake.entered.is_set())
+        self.assertTrue(job.done.is_set())
+        self.assertEqual(self.fake.wires[-1].linger, (1, 0))
+        self.assertTrue(job.evidence.verified)
+        self.assertFalse(job.evidence.fallback_close)
+
+    def refresh_during_operation(self, adapter):
+        """The writer is paused at an exact boundary until refresh returns."""
+        count = len(self.fake.commands)
+        completed = threading.Event()
+        failures = []
+        def refresh():
+            try:
+                adapter.invalidate("current")
+                adapter.refresh("current")
+            except Exception as error:
+                failures.append(type(error).__name__)
+            finally:
+                completed.set()
+        worker = threading.Thread(target=refresh, daemon=True)
+        worker.start()
+        self.assertTrue(completed.wait(2), "refresh must skip a busy operation")
+        worker.join(1)
+        self.assertFalse(failures)
+        self.assertTrue(adapter.observation_skipped)
+        self.assertEqual(len(self.fake.commands), count)
+        self.assertNotIn("current", adapter._last_attempt)
+
+    def test_refresh_between_saved_off_and_minimum_cannot_cancel_own_off(self):
+        adapter = self.ready()
+        update = adapter._state.update
+        interleaved = []
+        def save(**changes):
+            result = update(**changes)
+            if changes.get("saved") is not None:
+                interleaved.append(True)
+                self.refresh_during_operation(adapter)
+            return result
+        with patch.object(adapter._state, "update", side_effect=save):
+            adapter.set_power(False)
+        self.assertEqual(interleaved, [True])
+        self.assertEqual(self.fake.display["brightness"], 1)
+        self.assertEqual(adapter._state.data["saved"]["brightness"], 67)
+        self.assertFalse(self.foreign_ends)
+        adapter.refresh("current")  # skipped observations remain due
+        self.assertFalse(adapter.observation_skipped)
+        self.assertIsNotNone(adapter._state.data["saved"])
+
+    def test_refresh_between_restore_and_start_cannot_cancel_own_start(self):
+        adapter = self.ready()
+        adapter.set_power(False)
+        write = adapter._write_display
+        interleaved = []
+        def restore(*args, **kwargs):
+            write(*args, **kwargs)
+            self.assertEqual(self.fake.display["brightness"], 67)
+            interleaved.append(True)
+            self.refresh_during_operation(adapter)
+        with patch.object(adapter, "_write_display", side_effect=restore):
+            adapter.start_stream()
+        self.assertEqual(interleaved, [True])
+        self.assertEqual(self.fake.stream["status"], "receiving")
+        self.assertIsNone(adapter._state.data["saved"])
+        self.assertIsNotNone(adapter._session)
+        self.assertFalse(self.foreign_ends)
+        adapter.refresh("current")
+        self.assertFalse(adapter.observation_skipped)
+        self.assertEqual(adapter.truth().state, "ready")
+
+    def test_idle_foreign_stream_does_not_invent_a_playback_end(self):
+        adapter = self.ready()
+        self.fake.stream["status"] = "receiving"
+        adapter.refresh("current")
+        self.assertEqual(adapter.truth().state, "syncing")
+        self.assertIsNone(adapter.last_end)
+        self.assertFalse(self.foreign_ends)
+
+    def test_owner_change_after_completed_off_preserves_user_off_end(self):
+        adapter = self.ready()
+        adapter.apply_colours(self.frame())
+        adapter.set_power(False)
+        adapter.last_end = {"reason": "user", "look": "off"}  # engine-owned end
+        count = len(self.fake.commands)
+        self.fake.display["brightness"] = 30
+        adapter.refresh("current")
+        self.assertIsNone(adapter._state.data["saved"])
+        self.assertEqual(adapter.last_end, {"reason": "user", "look": "off"})
+        self.assertFalse(self.foreign_ends)
+        self.assertEqual([c.operation for c in self.fake.commands[count:]],
+                         ["read-stream", "read-display"])
+        self.fake.stream["status"] = "receiving"
+        adapter.invalidate("current")
+        adapter.refresh("current")
+        self.assertEqual(adapter.last_end, {"reason": "user", "look": "off"})
+        self.assertFalse(self.foreign_ends)
+
+    def test_running_owner_change_stops_our_stream_without_quarantine_or_repair(self):
+        for field, value in (("brightness", 23), ("brightness_mode", "auto")):
+            with self.subTest(field=field):
+                adapter = self.ready()
+                adapter.apply_colours(self.frame())
+                count = len(self.fake.commands)
+                self.fake.display[field] = value
+                adapter.refresh("current")
+                self.assertEqual(adapter.truth().state, "ready")
+                self.assertFalse(adapter.observe().ambiguous)
+                self.assertFalse(adapter._state.needs_repair)
+                self.assertIsNone(adapter._state.data["pending"])
+                self.assertIsNone(adapter._state.data["owned"])
+                self.assertIsNone(adapter._session)
+                self.assertIsNone(adapter.read_frame()["frame"])
+                self.assertEqual(self.fake.stream["status"], "stopped")
+                self.assertEqual(self.fake.display[field], value)
+                self.assertEqual([c.operation for c in self.fake.commands[count:]],
+                                 ["read-stream", "read-display", "write-stop"])
+                self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+                adapter.invalidate("current")
+                adapter.refresh("current")
+                self.assertEqual(len(self.foreign_ends), 1)
+                adapter.start_stream()
+                self.assertEqual(self.fake.stream["status"], "receiving")
+
+    def test_owner_change_ends_prepared_stream_even_without_a_frame(self):
+        adapter = self.ready()
+        adapter.start_stream()
+        self.fake.display["brightness"] = 23
+        adapter.refresh("current")
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+        self.assertEqual(self.fake.stream["status"], "stopped")
+        self.assertEqual(adapter.truth().state, "ready")
+
+    def test_owner_change_stop_survives_run_cancellation_and_rechecks_guard(self):
+        for guard in (True, False):
+            with self.subTest(guard=guard):
+                adapter = self.ready()
+                adapter.start_stream()
+                current = [True]
+                adapter._is_current = lambda: current[0]
+                def cancel():
+                    current[0] = False  # the engine ends its run immediately
+                adapter._cancel = cancel
+                run = self.fake.run
+                def guarded(*args):
+                    if args[2].endswith("/stop") and not guard:
+                        adapter._obs = replace(adapter._obs, guard_known=False)
+                    return run(*args)
+                self.fake.display["brightness"] = 23
+                with patch.object(self.fake, "run", side_effect=guarded):
+                    adapter.refresh("current")
+                self.assertEqual(self.fake.stream["status"], "stopped" if guard else "receiving")
+                self.assertFalse(adapter.observe().ambiguous)
+                self.assertFalse(adapter._state.needs_repair)
+                self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+                if guard:
+                    self.assertIsNone(adapter._session)
+                    self.assertIsNone(adapter._state.data["owned"])
+
+    def test_not_sent_owner_stop_can_retry_without_repeating_the_end(self):
+        adapter = self.ready()
+        adapter.start_stream()
+        self.fake.display["brightness"] = 23
+        self.fake.fault, self.fake.fault_operation = "before-send", "write-stop"
+        adapter.refresh("current")
+        self.assertFalse(adapter.observe().ambiguous)
+        self.assertFalse(adapter._state.needs_repair)
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+        self.fake.fault = None
+        adapter.invalidate("current")
+        adapter.refresh("current")
+        self.assertEqual(self.fake.stream["status"], "stopped")
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+
+    def test_uncertain_stop_after_owner_change_still_quarantines_without_disk_repair(self):
+        adapter = self.ready()
+        adapter.start_stream()
+        self.fake.display["brightness"] = 23
+        self.fake.fault, self.fake.fault_operation = "after-send", "write-stop"
+        adapter.refresh("current")
+        self.assertTrue(adapter.observe().ambiguous)
+        self.assertFalse(adapter._state.needs_repair)
+        self.assertIsNotNone(adapter._state.data["pending"])
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+
+    def test_auto_restore_accepts_ambient_adjusted_brightness_readback(self):
+        adapter = self.ready()
+        self.fake.display["brightness_mode"] = "auto"
+        adapter.refresh("current")
+        adapter.set_power(False)
+        run = self.fake.run
+        def ambient(*args):
+            reply = run(*args)
+            if args[1:3] == ("GET", "/api/v2/device/display") and reply.body["brightness_mode"] == "auto":
+                reply.body["brightness"] = 23
+            return reply
+        with patch.object(self.fake, "run", side_effect=ambient):
+            adapter.start_stream()
+            self.assertEqual(adapter._display["brightness"], 23)
+        self.assertEqual(self.fake.display["brightness_mode"], "auto")
+        self.assertTrue(adapter.capabilities().on_off)
+        self.assertIsNone(adapter._state.data["saved"])
+        self.assertEqual(adapter.truth().state, "ready")
+
+    def test_auto_run_ignores_ambient_value_but_detects_a_mode_change(self):
+        adapter = self.ready()
+        self.fake.display["brightness_mode"] = "auto"
+        adapter.refresh("current")
+        adapter.start_stream()
+        self.fake.display["brightness"] = 23
+        adapter.invalidate("current")
+        adapter.refresh("current")
+        self.assertEqual(self.fake.stream["status"], "receiving")
+        self.assertEqual(adapter.truth().state, "ready")
+        self.assertFalse(self.foreign_ends)
+        self.fake.display["brightness_mode"] = "manual"
+        adapter.invalidate("current")
+        adapter.refresh("current")
+        self.assertEqual(self.fake.stream["status"], "stopped")
+        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+
+    def construct_with_reset(self, reset):
+        return LaMetricSkyAdapter(AdapterConfig("sky", "lametric-sky"), key_file=self.key,
+            state_directory=self.state_path, transport=self.fake, clock=self.clock,
+            budget=SkyBudget(self.clock, self.clock.advance), reset_pin=reset)
+
+    def test_reset_pin_left_true_is_consumed_once_across_restarts(self):
+        self.ready()
+        self.fake.fingerprint = "a" * 64
+        adapter = self.construct_with_reset(True)
+        adapter.refresh("health")
+        self.assertTrue(adapter.pairing_status())
+        self.fake.fingerprint = "b" * 64
+        adapter = self.construct_with_reset(True)
+        count = len(self.fake.commands)
+        adapter.refresh("health")
+        self.assertEqual(adapter.truth().connection["blocked"], "not-paired")
+        self.assertEqual(len(self.fake.commands), count)
+        self.assertEqual(json.loads((self.state_path / "sky-pin.json").read_text())["pin"], "a" * 64)
+        self.construct_with_reset(False)  # explicit disarm permits a later private reset
+        adapter = self.construct_with_reset(True)
+        adapter.refresh("health")
+        self.assertTrue(adapter.pairing_status())
+
+    def test_reset_pin_consumption_survives_failed_health_and_legacy_pin_loads(self):
+        self.ready()
+        pin_path = self.state_path / "sky-pin.json"
+        legacy = json.loads(pin_path.read_text())
+        legacy.pop("reset_consumed", None)
+        pin_path.write_text(json.dumps(legacy))
+        self.assertEqual(self.construct_with_reset(False)._pin.data["pin"], self.fake.fingerprint)
+        self.fake.model = "sa8"
+        adapter = self.construct_with_reset(True)
+        adapter.refresh("health")
+        self.assertFalse(adapter.pairing_status())
+        self.assertIsNone(adapter._pin.data["pin"])
+        self.fake.model = "sa5"
+        self.fake.fingerprint = "a" * 64
+        adapter = self.construct_with_reset(True)
+        adapter.refresh("health")
+        self.assertTrue(adapter.pairing_status())
+        self.fake.fingerprint = "b" * 64
+        adapter = self.construct_with_reset(True)
+        adapter.refresh("health")
+        self.assertEqual(adapter.truth().connection["blocked"], "not-paired")
+
+    def test_hung_tcp_connect_uses_request_budget_and_releases_permit(self):
+        for method, path in (("GET", "/api/v2/device"), ("PUT", "/api/v2/device/display")):
+            with self.subTest(method=method):
+                adapter = self.ready()
+                self.clock.advance(1)
+                release = threading.Event()
+                wires = []
+                class ConnectingWire(FakeWire):
+                    def __init__(self, *args):
+                        super().__init__()
+                        wires.append(self)
+                    def settimeout(self, timeout):
+                        self.timeout = timeout
+                    def connect(self, address):
+                        # Like an OS connect timeout: SHUT_RD/close does not
+                        # complete this wait; only its own timeout can do so.
+                        release.wait(self.timeout)
+                        raise TimeoutError()
+                body = {"brightness": 1, "brightness_mode": "manual"} if method == "PUT" else None
+                adapter._transport = HTTPSTransport()
+                try:
+                    with patch("service.adapters.lametric_sky.socket.socket", ConnectingWire):
+                        with self.assertRaises(AdapterError):
+                            adapter._request(method, path, body, target=body,
+                                             deadline=self.clock().mono + .35)
+                        context = adapter._active
+                        self.assertTrue(context["job"].done.is_set())
+                        self.assertFalse(context["late"])
+                        self.assertLessEqual(wires[0].timeout, .35)
+                        self.assertTrue(adapter._budget._permit.acquire(blocking=False))
+                        adapter._budget.release()
+                        self.assertFalse(context["job"].transmitted)
+                        self.assertTrue(wires[0].closed)
+                        self.assertFalse(adapter.observe().ambiguous)
+                        self.assertIsNone(adapter._state.data["pending"])
+                finally:
+                    release.set()
+                    self.assertTrue(adapter._active["job"].done.wait(2))
+
+
+class RoundFiveTests(ErrorAssertions, unittest.TestCase):
+    def test_abort_cannot_win_between_final_check_and_socket_write(self):
+        exchange = Exchange()
+        writes_after_abort = []
+        class AbortAtUnlock:
+            def __init__(self):
+                self.mutex = threading.Lock()
+                self.fired = False
+            def __enter__(self):
+                self.mutex.acquire()
+            def __exit__(self, *args):
+                abort = exchange.transmitted and not self.fired
+                self.fired |= abort
+                self.mutex.release()
+                if abort:
+                    # Deterministically give abort the first turn after the
+                    # final permit-check critical section releases its mutex.
+                    exchange.abort()
+        exchange.lock = AbortAtUnlock()
+        class Wire(FakeWire):
+            def __init__(self, *args):
+                super().__init__()
+            def settimeout(self, value):
+                self.timeout = value
+            def connect(self, address):
+                pass
+            def do_handshake(self):
+                pass
+            def getpeercert(self, **kwargs):
+                return b"synthetic certificate"
+            def send(self, data):
+                writes_after_abort.append(exchange.aborted)
+                return len(data)
+            def sendall(self, data):
+                self.send(data)
+            def makefile(self, mode):
+                return io.BufferedReader(io.BytesIO(
+                    b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{"model":"sa5"}'))
+        context = SimpleNamespace(options=0, wrap_socket=lambda raw, **kwargs: raw)
+        secret = SimpleNamespace(authorization=lambda: b"Basic synthetic")
+        with patch("service.adapters.lametric_sky.socket.socket", Wire), \
+             patch("service.adapters.lametric_sky.ssl.SSLContext", return_value=context), \
+             patch.object(exchange.done, "wait", return_value=True):
+            try:
+                HTTPSTransport().run(exchange, "GET", "/api/v2/device", None, secret, None, 2)
+            finally:
+                exchange.close(completed=True)
+        self.assertTrue(exchange.lock.fired)
+        self.assertEqual(writes_after_abort, [False])
+        self.assertTrue(exchange.evidence.verified)
+
+    def test_abort_wins_over_completed_reply_when_read_wakes_as_eof(self):
+        exchange = Exchange()
+        wire = FakeWire()
+        exchange.attach(wire)
+        # Linux SHUT_RD can make a pending read return EOF instead of raising.
+        # Even a transport returning a reply after that wake cannot undo abort.
+        with patch.object(exchange.done, "wait", return_value=True):
+            exchange.abort()
+        exchange.close(completed=True)
+        self.assertEqual(wire.linger, (1, 0))
+        self.assertTrue(exchange.evidence.verified)
+        self.assertFalse(exchange.evidence.fallback_close)
+
+    def test_partial_write_rechecks_permit_before_sending_remainder(self):
+        exchange = Exchange()
+        permitted = [True]
+        exchange.permitted = lambda: permitted[0]
+        sent = []
+        def send(data):
+            sent.append(bytes(data[:1]))
+            permitted[0] = False
+            return 1
+        wire = SimpleNamespace(settimeout=lambda _: None, send=send)
+        self.assertRefused("deadline-exceeded", lambda: HTTPSTransport._send_request(
+            exchange, wire, b"GET / HTTP/1.1\r\nAuthorization: synthetic\r\n\r\n", 2))
+        self.assertEqual(sent, [b"G"])
+
+    def test_abort_and_permit_loss_stop_nonblocking_tls_retries(self):
+        for error in (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            for abort in (False, True):
+                with self.subTest(error=error, abort=abort):
+                    exchange = Exchange()
+                    wire = FakeWire()
+                    wire.settimeout = lambda _: None
+                    exchange.attach(wire)
+                    permitted = [True]
+                    exchange.permitted = lambda: permitted[0]
+                    waiting = threading.Event()
+                    release = threading.Event()
+                    attempts, outcomes, failures = [], [], []
+                    def send(data):
+                        attempts.append(True)
+                        raise error()
+                    wire.send = send
+                    def ready(readers, writers, errors, timeout):
+                        # The wait must release the mutex so abort can win.
+                        waiting.set()
+                        if not (wire.woken if abort else release).wait(2):
+                            raise AssertionError("writer did not wake")
+                        return readers, writers, []
+                    def request():
+                        exchange.worker_id = threading.get_ident()
+                        try:
+                            HTTPSTransport._send_request(exchange, wire, b"synthetic request", 33)
+                        except AdapterError as refused:
+                            outcomes.append(refused.word)
+                        except Exception as failure:
+                            failures.append(type(failure).__name__)
+                        finally:
+                            exchange.close()
+                            exchange.done.set()
+                    worker = threading.Thread(target=request, daemon=True)
+                    with patch("service.adapters.lametric_sky.select.select", side_effect=ready):
+                        worker.start()
+                        try:
+                            self.assertTrue(waiting.wait(2))
+                            if abort:
+                                evidence = exchange.abort()
+                                self.assertTrue(evidence.verified)
+                                self.assertFalse(evidence.fallback_close)
+                            else:
+                                permitted[0] = False
+                                release.set()
+                            self.assertTrue(exchange.done.wait(2))
+                        finally:
+                            release.set()
+                            wire.woken.set()
+                            worker.join(2)
+                    self.assertFalse(worker.is_alive())
+                    self.assertFalse(failures)
+                    self.assertEqual(outcomes, ["deadline-exceeded"])
+                    self.assertEqual(attempts, [True])
+
+
+class RealLoopbackTests(SkyFixture, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         try:
@@ -1556,8 +2011,8 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
         path.chmod(0o600)
         return OwnerKeyFile(path).read()
 
-    def raw_tls_server(self, handler, version):
-        """MemoryBIO TLS: inspect every TCP byte after the complete request.
+    def raw_tls_server(self, handler, version, *, expect_request=True):
+        """MemoryBIO TLS: inspect TCP bytes after handshake or complete request.
 
         SSLSocket.recv can hide TLS alerts/EOF; it cannot prove RST-only.
         """
@@ -1570,6 +2025,11 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(fixture / "cert.pem", fixture / "key.pem")
         context.minimum_version = context.maximum_version = version
+        if not expect_request:
+            # A refused client may reset before TLS 1.3 session tickets flush.
+            # Keep the peer read-only after handshake so that write-side
+            # BrokenPipe cannot consume the reset before raw recv observes it.
+            context.num_tickets = 0
         completed, request_read = threading.Event(), threading.Event()
         failures, peer = [], []
         def serve():
@@ -1592,7 +2052,9 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
                             flush()
                             incoming.write(raw.recv(65536))
                     request = b""
-                    while True:
+                    if not expect_request and (tls.pending() or incoming.pending):
+                        raise AssertionError("unexpected client bytes after handshake")
+                    while expect_request:
                         try:
                             request += tls.read(65536)
                             if b"\r\n\r\n" in request:
@@ -1700,28 +2162,68 @@ class RealLoopbackTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(peer, [("FIN", b"")])
         self.assertFalse(exchange.evidence.verified)
 
+    def test_adapter_request_wires_completed_fin_and_aborted_rst(self):
+        for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+            for abort in (False, True):
+                with self.subTest(version=version, abort=abort):
+                    def handler(tls, flush):
+                        if not abort:
+                            tls.write(b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{"model":"sa5"}')
+                            flush()
+                    transport, request_read, complete, failures, peer = self.raw_tls_server(handler, version)
+                    adapter = self.make_adapter(ManualClock())
+                    adapter._transport = transport
+                    if abort:
+                        # Cancel only after the actual HTTP request reached the
+                        # peer. This drives _request's real read-abort path.
+                        context_ready = threading.Event()
+                        class DeadlineWait:
+                            def wait(self, timeout):
+                                context_ready.set()
+                                if not request_read.wait(2):
+                                    raise AssertionError("peer did not receive request")
+                                return False
+                            def set(self):
+                                pass
+                        original = Exchange
+                        def exchange():
+                            job = original()
+                            job.received = DeadlineWait()
+                            return job
+                        with patch("service.adapters.lametric_sky.Exchange", side_effect=exchange):
+                            self.assertRefused("deadline-exceeded", lambda: adapter._request("GET", "/api/v2/device"))
+                        self.assertTrue(context_ready.is_set())
+                        self.assertTrue(adapter._active["job"].done.is_set())
+                        self.assertTrue(adapter._active["job"].evidence.verified)
+                        self.assertFalse(adapter._active["job"].evidence.fallback_close)
+                    else:
+                        reply = adapter._request("GET", "/api/v2/device")
+                        self.assertEqual(reply.body, {"model": "sa5"})
+                    self.assertTrue(complete.wait(2))
+                    self.assertFalse(failures)
+                    self.assertEqual(peer, [("RST" if abort else "FIN", b"")])
+
     def test_real_transport_rechecks_permit_before_any_auth_bytes(self):
-        captured = []
-        def handler(wire):
-            try:
-                data = wire.recv(8192)
-            except ConnectionResetError:
-                data = b""
-            captured.append(data)
-            if data:
-                wire.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{"model":"sa5"}')
-        transport, complete, failures = self.server(handler)
-        exchange = Exchange()
-        exchange.permitted = lambda: False
-        try:
-            self.assertRefused("deadline-exceeded", lambda: transport.run(
-                exchange, "GET", "/api/v2/device", None, self.secret(), None, 2))
-        finally:
-            exchange.close()
-        self.assertTrue(complete.wait(2))
-        self.assertFalse(failures)
-        self.assertEqual(captured, [b""])
-        self.assertFalse(exchange.transmitted)
+        for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+            with self.subTest(version=version):
+                transport, handshake_complete, complete, failures, peer = self.raw_tls_server(
+                    lambda tls, flush: None, version, expect_request=False)
+                exchange = Exchange()
+                def refused_permit():
+                    if not handshake_complete.wait(2):
+                        raise AssertionError("peer did not complete TLS handshake")
+                    return False
+                exchange.permitted = refused_permit
+                try:
+                    self.assertRefused("deadline-exceeded", lambda: transport.run(
+                        exchange, "GET", "/api/v2/device", None, self.secret(), None, 2))
+                finally:
+                    exchange.close()
+                self.assertTrue(complete.wait(2), "refused TLS peer must not hang")
+                self.assertFalse(failures)
+                self.assertEqual(peer, [("RST", b"")])
+                self.assertFalse(exchange.transmitted)
+                self.assertTrue(exchange.evidence.verified)
 
     def test_pin_mismatch_transmits_zero_http_auth_bytes(self):
         captured = []
