@@ -1,7 +1,7 @@
 """Isolated MQTT pendant transport fixtures; no broker, LAN or real authority."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -21,7 +21,7 @@ from service.adapters.base import (
 )
 from service.adapters.memory import ManualClock
 from service.adapters.pendant import (
-    PendantAdapter, PendantBinding, PendantRecoveryFile, Z2MRecoveryProfile,
+    ForeignSummary, PendantAdapter, PendantBinding, PendantRecoveryFile, Z2MRecoveryProfile,
     build_runtime_adapter,
 )
 from service.lights import DeviceRef, LightConfig
@@ -574,13 +574,14 @@ class PendantTests(unittest.TestCase):
         f.clock.advance(1.2)
         frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))
         self.assertIsNone(f.call("apply_colours", frame).error)
-        f.clock.advance(.5)
+        f.clock.advance(1.2)  # after T=2, still within T + report_delay=3
+        self.assertEqual(f.adapter._own_off_until, dict(up=3, down=3))
         f.observation("up", on=False)
         f.observation("down", on=False)
         self.assertEqual(f.foreign, 0)
         self.assertTrue(f.adapter._owned)
         self.assertIsNotNone(f.adapter.pendant_snapshot()["sent"])
-        f.clock.advance(1.4)
+        f.clock.advance(.7)
         f.observation("up", on=False)
         self.assertEqual(f.foreign, 1)
         self.assertEqual(len(f.client.calls), 4)
@@ -597,6 +598,70 @@ class PendantTests(unittest.TestCase):
         self.assertIsNone(f.call("correct_bare_on", "up").error)
         self.assertEqual(f.client.calls[-1][0], f.binding.topics[0] + "/set")
 
+    def test_foreign_summary_is_bounded_typed_non_retained_and_preserves_cancellation(self):
+        f, summaries = self.f, []
+        f.adapter.set_on_foreign_summary(summaries.append)
+        topic = f.binding.topics[0] + "/set/state"
+        f.client.message(topic, b"ON", retain=True)
+        self.assertEqual((summaries, f.foreign), ([], 0))
+        f.clock.advance(.25)
+        f.client.message(topic, b" on ")
+        self.assertEqual(summaries, [ForeignSummary("up", "ON", False, .25)])
+        self.assertEqual(asdict(summaries[0]), dict(lamp="up", state="ON", colour=False, arrived=.25))
+        f.client.message(f.binding.topics[1] + "/set", b"x" * 100000)
+        self.assertEqual(summaries[-1], ForeignSummary("down", None, True, .25))
+        self.assertEqual(f.foreign, 2)
+        self.assertEqual(f.client.calls, [])
+        with self.assertRaises(AdapterError):
+            f.adapter.set_on_foreign_summary(None)
+        f.adapter.set_on_foreign_summary(lambda summary: (_ for _ in ()).throw(RuntimeError()))
+        f.client.message(topic, b"OFF")
+        self.assertEqual(f.foreign, 3)  # a failed notification cannot suppress cancellation
+
+    def test_foreign_summary_normalization_fences_colour_brightness_and_opaque_commands(self):
+        f, summaries = self.f, []
+        f.adapter.set_on_foreign_summary(summaries.append)
+        cases = (("", dict(state="on"), "ON", False),
+                 ("", b'"off"', "OFF", False),
+                 ("/state", b"toggle", "TOGGLE", False),
+                 ("", dict(state="ON", color_temp=350), "ON", True),
+                 ("/color", b'{"hue":120}', None, True),
+                 ("", dict(state="ON", brightness=40), "ON", True),
+                 ("", dict(brightness=40), "ON", True),
+                 ("/brightness", b"40", "ON", True),
+                 ("/brightness", b"0", "OFF", True),
+                 ("", dict(state="ON", brightness_percent=50), "ON", True),
+                 ("/unknown", b"ON", "ON", True),
+                 ("", b"{invalid", None, True),
+                 ("", b'{"state":"ON","state":"OFF"}', "OFF", True))
+        for suffix, payload, state, colour in cases:
+            with self.subTest(suffix=suffix, payload=payload):
+                f.client.message(f.binding.topics[0] + "/set" + suffix, payload)
+                self.assertEqual(summaries[-1], ForeignSummary("up", state, colour, f.clock().mono))
+        self.assertEqual(f.foreign, len(cases))
+        before = len(summaries)
+        f.adapter._foreign()  # uncertainty/report divergence carries no command guess
+        self.assertEqual((len(summaries), f.foreign), (before, len(cases) + 1))
+
+    def test_foreign_summary_arrival_precedes_normalization_and_gates_remain_inert(self):
+        from service import farbspiel
+        f, summaries = self.f, []
+        f.adapter.set_on_foreign_summary(summaries.append)
+        normalize = farbspiel.foreign_summary
+        def delayed(*args):
+            f.clock.advance(.4)
+            return normalize(*args)
+        with patch.object(farbspiel, "foreign_summary", side_effect=delayed):
+            f.client.message(f.binding.topics[0] + "/set", b"ON")
+        self.assertEqual(summaries, [ForeignSummary("up", "ON", False, 0)])
+        f.client.lose()
+        f.client.message(f.binding.topics[0] + "/set", b"ON")
+        self.assertEqual(len(summaries), 1)
+        f.client.connect()
+        f.adapter._tainted = True
+        f.client.message(f.binding.topics[0] + "/set", b"ON")
+        self.assertEqual(len(summaries), 1)
+
     def test_clean_close_disables_linger_and_disconnects_gracefully_abort_keeps_rst(self):
         f, client = self.f, self.f.client
         self.assertIsNone(f.call("set_power", False).error)
@@ -611,6 +676,18 @@ class PendantTests(unittest.TestCase):
         other.adapter.close()
         self.assertNotIn((socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0)), old.socket().options)
         self.assertEqual(old.socket().fileno(), -1)
+
+    def test_tainted_client_with_reopened_socket_never_uses_graceful_close(self):
+        f = self.f
+        f.uncertain()
+        old = f.client
+        old._socket = Sock()  # a tainted reconnect raced retirement
+        f.adapter.close()
+        self.assertEqual(old.socket().options[-1],
+                         (socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)))
+        self.assertNotIn((socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0)), old.socket().options)
+        self.assertEqual(old.socket().fileno(), -1)
+        self.assertTrue(old.stopped)
 
     def test_animation_floor_and_profile_required_for_continued_output(self):
         frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))

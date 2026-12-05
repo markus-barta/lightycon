@@ -90,6 +90,229 @@ the next controller-bound request. The control listener refuses browser Origins.
 The service listener additionally accepts explicit documentation-only fixture
 hosts and maps them to its selected port; it keeps the real same-origin checks.
 
+## Opt-in v3 runtime
+
+`FARBSPIEL_V3_ENABLED=1` selects the experimental v3 process. Every other value,
+including an absent flag, retains the frozen v2 process and import graph. The v3
+rollout/reader and commissioning gates in [contract v3](docs/contract-v3.md) still
+apply; this switch is not deployment approval.
+
+Set `FARBSPIEL_V3_CONFIG_FILE` to an absolute private JSON file and
+`STATE_DIRECTORY` to one existing service-owned directory with mode `0700`
+(systemd `StateDirectory=`). It must differ from `FARBSPIEL_STATE_DIRECTORY`.
+The config file is service-owned `0600` in a `0700` directory. Symlinked paths,
+hardlinked files, unsafe ownership/modes, duplicate/unknown JSON keys, inline
+credentials and conflicting physical outputs fail activation. No discovery runs.
+The [example](docs/v3-runtime.example.json) uses documentation addresses and
+placeholder paths; it is not commissioning evidence.
+
+The root has only `lights` (1..16 entries, including exactly one `pendant`). Each
+light requires `id`, `name`, `kind` (`pendant`, `hue`, `nanoleaf`, `lametric-sky`,
+`wled`), `route` (`direct` or `ha`), `devices`, reviewed `physical_outputs`, and
+boolean `listed_only`. Optional keys are boolean `house_enabled`, `endpoint`
+(`address`, `port`, optional boolean `tls`), `credential_file`, `options`, `ha`
+and `routes`.
+Endpoints are numeric private/loopback/documentation IPv4; HA requires HTTPS
+outside loopback. `devices` uses the contract's typed public references;
+`physical_outputs` must enumerate underlying direct destinations and HA aliases.
+`options` accepts WLED `segments`, Nanoleaf `panels`, `verified_canvas` and
+`orientation_confirmed`; the verification flags require real commissioning.
+Pendant-only options are `pendant_topics` (two distinct, nonoverlapping MQTT base
+topics in upper/lower order, no wildcards), `pendant_recovery_file` (an existing
+private recovery file), and `pendant_recovery_profile` (the closed
+`z2m-direct-v1` finite recovery/physical-report attestation). Profile numbers,
+booleans and bounds are validated before construction; there are no guessed
+broker/device defaults. The profile's positive device-read and colour-preserves-
+power attestations and negative optimistic/cache attestations require review.
+Hue-only options are `bridge_id`, `bridge_mac`, `binding` (the exact private
+`HueBinding` JSON shape from [the adapter interface](docs/adapter-interface.md))
+and `recovery_directory` (an existing private `0700` directory). They must be
+supplied together. Bridge ID must match its MAC; every area on one endpoint
+shares that identity, recovery directory and authority source. One bridge ID
+cannot be assigned to different endpoints. Each area's public MAC reference
+must match the bridge MAC, and areas cannot overlap bound light resources
+even when their declared output labels differ. Private binding changes retain the
+old recovery evidence and block that light until reviewed retirement.
+HA requires explicit `entities`, `reviewed:true`, the providing integration's
+shipped recovery `profile`, and its dedicated non-admin `user` identity. A
+structurally valid but unreviewed/unknown profile leaves that route `ha-unbound`;
+it does not refuse unrelated lights or open a client/journal.
+
+For multiple routes, `routes` replaces the row-level `endpoint`,
+`credential_file` and `ha` fields. Each entry has `route` plus those route-specific
+fields. The only two-route order is direct first, optional HA second. For example,
+a Sky row can declare `routes:[{"route":"direct","endpoint":{"address":
+"192.0.2.20","port":80}},{"route":"ha","endpoint":{"address":"127.0.0.1",
+"port":8123},"ha":{"entities":["light.reference_sky"],"reviewed":true,
+"profile":"reviewed-integration","user":"reference_user"}}]` and `route:"direct"`.
+The row's required `route` explicitly selects the initial constructor and
+authority; declaring another route never selects it on an error. A Sky starts
+direct under contract A8. Separate drivers do not silently replace one another.
+An owning module may implement explicit connection selection through the existing
+contract only after its complete binding/profile and route truth are validated.
+Without that implementation, it must refuse selection/fallback without effects.
+
+Authority enters through `credential_file`, never JSON material. Existing files
+must be service-owned regular `0600` files with one link, in a `0700` directory.
+Missing authority stays unpaired/needs-secret. Nanoleaf button jobs save new
+authority privately under their light's state directory using file/directory
+fsync; no token, endpoint, path or HA binding is exposed in API JSON or logs.
+Listed-only lights have inert adapters: no credential load, transport, refresh,
+pairing job or per-light state file. Missing optional Hue/direct Sky drivers
+remain visible as `unsupported` and cannot drive. An unlisted direct pendant
+requires a registered owning driver before activation; this prevents the switch
+from silently dropping the required v2 MQTT stream. The example deliberately
+lists the pendant until that integration and commissioning are complete.
+HA pendant operation also requires a genuinely reviewed providing integration;
+the shipped profiles do not establish MQTT/pendant integration recovery.
+
+Optional `hue`, `lametric_sky` and `pendant` modules export
+either `build_runtime_adapter(context)` or the strict
+`build_runtime_adapter(row, *, clock, on_foreign)` seam. Signature binding picks
+one call before invocation; an exception never retries construction through a
+different signature. The pendant uses the strict seam. This is a private
+construction boundary, with no wire-schema change. `context` supplies:
+
+- `row`, including the explicitly selected endpoint/authority, all ordered
+  `routes`, public config/devices and validated private `options`;
+- `clock` and `state_dir`, the light's service-owned `0700` directory;
+- `journal(initial=..., name="recovery")`, locked recovery storage with atomic, fenced
+  `save(value, deadline=..., is_current=...)` and service-managed close. Journals
+  are isolated by route automatically; names distinguish ledgers within a route.
+  Missing existing journals are never silently reinitialized;
+- `custody()`, with validated authority loading and fenced button-job storage,
+  and `private_file(path)`, whose `read()` rechecks the opened inode. These
+  helpers and the context suppress private values in repr; modules must never
+  log material, paths or private rows;
+- `on_foreign(generation=None)` and `set_on_foreign(adapter)`, wiring a cached
+  foreign notification to the controller's foreign/none end. Deferred callbacks
+  carry the owned adapter generation. Admission requires a callable
+  `set_on_foreign`, successful callback wiring, and `adapter.clock is context.clock`.
+  Every supplied `tick` must accept `context=` without other required arguments;
+  pendant admission requires it plus `apply_step`, `pendant_snapshot` and
+  `correct_bare_on` with their documented signatures. A refusal closes the
+  returned object; an
+  unusable unlisted pendant refuses v3 activation entirely;
+- `register_close(callback)` for additional resources, and service-wide
+  `connections.get(kind, endpoint, create)`, serialized by physical controller.
+  Shared resources use the same physical endpoint identity;
+- `controller()` for Hue's shared bridge resources: `owner`, `custody`, `lock`
+  and `pairing_job`. The owner derives from the direct bridge endpoint and also
+  keys API pairing lanes/controller permits, independent of the selected route.
+  Every area uses this same custody object; serialize button-job access with
+  its lock and retain the one job's original deadline across repeated presses.
+  Areas may omit a credential source or name the same private file; conflicting
+  source files for one bridge refuse the inventory before state writes;
+- `route_adapter("ha")`, constructing the declared HA route with its own
+  endpoint, authority, reviewed binding/profile/user, route journal and shared
+  HA budget. It is cached and closed by the service. Missing/unreviewed bindings
+  return `ha-unbound`; missing authority returns `needs-secret`. This helper
+  performs no selection or fallback. A combined Sky module may still refuse
+  route selection until its own reviewed integration is implemented.
+
+The runtime closes each returned adapter after draining requests and workers.
+Do not also register the adapter's own close; register shared/extra resources
+once. Constructors perform no output/discovery and use only these injected
+services. Hue's merged constructor accepts the context and shares its bridge
+using the runtime's common custody path. The runtime installs that custody as
+the bridge's fenced store callback before scheduling any button job. A single
+bridge event reader runs separately from playback, and shutdown interrupts its
+read through the owning transport's abort hook. Guard observations share one
+one-second schedule per bridge and retain their original dispatch context.
+Pairing polling preserves the bridge's
+first-202 pairing deadline. The production Hue seam supplies no reviewed stream
+codec: pairing, observation and supported power operations are admitted, while
+scene Start refuses `unsupported`. Reviewed stream injection in tests establishes
+no production codec or physical commissioning claim. Direct/HA route eligibility
+and the Hue ownership guard remain owning-module responsibilities.
+
+The pendant constructor receives its validated `pendant_*` options, explicit
+runtime clock and foreign callback, and returns a closeable adapter. Its recovery
+journal must be provisioned during reviewed commissioning. The scheduler calls its real
+`tick(context=...)` result alongside health and matching-epoch reconciliation.
+The engine dispatches `apply_step(settings, phase, programs=..., context=...)`
+with the committed effective recipe, uses the shared producer `step_delay`, and
+takes actual `sent`, `lamps` and `mqtt` from `pendant_snapshot()`. It does not
+substitute generic samples for native fade horizons. Still scenes are scheduled
+once per generation; uncertain work is never replayed automatically. Nanoleaf's
+existing no-argument, no-result `tick()` remains its separate legacy scheduler
+protocol; it owns its refresh/recovery cadence internally.
+Ordinary pendant MQTT disconnect/offline observations pause the current run and
+resume at its current phase with a fresh first frame after health returns.
+Foreign commands end playback without a look; no compensating OFF is sent.
+Alongside zero-argument cancellation, `set_on_foreign_summary` receives a bounded
+typed notification containing only lamp, normalized state/colour flags and
+monotonic arrival time. An interrupted run opens v2's per-lamp correction window,
+debounced until 0.7 seconds after the last non-retained foreign command. Only bare
+ON without colour or brightness receives `correct_bare_on(lamp)` with the inherited
+`{color_temp: 427, transition: 2}` payload. Colour/brightness flags accumulate for
+the whole window; opaque commands and OFF receive no correction. Commands
+received while idle cannot open a correction window.
+New control, cancellation, connectivity loss, uncertainty and shutdown fence old
+corrections. Per-lamp corrections retain the adapter's one-second look floor and
+are never retried or replayed after refusal.
+Scheduler refusals and exceptions emit only `v3-scheduler-refused` and
+`v3-scheduler-error`, at most once per minute per light/code. Actual tick results
+still control retry timing; a deadline refusal does not establish freshness.
+
+State layout is `runtime.lock`, then `lights/<id>/binding.json` and
+`lights/<id>/routes/<direct|ha>/<name>.json` with a matching `.lock`;
+button-created per-light authority stays in `lights/<id>/credentials/authority`.
+Hue bridge authority lives in `controllers/hue-<fingerprint>/authority`, shared
+across areas and retained if any area is removed. Journals preserve uncertain work and A9
+backoff across restarts. Fingerprints cover physical device refs/output bindings,
+kind, declared routes and endpoints, HA entities/profile/user, segments,
+panels and pendant topics. Names, house participation, commissioning flags and
+explicit default options do not invalidate recovery. Changing the initial route
+reopens its separate ledger without reinterpreting another route's recovery.
+Unresolved work, active diagnostic monitoring or an opaque recovery format on
+the inactive route blocks that change: select the original route for its owning
+adapter to finish recovery. A route change cannot bypass quarantine.
+Legacy bindings are recognized only when their complete physical fingerprint
+matches a declared route; their original journal stays in place and the other
+route gets separate storage. Unrecognized or incompatible bindings retain the
+protective refusal. A genuine mismatch leaves that light unsupported and preserves
+its evidence; other lights remain usable.
+Missing/corrupt existing journals still fail closed.
+
+Repair a genuine rebind only as a reviewed private commissioning action: stop
+the service, retain a private backup of the old binding, recovery and authority,
+and establish retirement of all potentially effective old work using that
+binding's drain/closure evidence and reviewed delivery/recovery window. Reconcile
+the old physical outputs and verify the new ownership/route binding. Only then
+archive the entire old per-light directory outside the active `lights` tree
+(preserving `0700`/`0600`, with a recorded rollback path), and start with a fresh
+directory for the reviewed binding. Never delete or overwrite a pending ledger
+to unblock a light. Earlier experimental fingerprint formats also require this
+reviewed retirement; they are not silently migrated. Failed atomic writes remove
+their private scratch files; startup removes stale safe `.pending-*` files only
+after obtaining the exclusive runtime lock.
+
+Shutdown cancels local
+output without a look, drains workers, closes adapters and flushes journals.
+Health/current polls use the adapter budgets at ten seconds (never below five);
+the floor counts every attempt from its start, including timed-out I/O. Failed
+observations remain due without advancing freshness and retry no sooner than
+one second (five for health/current/reconciliation). Due surfaces rotate fairly.
+HA event visits drain to idle within 128 messages and the original deadline;
+a saturated stream disconnects and ends owned playback without a look.
+Nanoleaf's own `tick()` uses six seconds and refreshes static data at 296 seconds.
+Other static refreshes use 300 seconds. Recovery runs while stopped/offline and
+trusts matching-epoch adapter clearance, including A7 relaxation, without resuming.
+
+The default v3 library is `library_v3.Library(SnapshotStore(state_dir), ...)`,
+using the dedicated configured v3 state directory and the complete trusted
+adapter configuration. Scene edits, maps, overlays, favourites and preferences
+persist under the [storage-v3 protocol](docs/library-integration.md); startup
+restores idle, without a timer or sent frame. The runtime binds one controller
+and maintenance loop, normalizes captured end timestamps to v3 precision, and
+performs the API's bounded final save on close. Status and other API responses
+say `X-Lightycon-Library-Durable: true`. Tests may explicitly inject MemoryLibrary
+through `library_factory(state_dir)`; those responses say `false`. The closed
+contract JSON has no extra field. V2 storage is never opened by the v3 process. The v3
+API's existing loopback peer restriction remains in force independently of the
+producer's listener/Host/network allowlists.
+
 ## Test
 
 ```sh

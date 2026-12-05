@@ -62,14 +62,18 @@ class RealPahoQueueTests(unittest.TestCase):
     def pump(self, client):
         # A controlled network writer gives deterministic asynchronous handoff,
         # without opening or binding any network socket.
+        expired = Event()
+        expires = time.monotonic() + 5
         def write():
-            while True:
+            while time.monotonic() < expires:
                 time.sleep(.005)
                 client._packet_write()
                 if client._thread_terminate and not client._out_packet:
                     return
+            expired.set()
         client._thread = Thread(target=write, daemon=True)
         client._thread.start()
+        self.addCleanup(lambda: self.assertFalse(expired.is_set(), "controlled Paho writer failed to retire within five seconds"))
         self.addCleanup(client.loop_stop)
 
     def test_real_publish_success_is_queued_until_packet_write_and_rc_four_is_not_queued(self):
