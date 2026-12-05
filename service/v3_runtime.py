@@ -7,12 +7,14 @@ NOT durable; the library_factory seam is the durable-library lane's boundary.
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, ROUND_HALF_EVEN
 import fcntl
 import importlib
 import ipaddress
+import inspect
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -33,6 +35,7 @@ SWITCH = "FARBSPIEL_V3_ENABLED"
 CONFIG = "FARBSPIEL_V3_CONFIG_FILE"
 STATE = "STATE_DIRECTORY"
 MAX_CONFIG_BYTES = 131072
+LOGGER = logging.getLogger(__name__)
 
 
 def enabled(environ=None):
@@ -180,6 +183,10 @@ class Configuration:
     state_dir: Path
 
 
+def _controller_owner(kind, endpoint):
+    return kind + "-" + revision(asdict(endpoint))
+
+
 def _route(value, adapter, entities, endpoints):
     _keys(value, ("route",), ("endpoint", "credential_file", "ha"))
     mode = value["route"]
@@ -291,6 +298,11 @@ def load_config(environ=None):
             routes = tuple(_route(r, adapter, entities, endpoints) for r in route_values)
             selected = next((r for r in routes if r.route == row["route"]), None)
             _need(selected is not None)
+            if adapter.adapter == "hue":
+                bridge = next((r for r in routes if r.route == "direct"), None)
+                if bridge and bridge.endpoint:
+                    public = replace(public, adapter=replace(adapter,
+                        credential_owner=_controller_owner("hue", bridge.endpoint)))
             options = row.get("options", {})
             _keys(options, (), ("segments", "panels", "verified_canvas", "orientation_confirmed",
                                 "pendant_topics", "pendant_recovery_file", "pendant_recovery_profile"))
@@ -308,6 +320,16 @@ def load_config(environ=None):
             _pendant_options(options)
             lights.append(RuntimeLight(public, selected.endpoint, selected.credential, deepcopy(options),
                                        selected.ha_binding, selected.ha_user, routes))
+        # A bridge has one authority source, regardless of which area happens
+        # to request custody first. Omitted sources share the configured one.
+        sources = {}
+        for light in lights:
+            if light.public.adapter.adapter == "hue":
+                for route in light.routes:
+                    if route.route == "direct" and route.credential:
+                        owner = light.public.adapter.credential_owner
+                        _need(owner not in sources or sources[owner] == route.credential)
+                        sources[owner] = route.credential
         # Reuse the public ownership/cardinality validator without constructing
         # a drivable adapter. No light is activated on a partial inventory.
         LightRegistry(tuple(light.public for light in lights), lambda c: InertAdapter(c))
@@ -555,17 +577,41 @@ class BindingMismatch(Exception):
     """Retained recovery belongs to a different physical binding."""
 
 
+@dataclass(repr=False)
+class ControllerResources:
+    """One authority and button job per physical controller, never per area.
+
+    Owning modules serialize access to pairing_job with lock, retaining the
+    original job/deadline across every area's repeated pairing presses.
+    """
+    owner: str
+    custody: CredentialCustody
+    pairing_job: object = None
+    lock: object = field(default_factory=threading.RLock)
+
+
 class SharedConnections:
     """Service-owned physical-controller resources, shared across logical areas."""
     def __init__(self):
-        self._lock, self._values = threading.Lock(), {}
+        self._lock, self._values, self._controllers = threading.Lock(), {}, {}
+
+    @staticmethod
+    def _key(kind, endpoint):
+        return (kind, endpoint.address, endpoint.port, endpoint.tls)
 
     def get(self, kind, endpoint, create):
-        key = (kind, endpoint.address, endpoint.port, endpoint.tls)
+        key = self._key(kind, endpoint)
         with self._lock:
             if key not in self._values:
                 self._values[key] = create()
             return self._values[key]
+
+    def controller(self, kind, endpoint, create):
+        key = self._key(kind, endpoint)
+        with self._lock:
+            if key not in self._controllers:
+                self._controllers[key] = create()
+            return self._controllers[key]
 
 
 @dataclass(frozen=True, repr=False)
@@ -583,11 +629,20 @@ class ConstructionContext:
         return self._factory.journal(self.row, initial=initial, name=name)
 
     def custody(self):
+        if self.row.public.adapter.adapter == "hue":
+            return self.controller().custody
+        self._factory.directory(self.row)
         directory = self.state_dir / "credentials"
         directory.mkdir(mode=0o700, exist_ok=True)
         _directory(directory)
         return CredentialCustody(self.row.credential, directory / "authority",
                                  self.row.public.adapter.light, self.clock)
+
+    def controller(self):
+        return self._factory.controller(self.row)
+
+    def route_adapter(self, route):
+        return self._factory.route_adapter(self.row, route)
 
     def private_file(self, path):
         source = PrivateFile(_path(str(path)))
@@ -603,6 +658,7 @@ class AdapterFactory:
     def __init__(self, runtime):
         self.runtime, self.builders = runtime, {"wled": self.wled, "nanoleaf": self.nanoleaf,
                                                "ha": self.ha}
+        self.route_adapters = {}
         # Optional modules are admitted only when they supply the common private
         # builder seam. No guessed constructor arguments or memory substitution.
         for kind, module in (("hue", "hue"), ("lametric-sky", "lametric_sky"), ("pendant", "pendant")):
@@ -616,13 +672,26 @@ class AdapterFactory:
             builder = getattr(imported, "build_runtime_adapter", None)
             if callable(builder):
                 def optional(row, builder=builder):
-                    context = ConstructionContext(row, runtime.clock, self.directory(row)[0],
+                    # State is reserved lazily by the helpers. A bare adapter
+                    # refusal must not create a light's recovery directory.
+                    context = ConstructionContext(row, runtime.clock,
+                        runtime.config.state_dir / "lights" / row.public.adapter.light,
                         runtime.connections, runtime.resources.append,
                         lambda generation=None: runtime.foreign(row.public.adapter.light,
                                                                adapter_generation=generation), self)
                     result = builder(context)
-                    if callable(getattr(result, "set_on_foreign", None)):
+                    try:
+                        _need(callable(getattr(result, "set_on_foreign", None))
+                              and callable(getattr(result, "tick", None))
+                              and getattr(result, "clock", None) is context.clock)
+                        inspect.signature(result.tick).bind(context=DispatchContext(0, lambda: False))
                         context.set_on_foreign(result)
+                        self.directory(row)
+                    except Exception:
+                        close = getattr(result, "close", None)
+                        if callable(close):
+                            close()
+                        return InertAdapter(row.public.adapter, clock=runtime.clock)
                     return result
                 self.builders[kind] = optional
 
@@ -634,12 +703,79 @@ class AdapterFactory:
         if builder is None:
             return InertAdapter(config, clock=self.runtime.clock)
         try:
+            self.check_other_routes(row)
             adapter = builder(row)
         except BindingMismatch:
             # Retain all old evidence; only this light is blocked for review.
             return InertAdapter(config, clock=self.runtime.clock)
         self.runtime.adapters.append(adapter)
         return adapter
+
+    def check_other_routes(self, row):
+        directory = self.runtime.config.state_dir / "lights" / row.public.adapter.light
+        if not directory.exists():
+            return
+        self.directory(row)
+        stored = _json(PrivateFile(directory / "binding.json").read())
+        selected = "ha" if row.public.adapter.mode == "home-assistant" else "direct"
+        paths = [(key.split("/")[0], directory / "routes" / (key + ".json"))
+                 for key in stored["journals"] if not key.startswith(selected + "/")]
+        if stored["legacy"] is not None and stored["legacy"]["route"] != selected:
+            legacy = sorted(p for p in directory.glob("*.json") if p.name != "binding.json")
+            # A used legacy binding with no ledger cannot establish retirement.
+            if not legacy:
+                raise BindingMismatch()
+            paths.extend((stored["legacy"]["route"], path) for path in legacy)
+        for route, path in paths:
+            value = _json(PrivateFile(path).read(limit=1048576))
+            if not self._idle_recovery(row, route, value):
+                raise BindingMismatch()
+
+    def _idle_recovery(self, row, route, value):
+        if value is None:
+            return True  # No command has ever been dispatched.
+        if route == "ha":
+            from .adapters.ha_recovery import HARecoveryJournal
+            class Retained:
+                def load(self):
+                    return value
+                def save(self, value):
+                    raise BindingMismatch()  # No migration while inactive.
+            journal = HARecoveryJournal(Retained(), value.get("binding") if isinstance(value, dict) else None)
+            if journal.failed:
+                return False
+            state = journal.value
+            cleared = state["cleared"]
+            return (not state["pending"] and not state["quarantined"] and not state["backoff"]["active"]
+                    and (cleared is None or cleared["diagnostic_until_wall"] <= self.runtime.clock().wall))
+        if not isinstance(value, dict) or value.get("version") != 2:
+            return False
+        if row.public.adapter.adapter == "wled":
+            return (set(value) == {"version", "binding", "epoch", "sequence", "pending", "commands", "late",
+                                   "monitor", "backoff", "incidents", "last_clearance", "intent"}
+                    and value["pending"] is None and value["intent"] is None and value["monitor"] == [])
+        if row.public.adapter.adapter == "nanoleaf":
+            return (set(value) == {"version", "binding", "ordinal", "epoch_number", "process", "closed_through",
+                                   "suspicions", "last_suspicion", "events", "clearance", "epoch", "work", "monitor"}
+                    and value["epoch"] is None and value["work"] == [] and value["monitor"] is None)
+        return False  # An opaque owning-module ledger needs its own recovery.
+
+    def _binding(self, row):
+        return dict(kind=row.public.adapter.adapter, devices=[r.public() for r in row.public.devices],
+            outputs=sorted(row.public.physical_outputs),
+            routes=[dict(route=r.route, endpoint=asdict(r.endpoint) if r.endpoint else None,
+                         entities=list(r.ha_binding.entities) if r.ha_binding else None,
+                         profile=r.ha_profile, user=r.ha_user) for r in row.routes],
+            segments=row.options.get("segments", [0]) if row.public.adapter.adapter == "wled" else None,
+            panels=row.options.get("panels", []) if row.public.adapter.adapter == "nanoleaf" else None,
+            topics=row.options.get("pendant_topics"))
+
+    def _legacy_route(self, row, stored):
+        for route in row.routes:
+            mode = "home-assistant" if route.route == "ha" else "direct"
+            if stored == dict(binding=revision(dict(self._binding(row), mode=mode))):
+                return route.route
+        return None
 
     def directory(self, row):
         root = self.runtime.config.state_dir / "lights"
@@ -651,33 +787,97 @@ class AdapterFactory:
         _directory(directory)
         # Only physical identity and route bindings invalidate retained recovery.
         # Explicit defaults and commissioning/display changes are equivalent.
-        binding = dict(kind=row.public.adapter.adapter, devices=[r.public() for r in row.public.devices],
-            outputs=sorted(row.public.physical_outputs), mode=row.public.adapter.mode,
-            routes=[dict(route=r.route, endpoint=asdict(r.endpoint) if r.endpoint else None,
-                         entities=list(r.ha_binding.entities) if r.ha_binding else None,
-                         profile=r.ha_profile, user=r.ha_user) for r in row.routes],
-            segments=row.options.get("segments", [0]) if row.public.adapter.adapter == "wled" else None,
-            panels=row.options.get("panels", []) if row.public.adapter.adapter == "nanoleaf" else None,
-            topics=row.options.get("pendant_topics"))
-        fingerprint = revision(binding)
+        binding = dict(version=2, binding=revision(self._binding(row)), journals=[], legacy=None)
         binding_path = directory / "binding.json"
         if fresh:
-            _atomic(binding_path, dict(binding=fingerprint))
-            self.runtime.fresh_directories.add(directory)
+            _atomic(binding_path, binding)
         else:
-            if _json(PrivateFile(binding_path).read()) != dict(binding=fingerprint):
+            stored = _json(PrivateFile(binding_path).read())
+            legacy = self._legacy_route(row, stored)
+            if legacy is not None:
+                # Preserve the old fingerprint and ledger location. The
+                # journal manifest records first use before creating storage,
+                # so losing an entire used route directory fails closed too.
+                _atomic(binding_path, dict(binding, legacy=dict(route=legacy, binding=stored["binding"])))
+            elif not isinstance(stored, dict) or stored.get("binding") != binding["binding"]:
                 raise BindingMismatch()
+            else:
+                _keys(stored, ("version", "binding", "journals", "legacy"))
+                names = stored["journals"]
+                _need(_integer(stored["version"], 2, 2) and isinstance(names, list)
+                      and all(isinstance(n, str) and re.fullmatch(r"(?:direct|ha)/[a-z][a-z0-9-]{0,31}", n)
+                              for n in names) and len(names) == len(set(names)))
+                if stored["legacy"] is not None:
+                    _keys(stored["legacy"], ("route", "binding"))
+                    _need(self._legacy_route(row, dict(binding=stored["legacy"]["binding"]))
+                          == stored["legacy"]["route"] and stored["legacy"]["route"] in ("direct", "ha"))
         return directory, fresh
 
     def journal(self, row, *, initial=None, name="recovery"):
         _need(isinstance(name, str) and name != "binding" and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name))
         directory, fresh = self.directory(row)
-        # Optional contexts have already reserved the binding directory.
-        fresh = fresh or directory in self.runtime.fresh_directories
+        stored = _json(PrivateFile(directory / "binding.json").read())
+        route = "ha" if row.public.adapter.mode == "home-assistant" else "direct"
+        # A legacy ledger remains in its original location/format. Other
+        # routes get their own directory; no rename or reinterpretation.
+        if stored["legacy"] is not None and stored["legacy"]["route"] == route:
+            fresh = False
+        else:
+            key = route + "/" + name
+            fresh = key not in stored["journals"]
+            if fresh:
+                _atomic(directory / "binding.json", dict(stored, journals=sorted(stored["journals"] + [key])))
+            root = directory / "routes"
+            root.mkdir(mode=0o700, exist_ok=True)
+            _directory(root)
+            directory = root / route
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _directory(directory)
         journal = Journal(directory / (name + ".json"), fresh=fresh, initial=initial,
                           default_context=self.runtime.journal_context)
         self.runtime.resources.append(journal.close)
         return journal
+
+    def controller(self, row):
+        _need(row.public.adapter.adapter == "hue")
+        route = next((r for r in row.routes if r.route == "direct"), None)
+        _need(route is not None and route.endpoint is not None)
+        self.directory(row)  # Refuse changed physical bindings before custody.
+        def create():
+            owner = _controller_owner("hue", route.endpoint)
+            root = self.runtime.config.state_dir / "controllers"
+            root.mkdir(mode=0o700, exist_ok=True)
+            _directory(root)
+            directory = root / owner
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _directory(directory)
+            source = next((r.credential for light in self.runtime.config.lights
+                if light.public.adapter.credential_owner == owner for r in light.routes
+                if r.route == "direct" and r.credential), None)
+            return ControllerResources(owner, CredentialCustody(source, directory / "authority",
+                                                               owner, self.runtime.clock))
+        return self.runtime.connections.controller("hue", route.endpoint, create)
+
+    def route_adapter(self, row, route):
+        _need(route == "ha")
+        key = (row.public.adapter.light, route)
+        if key not in self.route_adapters:
+            selected = next((r for r in row.routes if r.route == route), None)
+            config = replace(row.public.adapter, mode="home-assistant")
+            if selected is None:
+                adapter = InertAdapter(config, clock=self.runtime.clock, word="ha-unbound")
+            else:
+                projected = replace(row, public=replace(row.public, adapter=config),
+                    endpoint=selected.endpoint, credential=selected.credential,
+                    ha_binding=selected.ha_binding, ha_user=selected.ha_user)
+                try:
+                    self.check_other_routes(projected)
+                    adapter = self.ha(projected)
+                except BindingMismatch:
+                    adapter = InertAdapter(config, clock=self.runtime.clock)
+            self.route_adapters[key] = adapter
+            self.runtime.resources.append(adapter.close)
+        return self.route_adapters[key]
 
     def wled(self, row):
         from .adapters.wled import WledAdapter, WledTransport
@@ -697,7 +897,7 @@ class AdapterFactory:
     def nanoleaf(self, row):
         from .adapters.nanoleaf import NanoleafAdapter, SocketHTTPTransport
         journal = self.journal(row)
-        directory = journal.path.parent / "credentials"
+        directory = self.directory(row)[0] / "credentials"
         directory.mkdir(mode=0o700, exist_ok=True)
         _directory(directory)
         custody = CredentialCustody(row.credential, directory / "authority", row.public.adapter.light,
@@ -754,6 +954,15 @@ class Scheduler:
                          if type(entry.adapter) is not InertAdapter)
         self.stop_event, self.thread = threading.Event(), None
         self.errors = 0
+        self.log_after = {}
+
+    def _note(self, lid, code, now):
+        # Fixed codes only, at most once per minute per light/code. No adapter
+        # exception, authority, endpoint, row or response reaches the logger.
+        key = (lid, code)
+        if now >= self.log_after.get(key, -math.inf):
+            self.log_after[key] = now + 60
+            LOGGER.warning(code)
 
     def _surface(self, lid, adapter, now):
         # Nanoleaf.tick owns its six-second current/health and 296-second static
@@ -787,8 +996,9 @@ class Scheduler:
         adapter = self.runtime.registry.get(lid).adapter
         legacy_tick = adapter.__class__.__module__ == "service.adapters.nanoleaf"
         now = self.runtime.clock().mono
-        surface = self._surface(lid, adapter, now)
+        surface = None
         try:
+            surface = self._surface(lid, adapter, now)
             if surface:
                 self.last_attempt[(lid, surface)] = now
                 self.retry_after[(lid, surface)] = now + 1
@@ -825,6 +1035,8 @@ class Scheduler:
                     result = adapter.refresh(surface, context=context)
                 if not isinstance(result, DispatchResult) and not (legacy_tick and surface == "tick" and result is None):
                     raise AdapterError("internal")
+                if result is not None and result.error is not None:
+                    self._note(lid, "v3-scheduler-refused", now)
                 if result is None or result.error != "deadline-exceeded":
                     period = 1 if surface in ("guard", "tick", "events") else 5 if surface == "reconcile" else 300 if surface in ("layout", "effect-list") else 10
                     self.due[(lid, surface)] = now + period
@@ -834,6 +1046,7 @@ class Scheduler:
         except Exception:
             # Never include exceptions, endpoints or response bodies in logs.
             self.errors = min(self.errors + 1, 1000000)
+            self._note(lid, "v3-scheduler-error", now)
             self.due[(lid, surface)] = now + 5
         finally:
             self.runtime.process_events()
@@ -887,7 +1100,7 @@ class Runtime:
                  allowed_hosts=("127.0.0.1", "localhost"), workers=4):
         self.config, self.producer, self.clock = config, producer, clock
         self.resources, self.adapters, self.ha_budget, self.events = [], [], None, SimpleQueue()
-        self.connections, self.fresh_directories = SharedConnections(), set()
+        self.connections = SharedConnections()
         self.closing, self.closed, self.api = False, False, None
         self.requests, self.active_requests = threading.Condition(), 0
         self.receipt = threading.local()
@@ -920,7 +1133,6 @@ class Runtime:
                       for row in config.lights))
             rows = {row.public.adapter.light: row for row in config.lights}
             self.registry = LightRegistry(configs, lambda c: factory.build(rows[c.light]))
-            self.fresh_directories.clear()
             self.api = RuntimeAPI(self.registry, self.library, clock=clock, allowed_hosts=allowed_hosts)
             self.adapter_generations = {entry.config.adapter.light: entry.adapter.snapshot().generation
                                         for entry in self.registry}

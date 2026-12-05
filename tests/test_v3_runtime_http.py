@@ -336,7 +336,7 @@ class InProcessCompositionTests(unittest.TestCase):
         self.assertEqual(wled.violations, [])
         self.assertEqual(core.violations, 0)
         runtime.close()
-        self.assertTrue((files.state / "lights/strip/recovery.json").exists())
+        self.assertTrue((files.state / "lights/strip/routes/direct/recovery.json").exists())
         self.assertEqual(runtime.shutdown_errors, 0)
 
 
@@ -445,7 +445,7 @@ class LoopbackTests(unittest.TestCase):
                 time.sleep(.15)
                 self.assertEqual((len(wled.events), len(core.calls), len(nanoleaf.commands)), before)
                 self.assertFalse(runtime.scheduler.thread.is_alive())
-                self.assertTrue((self.files.state / "lights/strip/recovery.json").exists())
+                self.assertTrue((self.files.state / "lights/strip/routes/direct/recovery.json").exists())
             finally:
                 host.shutdown()
                 thread.join()

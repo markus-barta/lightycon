@@ -165,21 +165,36 @@ wire-schema change. `context` supplies:
   `routes`, public config/devices and validated private `options`;
 - `clock` and `state_dir`, the light's service-owned `0700` directory;
 - `journal(initial=..., name="recovery")`, locked recovery storage with atomic, fenced
-  `save(value, deadline=..., is_current=...)` and service-managed close. A combined
-  driver uses distinct names for independent route ledgers; missing existing
-  journals are never silently reinitialized;
+  `save(value, deadline=..., is_current=...)` and service-managed close. Journals
+  are isolated by route automatically; names distinguish ledgers within a route.
+  Missing existing journals are never silently reinitialized;
 - `custody()`, with validated authority loading and fenced button-job storage,
   and `private_file(path)`, whose `read()` rechecks the opened inode. These
   helpers and the context suppress private values in repr; modules must never
   log material, paths or private rows;
 - `on_foreign(generation=None)` and `set_on_foreign(adapter)`, wiring a cached
   foreign notification to the controller's foreign/none end. Deferred callbacks
-  carry the owned adapter generation. Constructors with `set_on_foreign` are
-  wired automatically before activation;
+  carry the owned adapter generation. Admission requires a callable
+  `set_on_foreign`, successful callback wiring, a `tick` callable accepting
+  `context=` without other required arguments, and `adapter.clock is context.clock`.
+  A refusal closes the returned object and leaves an inert unsupported light;
 - `register_close(callback)` for additional resources, and service-wide
   `connections.get(kind, endpoint, create)`, serialized by physical controller.
-  All Hue areas on one bridge must obtain their bridge client, controller lane
-  and pairing-job owner from this registry; the creator registers its one close.
+  All Hue areas on one bridge obtain their bridge client and controller lane
+  from this registry; the creator registers its one close;
+- `controller()` for Hue's shared bridge resources: `owner`, `custody`, `lock`
+  and `pairing_job`. The owner derives from the direct bridge endpoint and also
+  keys API pairing lanes/controller permits, independent of the selected route.
+  Every area uses this same custody object; serialize button-job access with
+  its lock and retain the one job's original deadline across repeated presses.
+  Areas may omit a credential source or name the same private file; conflicting
+  source files for one bridge refuse the inventory before state writes;
+- `route_adapter("ha")`, constructing the declared HA route with its own
+  endpoint, authority, reviewed binding/profile/user, route journal and shared
+  HA budget. It is cached and closed by the service. Missing/unreviewed bindings
+  return `ha-unbound`; missing authority returns `needs-secret`. This helper
+  performs no selection or fallback. A combined Sky module may still refuse
+  route selection until its own reviewed integration is implemented.
 
 The runtime closes each returned adapter after draining requests and workers.
 Do not also register the adapter's own close; register shared/extra resources
@@ -199,15 +214,28 @@ substitute generic samples for native fade horizons. Still scenes are scheduled
 once per generation; uncertain work is never replayed automatically. Nanoleaf's
 existing no-argument, no-result `tick()` remains its separate legacy scheduler
 protocol; it owns its refresh/recovery cadence internally.
+Scheduler refusals and exceptions emit only `v3-scheduler-refused` and
+`v3-scheduler-error`, at most once per minute per light/code. Actual tick results
+still control retry timing; a deadline refusal does not establish freshness.
 
-State layout is `runtime.lock`, then `lights/<id>/binding.json`, `recovery.json`
-and `recovery.lock`; button-created authority is in
-`lights/<id>/credentials/authority`. Journals preserve uncertain work and A9
+State layout is `runtime.lock`, then `lights/<id>/binding.json` and
+`lights/<id>/routes/<direct|ha>/<name>.json` with a matching `.lock`;
+button-created per-light authority stays in `lights/<id>/credentials/authority`.
+Hue bridge authority lives in `controllers/hue-<fingerprint>/authority`, shared
+across areas and retained if any area is removed. Journals preserve uncertain work and A9
 backoff across restarts. Fingerprints cover physical device refs/output bindings,
-kind, selected/declared routes and endpoints, HA entities/profile/user, segments,
+kind, declared routes and endpoints, HA entities/profile/user, segments,
 panels and pendant topics. Names, house participation, commissioning flags and
-explicit default options do not invalidate recovery. A genuine mismatch leaves
-that light unsupported and preserves its evidence; other lights remain usable.
+explicit default options do not invalidate recovery. Changing the initial route
+reopens its separate ledger without reinterpreting another route's recovery.
+Unresolved work, active diagnostic monitoring or an opaque recovery format on
+the inactive route blocks that change: select the original route for its owning
+adapter to finish recovery. A route change cannot bypass quarantine.
+Legacy bindings are recognized only when their complete physical fingerprint
+matches a declared route; their original journal stays in place and the other
+route gets separate storage. Unrecognized or incompatible bindings retain the
+protective refusal. A genuine mismatch leaves that light unsupported and preserves
+its evidence; other lights remain usable.
 Missing/corrupt existing journals still fail closed.
 
 Repair a genuine rebind only as a reviewed private commissioning action: stop

@@ -39,7 +39,7 @@ class StorageRegressions(RuntimeCase):
     def test_benign_edits_and_explicit_defaults_reuse_recovery(self):
         runtime = self.runtime()
         runtime.close()
-        journal = self.files.state / "lights/strip/recovery.json"
+        journal = self.files.state / "lights/strip/routes/direct/recovery.json"
         before = journal.read_bytes()
         row = self.files.value["lights"][1]
         row.update(name="Renamed strip", house_enabled=True, options=dict(segments=[0]))
@@ -60,12 +60,13 @@ class StorageRegressions(RuntimeCase):
         runtime = self.runtime()
         runtime.close()
         directory = self.files.state / "lights/strip"
-        before = {p.name: p.read_bytes() for p in directory.iterdir()}
+        before = {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob("*") if p.is_file()}
         self.files.value["lights"][1]["endpoint"]["port"] += 100
         runtime = self.runtime()
         self.assertEqual(runtime.registry.get("strip").adapter.truth().state, "unsupported")
         self.assertNotEqual(type(runtime.registry.get("other").adapter), v3.InertAdapter)
-        self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, before)
+        self.assertEqual({str(p.relative_to(directory)): p.read_bytes()
+                          for p in directory.rglob("*") if p.is_file()}, before)
 
     def test_fingerprint_covers_each_physical_binding_component(self):
         runtime = self.runtime()
@@ -451,6 +452,7 @@ class SeamRegressions(RuntimeCase):
             connections.append(context.connections.get("hue", context.row.endpoint, create))
             adapter = ObservedAdapter(context.row.public.adapter, context.clock)
             adapter.set_on_foreign = callbacks.append
+            adapter.tick = lambda *, context: DispatchResult("accepted")
             return adapter
         with self.optional("hue", builder):
             runtime = self.runtime()
@@ -475,7 +477,10 @@ class SeamRegressions(RuntimeCase):
         seen = []
         def build(context):
             seen.append(context.row)
-            return v3.InertAdapter(context.row.public.adapter, clock=self.clock, word="needs-secret")
+            adapter = v3.InertAdapter(context.row.public.adapter, clock=self.clock, word="needs-secret")
+            adapter.set_on_foreign = lambda callback: None
+            adapter.tick = lambda *, context: DispatchResult("accepted")
+            return adapter
         with self.optional("lametric_sky", build), patch.object(v3.AdapterFactory, "ha", side_effect=AssertionError("silent fallback")):
             runtime = self.runtime()
         self.assertEqual(runtime.registry.get("sky").adapter.truth().state, "needs-secret")
