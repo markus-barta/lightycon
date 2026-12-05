@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""OPS-815: real lights-host HTTP handlers with isolated, controllable device boundaries.
+"""OPS-815: real Farbspiel HTTP handlers with isolated in-memory devices.
 
-Run with Python's stdlib only. See hosts/lights-host/docs/SMARTHOME.md for the JSON
-control protocol and the explicit production-Host to loopback-port mapping.
+Run with Python's stdlib only. See README.md for the control protocol.
 """
 
 import argparse
@@ -22,25 +21,21 @@ import threading
 import time
 import types
 from collections import deque
-from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
-SERVICES = ("farbspiel", "nachtlicht")
+SERVICES = ("farbspiel",)
 OUTCOMES = {
     "farbspiel": {"mqtt_disconnected", "foreign_end", "timer_end", "stale",
                   "internal_error", "slow_reply", "connection_refused"},
-    "nachtlicht": {"hub_busy", "device_error", "timeout", "slow_reply",
-                   "slow_ndjson", "stream_cut", "connection_refused"},
 }
 SAFE_HEADERS = frozenset(("host", "origin", "sec-fetch-site", "content-type",
                           "content-length", "accept", "x-farbspiel", "x-farbspiel-op",
-                          "x-nightlight", "x-nightlight-mode", "if-none-match"))
-SAFE_FIELDS = frozenset(("hub", "rgb", "bri", "id", "name", "preset", "reset", "new",
-                         "delete", "vol", "ms", "rule", "rgb2", "mode", "takt", "look",
+                          "if-none-match"))
+SAFE_FIELDS = frozenset(("look",
                          "program", "round", "brightness", "offset", "duration", "end"))
 _network_guard_installed = False
 
@@ -91,44 +86,33 @@ def blocked_device(*args, **kwargs):
     raise RuntimeError("real device access disabled in lights fake")
 
 
-def load_services(directory):
-    """Install fail-closed import stubs even if real device libraries are present."""
-    miio = types.ModuleType("miio")
-    miio.DeviceError = type("DeviceError", (Exception,), {})
-    protocol = types.ModuleType("miio.miioprotocol")
-    protocol.MiIOProtocol = type("BlockedProtocol", (), {
-        "__init__": blocked_device, "discover": staticmethod(blocked_device)})
+def load_services():
+    """Import the real controller with fail-closed MQTT import stubs."""
     mqtt = types.ModuleType("paho.mqtt.client")
     mqtt.Client = blocked_device
-    stubs = {"miio": miio, "miio.miioprotocol": protocol,
-             "paho": types.ModuleType("paho"), "paho.mqtt": types.ModuleType("paho.mqtt"),
+    stubs = {"paho": types.ModuleType("paho"), "paho.mqtt": types.ModuleType("paho.mqtt"),
              "paho.mqtt.client": mqtt}
     stubs["paho"].mqtt = stubs["paho.mqtt"]
     stubs["paho.mqtt"].client = mqtt
     missing = object()
     previous = {name: sys.modules.get(name, missing) for name in stubs}
     sys.modules.update(stubs)
-    modules = []
     try:
-        for name, filename in (("farbspiel", "farbspiel.py"), ("nachtlicht", "aqara-nightlight.py")):
-            spec = importlib.util.spec_from_file_location("fake_" + name, ROOT / "hosts/lights-host" / filename)
-            module = importlib.util.module_from_spec(spec)
-            module._TEST_STATE_DIRECTORY = str(directory)
-            spec.loader.exec_module(module)
-            module.serve = blocked_device
-            if name == "farbspiel":
-                # MQTT imports paho lazily, after the temporary stubs are gone.
-                module.MQTT = blocked_device
-            else:
-                module.HUBS = dict.fromkeys(module.HUBS, "127.0.0.1")
-            modules.append(module)
+        spec = importlib.util.spec_from_file_location("fake_farbspiel", ROOT / "service/farbspiel.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.serve = module.MQTT = blocked_device
+        # Explicit documentation-only authorities for testing the real guards.
+        options = module.runtime_options({"FARBSPIEL_ALLOWED_HOSTS":
+            "127.0.0.1,localhost,192.0.2.10,lights-host,lights.home.arpa"})
+        module.ALLOWED_HOSTS = options["hosts"]
+        return [module]
     finally:
         for name, value in previous.items():
             if value is missing:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = value
-    return modules
 
 
 def safe_path(path):
@@ -291,7 +275,7 @@ class ControllerBoundary:
 
 
 class LightsFake:
-    def __init__(self, bind="127.0.0.1", farbspiel_port=0, nachtlicht_port=0, control_port=0):
+    def __init__(self, bind="127.0.0.1", farbspiel_port=0, control_port=0):
         guard_environment()
         self.bind = loopback(bind)
         guard_network()
@@ -305,63 +289,22 @@ class LightsFake:
         self.calls, self.device_calls = deque(maxlen=1000), deque(maxlen=1000)
         self.queues = {service: deque() for service in SERVICES}
         self.servers, self.threads, self.refusals = {}, [], {}
-        self.ports = dict(farbspiel=farbspiel_port, nachtlicht=nachtlicht_port, control=control_port)
-        self.temporary = tempfile.TemporaryDirectory(prefix="lights-host-lights-fake-")
+        self.ports = dict(farbspiel=farbspiel_port, control=control_port)
+        self.temporary = tempfile.TemporaryDirectory(prefix="lightycon-fake-")
         try:
             root = Path(self.temporary.name)
-            farbspiel_root, nachtlicht_root = root / "farbspiel", root / "nachtlicht"
+            farbspiel_root = root / "farbspiel"
             farbspiel_root.mkdir()
-            nachtlicht_root.mkdir()
-            self.f, self.n = load_services(nachtlicht_root)
+            self.f, = load_services()
             self.clock = Clock()
             self.controller = self.f.Controller(MemoryMQTT(self.device_calls, self.lock), farbspiel_root, clock=self.clock)
             self.controller.connection(True)
-            self.lights = {hub: {"rgb": "5C0701", "bri": 44, "illumination": 0} for hub in self.n.HUBS}
-            self.n.call = self.device_call
-            page_command = self.n.page_command
-
-            @contextmanager
-            def device_scope(hub):
-                with page_command(hub):
-                    if hub in self.lights:
-                        with self.lock:
-                            pending = self.queues["nachtlicht"]
-                            scenario = self.activate("nachtlicht") if pending and pending[0]["outcome"] == "hub_busy" else None
-                        if scenario:
-                            self.stop.wait(scenario["seconds"])
-                            raise self.n.HubBusyError()
-                    yield
-
-            self.n.page_command = device_scope
 
             class Farbspiel(Recording, self.f.Handler):
                 pass
 
-            class Nachtlicht(Recording, self.n.H):
-                def _progress(handler, attempt):
-                    super()._progress(attempt)
-                    if (handler.outcome and handler.outcome["outcome"] == "stream_cut"
-                            and handler.outcome.get("after_progress") == attempt):
-                        handler.wfile.write(b'{"progress":')
-                        handler.wfile.flush()
-                        handler._cut = True
-                        handler.close_connection = True
-                        raise StreamCut()
-
-                def _reply(handler, body, content_type, status=200, allow=None):
-                    if getattr(handler, "_cut", False):
-                        return
-                    if (getattr(handler, "_streaming", False) and handler.outcome
-                            and handler.outcome["outcome"] == "stream_cut"):
-                        handler.wfile.write(body[:max(1, len(body) // 2)])
-                        handler.wfile.flush()
-                        handler.close_connection = True
-                        return
-                    return super()._reply(body, content_type, status, allow)
-
-            self.handlers = {"farbspiel": Farbspiel, "nachtlicht": Nachtlicht, "control": Control}
-            self.page, self.csp = self.f.load_page(ROOT / "hosts/lights-host/farbspiel-page.html")
-            self.n._load_page()
+            self.handlers = {"farbspiel": Farbspiel, "control": Control}
+            self.page, self.csp = self.f.load_page(ROOT / "service/farbspiel-page.html")
             real_tick = self.controller.tick
 
             def observed_tick():
@@ -384,45 +327,13 @@ class LightsFake:
         if handler.outcome is None:
             with self.lock:
                 queue = self.queues[service]
-                if queue and ((queue[0]["outcome"] == "stale" and not stale_eligible)
-                              or (queue[0]["outcome"] == "stream_cut"
-                                  and not getattr(handler, "_streaming", False))):
+                if queue and queue[0]["outcome"] == "stale" and not stale_eligible:
                     return {"outcome": "normal", "seconds": 0}
                 handler.outcome = queue.popleft() if queue else {"outcome": "normal", "seconds": 0}
             if handler.outcome["outcome"] == "slow_reply":
                 self.stop.wait(handler.outcome["seconds"])
         return handler.outcome
 
-    def device_call(self, hub, command, params=None, attempts=None):
-        if hub not in self.lights:
-            raise ValueError("unknown fake hub")
-        scenario = self.activate("nachtlicht")
-        progress = getattr(self.n._request_progress, "callback", None)
-        count = 1
-        if scenario["outcome"] in {"timeout", "slow_ndjson", "stream_cut"}:
-            count = min(self.n.ATTEMPTS, attempts if attempts is not None else self.n.ATTEMPTS)
-        for attempt in range(1, count + 1):
-            if progress and attempts != 1:
-                progress(attempt)
-            if scenario["outcome"] in {"timeout", "slow_ndjson", "stream_cut"}:
-                self.stop.wait(scenario["seconds"])
-        with self.lock:
-            self.device_calls.append({"service": "nachtlicht", "hub": hub, "command": command, "params": params})
-            if scenario["outcome"] == "timeout":
-                raise self.n.HubUnavailableError(count)
-            if scenario["outcome"] == "device_error":
-                raise self.n.DeviceError("synthetic device error")
-            light = self.lights[hub]
-            if command == "get_prop":
-                reply = [(light["bri"] << 24) | int(light["rgb"], 16), light["illumination"]]
-            elif command == "set_rgb":
-                light.update(rgb=f"{params[0] & 0xFFFFFF:06X}", bri=params[0] >> 24)
-                reply = ["ok"]
-            elif command in {"play_music_new", "set_sound_playing"}:
-                reply = ["ok"]
-            else:
-                raise ValueError("unsupported fake device command")
-        return reply, count
 
     def _listen(self, service):
         server = LoopbackServer((self.bind, self.ports[service]), self.handlers[service])
@@ -443,8 +354,8 @@ class LightsFake:
             for service in (*SERVICES, "control"):
                 self._listen(service)
                 if service in SERVICES:
-                    module = self.f if service == "farbspiel" else self.n
-                    # Preserve every production Host and map its selected test port.
+                    module = self.f
+                    # Preserve every explicit fixture Host and map its selected test port.
                     hosts = {host for host in module.ALLOWED_HOSTS if ":" not in host}
                     module.ALLOWED_HOSTS |= frozenset(f"{host}:{self.ports[service]}" for host in hosts)
             return self.ports.copy()
@@ -489,22 +400,16 @@ class LightsFake:
         prepared = []
         for entry in queue:
             entry = {"outcome": entry} if isinstance(entry, str) else entry
-            if not isinstance(entry, dict) or not entry.keys() <= {"outcome", "seconds", "after_progress"}:
+            if not isinstance(entry, dict) or not entry.keys() <= {"outcome", "seconds"}:
                 raise ValueError()
             outcome = entry.get("outcome")
-            timed = {"slow_reply", "connection_refused"} if service == "farbspiel" else {
-                "slow_reply", "connection_refused", "hub_busy", "timeout", "slow_ndjson", "stream_cut"}
+            timed = {"slow_reply", "connection_refused"}
             seconds = entry.get("seconds", .1 if outcome in timed else 0)
             if outcome not in OUTCOMES[service] or type(seconds) not in (int, float):
                 raise ValueError()
             if (outcome in timed and not 0 < seconds <= 30) or (outcome not in timed and "seconds" in entry):
                 raise ValueError()
             scenario = {"outcome": outcome, "seconds": seconds}
-            if "after_progress" in entry:
-                if (outcome != "stream_cut" or type(entry["after_progress"]) is not int
-                        or not 1 <= entry["after_progress"] <= self.n.ATTEMPTS):
-                    raise ValueError()
-                scenario["after_progress"] = entry["after_progress"]
             prepared.append(scenario)
         refused = any(entry["outcome"] == "connection_refused" for entry in prepared)
         if refused and len(prepared) != 1:
@@ -522,28 +427,6 @@ class LightsFake:
                 raise ValueError()
             if state.get("running") and state.get("mqtt", "connected") == "disconnected":
                 raise ValueError()
-        else:
-            if not state.keys() <= {"lights", "presets"}:
-                raise ValueError()
-            lights = state.get("lights", {})
-            if not isinstance(lights, dict) or not lights.keys() <= self.n.HUBS.keys():
-                raise ValueError()
-            for light in lights.values():
-                if (not self.n._valid_light(light) or not light.keys() <= {"rgb", "bri", "illumination"}
-                        or type(light.get("illumination", 0)) is not int):
-                    raise ValueError()
-            if "presets" in state:
-                presets = state["presets"]
-                if not isinstance(presets, dict) or not presets.keys() <= self.n.HUBS.keys():
-                    raise ValueError()
-                for places in presets.values():
-                    if (not isinstance(places, list) or len(places) > 6
-                            or len({p["id"] for p in places}) != len(places)):
-                        raise ValueError()
-                    for place in places:
-                        if (not self.n._valid_light(place) or place.keys() != {"id", "name", "rgb", "bri"}
-                                or place["id"] not in self.n.PRESET_IDS or not self.n._valid_name(place["name"])):
-                            raise ValueError()
         with self.actions, self.lock:
             if refused and service not in self.servers:
                 raise ValueError()
@@ -569,12 +452,6 @@ class LightsFake:
                         self.controller.stop(self.controller.settings["end"])
                 with self.controller.lock:
                     self.controller.lamps.update(lamps)
-            else:
-                for hub, light in lights.items():
-                    self.lights[hub].update(light)
-                if "presets" in state:
-                    with self.n._preset_transaction():
-                        self.n._atomic_json(self.n.PRESET_FILE, state["presets"])
             if value.get("clear_queue"):
                 self.queues[service].clear()
             if refused:
@@ -587,7 +464,7 @@ class LightsFake:
 
     def snapshot(self):
         with self.lock:
-            return {"farbspiel": self.controller.status(), "nachtlicht": copy.deepcopy(self.lights),
+            return {"farbspiel": self.controller.status(),
                     "queues": {service: list(queue) for service, queue in self.queues.items()}}
 
     def close(self):
@@ -609,17 +486,7 @@ class LightsFake:
             self.controller.closing = True
         self.controller.wake.set()
         self.controller.thread.join(timeout=3)
-        with self.n._tone_lock:
-            timers = list(self.n._tone_timers.values())
-            self.n._tone_timers.clear()
-        for timer in timers:
-            timer.cancel()
-            timer.join(timeout=2)
         self.temporary.cleanup()
-
-
-class StreamCut(Exception):
-    """Caught by the real dispatcher; the fake suppresses its final reply."""
 
 
 class Control(BaseHTTPRequestHandler):
@@ -717,10 +584,10 @@ def main(argv=None):
             if watcher is not None:
                 watcher.join(timeout=1)
         if fake.failure:
-            print("lights-host lights fake: " + fake.failure, file=sys.stderr)
+            print("lightycon fake: " + fake.failure, file=sys.stderr)
             return 2
     except (OSError, ValueError):
-        print("lights-host lights fake: refused environment, configuration or listener", file=sys.stderr)
+        print("lightycon fake: refused environment, configuration or listener", file=sys.stderr)
         return 2
     return 0
 

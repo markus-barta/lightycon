@@ -24,12 +24,12 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("farbspiel", ROOT / "hosts/lights-host/farbspiel.py")
+SPEC = importlib.util.spec_from_file_location("farbspiel", ROOT / "service/farbspiel.py")
 f = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(f)
 FIXTURE = b'<!doctype html><title>Farbspiel</title><style>body{color:red}</style><script>void 0;</script>'
 SCENE = b'export function createLampScene() {}'
-BUNDLE_SPEC = importlib.util.spec_from_file_location("bundle_check", ROOT / "hosts/lights-host/farbspiel-bundle-check.py")
+BUNDLE_SPEC = importlib.util.spec_from_file_location("bundle_check", ROOT / "service/farbspiel-bundle-check.py")
 bundle_check = importlib.util.module_from_spec(BUNDLE_SPEC)
 BUNDLE_SPEC.loader.exec_module(bundle_check)
 
@@ -261,7 +261,7 @@ class BundleTests(unittest.TestCase):
                 (root / "meta.json").write_text(json.dumps({
                     "outputs": {"bundle.js": dict(bytes=len(body), imports=[], exports=["createLampScene"])},
                 }))
-                result = subprocess.run([sys.executable, str(ROOT / "hosts/lights-host/farbspiel-bundle-check.py")],
+                result = subprocess.run([sys.executable, str(ROOT / "service/farbspiel-bundle-check.py")],
                                         cwd=root, capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
@@ -2000,9 +2000,85 @@ class ControllerTests(unittest.TestCase):
                                       program="party", round=8, brightness=5 + 99 % 96, offset=180))
 
 
+class RuntimeOptionsTests(unittest.TestCase):
+    def test_defaults_are_loopback_and_generic(self):
+        options = f.runtime_options({})
+        self.assertEqual(options["addresses"], ("127.0.0.1",))
+        self.assertEqual(options["hosts"], frozenset(("127.0.0.1", "127.0.0.1:8766", "localhost", "localhost:8766")))
+        self.assertEqual(tuple(map(str, options["networks"])), ("127.0.0.0/8", "::1/128"))
+        self.assertIsNone(options["mqtt_host"])
+        self.assertEqual(options["mqtt_port"], 1883)
+        self.assertEqual(options["topics"], {"up": "z2m/example/light/pendant-up", "down": "z2m/example/light/pendant-down"})
+        with mock.patch.object(f, "NETWORKS", options["networks"]):
+            for peer in ("192.0.2.10", "198.51.100.77", "203.0.113.8"):
+                self.assertFalse(f.allowed_peer(peer))
+
+    def test_explicit_options_keep_boundary_checks(self):
+        options = f.runtime_options({
+            "FARBSPIEL_LISTEN_ADDRESSES": "127.0.0.1,192.0.2.10", "FARBSPIEL_PORT": "9876",
+            "FARBSPIEL_ALLOWED_HOSTS": "lights.example.invalid,192.0.2.10:9876",
+            "FARBSPIEL_ALLOWED_NETWORKS": "127.0.0.0/8,192.0.2.0/24",
+            "FARBSPIEL_MQTT_HOST": "broker.example.invalid", "FARBSPIEL_MQTT_PORT": "1884",
+            "FARBSPIEL_TOPIC_UP": "z2m/example/light/upper", "FARBSPIEL_TOPIC_DOWN": "z2m/example/light/lower",
+            "FARBSPIEL_STATE_DIRECTORY": "/tmp/controller-state",
+            "FARBSPIEL_MQTT_CREDENTIALS_FILE": "/tmp/controller-credentials"})
+        self.assertEqual(options["addresses"], ("127.0.0.1", "192.0.2.10"))
+        self.assertEqual((options["port"], options["mqtt_port"]), (9876, 1884))
+        self.assertEqual(options["mqtt_host"], "broker.example.invalid")
+        self.assertEqual(options["state_dir"], Path("/tmp/controller-state"))
+        self.assertEqual(options["credentials_file"], Path("/tmp/controller-credentials"))
+        self.assertEqual(options["topics"], {"up": "z2m/example/light/upper", "down": "z2m/example/light/lower"})
+        with mock.patch.multiple(f, NETWORKS=options["networks"], ALLOWED_HOSTS=options["hosts"]):
+            self.assertTrue(f.allowed_peer("192.0.2.99"))
+            self.assertFalse(f.allowed_peer("198.51.100.99"))
+            from email.message import Message
+            headers = Message()
+            headers["Host"] = "lights.example.invalid:9876"
+            headers["Origin"] = "http://lights.example.invalid:9876"
+            self.assertTrue(f.allowed_request(headers))
+            headers.replace_header("Origin", "http://lights.example.invalid")
+            self.assertFalse(f.allowed_request(headers))
+
+    def test_bad_options_fail_before_file_or_device_access(self):
+        cases = {
+            "FARBSPIEL_LISTEN_ADDRESSES": ("", "localhost", "::1", "127.0.0.1,", "127.0.0.1,127.0.0.1"),
+            "FARBSPIEL_PORT": ("0", "65536", "-1", "8.0", ""),
+            "FARBSPIEL_ALLOWED_HOSTS": ("", "*", "http://localhost", "localhost:0", "localhost:65536", "localhost/path"),
+            "FARBSPIEL_ALLOWED_NETWORKS": ("", "localhost", "192.0.2.1/24"),
+            "FARBSPIEL_MQTT_HOST": ("", "0.0.0.0", "broker:1883", "bad/name"),
+            "FARBSPIEL_MQTT_PORT": ("0", "65536", ""),
+            "FARBSPIEL_TOPIC_UP": ("", "bad/+", "bad/#", "bad/\n", "bad/", "z2m/example/light/pendant-down"),
+            "FARBSPIEL_STATE_DIRECTORY": ("", "relative"),
+            "FARBSPIEL_MQTT_CREDENTIALS_FILE": ("", "relative"),
+        }
+        for key, values in cases.items():
+            for value in values:
+                with self.subTest(key=key, value=value), mock.patch.dict(os.environ, {key: value}, clear=True), \
+                        mock.patch.object(f, "load_page") as page, mock.patch.object(f, "MQTT") as mqtt:
+                    with self.assertRaises(ValueError):
+                        f.serve()
+                    page.assert_not_called()
+                    mqtt.assert_not_called()
+
+    def test_checkout_assets_need_no_deployment_environment(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            page, csp = f.load_page()
+            self.assertEqual(page, (ROOT / "service/farbspiel-page.html").read_bytes())
+            self.assertIn("script-src 'sha256-", csp)
+            self.assertEqual(f.load_scene(), (None, None))
+
+
 class CredentialTests(unittest.TestCase):
+    def test_explicit_broker_configuration_replaces_file_host(self):
+        text = "MQTT_HOST=127.0.0.1\nMQTT_USER=fixture\nMQTT_PASS=fixture"
+        for host in ("192.0.2.10", "broker.example.invalid", "::1"):
+            self.assertEqual(f.credentials(text, host), (host, "fixture", "fixture"))
+        for host in ("", "0.0.0.0", "::", "224.0.0.1", "broker:1883", "bad/name", "-bad"):
+            with self.subTest(host=host), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(ValueError):
+                f.credentials(text, host)
+
     def test_shell_env_parser_does_not_execute_or_expand(self):
-        for host in ("localhost", "127.0.0.1", "127.5.6.7", "::1", "192.0.2.10"):
+        for host in ("localhost", "127.0.0.1", "127.5.6.7", "::1"):
             value = f.credentials('# comment\n\nexport MQTT_USER=fixture # comment\nMQTT_PASS=\'$(false) `false` $VAR\'\nMQTT_HOST="' + host + '"\n')
             self.assertEqual(value, (host, "fixture", "$(false) `false` $VAR"))
         self.assertEqual(f.credentials('MQTT_USER="fixture user"\nMQTT_PASS=fixture-pass')[0], "127.0.0.1")
@@ -2010,7 +2086,7 @@ class CredentialTests(unittest.TestCase):
     def test_bad_credentials_have_fixed_error_without_values(self):
         for text in ("", "MQTT_USER=x", 'MQTT_USER=x\nMQTT_PASS="broken',
                      *('MQTT_USER=fixture\nMQTT_PASS=sensitive-fixture\nMQTT_HOST=' + host
-                       for host in ("192.0.2.12", "example.invalid", "0.0.0.0", "100.64.0.77", "127.0.0.1:1883"))):
+                       for host in ("192.0.2.12", "example.invalid", "0.0.0.0", "198.51.100.77", "127.0.0.1:1883"))):
             with self.subTest(text=text), contextlib.redirect_stderr(io.StringIO()) as logs:
                 with self.assertRaisesRegex(ValueError, "^farbspiel: credential configuration invalid$"):
                     f.credentials(text)
@@ -2122,6 +2198,10 @@ class HTTPTests(unittest.TestCase):
         cls.directory.cleanup()
 
     def setUp(self):
+        networks = tuple(map(f.ipaddress.ip_network, ("127.0.0.0/8", "::1/128", "192.0.2.0/24", "198.51.100.0/24")))
+        self.network_patch = mock.patch.object(f, "NETWORKS", networks)
+        self.network_patch.start()
+        self.addCleanup(self.network_patch.stop)
         self.clock = Clock()
         self.client = Client(self.clock)
         self.controller = f.Controller(self.client, self.root, self.clock)
@@ -2280,7 +2360,7 @@ class HTTPTests(unittest.TestCase):
         code, headers, body = self.request()
         self.assertEqual(code, 200)
         self.assertEqual(set(json.loads(body)), {"running", "started_at", "ends_at", "server_time", "last_end", "settings", "now", "lamps", "mqtt", "programs"})
-        page = ROOT / "hosts/lights-host/farbspiel-page.html"
+        page = ROOT / "service/farbspiel-page.html"
         if page.exists():
             import re
             raw, csp = f.load_page(page)
@@ -2420,9 +2500,9 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.post("/api/start", {})[0], 200)
 
     def test_scene_path_security_guards_and_methods(self):
-        for peer in ("127.0.0.1", "192.0.2.99", "100.64.50.3"):
+        for peer in ("127.0.0.1", "192.0.2.99", "198.51.100.3"):
             self.assertEqual(self.request(path="/scene.js", peer=peer)[0], 200)
-        for peer in ("8.8.8.8", "203.0.113.1", "::ffff:192.0.2.2"):
+        for peer in ("203.0.113.9", "203.0.113.1", "::ffff:192.0.2.2"):
             self.assertEqual(self.request(path="/scene.js", peer=peer)[0], 403)
         invalid = [[], [("Host", "evil.invalid")], [("Host", "localhost:80")],
                    [("Host", "localhost:8766"), ("Host", "localhost:8766")]]
@@ -2482,9 +2562,9 @@ class HTTPTests(unittest.TestCase):
         read.assert_called_once_with(Path(configured), "rb")
 
     def test_allowed_and_refused_peers(self):
-        for peer in ("127.0.0.1", "::1", "192.0.2.99", "100.64.50.3"):
+        for peer in ("127.0.0.1", "::1", "192.0.2.99", "198.51.100.3"):
             self.assertTrue(f.allowed_peer(peer))
-        for peer in ("8.8.8.8", "203.0.113.1", "100.128.0.1", "invalid", "::ffff:192.0.2.2"):
+        for peer in ("203.0.113.9", "203.0.113.1", "203.0.113.11", "invalid", "::ffff:192.0.2.2"):
             self.assertFalse(f.allowed_peer(peer))
         with mock.patch.object(f, "allowed_peer", return_value=False):
             self.assertEqual(self.request()[0], 403)
@@ -2586,7 +2666,7 @@ class HTTPTests(unittest.TestCase):
 
     def test_all_program_log_calls_are_literals_and_errors_never_echo_input(self):
         import ast
-        tree = ast.parse((ROOT / "hosts/lights-host/farbspiel.py").read_text())
+        tree = ast.parse((ROOT / "service/farbspiel.py").read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "log":
                 self.assertIsInstance(node.args[0], ast.Constant)
@@ -2602,32 +2682,43 @@ class HTTPTests(unittest.TestCase):
                 self.assertEqual(f.main(), 1)
         self.assertEqual(logs.getvalue(), "farbspiel: startup failed; check service configuration\n")
 
-    def serve_fixture(self, scene):
+    def serve_fixture(self, scene, overrides=None):
         callbacks = {}
         stop, client, controller = mock.Mock(), mock.Mock(), mock.Mock()
         stop.wait.side_effect = lambda: callbacks[f.signal.SIGTERM](f.signal.SIGTERM, None)
-        servers = [mock.MagicMock() for _ in f.ADDRESSES]
-        for server in servers:
-            server.__enter__.return_value = server
         configuration = dict(CREDENTIALS_DIRECTORY="/ignored/fixture", FARBSPIEL_PORT="8766",
                              FARBSPIEL_LISTEN_ADDRESSES=",".join(f.ADDRESSES))
-        with mock.patch.dict(os.environ, configuration), \
+        configuration.update(overrides or {})
+        options = f.runtime_options(configuration)
+        servers = [mock.MagicMock() for _ in options["addresses"]]
+        for server in servers:
+            server.__enter__.return_value = server
+        with mock.patch.dict(os.environ, configuration, clear=True), \
+                mock.patch.multiple(f, TOPICS=f.TOPICS, ALLOWED_HOSTS=f.ALLOWED_HOSTS, NETWORKS=f.NETWORKS), \
                 mock.patch.object(f, "load_page", return_value=(FIXTURE, "fixture-csp")), \
                 mock.patch.object(f, "load_scene", return_value=scene) as load_scene, \
                 mock.patch.object(Path, "read_text", autospec=True,
                                   return_value="MQTT_USER=fixture\nMQTT_PASS=fixture") as read, \
-                mock.patch.object(f, "MQTT", return_value=SimpleNamespace(client=client, controller=controller)), \
+                mock.patch.object(f, "MQTT", return_value=SimpleNamespace(client=client, controller=controller)) as mqtt, \
+                mock.patch.object(f, "Controller") as make_controller, \
                 mock.patch.object(f, "Server", side_effect=servers) as constructor, \
                 mock.patch.object(f.threading, "Thread") as thread, \
                 mock.patch.object(f.threading, "Event", return_value=stop), \
                 mock.patch.object(f.signal, "signal", side_effect=lambda sig, handler: callbacks.update({sig: handler})), \
                 contextlib.redirect_stderr(io.StringIO()) as logs:
             f.serve()
-        read.assert_called_once_with(Path("/run/credentials/farbspiel.service/mqtt"))
+            self.assertEqual((f.TOPICS, f.ALLOWED_HOSTS, f.NETWORKS),
+                             (options["topics"], options["hosts"], options["networks"]))
+            self.assertEqual(mqtt.call_args.args[0], (options["mqtt_host"] or "127.0.0.1", "fixture", "fixture"))
+            self.assertEqual(mqtt.call_args.kwargs, {"port": options["mqtt_port"]})
+            mqtt.call_args.args[1](client)
+            make_controller.assert_called_once_with(client, options["state_dir"])
+        read.assert_called_once_with(options["credentials_file"])
         load_scene.assert_called_once_with()
         self.assertIn(f.signal.SIGTERM, callbacks)
         stop.set.assert_called_once()
-        self.assertEqual(constructor.call_args_list, [mock.call((address, 8766), f.Handler) for address in f.ADDRESSES])
+        self.assertEqual(constructor.call_args_list, [mock.call((address, options["port"]), f.Handler)
+                                                     for address in options["addresses"]])
         self.assertEqual(thread.call_args_list, [mock.call(target=server.serve_forever, daemon=True)
                                                  for server in servers])
         controller.shutdown.assert_called_once()
@@ -2645,11 +2736,21 @@ class HTTPTests(unittest.TestCase):
     def test_scene_loaded_once_and_shared_by_all_listeners(self):
         self.serve_fixture((SCENE, '"' + hashlib.sha256(SCENE).hexdigest() + '"'))
 
+    def test_serve_uses_explicit_deployment_configuration(self):
+        self.serve_fixture((None, None), {
+            "FARBSPIEL_LISTEN_ADDRESSES": "127.0.0.1,192.0.2.10", "FARBSPIEL_PORT": "9876",
+            "FARBSPIEL_ALLOWED_HOSTS": "lights.example.invalid",
+            "FARBSPIEL_ALLOWED_NETWORKS": "127.0.0.0/8,192.0.2.0/24",
+            "FARBSPIEL_MQTT_HOST": "broker.example.invalid", "FARBSPIEL_MQTT_PORT": "1884",
+            "FARBSPIEL_TOPIC_UP": "z2m/example/light/upper", "FARBSPIEL_TOPIC_DOWN": "z2m/example/light/lower",
+            "FARBSPIEL_STATE_DIRECTORY": "/tmp/controller-state",
+            "FARBSPIEL_MQTT_CREDENTIALS_FILE": "/tmp/controller-credentials"})
+
     def test_real_loopback_http_when_permitted(self):
         try:
             server = f.Server(("127.0.0.1", 0), f.Handler)
         except PermissionError:
-            if os.environ.get("FARBSPIEL_REQUIRE_LOOPBACK") == "1":
+            if os.environ.get("FARBSPIEL_REQUIRE_LOOPBACK") == "1" or os.environ.get("CI") == "true":
                 raise
             self.skipTest("loopback bind refused by sandbox; in-memory HTTP checks still run")
         server.page, server.csp, server.controller = self.page, self.csp, self.controller

@@ -176,17 +176,85 @@ def valid_programs(programs):
     return True
 
 
-TOPICS = {lamp: "z2m/ez/light/ensis-" + lamp for lamp in ("up", "down")}
+TOPICS = {lamp: "z2m/example/light/pendant-" + lamp for lamp in ("up", "down")}
 COLOUR_KEYS = frozenset(("color", "color_temp", "color_xy", "hue", "saturation", "effect",
                          "scene_recall", "color_temp_step", "color_temp_move", "hue_step", "hue_move"))
 LOOKS = {"warm": dict(state="ON", brightness=200, color_temp=427, transition=2),
          "off": dict(state="OFF", transition=2)}
-ADDRESSES = ("127.0.0.1", "192.0.2.10", "100.64.0.77")
+ADDRESSES = ("127.0.0.1",)
 ALLOWED_HOSTS = frozenset(host + suffix
-                          for host in (*ADDRESSES, "localhost", "lights-host", "lights.home.arpa")
+                          for host in (*ADDRESSES, "localhost")
                           for suffix in ("", ":8766"))
-NETWORKS = tuple(map(ipaddress.ip_network,
-                     ("127.0.0.0/8", "::1/128", "192.0.2.0/24", "100.64.0.0/10")))
+NETWORKS = tuple(map(ipaddress.ip_network, ("127.0.0.0/8", "::1/128")))
+
+
+def runtime_options(environ=None):
+    """Validate deployment options before opening files or starting devices."""
+    source = os.environ if environ is None else environ
+
+    def items(name, default):
+        values = tuple(value.strip() for value in source.get(name, default).split(","))
+        if not values or any(not value for value in values):
+            raise ValueError()
+        return values
+
+    def port(name, default):
+        value = source.get(name, default)
+        if not re.fullmatch(r"[0-9]{1,5}", value) or not 1 <= int(value) <= 65535:
+            raise ValueError()
+        return int(value)
+
+    addresses = items("FARBSPIEL_LISTEN_ADDRESSES", "127.0.0.1")
+    if any(ipaddress.ip_address(address).version != 4 for address in addresses):
+        raise ValueError()
+    if len(set(addresses)) != len(addresses):
+        raise ValueError()
+    http_port = port("FARBSPIEL_PORT", "8766")
+    hosts = items("FARBSPIEL_ALLOWED_HOSTS", "127.0.0.1,localhost")
+    allowed_hosts = set()
+    for host in hosts:
+        host = host.lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?", host):
+            raise ValueError()
+        if ":" in host:
+            if not 1 <= int(host.rsplit(":", 1)[1]) <= 65535:
+                raise ValueError()
+            allowed_hosts.add(host)
+        else:
+            allowed_hosts.update((host, host + ":" + str(http_port)))
+    networks = tuple(ipaddress.ip_network(value) for value in
+                     items("FARBSPIEL_ALLOWED_NETWORKS", "127.0.0.0/8,::1/128"))
+    topics = {lamp: source.get("FARBSPIEL_TOPIC_" + lamp.upper(),
+                              "z2m/example/light/pendant-" + lamp) for lamp in ("up", "down")}
+    if (len(set(topics.values())) != 2 or any(
+            not topic or len(topic.encode()) > 512 or topic.endswith("/")
+            or re.search(r"[\x00-\x1f\x7f+#]", topic) for topic in topics.values())):
+        raise ValueError()
+    broker = source.get("FARBSPIEL_MQTT_HOST")
+    if broker is not None:
+        valid_broker_host(broker)
+    paths = {key: Path(source.get(name, default)) for key, name, default in (
+        ("credentials_file", "FARBSPIEL_MQTT_CREDENTIALS_FILE", "/run/credentials/farbspiel.service/mqtt"),
+        ("state_dir", "FARBSPIEL_STATE_DIRECTORY", "/var/lib/farbspiel"))}
+    if any(not path.is_absolute() for path in paths.values()):
+        raise ValueError()
+    return dict(addresses=addresses, port=http_port, hosts=frozenset(allowed_hosts),
+                networks=networks, topics=topics, mqtt_host=broker,
+                mqtt_port=port("FARBSPIEL_MQTT_PORT", "1883"), **paths)
+
+
+def valid_broker_host(host):
+    if not isinstance(host, str) or not host:
+        raise ValueError()
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        if (len(host) > 253 or not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                                       for label in host.split("."))):
+            raise ValueError() from None
+    else:
+        if address.is_unspecified or address.is_multicast:
+            raise ValueError()
 
 
 def log(message):
@@ -297,7 +365,7 @@ def credential_value(value):
     return parts[0]
 
 
-def credentials(text):
+def credentials(text, broker_host=None):
     values = {}
     try:
         for line in text.splitlines():
@@ -311,10 +379,10 @@ def credentials(text):
             if not sep or key not in ("MQTT_HOST", "MQTT_USER", "MQTT_PASS"):
                 continue
             values[key] = credential_value(value)
-        host = values.get("MQTT_HOST", "127.0.0.1")
-        if host != "localhost":
-            address = ipaddress.ip_address(host)
-            if not (address.is_loopback or address == ipaddress.ip_address("192.0.2.10")):
+        host = broker_host if broker_host is not None else values.get("MQTT_HOST", "127.0.0.1")
+        valid_broker_host(host)
+        if broker_host is None and host != "localhost":
+            if not ipaddress.ip_address(host).is_loopback:
                 raise ValueError()
         if not values.get("MQTT_USER") or not values.get("MQTT_PASS"):
             raise ValueError()
@@ -871,7 +939,7 @@ class Controller:
 
 class MQTT:
     """MQTT v5 and accepted noLocal subscriptions are prerequisites for play."""
-    def __init__(self, auth, controller_factory, mqtt_module=None):
+    def __init__(self, auth, controller_factory, mqtt_module=None, port=1883):
         if mqtt_module is None:
             import paho.mqtt.client as mqtt_module
         mqtt = mqtt_module
@@ -889,7 +957,7 @@ class MQTT:
         self.client.on_subscribe = self.on_subscribe
         self.client.on_disconnect = lambda *args: self.controller.connection(False)
         self.client.on_message = lambda client, userdata, msg: self.controller.message(msg.topic, msg.payload, msg.retain)
-        self.client.connect_async(auth[0], port=1883, keepalive=30, clean_start=True)
+        self.client.connect_async(auth[0], port=port, keepalive=30, clean_start=True)
 
     def on_connect(self, client, userdata, flags, reason, properties):
         self.controller.connection(False)
@@ -916,6 +984,8 @@ class MQTT:
 
 def load_page(path=None):
     if path is None:
+        if "FARBSPIEL_PAGE_FILE" not in os.environ:
+            return load_page(Path(__file__).with_name("farbspiel-page.html"))
         configured = os.environ.get("FARBSPIEL_PAGE_FILE", "")
         normalized = os.path.normpath(configured)
         if not normalized.startswith("/nix/store/"):
@@ -936,6 +1006,10 @@ def load_page(path=None):
 
 def load_scene(path=None):
     if path is None:
+        if "FARBSPIEL_SCENE_FILE" not in os.environ:
+            # The checkout contains the source module; production supplies a
+            # checked, self-contained bundle through the store-path option.
+            return None, None
         configured = os.environ.get("FARBSPIEL_SCENE_FILE", "")
         normalized = os.path.normpath(configured)
         if not normalized.startswith("/nix/store/"):
@@ -1122,19 +1196,19 @@ class Server(ThreadingHTTPServer):
 
 
 def serve():
+    global TOPICS, ALLOWED_HOSTS, NETWORKS
+    options = runtime_options()
+    TOPICS, ALLOWED_HOSTS, NETWORKS = options["topics"], options["hosts"], options["networks"]
     page, csp = load_page()
     scene, scene_etag = load_scene()
-    auth = credentials(Path("/run/credentials/farbspiel.service/mqtt").read_text())
-    addresses = os.environ.get("FARBSPIEL_LISTEN_ADDRESSES", ",".join(ADDRESSES)).split(",")
-    if tuple(addresses) != ADDRESSES or os.environ.get("FARBSPIEL_PORT", "8766") != "8766":
-        raise ValueError()
-    state_dir = Path("/var/lib/farbspiel")
-    mqtt = MQTT(auth, lambda client: Controller(client, state_dir))
+    auth = credentials(options["credentials_file"].read_text(), options["mqtt_host"])
+    mqtt = MQTT(auth, lambda client: Controller(client, options["state_dir"]), port=options["mqtt_port"])
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *args: stop.set())
     with ExitStack() as stack:
-        servers = [stack.enter_context(Server((address, 8766), Handler)) for address in addresses]
+        servers = [stack.enter_context(Server((address, options["port"]), Handler))
+                   for address in options["addresses"]]
         for server in servers:
             server.controller, server.page, server.csp = mqtt.controller, page, csp
             server.scene, server.scene_etag = scene, scene_etag

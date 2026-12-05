@@ -1,7 +1,7 @@
 """OPS-815: dependency-free handler checks and the same outcomes over real TCP.
 
 Only real-socket tests may skip, and only on bind EPERM/EACCES outside CI.
-HSB1_LIGHTS_REQUIRE_LOOPBACK=1 makes a refused bind a failure.
+LIGHTS_FAKE_REQUIRE_LOOPBACK=1 makes a refused bind a failure.
 """
 
 import ast
@@ -26,7 +26,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tests/fakes/lights_fake.py"
-SPEC = importlib.util.spec_from_file_location("hsb1_lights_fake", SCRIPT)
+SPEC = importlib.util.spec_from_file_location("lights_fake", SCRIPT)
 lights = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(lights)
 
@@ -93,53 +93,6 @@ HTTP_CONTRACT = {
         ("HEAD", "/", (), None, 501, "application/json", None),
         ("PUT", "/", (), None, 501, "application/json", None),
     ],
-    "nachtlicht": [
-        ("GET", "/", (), None, 200, "text/html; charset=utf-8", None),
-        ("POST", "/", (), None, 405, "text/plain; charset=utf-8", "GET"),
-        ("GET", "/get?hub=plug", (), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/get?hub=plug", (), None, 405, "text/plain; charset=utf-8", "GET"),
-        ("GET", "/presets", (), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/presets", (), None, 405, "text/plain; charset=utf-8", "GET"),
-        ("GET", "/config", (), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/config", (), None, 405, "text/plain; charset=utf-8", "GET"),
-        ("GET", "/signal?hub=round", (), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/signal?hub=round", (), None, 405, "text/plain; charset=utf-8", "GET"),
-        ("GET", "/set?hub=plug&rgb=123456&bri=1", (), None, 403, "text/html;charset=utf-8", None),
-        ("GET", "/set?hub=plug&rgb=123456&bri=1", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/set?hub=plug&rgb=123456&bri=1", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("GET", "/tone?hub=plug&id=0&vol=0", (), None, 403, "text/html;charset=utf-8", None),
-        ("GET", "/tone?hub=plug&id=0&vol=0", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/tone?hub=plug&id=0&vol=0", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("GET", "/stop?hub=plug", (), None, 403, "text/html;charset=utf-8", None),
-        ("GET", "/stop?hub=plug", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/stop?hub=plug", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("GET", "/preset?hub=plug&id=nacht&name=Test", (), None, 403, "text/html;charset=utf-8", None),
-        ("GET", "/preset?hub=plug&id=nacht&name=Test", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/preset?hub=plug&id=nacht&name=Test", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("GET", "/apply?hub=plug&preset=nacht", (), None, 403, "text/html;charset=utf-8", None),
-        ("GET", "/apply?hub=plug&preset=nacht", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/apply?hub=plug&preset=nacht", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("GET", "/settings?hub=plug", (), None, 403, "text/html;charset=utf-8", None),
-        ("GET", "/settings?hub=plug", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/settings?hub=plug", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("GET", "/seen?hub=plug", (), None, 403, "text/html;charset=utf-8", None),
-        ("GET", "/seen?hub=plug", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/seen?hub=plug", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("GET", "/signal-test?hub=plug&rule=idle", (), None, 403, "text/html;charset=utf-8", None),
-        ("GET", "/signal-test?hub=plug&rule=idle", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("POST", "/signal-test?hub=plug&rule=idle", (("X-Nightlight", "1"),), None, 200, "application/json; charset=utf-8", None),
-        ("GET", "/desk", (("X-Nightlight", "1"), ("X-Nightlight-Mode", "erwachsen")), None, 403, "text/html;charset=utf-8", None),
-        ("POST", "/desk", (("X-Nightlight", "1"),), b"{}", 403, "text/html;charset=utf-8", None),
-        ("POST", "/desk", (("X-Nightlight", "1"), ("X-Nightlight-Mode", "erwachsen")), b"{}", 400, "application/json; charset=utf-8", None),
-        ("POST", "/desk", (("X-Nightlight", "1"), ("X-Nightlight-Mode", "erwachsen"), ("Content-Type", "application/json")), b'{"hub":"plug"}', 400, "application/json; charset=utf-8", None),
-        ("GET", "/desk-test", (("X-Nightlight", "1"),), None, 403, "text/html;charset=utf-8", None),
-        ("POST", "/desk-test", (("X-Nightlight", "1"),), b"{}", 403, "text/html;charset=utf-8", None),
-        ("POST", "/desk-test", (("X-Nightlight", "1"), ("X-Nightlight-Mode", "erwachsen"), ("Content-Type", "application/json")), b'{"hub":"plug"}', 400, "application/json; charset=utf-8", None),
-        ("GET", "/", (("Host", "lights.home.arpa:8765"),), None, 200, "text/html; charset=utf-8", None),
-        ("OPTIONS", "/", (), None, 403, "text/html;charset=utf-8", None),
-        ("HEAD", "/", (), None, 501, "text/html;charset=utf-8", None),
-        ("PUT", "/", (), None, 501, "text/html;charset=utf-8", None),
-    ],
 }
 
 
@@ -187,8 +140,8 @@ def check_cli_lifecycle(case, command, *, check_ports):
                 if not line:
                     case.fail(f"{shutdown}: fake exited before startup JSON: " + process.stderr.read().decode())
                 ports = json.loads(line)
-                case.assertEqual(set(ports), {"farbspiel", "nachtlicht", "control"})
-                case.assertEqual(len(set(ports.values())), 3)
+                case.assertEqual(set(ports), {"farbspiel", "control"})
+                case.assertEqual(len(set(ports.values())), 2)
                 case.assertIsNone(process.poll())
                 if shutdown == "SIGTERM":
                     process.terminate()
@@ -243,7 +196,7 @@ class Requests:
 
 class Outcomes(Requests):
     def test_farbspiel_catalogue_and_validation_match_shipped_service(self):
-        spec = importlib.util.spec_from_file_location("catalogue_reference", ROOT / "hosts/lights-host/farbspiel.py")
+        spec = importlib.util.spec_from_file_location("catalogue_reference", ROOT / "service/farbspiel.py")
         real = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(real)
         code, result = self.json_request("farbspiel", "/api/status")
@@ -285,8 +238,7 @@ class Outcomes(Requests):
 
     def test_pages_and_status_send_no_device_commands(self):
         self.control("farbspiel", clear_calls=True)
-        for service, paths in (("farbspiel", ["/", "/api/status", "/scene.js"]),
-                               ("nachtlicht", ["/", "/presets", "/config", "/signal?hub=round"])):
+        for service, paths in (("farbspiel", ["/", "/api/status", "/scene.js"]),):
             for path in paths:
                 status, _, _ = self.send(service, path)
                 self.assertEqual(status, 404 if path == "/scene.js" else 200)
@@ -295,9 +247,7 @@ class Outcomes(Requests):
         self.assertEqual(calls["device_calls"], [])
         self.assertEqual([(c["service"], c["method"], c["path"]) for c in calls["calls"]], [
             ("farbspiel", "GET", "/"), ("farbspiel", "GET", "/api/status"),
-            ("farbspiel", "GET", "/scene.js"), ("nachtlicht", "GET", "/"),
-            ("nachtlicht", "GET", "/presets"), ("nachtlicht", "GET", "/config"),
-            ("nachtlicht", "GET", "/signal?hub=round")])
+            ("farbspiel", "GET", "/scene.js")])
 
     def test_farbspiel_state_settings_start_stop(self):
         self.control("farbspiel", state={"settings": {"brightness": 37}, "lamps": {"up": "online"}})
@@ -387,112 +337,9 @@ class Outcomes(Requests):
         self.assertEqual(self.json_request("farbspiel", "/api/status")[0], 200)
         self.assertGreaterEqual(time.monotonic() - started, .35)
 
-    def test_nachtlicht_light_state_and_real_set(self):
-        self.control("nachtlicht", state={"lights": {"plug": {"rgb": "123456", "bri": 23, "illumination": 7}}})
-        status, result = self.json_request("nachtlicht", "/get?hub=plug")
-        self.assertEqual(status, 200)
-        self.assertEqual((result["rgb"], result["brightness"], result["illumination"]), ("123456", 23, 7))
-        status, result = self.json_request("nachtlicht", "/set?hub=round&rgb=ABCDEF&bri=80", "POST",
-                                          headers=[("X-Nightlight", "1")])
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["brightness"], 50)
-        self.assertTrue(result["capped"])
-        self.assertEqual(self.json_request("nachtlicht", "/get?hub=round")[1]["rgb"], "ABCDEF")
-
-    def test_nachtlicht_presets_use_real_storage_and_apply(self):
-        place = {"id": "nacht", "name": "Test", "rgb": "123456", "bri": 17}
-        self.control("nachtlicht", state={"presets": {"plug": [place]}})
-        self.assertEqual(self.json_request("nachtlicht", "/presets")[1]["presets"]["plug"], [place])
-        result = self.json_request("nachtlicht", "/apply?hub=plug&preset=nacht", "POST",
-                                   headers=[("X-Nightlight", "1")])[1]
-        self.assertTrue(result["ok"])
-        self.assertEqual((result["rgb"], result["brightness"]), ("123456", 17))
-        self.assertTrue(self.fake.n.PRESET_FILE.is_file())
-
-    def test_nachtlicht_hub_busy_device_error_timeout(self):
-        self.queue("nachtlicht", "hub_busy", "device_error", "timeout")
-        responses = [self.json_request("nachtlicht", "/get?hub=plug") for _ in range(3)]
-        self.assertTrue(all(status == 200 and result["ok"] is False for status, result in responses))
-        self.assertEqual(responses[0][1]["code"], "hub_busy")
-        self.assertEqual(responses[1][1]["error"], self.fake.n.error_response(self.fake.n.DeviceError())["error"])
-        self.assertEqual(responses[2][1]["code"], "hub_unavailable")
-        self.assertEqual(responses[2][1]["attempts"], self.fake.n.ATTEMPTS)
-        self.assertTrue(self.json_request("nachtlicht", "/get?hub=plug")[1]["ok"])
-
-    def test_nachtlicht_slow_reply(self):
-        self.queue("nachtlicht", {"outcome": "slow_reply", "seconds": .5})
-        started = time.monotonic()
-        self.assertTrue(self.json_request("nachtlicht", "/get?hub=plug")[1]["ok"])
-        self.assertGreaterEqual(time.monotonic() - started, .35)
-
-    def test_nachtlicht_slow_ndjson_and_stream_cut(self):
-        for outcome in ("slow_ndjson", "stream_cut"):
-            self.queue("nachtlicht", {"outcome": outcome, "seconds": .02})
-            started = time.monotonic()
-            status, headers, body = self.send("nachtlicht", "/get?hub=plug",
-                                               headers=[("Accept", "application/x-ndjson")])
-            self.assertEqual(status, 200)
-            self.assertTrue(headers["Content-Type"].startswith("application/x-ndjson"))
-            self.assertGreaterEqual(time.monotonic() - started, .075)
-            lines = body.splitlines()
-            self.assertEqual([json.loads(line)["progress"] for line in lines[:-1]], [1, 2, 3, 4])
-            if outcome == "slow_ndjson":
-                self.assertTrue(body.endswith(b"\n"))
-                self.assertTrue(json.loads(lines[-1])["ok"])
-            else:
-                self.assertFalse(body.endswith(b"\n"))
-                with self.assertRaises(json.JSONDecodeError):
-                    json.loads(lines[-1])
-
-    def test_nachtlicht_timeout_ndjson_keeps_progress_and_final_verdict(self):
-        self.queue("nachtlicht", {"outcome": "timeout", "seconds": .15})
-        started = time.monotonic()
-        status, _, body = self.send("nachtlicht", "/get?hub=plug", headers=[("Accept", "application/x-ndjson")])
-        self.assertEqual(status, 200)
-        lines = [json.loads(line) for line in body.splitlines()]
-        self.assertEqual([line["progress"] for line in lines[:-1]], [1, 2, 3, 4])
-        self.assertEqual(lines[-1]["code"], "hub_unavailable")
-        self.assertGreaterEqual(time.monotonic() - started, .5)
-
-    def test_busy_waits_and_covers_all_valid_hub_scopes(self):
-        paths = ("/get", "/preset?id=nacht&name=Test", "/settings", "/signal", "/seen")
-        for path in paths:
-            self.queue("nachtlicht", {"outcome": "hub_busy", "seconds": .1})
-            target = path + ("&" if "?" in path else "?") + "hub=plug"
-            started = time.monotonic()
-            status, result = self.json_request("nachtlicht", target, headers=[("X-Nightlight", "1")])
-            self.assertEqual((status, result["code"]), (200, "hub_busy"), target)
-            self.assertGreaterEqual(time.monotonic() - started, .08, target)
-        self.queue("nachtlicht", "hub_busy")
-        invalid = self.json_request("nachtlicht", "/get?hub=missing")[1]
-        self.assertNotEqual(invalid.get("code"), "hub_busy")
-        self.assertEqual(len(self.fake.queues["nachtlicht"]), 1)
-
-    def test_stream_cut_waits_for_ndjson_and_can_cut_after_progress_n(self):
-        for count in (1, 2, 3, 4):
-            self.queue("nachtlicht", {"outcome": "stream_cut", "seconds": .02, "after_progress": count})
-            self.assertTrue(self.json_request("nachtlicht", "/get?hub=plug")[1]["ok"])
-            self.assertEqual(len(self.fake.queues["nachtlicht"]), 1)
-            status, _, body = self.send("nachtlicht", "/get?hub=plug", headers=[("Accept", "application/x-ndjson")])
-            self.assertEqual(status, 200)
-            lines = body.splitlines()
-            self.assertEqual([json.loads(line)["progress"] for line in lines[:-1]], list(range(1, count + 1)))
-            self.assertEqual(lines[-1], b'{"progress":')
-            self.assertFalse(self.fake.queues["nachtlicht"])
-
-    def test_set_echo_uses_only_one_delayed_attempt(self):
-        self.queue("nachtlicht", {"outcome": "slow_ndjson", "seconds": .1})
-        with mock.patch.object(self.fake.stop, "wait", wraps=self.fake.stop.wait) as delay:
-            status, _, body = self.send("nachtlicht", "/set?hub=plug&rgb=123456&bri=1", "POST",
-                                       [("X-Nightlight", "1"), ("Accept", "application/x-ndjson")])
-            self.assertEqual(status, 200)
-            self.assertTrue(json.loads(body.splitlines()[-1])["ok"])
-            self.assertEqual(delay.call_args_list, [mock.call(.1)] * 5,
-                             "four command attempts plus one echo, with no second retry loop")
 
     def test_real_guards_reject_before_consuming_faults(self):
-        for service, path, flag in (("farbspiel", "/api/start", "X-Farbspiel"),
-                                     ("nachtlicht", "/set?hub=plug&rgb=123456&bri=5", "X-Nightlight")):
+        for service, path, flag in (("farbspiel", "/api/start", "X-Farbspiel"),):
             self.queue(service, "slow_reply")
             cases = [[], [(flag, "0")], [(flag, "1"), (flag, "1")],
                      [(flag, "1"), ("Host", "example.invalid")],
@@ -503,23 +350,12 @@ class Outcomes(Requests):
                 self.assertEqual(self.send(service, path, "POST", headers, b"{}")[0], 403)
             self.assertEqual(len(self.fake.queues[service]), 1)
 
-    def test_desk_and_desk_test_keep_real_refusal_and_redact_input(self):
-        value = {"hub": "plug", "short": "QA", "name": "Test", "url": "https://example.invalid",
-                 "rgb": "123456", "key": "synthetic-test-only"}
-        for path in ("/desk", "/desk-test"):
-            status, result = self.json_request("nachtlicht", path, "POST", value,
-                                               [("X-Nightlight", "1"), ("X-Nightlight-Mode", "erwachsen")])
-            self.assertEqual(status, 400)
-            self.assertEqual(result["code"], "desk_key_refused")
-            self.assertEqual(self.send("nachtlicht", path, "POST", [("X-Nightlight", "1")], b"{}")[0], 403)
-        calls = self.json_request("control", "/calls")[1]
-        self.assertNotIn(value["key"], json.dumps(calls))
-        self.assertFalse(self.fake.n.KEY_DIRECTORY.exists())
 
     def test_calls_capture_safe_headers_body_and_redact_unknown_query(self):
         self.farbspiel("/api/settings", {"brightness": 45}, [("Authorization", "synthetic-test-only"),
                                                                ("Cookie", "synthetic-test-only")])
-        self.send("nachtlicht", "/get?hub=plug&key=synthetic-test-only")
+        self.send("farbspiel", "/api/status?key=synthetic-test-only")
+        self.farbspiel("/api/settings", {"key": "synthetic-test-only"})
         calls = self.json_request("control", "/calls")[1]
         self.assertNotIn("synthetic-test-only", json.dumps(calls))
         call = calls["calls"][0]
@@ -530,8 +366,8 @@ class Outcomes(Requests):
 
     def test_control_rejects_malformed_and_cross_origin_requests(self):
         invalid = [{}, {"service": "missing"}, {"service": "farbspiel", "queue": ["not_an_outcome"]},
-                   {"service": "nachtlicht", "state": {"lights": {"foreign": {"rgb": "123456", "bri": 1}}}},
-                   {"service": "nachtlicht", "state": {"presets": {"plug": [{"id": "nacht"}]}}},
+                   {"service": "farbspiel", "state": {"lamps": {"foreign": "online"}}},
+                   {"service": "farbspiel", "state": {"settings": {"brightness": 101}}},
                    {"service": "farbspiel", "queue": [{"outcome": "slow_reply", "seconds": -1}]}]
         for value in invalid:
             self.assertEqual(self.json_request("control", "/control", "POST", value)[0], 400)
@@ -539,8 +375,7 @@ class Outcomes(Requests):
         self.assertEqual(self.send("control", "/state", headers=[("Host", "example.invalid")])[0], 403)
 
     def test_control_rejects_unused_seconds_and_can_replace_queues(self):
-        for service, outcomes in (("farbspiel", ("stale", "mqtt_disconnected", "foreign_end", "timer_end", "internal_error")),
-                                  ("nachtlicht", ("device_error",))):
+        for service, outcomes in (("farbspiel", ("stale", "mqtt_disconnected", "foreign_end", "timer_end", "internal_error")),):
             for outcome in outcomes:
                 value = {"service": service, "queue": [{"outcome": outcome, "seconds": .1}]}
                 self.assertEqual(self.json_request("control", "/control", "POST", value)[0], 400, outcome)
@@ -561,7 +396,7 @@ class Outcomes(Requests):
         self.assertEqual([s["outcome"] for s in self.fake.queues["farbspiel"]], ["stale"])
 
     def test_literal_http_contract_for_fake_and_bare_handlers(self):
-        for service, handler in (("farbspiel", self.fake.f.Handler), ("nachtlicht", self.fake.n.H)):
+        for service, handler in (("farbspiel", self.fake.f.Handler),):
             with self.subTest(service=service, implementation="fake"):
                 assert_http_contract(self, self.raw, service)
             with self.subTest(service=service, implementation="bare"):
@@ -598,7 +433,7 @@ class SafetyAndContractTests(unittest.TestCase):
 
     def test_loopback_only_before_file_access(self):
         self.assertFalse(lights.LoopbackServer.allow_reuse_port)
-        for address in ("0.0.0.0", "192.0.2.10", "100.64.0.77", "example.invalid", "::", "::1"):
+        for address in ("0.0.0.0", "192.0.2.10", "198.51.100.77", "example.invalid", "::", "::1"):
             with self.subTest(address=address), mock.patch.object(lights.tempfile, "TemporaryDirectory") as temporary:
                 with self.assertRaises(ValueError):
                     lights.LightsFake(bind=address)
@@ -617,20 +452,12 @@ class SafetyAndContractTests(unittest.TestCase):
             fake = lights.LightsFake()
             try:
                 root = Path(fake.temporary.name).resolve()
-                self.assertNotEqual(fake.controller.state_dir, fake.n.STATE_DIRECTORY)
-                for path in (fake.controller.state_dir, fake.n.STATE_DIRECTORY, fake.n.PRESET_FILE,
-                             fake.n.SETTINGS_FILE, fake.n.FEED_FILE, fake.n.KEY_DIRECTORY, Path(fake.n.ID_FILE)):
-                    self.assertTrue(path.resolve().is_relative_to(root))
-                self.assertEqual(fake.n._dev, {})
-                self.assertIsNone(fake.n._engine)
-                with self.assertRaises(RuntimeError):
-                    fake.n.MiIOProtocol.discover("unused")
-                with self.assertRaises(RuntimeError):
-                    fake.n.MiIOProtocol("unused")
-                for entry in (fake.f.MQTT, fake.f.serve, fake.n.serve):
+                self.assertTrue(fake.controller.state_dir.resolve().is_relative_to(root))
+                self.assertEqual(Path(fake.f.__file__), ROOT / "service/farbspiel.py")
+                self.assertEqual(set(fake.handlers), {"farbspiel", "control"})
+                for entry in (fake.f.MQTT, fake.f.serve):
                     with self.assertRaises(RuntimeError):
                         entry()
-                self.assertEqual(set(fake.n.HUBS.values()), {"127.0.0.1"})
             finally:
                 fake.close()
             self.assertFalse(root.exists())
@@ -642,12 +469,8 @@ class SafetyAndContractTests(unittest.TestCase):
             "farbspiel": ({"/", "/scene.js", "/api/status", "/api/settings", "/api/start", "/api/stop"},
                           {"Host", "Origin", "Sec-Fetch-Site", "If-None-Match", "X-Farbspiel", "X-Farbspiel-Op",
                            "Content-Length", "Content-Type", "Transfer-Encoding"}),
-            "nachtlicht": ({"/set", "/get", "/tone", "/stop", "/presets", "/preset", "/apply", "/config",
-                            "/settings", "/signal", "/seen", "/signal-test", "/desk", "/desk-test"},
-                           {"Host", "Origin", "Sec-Fetch-Site", "X-Nightlight", "X-Nightlight-Mode", "Accept",
-                            "Content-Length", "Content-Type", "Transfer-Encoding"}),
         }
-        for service, module, real in (("farbspiel", fake.f, fake.f.Handler), ("nachtlicht", fake.n, fake.n.H)):
+        for service, module, real in (("farbspiel", fake.f, fake.f.Handler),):
             tree = ast.parse(Path(module.__file__).read_text())
             handler = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == real.__name__)
             guard = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "allowed_request")
@@ -661,28 +484,20 @@ class SafetyAndContractTests(unittest.TestCase):
                 self.assertIs(getattr(fake.handlers[service], "do_" + method), getattr(real, "do_" + method))
             dispatch = "handle_api" if service == "farbspiel" else "_handle"
             self.assertIs(getattr(fake.handlers[service], dispatch), getattr(real, dispatch))
-            if service == "nachtlicht":
-                self.assertIs(fake.handlers[service]._dispatch, real._dispatch)
-        self.assertEqual(fake.n.ACTING_ENDPOINTS, frozenset(("/set", "/tone", "/stop", "/preset", "/apply",
-                                                           "/settings", "/seen", "/signal-test", "/desk", "/desk-test")))
         self.assertEqual(fake.f.ALLOWED_HOSTS, frozenset((
             "127.0.0.1", "127.0.0.1:8766", "192.0.2.10", "192.0.2.10:8766",
-            "100.64.0.77", "100.64.0.77:8766", "localhost", "localhost:8766",
+            "localhost", "localhost:8766",
             "lights-host", "lights-host:8766", "lights.home.arpa", "lights.home.arpa:8766")))
-        self.assertEqual(fake.n.ALLOWED_HOSTS, frozenset((
-            "127.0.0.1", "127.0.0.1:8765", "192.0.2.10", "192.0.2.10:8765",
-            "100.64.0.77", "100.64.0.77:8765", "localhost", "localhost:8765",
-            "lights-host", "lights-host:8765", "lights.home.arpa", "lights.home.arpa:8765")))
 
     def test_disallowed_peer_is_rejected_by_real_and_fake_handlers_in_memory(self):
         probe = MemoryHandlerTests()
         probe.setUp()
         self.addCleanup(probe.doCleanups)
-        for service, real in (("farbspiel", probe.fake.f.Handler), ("nachtlicht", probe.fake.n.H)):
-            module = probe.fake.f if service == "farbspiel" else probe.fake.n
+        for service, real in (("farbspiel", probe.fake.f.Handler),):
+            module = probe.fake.f
             self.assertTrue(module.allowed_peer("127.0.0.1"))
             self.assertTrue(module.allowed_peer("::1"))
-            for peer in ("203.0.113.8", "8.8.8.8", "invalid"):
+            for peer in ("203.0.113.8", "203.0.113.9", "invalid"):
                 self.assertFalse(module.allowed_peer(peer), (service, peer))
                 for handler in (None, real):
                     self.assertEqual(probe.raw(service, request_bytes("GET", "/"), handler, peer)[0], 403)
@@ -713,38 +528,25 @@ class SafetyAndContractTests(unittest.TestCase):
             ("farbspiel", "GET start", 'if self.path == "/":', 'if self.path == "/api/start":'),
             ("farbspiel", "required header", 'get_all("X-Farbspiel", [])', 'get_all("X-Changed", [])'),
             ("farbspiel", "content type", 'else "application/json")', 'else "text/plain")'),
-            ("farbspiel", "host list", '"lights.home.arpa"', '"changed.invalid"'),
-            ("nachtlicht", "route", 'url.path == "/get":', 'url.path == "/changed":'),
-            ("nachtlicht", "POST get", 'elif self.command != "GET":', 'elif self.command not in ("GET", "POST"):'),
-            ("nachtlicht", "acting GET", 'if self.headers.get_all("X-Nightlight", []) != ["1"]:',
-             'if self.command != "POST" or self.headers.get_all("X-Nightlight", []) != ["1"]:'),
-            ("nachtlicht", "required header", 'get_all("X-Nightlight", [])', 'get_all("X-Changed", [])'),
-            ("nachtlicht", "tone .get header", 'elif url.path == "/tone":',
-             'elif url.path == "/tone" and self.headers.get("X-New") == "1":'),
-            ("nachtlicht", "preset .get header", 'elif url.path == "/preset":',
-             'elif url.path == "/preset" and self.headers.get("X-New") == "1":'),
-            ("nachtlicht", "settings .get header", 'elif url.path == "/settings":',
-             'elif url.path == "/settings" and self.headers.get("X-New") == "1":'),
-            ("nachtlicht", "content type", '"application/json; charset=utf-8"', '"text/plain; charset=utf-8"'),
-            ("nachtlicht", "host list", '"lights.home.arpa"', '"changed.invalid"'),
+            ("farbspiel", "host list", 'hosts[0].lower() in ALLOWED_HOSTS', 'hosts[0].lower() == "changed.invalid"'),
         )
         original_loader = lights.load_services
-        service_files = {"farbspiel": "farbspiel.py", "nachtlicht": "aqara-nightlight.py"}
+        service_files = {"farbspiel": "farbspiel.py"}
         for service, label, old, new in mutations:
             with self.subTest(service=service, mutation=label), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                source_root = root / "hosts/lights-host"
+                source_root = root / "service"
                 source_root.mkdir(parents=True)
-                for filename in (*service_files.values(), "aqara-nightlight-page.html", "aqara-nightlight-script.cjs"):
-                    source = (ROOT / "hosts/lights-host" / filename).read_text()
+                for filename in service_files.values():
+                    source = (ROOT / "service" / filename).read_text()
                     if filename == service_files[service]:
                         self.assertIn(old, source, "mutation target changed; update the proof")
                         source = source.replace(old, new)
                     (source_root / filename).write_text(source)
 
-                def load_mutant(directory):
+                def load_mutant():
                     with mock.patch.object(lights, "ROOT", root):
-                        return original_loader(directory)
+                        return original_loader()
 
                 probe = MemoryHandlerTests()
                 with mock.patch.object(lights, "load_services", side_effect=load_mutant):
@@ -794,7 +596,7 @@ class NoListeners:
         self.exits = queue.SimpleQueue()
         self.failure = None
     def start(self):
-        return {'farbspiel': 1, 'nachtlicht': 2, 'control': 3}
+        return {'farbspiel': 1, 'control': 2}
     def close(self):
         self.stop.set()
 module.LightsFake = NoListeners
@@ -806,7 +608,7 @@ raise SystemExit(module.main([]))
         result = subprocess.run([sys.executable, "-S", "-B", "-c", closed_stdin, str(SCRIPT)],
                                 env={}, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(set(json.loads(result.stdout)), {"farbspiel", "nachtlicht", "control"})
+        self.assertEqual(set(json.loads(result.stdout)), {"farbspiel", "control"})
         self.assertEqual(result.stderr, b"")
 
     def test_cli_handles_signal_delivered_to_worker_thread(self):
@@ -830,7 +632,7 @@ class NoListeners:
         self.failure = None
     def start(self):
         threading.Thread(target=relay, daemon=True).start()
-        return {'farbspiel': 1, 'nachtlicht': 2, 'control': 3}
+        return {'farbspiel': 1, 'control': 2}
     def close(self):
         self.stop.set()
 module.LightsFake = NoListeners
@@ -845,7 +647,7 @@ raise SystemExit(module.main([]))
                                            env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:
                     self.assertEqual(process.wait(timeout=5), 0)
-                    self.assertEqual(set(json.loads(process.stdout.read())), {"farbspiel", "nachtlicht", "control"})
+                    self.assertEqual(set(json.loads(process.stdout.read())), {"farbspiel", "control"})
                     self.assertEqual(process.stderr.read(), b"")
                 finally:
                     if process.poll() is None:
@@ -859,7 +661,7 @@ raise SystemExit(module.main([]))
                 (PermissionError(errno.EPERM, "sandbox"), {}, unittest.SkipTest),
                 (PermissionError(errno.EACCES, "sandbox"), {}, unittest.SkipTest),
                 (PermissionError(errno.EPERM, "sandbox"), {"CI": "true"}, PermissionError),
-                (PermissionError(errno.EPERM, "sandbox"), {"HSB1_LIGHTS_REQUIRE_LOOPBACK": "1"}, PermissionError),
+                (PermissionError(errno.EPERM, "sandbox"), {"LIGHTS_FAKE_REQUIRE_LOOPBACK": "1"}, PermissionError),
                 (OSError(errno.EADDRINUSE, "unexpected"), {}, OSError)):
             with mock.patch.dict(os.environ, environment, clear=True), mock.patch.object(socket, "socket") as factory:
                 factory.return_value.__enter__.return_value.bind.side_effect = error
@@ -892,9 +694,9 @@ raise SystemExit(module.main([]))
             fake = lights.LightsFake()
             try:
                 original_hosts = {service: set(module.ALLOWED_HOSTS) for service, module in
-                                  (("farbspiel", fake.f), ("nachtlicht", fake.n))}
+                                  (("farbspiel", fake.f),)}
                 ports = fake.start()
-                for service, module in (("farbspiel", fake.f), ("nachtlicht", fake.n)):
+                for service, module in (("farbspiel", fake.f),):
                     expected = original_hosts[service] | {
                         host + ":" + str(ports[service]) for host in original_hosts[service] if ":" not in host}
                     self.assertEqual(module.ALLOWED_HOSTS, expected)
@@ -905,7 +707,7 @@ raise SystemExit(module.main([]))
                 fake.refusals["farbspiel"].join(timeout=2)
                 self.assertIsNot(old, fake.servers["farbspiel"])
                 self.assertEqual(fake.ports, ports)
-                fake.control({"service": "nachtlicht", "queue": [{"outcome": "connection_refused", "seconds": 30}]})
+                fake.control({"service": "farbspiel", "queue": [{"outcome": "connection_refused", "seconds": 30}]})
                 fake.close()
                 self.assertTrue(all(server.closed for server in created))
                 self.assertTrue(all(not thread.is_alive() for thread in fake.threads + list(fake.refusals.values())))
@@ -934,7 +736,7 @@ class RealSocketTests(Outcomes, unittest.TestCase):
                 probe.bind(("127.0.0.1", 0))
         except OSError as error:
             if (error.errno in {errno.EPERM, errno.EACCES} and os.environ.get("CI") != "true"
-                    and os.environ.get("HSB1_LIGHTS_REQUIRE_LOOPBACK") != "1"):
+                    and os.environ.get("LIGHTS_FAKE_REQUIRE_LOOPBACK") != "1"):
                 raise unittest.SkipTest("sandbox denies loopback bind (EPERM/EACCES); real TCP checks not run")
             raise
 
@@ -1001,10 +803,10 @@ class RealSocketTests(Outcomes, unittest.TestCase):
                 self.assertEqual(idle.recv(1), b"", f"{service} left an idle connection open during refusal")
                 self.fake.refusals[service].join(timeout=5)
                 self.assertIsNone(self.fake.failure, f"{service} could not resume: {self.fake.failure}")
-        server = self.fake.servers["nachtlicht"]
-        with socket.create_connection((self.fake.bind, self.fake.ports["nachtlicht"]), timeout=3) as idle:
-            idle.sendall(request_bytes("POST", "/desk", [("X-Nightlight", "1"),
-                          ("X-Nightlight-Mode", "erwachsen"), ("Content-Type", "application/json"),
+        server = self.fake.servers["farbspiel"]
+        with socket.create_connection((self.fake.bind, self.fake.ports["farbspiel"]), timeout=3) as idle:
+            idle.sendall(request_bytes("POST", "/api/settings", [("X-Farbspiel", "1"),
+                          ("Content-Type", "application/json"),
                           ("Content-Length", "100")], b"{"))
             with server.connection_changed:
                 self.assertTrue(server.connection_changed.wait_for(lambda: bool(server.connections), timeout=3),
@@ -1062,17 +864,6 @@ class RealSocketTests(Outcomes, unittest.TestCase):
             for stream in (process.stdin, process.stdout, process.stderr):
                 stream.close()
 
-    def test_slow_stream_progress_arrives_before_final_line(self):
-        self.queue("nachtlicht", {"outcome": "slow_ndjson", "seconds": .5})
-        with socket.create_connection(("127.0.0.1", self.fake.ports["nachtlicht"]), timeout=3) as connection:
-            connection.sendall(request_bytes("GET", "/get?hub=plug", [("Accept", "application/x-ndjson")]))
-            response = http.client.HTTPResponse(connection)
-            response.begin()
-            self.assertEqual(json.loads(response.readline()), {"progress": 1, "attempts": 4})
-            started = time.monotonic()
-            self.assertEqual(json.loads(response.readline())["progress"], 2)
-            self.assertGreaterEqual(time.monotonic() - started, .35)
-            self.assertTrue(json.loads(response.read().splitlines()[-1])["ok"])
 
     def test_cli_start_line_sigterm_and_stdin_eof(self):
         check_cli_lifecycle(self, [sys.executable, "-B", str(SCRIPT)], check_ports=True)
