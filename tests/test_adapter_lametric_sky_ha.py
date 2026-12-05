@@ -569,6 +569,33 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         self.assertRefused("ambiguous-command", lambda: ha_call(self.adapter, 'set_power', False))
         self.assertEqual(len(self.ha.calls), 1)
 
+    def test_uncertain_write_preserves_truth_precedence_and_quarantine(self):
+        for known, external, word in ((True, True, "syncing"), (False, False, "sync-unknown"),
+                                      (False, True, "syncing"), (True, False, "ambiguous-command")):
+            with self.subTest(known=known, external=external):
+                adapter, ha, _ = make_adapter()
+                ha_call(adapter, 'refresh', "health")
+                def observe_then_timeout(method, path, body):
+                    if method == "POST":
+                        adapter.update_guard(known=known, external_sync=external)
+                        raise TimeoutError("synthetic uncertain response")
+                ha.after = observe_then_timeout
+                result = ha_call(adapter, 'apply_colours', self.frame())
+                snapshot = adapter.snapshot()
+                self.assertEqual(adapter.truth().connection["blocked"], word)
+                self.assertEqual((result.outcome, result.error, result.cancelled, result.components, result.frame),
+                                 ("uncertain", word, True, ("uncertain",), None))
+                self.assertGreater(result.quarantine_epoch, 0)
+                self.assertEqual(result.quarantine_epoch, snapshot.quarantine.epoch)
+                self.assertTrue(snapshot.observation.ambiguous)
+                self.assertEqual(tuple(r.outcome for r in snapshot.dispatches), ("uncertain",))
+                self.assertIsNone(adapter.read_frame()["frame"])
+                self.assertEqual(len(ha.calls), 1)
+                before = list(ha.calls)
+                self.assertEqual(ha_call(adapter, 'set_power', False).error, word)
+                self.assertEqual(ha.calls, before)
+                self.assertEqual(adapter.snapshot().quarantine, snapshot.quarantine)
+
     def test_total_request_deadline_and_late_accepted_write(self):
         self.ha.after = lambda *args: self.clock.advance(3)
         self.assertRefused("deadline-exceeded", lambda: ha_call(self.adapter, 'set_power', False))

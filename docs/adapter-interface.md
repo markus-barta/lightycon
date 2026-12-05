@@ -3,12 +3,14 @@
 This skeleton implements the shared Python boundary for the binding
 [v3 contract](contract-v3.md), inheriting the [v2 curve](contract-v2.md).
 It neither enables v3 on the existing service nor establishes hardware support.
-Only the standard library is used. Importing these modules performs no I/O.
+Shared models use only the standard library. Production transport dependencies
+are loaded on explicit activation. Importing these modules performs no I/O.
 
 ## Ownership
 
 | Worker | Owned implementation files | Additional required evidence |
 | --- | --- | --- |
+| Pendant | `service/adapters/pendant.py` | Two reviewed DeviceRef/topic bindings, MQTT v5/noLocal SUBACK authority, private file custody, whole-client retirement and the finite device-derived Z2M recovery profile below. |
 | Hue | `service/adapters/hue.py` | CLIP local indices, explicit membership/backbone, filtered ownership events, authoritative guard, non-stealing busy/claim-race proof, reviewed DTLS codec. |
 | Nanoleaf | `service/adapters/nanoleaf.py` | Authenticated rotated panel layout/control square and installed-firmware temporary static bulk fixture; no persistent effect writes. |
 | Sky | `service/adapters/lametric_sky.py` (direct worker); `service/adapters/lametric_sky_ha.py` (optional HA) | Initial direct route under §11 A8: needs-secret until an owner key is validated, then verified pixel-canvas LMSP. Direct effects are not-supported. Approximate off requires a validated display endpoint and restores prior brightness on Start/default. HA needs an explicit reviewed binding/profile and connection write. Physical tiles require separate evidence. |
@@ -159,12 +161,14 @@ acceptance does not fabricate a state event. Private entities never enter public
 layout/frame/effect/status shapes.
 
 Both HA routes use `base.HAClient` and `HomeAssistantClient`; Sky subclasses the
-shared adapter for effect-cache mapping and direct-mode refusal. There is no
-Sky-specific transport, authority flag, admission lane or second HA protocol.
-`request(..., deadline=..., is_current=...)` returns minimized JSON, including
-sorted service-field arrays after flattening HA's collapsed field sections.
-`DispatchResult` separately reports `not-sent`, `accepted`, `definitely-rejected`,
-`known-partial` or `uncertain` work, cancellation and the quarantine epoch.
+shared adapter for effect-cache mapping; direct-mode refusal lives in the shared
+HA parent. There is no Sky-specific transport, authority flag, admission lane or
+second HA protocol.
+`request(..., deadline=..., is_current=...)` returns a `DispatchResult` for writes;
+reads return minimized JSON, including sorted service-field arrays after
+flattening HA's collapsed field sections. The write result reports `not-sent`,
+`accepted`, `definitely-rejected`, `known-partial` or `uncertain` work,
+cancellation and the quarantine epoch.
 Contention before a handoff uses deadline-exceeded; a scheduler collision skips
 its observation.
 
@@ -276,8 +280,11 @@ covers all five adapters in direct and HA modes. Additionally each worker must
 ship its ownership-table fixtures above, fake fault/cancellation/deadline races,
 exact transformed layouts/effect IDs/scopes, complete frame bounds before
 dispatch, capture redaction, zero listed-only mutations, generation/partial-batch
-rejection and shared rate-budget tests. No fake establishes firmware or real
-DTLS acceptance. Do not weaken existing guards or claim full v3 HTTP support.
+rejection and shared rate-budget tests. Two properties currently tested only by
+the memory conformance fixtures are required per-adapter tests: Stop during
+quarantine returns `not-sent / ambiguous-command / cancelled=true` without a
+write; pairing and refresh never clear quarantine. No fake establishes firmware
+or real DTLS acceptance. Do not weaken existing guards or claim full v3 HTTP support.
 
 Local gates:
 
@@ -285,6 +292,502 @@ Local gates:
 ./scripts/test.sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_adapter_interface.py'
 ```
+
+### Direct pendant: Z2M recovery profile v1
+
+`PendantAdapter` implements Interface v2 on one private, explicit pair, upper
+then lower. Construction/import is inert. Background `refresh("health")` starts
+the client; pure reads never connect, load credentials or publish. Direct
+authority requires successful CONNACK plus the complete QoS-0 SUBACK for both
+non-shared `/set/#` and `/availability` subscriptions with `noLocal=True`.
+Two additional base-topic subscriptions observe passive state for recovery;
+all six must be accepted. A refused authority result revokes validation. An
+ordinary disconnect preserves authorization but invalidates health and queued
+output. Control refuses `mqtt-disconnected` when disconnected, under the shared
+ordered truth (including quarantine). Periodic health requires an actual fresh
+broker SUBACK (reaffirming the same subscriptions); `is_connected()` alone never
+renews the 30-second success clock. A skipped/expired observation retains its
+old success time and stays due under the polling floor. Disconnect and lamp
+availability offline pause output without a foreign end, preserving the v2 run.
+The controller retains its run/settings and resumes with a fresh first frame
+after connectivity, subscriptions and lamp health recover; queued old frames
+are fenced. Reconnect callbacks never publish a cached frame: the owning engine
+requests the current frame at its resumed phase, as inherited from v2. A QoS-0
+publish accepted into Paho's local queue but lost before confirmed handoff is
+still uncertain, even when reconnect marks its receipt lost. It cancels output
+and requires quarantine reconciliation; clearance leaves playback stopped and
+never repaints automatically. A fresh explicit intent is required in that case.
+HA selection/fallback belongs to the separate HA
+adapter; this direct binding refuses it with `ha-unbound` without changing route.
+
+Paho uses callback API v2, MQTT v5, QoS 0, retain false, queue setting 2,
+one-to-two-second reconnect delay, clean-start sessions and file-provisioned
+credentials, retaining the producer conventions. Publications are serialized.
+The production dependency profile is Paho 2.1.0 **without PySocks**. Other
+versions/proxy-capable installations refuse `unsupported` pending profile
+review. In the [reviewed source](https://raw.githubusercontent.com/eclipse-paho/paho.mqtt.python/v2.1.0/src/paho/mqtt/client.py),
+that absence disables proxy selection before environment/default proxy lookup;
+the adapter never prints or changes proxy configuration. Transport is raw TCP,
+without TLS/WebSocket/file wrappers, redirects or per-command client retries.
+There is at most one unresolved pair and one drain record. The queue setting
+is retained as a ceiling configuration, not treated as proof that a QoS-0
+packet cannot be buffered. Credentials are opened no-follow/nonblocking, with
+bounded reads of a service-owned single-link regular file, mode 0600, in a
+service-owned 0700 directory. Raw auth, paths, topics, refs, exceptions and
+protocol debug output never enter public receipts/logs. Deployment authority is
+never read by an agent. Recovery files have the same custody, plus atomic
+same-directory file-fsync/replace/directory-fsync writes. An explicit empty
+private journal is the commissioning initializer; missing, corrupt or
+binding-incompatible existing state fails closed, without automatic repair.
+
+The classification boundary is deliberately conservative:
+
+| Paho boundary | Component classification |
+| --- | --- |
+| Validation, permit, original deadline, ownership or connection refusal before `publish` | `not-sent`; no publication. |
+| `MQTT_ERR_NO_CONN` (4) | `not-sent/mqtt-disconnected`: no socket and nothing enqueued; prior accepted components remain accounted. |
+| `MQTT_ERR_SUCCESS` (0) from threaded QoS-0 `publish()` | Queued only; wait within the original context for the complete network handoff. |
+| QoS-0 `MQTTMessageInfo.is_published()` succeeds and returns true | `accepted`, confirmation `handoff`; this proves local network write, never broker/application/device receipt. |
+| Entered `publish`, but exception/nonzero return other than 4, disconnect, cancellation or expiry before confirmed network write | `uncertain`; quarantine the pair and classify any unsent lower component separately. |
+| Upper accepted, lower proven unsent | `known-partial`; no complete frame or PendantSent. |
+| Both confirmed written, completion later fenced | `accepted` with cancellation/error and both components retained; no frame. |
+
+In the reviewed Paho 2.1.0 source, threaded QoS-0 publication queues on success;
+code 4 returns before queueing. `MQTT_ERR_QUEUE_SIZE` (15) applies to QoS>0's
+message queue and is unreachable for these QoS-0 calls. `is_published()` raises
+for a nonzero receipt code. Reconnect marks queued QoS-0 packets lost (code 7,
+`MQTT_ERR_CONN_LOST`), marks their receipts published and discards the queue.
+Those packets do not survive reconnect. Bytes already handed to the old kernel
+socket and downstream broker/Z2M queues remain the relevant late-write vectors.
+The adapter conservatively retires the whole uncertain client: zero-linger RST
+fences remaining kernel output, while S covers the attested downstream queues.
+Descriptor closure is checked immediately; an already-closed socket (descriptor
+−1) is established closure and must not be reconfigured or closed again.
+Bounded background
+work joins its network loop before the **entire client is retired**. No private
+Paho queue is edited. A tainted/stale
+socket-open/CONNACK callback closes/refuses the socket instead of authorizing
+reconnect. A replacement client is a new object; it never receives the old
+outgoing queue. No old command is repeated. The socket is fenced immediately
+on uncertainty because QoS 0 has no application reply to wait for; its receipt
+and the one-request accounting permit remain retained through the direct
+30-second drain bound from the original deadline. A confirmed late local
+receipt can reclassify accounting earlier, never clear quarantine. An abort
+whose socket/loop closure cannot be established remains quarantined/draining.
+Normal `close()` after completed exchanges disables abortive linger, requests
+MQTT DISCONNECT, then joins the network loop within a bounded background job.
+Only tainted, pending or interrupted work uses the abort path. Graceful close
+does not provide abortive-close evidence and sends no additional look.
+
+The recovery policy is an adapter-specific A7 availability relaxation for
+review, not an ordering or firmware proof. Enabling `Z2MRecoveryProfile` requires
+an operator-reviewed, versioned private attestation for the **installed** broker,
+Z2M converters and lamps. Its closed `z2m-direct-v1` fields describe bounded
+broker queue, admission queue, attempt count/timeout/backoff, deferred work and
+device allowance (at least five seconds). All must be finite. For transition T:
+
+```text
+S = broker_queue + admission_queue + attempts * attempt_timeout
+    + (attempts - 1) * retry_backoff + deferred + T + device_allowance
+W_k = max(S, min(2^k * S, 600 seconds))
+```
+
+T is the largest possibly effective transition in the affected batch. Unknown
+or unbounded downstream admission, retries, offline delivery or firmware queues
+make this profile ineligible. No generic Z2M timing defaults or real installation
+values are asserted. The synthetic fixture has S=17 seconds for a two-second
+look; it is test data only. S starts conservatively after drain retirement;
+startup restarts it from a new monotonic origin. A suspected late-write window
+starts at the suspicion itself. Device boot/restart has no shortcut.
+
+After the window, an explicit `/get` batch begins the evidence observation.
+Each read publication waits for asynchronous QoS-0 handoff within the original
+context; a failed/expired read resets the observation. Disconnect/offline also
+invalidates the observation so reports cannot bridge a continuity gap.
+Both bound base topics must supply nonretained, complete device-derived power,
+brightness, colour mode and the corresponding HS/CT fields, with healthy MQTT
+subscription continuity and neither lamp known offline. Reconciliation records
+only normalized `up`/`down` state, no transport identifiers. Equality, timestamps,
+retained availability, unrelated health and an optimistic echo cannot qualify.
+`get_device_reads=true` attests an installed-converter fixture proving every
+required field is physically read and every eligible complete report is device
+derived; `optimistic=false` and `cache_state=false` are mandatory. XY-only or
+incomplete reports are ineligible in this version. `report_delay`, hue/saturation
+tolerances and integer brightness/mired tolerances are also private reviewed
+profile inputs, covering installed quantization, clipping and native fades;
+the fixture numbers are not production defaults. Complete reports must arrive
+inside the observation's 30-second validity window; an old complete pair does
+not qualify on a later tick. The
+[Z2M device options](https://www.zigbee2mqtt.io/guide/configuration/devices-groups.html)
+document optimistic state updates and report coalescing; these behaviors require
+explicit review, not a provenance inference from a recent MQTT message.
+Without the profile/evidence, quarantine stays in place. A matching epoch is
+retired durably before atomic clearance, marked `cleared_by_relaxation`; playback
+and frame stay stopped/null even when actual state differs from intent.
+
+Before each control batch, a durable potentially-effective marker precedes any
+Paho call. Startup quarantines every unretired marker. Storage jobs are bounded
+by the supplied original context; one timed-out save is retained and cannot be
+overtaken. Injected stores implement `save(value, *, deadline, is_current)` and
+fence atomic publication after slow staging, as `PendantRecoveryFile` does.
+It never schedules a publish when it later completes. Private journals
+persist k, last-suspicion time, epoch, bounded incidents and still-active cleared
+commands. Monotonic values are never restored. Restart conservatively uses a
+fresh 24-hour reset origin and diagnostic interval. For ten minutes, a new full
+device transition matching a cleared command and differing from the current
+intent triggers one suspicion per cleared batch: cancel without a look, log the
+fixed local-id/k code, persist the next epoch and k, and recover again after W_k.
+An unchanged report is the new baseline, never a repeated incident. The
+diagnostic history is bounded at 128; admission refuses instead of dropping an
+active entry. No suspicion disables recovery permanently.
+
+Every nonretained foreign `/set` command, including an opaque/oversize command,
+immediately fences queued work and calls `on_foreign()`. Device-derived
+power/brightness divergence also cancels without a look; settled colour
+contradictions outside the reviewed report/transition
+window and tolerances cancel too. Intermediate fade reports stay unclassified.
+Delayed reports of a preceding accepted Off are correlated per lamp through
+that Off's original transition plus `report_delay`, including after a new Start.
+Such reports do not end the new run as foreign; an uncorrelated Off still does.
+The controller callback records `last_end` foreign/none for a running
+pendant. Retained `/set` commands are ignored as in v2. The controller retains
+v2's debounced foreign-summary policy and calls `correct_bare_on("up"|"down",
+context=...)` only for its eligible bare-ON correction. That dedicated per-lamp
+method sends exactly `{"color_temp":427,"transition":2}`, with neither state
+nor brightness. It uses the same durable marker, deadline, permit, supersession
+and uncertainty handling as other writes. An untouched lamp is represented by
+null in that private two-slot recovery marker; complete pair markers retain
+their existing shape. The adapter does not schedule corrections from opaque
+commands. Initial accepted animation asserts on and
+brightness; later frames omit state and unchanged brightness.
+`colour_preserves_power=true` requires an installed-device fixture establishing
+that those colour-only writes preserve power. Without that profile, continued
+animation is refused. No observed divergence is repaired by reasserting output.
+
+`apply_colours` handles a complete pre-evaluated fixed pair with a 0.3-second
+cut. Native-fade integration uses `apply_step(settings, phase, programs=...)`,
+which calls the original `farbspiel.step_payloads` without another curve. The
+owning engine must retain `step_delay`/interval, still scheduling and explicit
+generation handling. `pendant_snapshot()` supplies actual normalized complete
+PendantSent plus lamps/MQTT. Internal complete batch receipts have `handoff`
+confirmation; `read_frame` still refuses `unsupported`.
+
+`build_runtime_adapter(row, *, clock=..., on_foreign=...)` consumes the private RuntimeLight shape:
+`row.public.adapter/devices`, `row.endpoint.address/port`, `row.credential.path`
+and `row.options.pendant_topics`, `pendant_recovery_file`,
+`pendant_recovery_profile` (the profile constructor fields). Endpoint defaults
+are loopback/1883. Factories perform no I/O and refuse construction without an
+explicit callable shared runtime clock and foreign callback; there is no silent
+wall-clock/no-op fallback through optional row attributes. Scheduled
+`tick(context=...)`, with its dispatch result inspected, is a hard admission
+precondition: context-free ticks cannot retire a drain. The owning runtime must
+admit pendant and these private options, provision its journal, register
+`close`, schedule that tick alongside refresh/reconciliation, and use the
+native-fade seam/PendantSent. Transport failure while validating pairing returns
+`device-unreachable`; an explicit authorization refusal remains `not-paired`.
+The engine retains the existing pair-only still/retry seam; per-lamp retry of
+native frames requires an owning-engine policy review before admission.
+These are integration gates, not changes to the HTTP schema or an assertion of
+installed firmware, broker ACL, queue-bound or hardware commissioning evidence.
+
+Pendant tests include the gate-derived loopback MQTT v5 broker and real Paho
+2.1.0 paths. CI installs the pinned dependency. Local runs explicitly skip real
+MQTT checks when Paho is unavailable or the sandbox denies loopback binding;
+isolated receipt/queue tests remain available without a broker. The ordinary
+reconnect test waits for both first-frame commands to reach the broker before
+dropping the connection, then pins engine-requested repaint without a foreign
+end. A separate deterministic test drives real Paho enqueue/drop/reconnect
+against in-memory sockets and pins uncertainty, retirement, reconciliation and
+absence of replay when a queued command is lost.
+
+## Hue bridge guard, TLS and reconciliation
+
+This adapter-specific evidence and integration guide is subordinate to the
+binding shared adapter rule below and to contract v3. It changes no wire shape.
+
+`HueBridge.direct_paired` is a read-only boolean for validated direct bridge
+credentials, independently of the selected output route. HA can project it
+without constructing a direct Hue adapter. `bridge.guard_for(binding, at=...)`
+returns `(known, external)` for an explicit reviewed `HueBinding`, including
+all overlapping entertainment configurations. These are committed snapshots:
+no I/O, pairing, registration or route selection. HA passes them to its
+`RouteObservation`; its own authority/binding still determines `paired`.
+The scheduler calls `bridge.refresh_guard()` at intervals no greater than one
+second even for HA-only bindings. It performs a passive, budgeted, bounded CLIP
+read; a scheduling refusal preserves observations, while an actual required
+guard failure invalidates authority and cancels dependent local output.
+Without direct guard observations an otherwise authorized HA Hue area remains
+`sync-unknown`; known foreign activity remains `syncing` after guard expiry.
+These hooks never authorize an HA command or lift listed-only policy.
+
+Construct the HTTPS transport with a private IP endpoint, lowercase 16-hex
+`bridge_id` and the matching configured bridge MAC (`bridge_mac`). The ID must
+be the MAC with `fffe` inserted between the first and last three octets. TCP
+connects to the IP; TLS authenticates the bridge ID as `server_hostname` with
+chain and hostname verification. `hue.py` embeds the legacy Philips and current
+Signify public root certificates from the [vendor HTTPS guidance](https://developers.meethue.com/develop/application-design-guidance/using-https/),
+using the [OpenHue public mirror](https://github.com/openhue/openhue-go/blob/main/certs.go).
+No system CA or verification-disabled fallback is used. A private injected
+context must retain `CERT_REQUIRED` and hostname checking; tests trust only a
+committed public test-only CA and server credentials. Runtime tests use Python
+`ssl` and do not invoke the OpenSSL CLI. TLS failures refuse
+`device-unreachable` before any write. Construction with no identity remains inert and cannot connect. Share
+one `HueBridge` per physical bridge; duplicate live transport/bridge identities
+are refused so guard, credential custody and rate budgets cannot split. For
+in-process reconfiguration call `bridge.close()` first: it refuses active I/O
+or drains, cancels local work without a remote release, persists recovery and
+makes old adapters inert before retiring the registry entry.
+
+`build_runtime_adapter(row)` is the optional owning-module construction seam.
+It also accepts the runtime's private construction context, using its clock,
+close registration and generation-fenced cancellation hook. The row supplies
+`public.adapter`, numeric `endpoint.address`/`port`, `credential.path`, and exactly
+four private options: `bridge_id`, `bridge_mac`, `binding` (the `HueBinding`
+dataclass shape), and `recovery_directory`. Disjoint areas share one live bridge
+and its budgets when configured with the same credential owner; the host retains
+that owner in its controller permit table. Conflicting owners/identities or
+overlapping outputs refuse. Construction
+does no network or file I/O. Lazy authority reads require an owned 0700 parent,
+an owned single-link 0600 regular file, and no symlink in the path. The file
+contains `application_key` and `client_key`; inline authority is refused.
+The host must admit these options and schedule guard/event/pairing work. The
+seam provisions no stream claim/codec or credential writer. Explicit new Hue
+stream Starts retain the reviewed `apply_colours(..., start=True, context=...)`
+hook; ordinary frame refreshes cannot resume a cancelled stream.
+
+Hue implements Interface v2: output, pairing, refresh and reconciliation accept
+the original `DispatchContext`; missing, expired or superseded contexts refuse
+`deadline-exceeded`. The HTTP controller captures receipt plus three seconds,
+including its queue, locks and response completion; the adapter never restarts
+that budget. All authoritative guard calls in one operation share an absolute
+window ending at `min(context.deadline, guard_window_start + 2 seconds)`.
+Known claim/release pacing waits precede that window, inside the receipt budget.
+Expiry fences late acceptance, including frame serialization. The cache lock
+covers bounded snapshot/commit work, never network I/O, rate waits or controller
+callbacks. Each physical request uses a separate capacity-one permit, released
+between batch components; stream sends use that permit too. Non-preemptible
+mutations are bounded to one second. Permit waiters are bounded by the original
+deadline, outside snapshot locks;
+scheduled observations have FIFO priority over controls. A skipped guard/current
+read stays due and reserves the next opportunity before dependent writes; a
+control may service that observation within its own deadline. A local scheduling
+refusal is `deadline-exceeded`, never `sync-unknown` or a health failure. It
+neither changes successful times nor ages a good layout. Health/current and layout
+failures affect their own
+surfaces; a missing bound member, revoked authority, takeover or guard failure
+cancels immediately. There is no two-failure offline threshold. Health still
+expires after thirty seconds without a successful observation.
+
+Every adapter mutator returns `DispatchResult`, preserving the internal outcomes
+one for one (`known-partial-result` becomes shared `known-partial`), ordered
+component classifications including skipped remainder, cancellation and epoch.
+Uncertain results retain higher-precedence `syncing` or `sync-unknown` words.
+`snapshot()` exposes detached quarantine, reconciliation and bounded late-reply
+accounting; controllers consume returned results instead of exception metadata
+or a last-dispatch side channel. The injected
+bounded `on_cancel(outcome)` callback lets the controller invalidate its own
+generation and discard unsent work; it runs outside the cache lock. The controller
+consumes `outcome.end_reason == "foreign"` by ending the current run through its
+existing foreign-end hook, recording `last_end` foreign/none without a look.
+Recovery leaves playback stopped; only an explicit new Start resumes it. The
+controller must consume cancellation and associate quarantine with its reviewed physical
+outputs across routes. `is_current` fences playback; the independent bounded
+`is_binding_current` fences route/binding/ownership during reconciliation after
+playback has been cancelled. Neither callback may perform network I/O.
+
+CLIP light PUT requires the matching resource acknowledgement in a validated
+`errors`/`data` envelope. HTTP status alone, malformed bodies, generic upstream
+errors, and bodyless 204 do not resolve a Hue write; bodyless success semantics
+of other adapters are independent. Validated CLIP client refusals and explicit
+pre-send failures do not quarantine. Accepted components and uncertain sends
+remain accounted for when a later batch component fails; partial work never
+publishes a complete frame. A closed mapping of the documented CLIP delivery
+warning strings logs `clip-delivery-warning` only. Unrecognised warnings map to
+`clip-warning-unknown`; an acknowledgement with an unrecognised error is treated
+as partial evidence. No raw description, identifier, resource, URL or value is
+logged. Bridge acceptance with a delivery warning never proves physical delivery.
+
+Uncertainty creates an immutable quarantine epoch for the binding and uncertain
+dispatch ordinals, invalidates playback and stops local stream transmission.
+Only an explicit `reconcile(epoch=..., context=...)` job can clear that exact
+epoch; pairing and ordinary refresh never clear quarantine. Its snapshot records
+the normalized actual state and whether clearance used A7 relaxation. The passive injected
+`reconciliation_fence(binding, dispatches=...)` must attest that all potentially
+effective old writes, including transitions, have finished **before** the
+configuration and light reads start. Stream work also needs that proof from the
+reviewed stream implementation. A fence is a bounded local evidence lookup,
+never an unbudgeted network request. `HueHTTPS` supplies no such proof for an
+unresolved timed-out request: unsupported ordering evidence stays quarantined.
+The synchronous in-memory fake supplies a fence solely for its own model.
+
+Contract §11 A7 also enables the named Hue availability relaxation, independently
+of proof-based clearance. A timed-out CLIP PUT keeps its connection and one-request
+capacity until a validated reply or D = caller deadline + 30 seconds. Late replies
+are classified by `_write_class`, independently of the cancelled generation, and
+reported in bounded `late_results`; they never publish a frame or clear an epoch
+alone. The transport sets and verifies `SO_LINGER(1,0)` before TLS. After a fully
+consumed response it verifies `SO_LINGER(0,0)` immediately before closing and may
+send a nonblocking TLS close_notify, so the peer sees a graceful close. An
+incomplete exchange retains linger-0, uses raw-socket SHUT_RD, and never sends
+close_notify. A raw file reference retains the descriptor even when HTTP detaches
+a `Connection: close` socket or releases the response wrapper during reading.
+The worker closes response and file wrappers plus the original descriptor,
+verifies closure, and never reuses
+a connection. Direct `http.client` transport has no proxy, redirect or retry path.
+Early EOF or malformed replies cannot shorten D. A caller timeout before any
+byte is sent atomically prevents later background transmission and remains
+`not-sent`. Only verified closure after the applicable drain allowance starts
+S = 5 seconds; then a complete evidence-row read
+started after S may clear the matching epoch, recorded as `cleared by relaxation`.
+For a slow but healthy PUT, a validated late reply closes the connection and
+starts S at that verified closure, using the adapter's current-process monotonic
+clock. The next matching-epoch reconciliation read after S can clear it; polling does not add another
+five seconds, and a valid reply need not wait the unused part of D. The one-second
+caller PUT bound and original request deadline still apply. An unresolved or
+malformed reply still needs the full drain allowance before S; worst-case recovery
+is caller deadline + 30 seconds + 5 seconds + the next qualifying observation.
+An unverified close cannot start S. Unreviewed stream completion remains ineligible
+for relaxation; it still needs the reviewed stream fence and ownership evidence.
+
+Production construction injects `HueRecoveryJournal` through `HueBridge(recovery=...)`
+with an existing owned 0700 private directory. Records are 0600, no-follow regular
+files, keyed by physical outputs, with file fsync, atomic replacement and directory
+fsync. Lifetime file locks cover each physical output even across changed
+groupings. A new grouping cannot hide an overlapping unresolved record. They contain converted nonsecret work, binding fingerprints, dispatch serials,
+epochs, cancellation/recovery state and diagnostic monitoring, never credentials,
+endpoints or raw replies. Every mutation is marked durably before transport entry.
+Without a journal production dispatch refuses `internal` on Start/Stop. A journal
+failure before transmission or after a known result also maps to `internal` on
+these routes; an already uncertain result retains `ambiguous-command` and the
+higher-priority sync safety words. It never escapes as `persistence-failed` on a
+control route. Identical recovery records skip replacement/fsync; every changed
+pre-send marker is still durably saved before transport entry. A missing new
+record represents an unused output; malformed state or a torn pending replacement
+is quarantined and requires review. Unretired work is quarantined on startup. A
+previously persisted verified closure starts a new five-second window. For a
+production CLIP light PUT that was open at the crash, acquiring the journal's
+exclusive lifetime output locks proves the previous owner is gone; its production
+sockets carried `SO_LINGER(1,0)` before transmission and process exit closed them
+abortively. The new bridge's startup time (conservatively no earlier than process
+start) is the verified close time for a fresh S. Only the subsequent full evidence
+observation may clear quarantine. This startup inference does not apply to an
+unknown transport or to claim/release/stream completion. No previous process
+monotonic timestamp is reused. Status never projects ready until recovery is loaded,
+including when shared guard/health caches already exist; status performs no
+journal I/O. Restart alone is never a completion or device-restart barrier.
+The controller must keep this state with
+the physical outputs across routes and must preserve sole ownership of its state
+directory.
+
+After relaxation, qualifying current reads monitor the cleared converted command
+for ten minutes. A match with that command which contradicts current intent records
+`suspected late-write violation`, cancels local work without a look, re-quarantines
+the output in a new epoch, and repeats automatic recovery (§11 A9). Each cleared
+command can raise at most one suspicion, on a new observed transition; the
+triggering observation becomes the baseline, so unchanged reads cannot trigger
+again. The window starts at the suspicion and is `max(S, min(2^k * S, 600 s))`,
+with Hue S = 5 s; existing sent work still needs verified settlement plus S.
+Older-epoch observations cannot clear a newer epoch. The journal retains k,
+the last suspicion's wall time, epoch, consumed monitors and observation baseline.
+On restart it retains these values and starts fresh conservative monotonic waits;
+no previous process clock is reused. After 24 hours of monotonic quiet k resets.
+Suspicions never disable relaxation. Each incident emits a bounded
+`hue-suspected-late-write` log with the output's local id and k, and a bounded
+journal diagnostic. Power comparison is exact; bounded Hue scalar/XY comparison
+uses 0.0001
+(the published conversion precision). Duration and streamed pixels are unobservable;
+no origin or detection latency beyond health cadence is asserted. Diagnostic
+monitoring restarts conservatively for ten minutes after a process restart.
+
+| Uncertain command | Required observations after proof or named window | Unobservable / evidence limit |
+| --- | --- | --- |
+| CLIP light on/off/dimming/colour | Typed on and brightness for every allowed member, matching private owner, and each affected CT/xy field; matching epoch, binding and dispatch serial. | Acknowledgement is not delivery; state does not establish transition completion without the ordering proof. |
+| Claim or release | All member control state plus selected and overlapping configuration, current verified ownership, fresh guard and continuous ordered events. | A configuration read alone cannot establish completion or event continuity. |
+| Stream handoff | The same control/ownership evidence, stopped local transmission and reviewed stream completion proof. | CLIP state never confirms streamed pixels. No exact-pixel receipt is manufactured. |
+
+The scheduler calls `adapter.reconcile()` or a current/health refresh under the
+shared backoff/budgets even while stopped and offline. Reconciliation uses its
+epoch, not the cancelled playback generation. It records a detached, typed,
+local-indexed `adapter.observed_state`, including results different from intent;
+verified XY mode can explain a null CT after an uncertain CT intent. There is
+no sent-frame receipt and no automatic restart. A route change, restart, elapsed
+time, health-only success or unrelated geometry/catalogue success cannot clear
+an epoch. The first qualifying observation does. A stale completion cannot
+clear a newer epoch or overwrite a newer write's observation.
+
+Stop/default/off still require membership, authority, ownership and the Hue sync
+guard. Except for listed-only, Stop/off cancel local output before lane/deadline
+refusal of the requested look. This adapter does not implement a physical
+recovery write while quarantined: it refuses until the observation procedure
+above establishes reconciliation. An off/release acknowledgement never clears
+quarantine. Ordinary looks do not require unrelated layout/effect-list caches.
+CT and minimum brightness obey every observed member's capability bounds; an
+inventory that cannot fit even its minimum REST slots is refused before writing.
+
+Run `pump_events` on the dedicated scheduler event worker. The transport handles
+chunked SSE framing, bounded headers and a rolling sixty-second heartbeat idle
+timeout. Batches retain the iterator/socket; EOF, invalid ordering or transport
+loss immediately cancels frames and queued
+work, bumps the generation and notifies the controller without releasing another
+owner. Reconnect and fresh guard reads never resume output. An explicit newly
+accepted Start uses the adapter-internal `apply_colours(..., start=True)` handoff;
+ordinary frame ticks cannot re-arm a cancelled run. The controller must discard
+old waiters when consuming `on_cancel`. Sparse events/heartbeats never renew complete
+guard freshness. CLIP light echoes correlate against at most 256 converted
+commands, registered before transport entry and retained through each command's
+transition plus a bounded two-second reporting allowance. Matching uses the exact
+bound resource and all observed light-state fields from one still-plausible
+command; only known resource identity/metadata (`id`, `type`, `id_v1`, `owner`,
+`metadata`, `service_id`, `product_data`) and known capability advertisements
+such as gamut/schema/effect lists are excluded. Unknown fields are treated as
+state and cancel, even beside matching state. Member `mode` is checked separately
+for ownership below. A supplied owner must still match
+the private binding, and changed topology still cancels. Power is exact;
+brightness allows 0.005 percentage points for two-decimal reports, CT allows one
+integer mirek, and direct xy allows 0.0001 per coordinate. Known command companions
+include `mirek_valid`, invalid/null CT after xy, inactive dynamics/effect status,
+and the xy a bridge derives from CT. Derived CT xy must be within 0.002 per
+coordinate of the local Planckian approximation; it is not an arbitrary colour
+allowance. Other state fields and contradictory companions still cancel. A
+sparse echo can match an older command while a newer look waits.
+Definitely unsent/rejected candidates are
+removed. This limited association cannot establish physical delivery or clear
+quarantine. Fields outside the candidate, expired candidates, deletes and foreign
+changes still cancel immediately. A look has an independent cancellation token;
+playback generation changes alone do not invalidate its remaining members.
+Guard loss, takeover and foreign changes invalidate both tokens and queued work.
+The newest waiting look supersedes older waiting looks, including two on-looks
+without an intervening Stop.
+
+Member `mode: streaming` echoes require the reviewed stream's verified ownership.
+During claim/release only the corresponding mode observation may be buffered,
+bounded by the operation deadline, until its validated result and authoritative
+ownership read. Claim association is provisional and never replaces `owns()`;
+foreign ownership, authority/guard failures and contradictory light changes are
+processed immediately. Actual foreign ownership cancels immediately. Ordinary
+colour/on/off/metadata events and non-geometric location fields (including
+`equalization_factor`) never invalidate layout geometry; topology changes
+require a complete refresh. Health observations of off or changed brightness
+cancel a run without restoration. Frames never send compensating REST power or
+brightness writes; an observed off refuses further stream ticks. A newly accepted
+explicit spatial Start may power the pinned members on under the normal guard,
+request and persistence budgets, then freshly observe every member on before
+streaming. It can reuse a still-verified own lease. It never requires a person to
+switch the members on first, and a later frame tick cannot restore an observed
+off. After cancellation, a frame without a fresh explicit Start is refused with
+the internal controller signal `deadline-exceeded`; it does not resume a run.
+The strip ends
+may differ in height by at most 0.01 of the area height, with both ends within that
+tolerance of the lower edge and ordered left to right. Each end may sit within
+0.01 of the strip's x extreme in the same aspect-corrected units (area height).
+The TV planner retains its
+reviewed vectors with a
+TODO to adopt `service/layout_overlay.py` after coordinator integration. Hue's
+closed x/z geometry has no non-zero global rotation or panel `side_source` field;
+contract v3 §11 adds neither to Hue. Complete-answer bounds still apply.
+Production spatial streaming stays disabled without the separate reviewed
+non-stealing claim and DTLS codec gates. Synthetic TLS, ordering and race fakes
+are not hardware acceptance evidence.
 
 ## Ambiguity, quarantine, cancellation and locks (shared adapter rule)
 
@@ -562,7 +1065,7 @@ failures must be classified and sanitized at the adapter boundary.
 | Result field | Meaning |
 | --- | --- |
 | `outcome` | Exactly `not-sent`, `accepted`, `definitely-rejected`, `known-partial`, or `uncertain`. Local accepted intent/cache commits are also `accepted`; this never asserts physical receipt. |
-| `error` | Fixed contract word, or null on success. A pre-send quarantine refusal is `not-sent / ambiguous-command`; only newly uncertain output is `uncertain / ambiguous-command`. A proven acceptance fenced before publication retains `accepted / deadline-exceeded` (or `internal` for a local publication fault), cancellation and sent accounting. |
+| `error` | Fixed contract word, or null on success. A pre-send quarantine refusal is `not-sent / ambiguous-command`, under ordered truth precedence. Newly uncertain output requires `cancelled=true`, a positive `quarantine_epoch`, and exactly one of `ambiguous-command`, `syncing` or `sync-unknown`; external sync and unknown guard take precedence over ambiguity. Listed-only never sends, so it cannot produce an uncertain result. A proven acceptance fenced before publication retains `accepted / deadline-exceeded` (or `internal` for a local publication fault), cancellation and sent accounting. |
 | `cancelled` | Owned generation and all unsent frames/retries/looks have been cancelled/fenced. Already-sent work stays accounted. Controller must cancel its corresponding scheduling and house ownership too. |
 | `quarantine_epoch` | Current affected-output epoch, or null. May remain non-null on an accepted ordered recovery command. It does not spread to independent areas sharing credentials/budgets. |
 | `components` | Ordered, value-free component classifications for the batch, including sent uncertain work and any skipped remainder. Any uncertain component makes the whole result uncertain; known partial output never publishes a complete frame. |

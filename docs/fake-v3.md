@@ -176,9 +176,16 @@ Device actions serialize per controller (shared credential owner); house actions
 acquire only eligible members in fixed controller order. Library writes take no
 device permit and queue participation looks and replans for the engine seam;
 the fake drains queued house looks/effect joins after each POST and every tick,
-under only the relevant controller permit. Busy owners stay queued for the next
-tick, so library writes do not wait behind their transports. Scene colour intents
-remain available to the shared evaluator through take_intents(); draining them
+under only the relevant controller permit. A POST returns the API's commit-time
+snapshot, taken after the action publishes controller/library state and before
+that later synthetic engine step. Draining never replaces the response with a
+new status, even when it finishes before the response is sent. For example, an
+accepted participation join or target edit can return `now.sent:null`; a later
+GET shows the effect receipt after dispatch. The same rule applies to nested
+status envelopes. HTTP codes and JSON shapes are unchanged. Busy owners stay
+queued for the next tick, so library writes do not wait behind their transports.
+Scene colour intents remain available to the shared evaluator through
+take_intents(); draining them
 does not manufacture a colour receipt. Superseded unsent single-light presses
 and adapter waiters refuse as not-sent/deadline-exceeded, with latest-look
 priority. A library request
