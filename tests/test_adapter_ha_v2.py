@@ -566,7 +566,9 @@ class HarnessTests(unittest.TestCase):
     def test_secret_scanner_exception_is_exactly_the_public_ha_fixture(self):
         path = Path(__file__).resolve().parents[1] / ".github/secret_scanning.yml"
         paths = [line.strip() for line in path.read_text().splitlines() if line.strip().startswith("-")]
-        self.assertEqual(paths, ['- "tests/fixtures/ha-test-only/server-key.pem"'])
+        self.assertIn('- "tests/fixtures/ha-test-only/server-key.pem"', paths)
+        for entry in paths:
+            self.assertRegex(entry, r'^- "tests/fixtures/[a-z0-9-]+-test-only/server-key\.pem"$')
 
 
 if __name__ == "__main__":

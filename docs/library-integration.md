@@ -1,5 +1,90 @@
 # Library integration
 
+## Storage-v3 controller integration
+
+`service/library_v3.py` implements the contract-v3 §5 durable library. Construct
+`Library(SnapshotStore(existing_state_directory), factory_catalogue, configs=...)`
+with the complete trusted adapter configuration. A missing state directory fails
+closed; a missing snapshot in an existing directory starts with defaults.
+`APIv3` binds its controller lock and runtime capture to that library. Call
+`commit()`, `transact()`, `save_background()` and `repair()` with the controller
+lock released. Disk I/O uses the one store writer; final validation, the deadline
+check, publication and coupled effects share the controller boundary. A late
+rejected worker cannot clear a newer transaction's pending state or repair barrier.
+
+The v3 snapshot has exactly the nine v2 keys plus `light_states`, `scene_targets`
+and `layout_overlays`, with `storage_version:3` and an independent 2 MiB limit.
+V1/v2 imports retain their 128 KiB read ceiling and perform no startup write.
+Startup sweeps only private, service-owned regular crash temporaries with the
+exact v2/v3 writer name patterns. It removes the temporary hardlink left by a
+v2 backup crash before checking the retained backup's single-link invariant.
+Unconfigured historical light state and overlays may be retained, and orphan
+targets may be retained verbatim or removed. Candidates cannot invent or change
+unconfigured state, targets or overlays. Listed-only policy masks the effective
+house preference in runtime/status; library commits preserve its stored value.
+
+Connection defaults follow each adapter's configured route, including an
+explicitly configured optional Sky HA adapter; the reference Sky configuration
+still selects direct. A refused restored mode/fallback logs only the fixed
+`lightycon: saved connection preference refused` diagnostic. Startup continues
+idle, retaining the stored preference. A refused restored HA mode stays selected
+in the controller and blocks output with `400 ha-unbound`, including house and
+pairing actions, unless an earlier §2 safety guard takes precedence. It cannot
+silently use direct. A later valid, durable connection write or healthy restart
+can apply the preference; a recovered observation alone cannot resume output.
+A refused fallback alone does not block a healthy direct route. Status takes
+mode and fallback from the effective applied configuration together, with the
+refused HA selection overriding mode, while the saved preference stays intact.
+
+Maintenance repairs first, even when settings/end are clean. Persistence failure
+backs off for 1, 2, 4, 8, 16, 32, then 60 seconds, retaining the 60-second cap.
+Only failure onset and recovery emit fixed diagnostics, without exception text;
+success resets the delay. Busy writers keep pending work without starting a
+failure streak. Explicit library writes still attempt once. `close()` stops
+maintenance and attempts a final committed settings/end save or repair, bypassing
+backoff, within a shared two-second budget. Native blocked I/O may outlive that
+budget on its daemon writer; shutdown does not promise durability in that case.
+
+### V2 rollback and roll-forward
+
+Stop the v3 process before rollback. **Set the live v3 `settings.json` aside** in
+protected storage to preserve newer v3 state, then restore the exact private v2
+backup as `settings.json` **before starting v2**. Do not start v2 against a v3
+snapshot: its invalid-load path can save defaults over that file. Keep the
+original backup and the protected v3 snapshot; a rollback does not merge them.
+If the installation originated from v1 and has no v2 backup, prepare a reviewed
+v2-compatible recovery snapshot before starting v2; never relabel v3 bytes as v2.
+
+Before roll-forward, stop v2; no state-file preparation is needed. V3 imports the
+current v2 live snapshot. Its first write keeps the initial create-only
+`settings-v2.json` untouched. If v2 changed the live bytes during rollback, v3
+also creates `settings-v2.<sha256>.json` using the full lowercase SHA-256 of those
+exact bytes and emits the fixed one-line diagnostic
+`lightycon: v2 roll-forward backup preserved` once, after the backup exists and
+its directory fsync succeeds. Both paths use private regular
+files, file fsync, a create-only link, and directory fsync before replacing the
+live snapshot. An identical content-named backup is verified and synced on retry;
+a hostile object, different content or concurrent creator is refused without
+overwrite. Commits and background saves continue normally after migration,
+including after restart. An earlier rollback snapshot remains available under
+its original name. When several backups exist, select the newest content-named
+backup by modification time (mtime) that matches the intended rollback period;
+verify that its full SHA-256 matches the filename and the recorded rollback
+evidence. Content hashes do not encode order. The original `settings-v2.json`
+is the initial import, not necessarily the latest rollback state. If times are
+ambiguous or evidence does not match, establish the desired snapshot before
+restoring it rather than guessing from the filename.
+
+Library revisions can repeat with different content across rollback and
+roll-forward. Readers must discard cached state and perform a full refresh after
+a producer rollback/roll-forward; a cached revision alone cannot identify the
+restored content. The protected v3 snapshot is separate evidence, not merged state.
+
+Contract-v3 §11 A9 adapter recovery state is **outside library scope**. Each
+adapter owns its separate recovery journal, including backoff, suspicion, epoch
+and unresolved quarantine. Such journals must not use the library's exact
+temporary-name patterns; no recovery journal belongs in the 12-key snapshot.
+
 `service/library.py` implements the v2 library layer as a separate, device-free
 module, connected to `farbspiel.py` through the callbacks below. The HTTP service,
 German page and default fake expose the full v2 library. The frozen v1.1 fake

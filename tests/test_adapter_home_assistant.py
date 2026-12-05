@@ -379,6 +379,40 @@ class GuardAndGenerationTests(ErrorAssertions, unittest.TestCase):
             self.assertEqual(adapter.observe().ambiguous, not late)  # successful health is not reconciliation
             self.assertEqual(len(core.calls), count)
 
+    def test_uncertain_write_preserves_truth_precedence_and_quarantine(self):
+        for unexpected in (False, True):
+            for known, external, word in ((True, True, "syncing"), (False, False, "sync-unknown"),
+                                          (False, True, "syncing"), (True, False, "ambiguous-command")):
+                with self.subTest(known=known, external=external, unexpected=unexpected):
+                    adapter, _, core, _ = fixture()
+                    ha_call(adapter, 'refresh', "health")
+                    def observe_then_timeout(method, path, body):
+                        adapter.update_guard(known=known, external_sync=external)
+                        raise TimeoutError("synthetic uncertain response")
+                    core.after = observe_then_timeout
+                    quarantine = adapter._quarantine
+                    def quarantine_then_fail(**kwargs):
+                        quarantine(**kwargs)
+                        if unexpected:
+                            # A local fault after real quarantine reaches the generic handler.
+                            raise RuntimeError("synthetic local completion failure")
+                    with patch.object(adapter, '_quarantine', side_effect=quarantine_then_fail):
+                        result = ha_call(adapter, 'apply_colours', frame(adapter))
+                    snapshot = adapter.snapshot()
+                    self.assertEqual(adapter.truth().connection["blocked"], word)
+                    self.assertEqual((result.outcome, result.error, result.cancelled, result.components, result.frame),
+                                     ("uncertain", word, True, ("uncertain",), None))
+                    self.assertGreater(result.quarantine_epoch, 0)
+                    self.assertEqual(result.quarantine_epoch, snapshot.quarantine.epoch)
+                    self.assertTrue(snapshot.observation.ambiguous)
+                    self.assertEqual(tuple(r.outcome for r in snapshot.dispatches), ("uncertain",))
+                    self.assertIsNone(adapter.read_frame()["frame"])
+                    self.assertEqual(len(core.calls), 1)
+                    before = list(core.calls)
+                    self.assertEqual(ha_call(adapter, 'set_power', False).error, word)
+                    self.assertEqual(core.calls, before)
+                    self.assertEqual(adapter.snapshot().quarantine, snapshot.quarantine)
+
     def test_cancellation_before_send_and_close_fence(self):
         valid = [True]
         adapter, _, core, _ = fixture(is_current=lambda: valid[0])
