@@ -1481,18 +1481,18 @@ class Runtime:
             return
         if at.mono < pending.due:
             return
-        eligible = [lamp for lamp, summary in pending.lamps.items()
-                    if summary["state"] == "ON" and not summary["colour"]]
+        eligible = tuple(lamp for lamp, summary in pending.lamps.items()
+                         if summary["state"] != "OFF" and not summary["colour"])
         if not eligible:
             self.pendant_foreign = None
             return
-        lamp = eligible[0]
-        pending.lamps.pop(lamp)
+        for lamp in eligible:
+            pending.lamps.pop(lamp)
         generation = pending.adapter_generation
         def correct(context):
             fence = DispatchContext(context.deadline, lambda: not self.closing
                 and context.is_current() and adapter.snapshot().generation == generation)
-            return adapter.correct_bare_on(lamp, context=fence)
+            return adapter.correct_bare_on(eligible, context=fence)
         try:
             self.api.preflight(lid, at=at)
             self.api.dispatch(lid, correct)
@@ -1503,11 +1503,7 @@ class Runtime:
             self.pendant_foreign = None
             raise  # scheduler keeps its fixed diagnostic; no sibling look survives
         if self.pendant_foreign is pending and pending.adapter_generation == generation:
-            if len(eligible) > 1:
-                # Per-lamp calls share the adapter's one-second look floor.
-                pending.due = max(pending.due, self.clock().mono + 1)
-            else:
-                self.pendant_foreign = None
+            self.pendant_foreign = None
 
     def process_events(self):
         while not self.events.empty():

@@ -598,6 +598,29 @@ class PendantTests(unittest.TestCase):
         self.assertIsNone(f.call("correct_bare_on", "up").error)
         self.assertEqual(f.client.calls[-1][0], f.binding.topics[0] + "/set")
 
+    def test_pair_correction_uses_one_journalled_dispatch_without_an_inter_lamp_floor(self):
+        f = self.f
+        handoffs = []
+        f.client.on_publish_hook = lambda: handoffs.append((f.clock().mono, deepcopy(f.store.value["pending"])))
+        result = f.call("correct_bare_on", ("up", "down"))
+        self.assertIsNone(result.error)
+        self.assertEqual(result.components, ("accepted", "accepted"))
+        self.assertEqual(f.client.calls, [(topic + "/set", dict(color_temp=427, transition=2),
+            dict(qos=0, retain=False)) for topic in f.binding.topics])
+        self.assertEqual([at for at, _ in handoffs], [0, 0])
+        self.assertEqual(handoffs[0][1], handoffs[1][1])
+        self.assertEqual(next(iter(handoffs[0][1].values()))["payloads"],
+                         [dict(color_temp=427, transition=2)] * 2)
+        self.assertEqual(f.store.value["pending"], {})
+        self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
+
+    def test_pair_correction_rejects_empty_duplicate_or_unknown_lamps(self):
+        f = self.f
+        for lamps in ((), ("up", "up"), ("up", "other"), ("up", "down", "up"), None):
+            with self.subTest(lamps=lamps):
+                self.assertEqual(f.call("correct_bare_on", lamps).error, "bad-request")
+        self.assertEqual(f.client.calls, [])
+
     def test_foreign_summary_is_bounded_typed_non_retained_and_preserves_cancellation(self):
         f, summaries = self.f, []
         f.adapter.set_on_foreign_summary(summaries.append)
@@ -618,7 +641,7 @@ class PendantTests(unittest.TestCase):
         f.client.message(topic, b"OFF")
         self.assertEqual(f.foreign, 3)  # a failed notification cannot suppress cancellation
 
-    def test_foreign_summary_normalization_fences_colour_brightness_and_opaque_commands(self):
+    def test_foreign_summary_normalization_matches_v2_colour_and_opaque_command_fences(self):
         f, summaries = self.f, []
         f.adapter.set_on_foreign_summary(summaries.append)
         cases = (("", dict(state="on"), "ON", False),
@@ -626,14 +649,16 @@ class PendantTests(unittest.TestCase):
                  ("/state", b"toggle", "TOGGLE", False),
                  ("", dict(state="ON", color_temp=350), "ON", True),
                  ("/color", b'{"hue":120}', None, True),
-                 ("", dict(state="ON", brightness=40), "ON", True),
-                 ("", dict(brightness=40), "ON", True),
-                 ("/brightness", b"40", "ON", True),
-                 ("/brightness", b"0", "OFF", True),
-                 ("", dict(state="ON", brightness_percent=50), "ON", True),
-                 ("/unknown", b"ON", "ON", True),
+                 ("", dict(state="ON", brightness=40), "ON", False),
+                 ("", dict(brightness=40), "ON", False),
+                 ("/brightness", b"40", "ON", False),
+                 ("/brightness", b"0", "OFF", False),
+                 ("", dict(state="ON", brightness_percent=50), "ON", False),
+                 ("", dict(transition=2), None, False),
+                 ("", {}, None, False),
+                 ("/unknown", b"ON", "ON", False),
                  ("", b"{invalid", None, True),
-                 ("", b'{"state":"ON","state":"OFF"}', "OFF", True))
+                 ("", b'{"state":"ON","state":"OFF"}', "OFF", False))
         for suffix, payload, state, colour in cases:
             with self.subTest(suffix=suffix, payload=payload):
                 f.client.message(f.binding.topics[0] + "/set" + suffix, payload)

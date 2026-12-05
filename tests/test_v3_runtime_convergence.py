@@ -270,15 +270,61 @@ class RuntimeConvergence(unittest.TestCase):
         self.assertEqual(len(client.calls), before + 1)
         self.assertIsNone(runtime.pendant_foreign)
 
-    def test_real_pendant_coloured_or_dimmed_on_is_never_corrected_even_after_bare_on(self):
+    def _assert_pendant_foreign_correction(self, payload, suffix="", *, corrected=True):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        before = len(client.calls)
+        client.message(adapter._binding.topics[0] + "/set" + suffix, payload)
+        runtime.process_events()
+        self.clock.advance(.71)
+        runtime.paint("pendant")
+        expected = [(adapter._binding.topics[0] + "/set", dict(color_temp=427, transition=2),
+                     dict(qos=0, retain=False))] if corrected else []
+        self.assertEqual(client.calls[before:], expected)
+        playback = runtime.api.playbacks["pendant"]
+        self.assertFalse(playback["running"])
+        self.assertEqual(playback["last_end"]["reason"], "foreign")
+        self.assertEqual(playback["last_end"]["look"], "none")
+        self.assertIsNone(runtime.pendant_foreign)
+        self.clock.advance(5)
+        runtime.paint("pendant")
+        self.assertEqual(client.calls[before:], expected)
+
+    def test_real_pendant_dimmed_on_receives_v2_warm_correction(self):
+        self._assert_pendant_foreign_correction(dict(state="ON", brightness=40))
+
+    def test_real_pendant_brightness_without_state_receives_v2_warm_correction(self):
+        self._assert_pendant_foreign_correction(dict(brightness=40))
+
+    def test_real_pendant_brightness_topic_receives_v2_warm_correction(self):
+        self._assert_pendant_foreign_correction(b"40", "/brightness")
+
+    def test_real_pendant_brightness_percent_on_receives_v2_warm_correction(self):
+        self._assert_pendant_foreign_correction(dict(state="ON", brightness_percent=30))
+
+    def test_real_pendant_command_without_state_or_colour_receives_v2_warm_correction(self):
+        self._assert_pendant_foreign_correction(dict(transition=2))
+
+    def test_real_pendant_zero_brightness_on_is_not_corrected(self):
+        self._assert_pendant_foreign_correction(dict(state="ON", brightness=0), corrected=False)
+
+    def test_real_pendant_zero_brightness_without_state_is_not_corrected(self):
+        self._assert_pendant_foreign_correction(dict(brightness=0), corrected=False)
+
+    def test_real_pendant_zero_brightness_topic_is_not_corrected(self):
+        self._assert_pendant_foreign_correction(b"0", "/brightness", corrected=False)
+
+    def test_real_pendant_initial_toggle_is_off_and_not_corrected(self):
+        self._assert_pendant_foreign_correction(b"TOGGLE", corrected=False)
+
+    def test_real_pendant_coloured_on_is_never_corrected_even_after_bare_on(self):
         runtime, adapter, mqtt = self.pendant_runtime()
         client = mqtt.clients[-1]
         cases = [("", dict(state="ON", **{key: 1})) for key in farbspiel.COLOUR_KEYS]
-        cases += [("", dict(state="ON", brightness=40)),
-                  ("", dict(state="ON", brightness=0)),
-                  ("", dict(state="ON", brightness_percent=30)),
-                  ("/brightness", b"40"), ("/brightness_move", b"10"),
-                  ("/color_temp", b"350"), ("/unknown", b"ON"),
+        cases += [("", {key: 1}) for key in farbspiel.COLOUR_KEYS]
+        cases += [("/brightness_move", b"10"), ("/color_temp", b"350"),
                   ("", b"{invalid"), ("", b"x" * 100000)]
         for suffix, value in cases:
             with self.subTest(suffix=suffix, value=value if isinstance(value, dict) else "bounded-input"):
@@ -298,7 +344,7 @@ class RuntimeConvergence(unittest.TestCase):
                 self.assertFalse(runtime.api.playbacks["pendant"]["running"])
                 self.assertIsNone(runtime.pendant_foreign)
 
-    def test_real_pendant_coalesces_two_lamps_last_state_toggle_and_existing_look_floor(self):
+    def test_real_pendant_coalesces_two_lamps_last_state_toggle_in_one_correction_cycle(self):
         runtime, adapter, mqtt = self.pendant_runtime()
         self.assertEqual(self.post(runtime, "/api/start")[0], 200)
         runtime.paint("pendant")
@@ -312,11 +358,42 @@ class RuntimeConvergence(unittest.TestCase):
         self.assertEqual(len(runtime.pendant_foreign.lamps), 2)
         runtime.process_events()
         self.clock.advance(.71)
+        correction_at = self.clock().mono
+        handoffs = []
+        client.on_publish_hook = lambda: handoffs.append(self.clock().mono)
+        with patch.object(adapter, "correct_bare_on", wraps=adapter.correct_bare_on) as correct:
+            runtime.paint("pendant")
+        self.assertEqual(correct.call_count, 1)
+        self.assertEqual(correct.call_args.args, (("up", "down"),))
+        self.assertEqual(client.calls[before:], [(topic + "/set", dict(color_temp=427, transition=2),
+            dict(qos=0, retain=False)) for topic in adapter._binding.topics])
+        self.assertEqual(handoffs, [correction_at, correction_at])
+        self.assertIsNone(runtime.pendant_foreign)
         runtime.paint("pendant")
-        self.assertEqual(len(client.calls), before + 1)
-        runtime.paint("pendant")
-        self.assertEqual(len(client.calls), before + 1)
         self.clock.advance(1)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 2)
+
+    def test_real_pendant_pair_correction_waits_exactly_point_seven_from_last_command(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        before = len(client.calls)
+        client.message(adapter._binding.topics[0] + "/set", dict(state="ON", brightness=40))
+        first_due = runtime.pendant_foreign.due
+        self.clock.advance(.6)
+        client.message(adapter._binding.topics[1] + "/set", dict(transition=2))
+        last_arrival = self.clock().mono
+        due = runtime.pendant_foreign.due
+        self.assertEqual(due, last_arrival + .7)
+        self.clock.now = first_due
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before)
+        self.clock.now = due - .001
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before)
+        self.clock.now = due
         runtime.paint("pendant")
         self.assertEqual(client.calls[before:], [(topic + "/set", dict(color_temp=427, transition=2),
             dict(qos=0, retain=False)) for topic in adapter._binding.topics])
@@ -402,7 +479,7 @@ class RuntimeConvergence(unittest.TestCase):
         self.clock.advance(.71)
         original = adapter.correct_bare_on
         def race(lamp, *, context):
-            client.message(adapter._binding.topics[0] + "/set", dict(state="ON", brightness=40))
+            client.message(adapter._binding.topics[0] + "/set", dict(state="ON", color_temp=350))
             return original(lamp, context=context)
         with patch.object(adapter, "correct_bare_on", side_effect=race):
             runtime.paint("pendant")

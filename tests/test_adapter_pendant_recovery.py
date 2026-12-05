@@ -623,6 +623,25 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertIsNone(f.recover().error)
         self.assertTrue(all(not topic.endswith("/set") for topic, _, _ in f.client.calls))
 
+    def test_pair_correction_uncertainty_keeps_both_targets_durable_without_replay(self):
+        for accepted_first in (False, True):
+            with self.subTest(accepted_first=accepted_first):
+                f = Fixture(self).ready()
+                old = f.client
+                old.script = ([Receipt()] if accepted_first else []) + [Receipt(rc=7)]
+                result = f.call("correct_bare_on", ("up", "down"))
+                expected = ("accepted", "uncertain") if accepted_first else ("uncertain", "not-sent")
+                self.assertEqual((result.outcome, result.components), ("uncertain", expected))
+                self.assertEqual(next(iter(f.store.value["pending"].values()))["payloads"],
+                                 [dict(color_temp=427, transition=2)] * 2)
+                restarted = Fixture(self, store=f.store).ready()
+                self.assertFalse(restarted.adapter._journal_failed)
+                self.assertIsNotNone(restarted.adapter.snapshot().quarantine)
+                self.assertEqual(len(old.calls), 2 if accepted_first else 1)
+                self.assertIsNone(f.recover().error)
+                self.assertTrue(all(not topic.endswith("/set") for topic, _, _ in f.client.calls))
+                self.assertEqual(len(old.calls), 2 if accepted_first else 1)
+
 
 if __name__ == "__main__":
     unittest.main()
