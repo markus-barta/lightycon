@@ -305,6 +305,155 @@ class ControllerTests(unittest.TestCase):
     def payloads(self):
         return [entry[2] for entry in self.client.sent]
 
+    def test_every_scene_first_two_steps_and_still_one_shot(self):
+        expected = {
+            "krampus": ((f.hs(0), f.hs(345)), (f.hs(18), f.hs(355))),
+            "nikolaus": ((f.hs(0, 95), f.hs(42, 80)), (f.hs(42, 80), {"ct": 370})),
+            "advent": ((f.hs(27, 85-5/12), f.hs(37, 80+5/12)), (f.hs(28, 85-5/6), f.hs(36, 80+5/6))),
+            "christmas": ((f.hs(0, 95), f.hs(130, 90)), (f.hs(130, 90), f.hs(44, 80))),
+            "silent-night": (({"ct": 455}, f.hs(40, 70)),),
+            "new-year": ((f.hs(45, 90), f.hs(310)), ({"ct": 153}, f.hs(230))),
+            "winter": ((f.hs(187.5, 35+10/12), f.hs(212.5, 45-10/12)), (f.hs(190, 35+10/6), f.hs(210, 45-10/6))),
+            "carnival": ((f.hs(0), f.hs(175)), (f.hs(30), f.hs(210))),
+            "valentine": ((f.hs(332.5, 85+5/12), f.hs(357.5, 90-5/12)), (f.hs(335, 85+5/6), f.hs(355, 90-5/6))),
+            "easter": ((f.hs(55, 45), f.hs(280, 35)), (f.hs(150, 40), f.hs(330, 40))),
+            "halloween": ((f.hs(25), f.hs(95, 90)), (f.hs(95, 90), f.hs(275))),
+            "austria": ((f.hs(0), {"ct": 200}), ({"ct": 200}, f.hs(0))),
+            "birthday": ((f.hs(330, 80), f.hs(175, 80)), (f.hs(50, 90), f.hs(270, 80))),
+            "relax": (({"ct": 370}, {"ct": 370}),),
+            "read": (({"ct": 250}, {"ct": 250}),),
+            "concentrate": (({"ct": 200}, {"ct": 200}),),
+            "energize": (({"ct": 153}, {"ct": 153}),),
+            "nightlight": (({"ct": 500}, f.hs(30, 90)),),
+            "dinner": (({"ct": 415}, f.hs(32, 60)),),
+            "cosy": ((f.hs(23.3, 75-5/12), f.hs(36.7, 70+5/12)), (f.hs(24.7, 75-5/6), f.hs(35.3, 70+5/6))),
+            "romance": ((f.hs(340, 70), f.hs(285, 90)),),
+            "movie": (({"ct": 500}, f.hs(230, 90)),),
+            "northern-lights": ((f.hs(137.5, 90-10/6), f.hs(270.8, 80)), (f.hs(145, 90-10/3), f.hs(251.7, 80))),
+            "forest": ((f.hs(90.4, 70+5/12), f.hs(144.6, 75-5/12)), (f.hs(95.8, 70+5/6), f.hs(139.2, 75-5/6))),
+            "dawn": ((f.hs(13.3, 60-5/12), f.hs(46.7, 55+5/12)), (f.hs(16.7, 60-5/6), f.hs(43.3, 55+5/6))),
+            "fireplace": ((f.hs(18), f.hs(12)), (f.hs(28), f.hs(35, 95))),
+            "sea": ((f.hs(168.8), f.hs(256.2)), (f.hs(177.5), f.hs(247.5))),
+            "sunset": ((f.hs(336.2), f.hs(38.8)), (f.hs(342.5), f.hs(32.5))),
+            "rainbow": ((f.hs(15), f.hs(195)), (f.hs(30), f.hs(210))),
+            "party": ((f.hs(0), f.hs(190)), (f.hs(35), f.hs(280))),
+            "disco": ((f.hs(0), f.hs(60)), (f.hs(120), f.hs(180))),
+        }
+        self.assertEqual(set(expected), set(f.PROGRAM_BY_ID))
+        for pid, pairs in expected.items():
+            with self.subTest(program=pid), tempfile.TemporaryDirectory() as directory:
+                clock = Clock()
+                client = Client(clock)
+                controller = f.Controller(client, directory, clock)
+                client.controller = controller
+                controller.connection(True)
+                controller.configure(dict(program=pid, round=24, offset=180, brightness=37, duration=0))
+                self.assertIsNone(controller.start()["now"]["sent"])
+                scene = f.PROGRAM_BY_ID[pid]
+                for index, pair in enumerate(pairs):
+                    if index:
+                        clock.advance(controller.status()["now"]["interval"])
+                    controller.tick()
+                    self.assertEqual(len(client.sent), (index + 1) * 2)
+                    snapshot = controller.status()["now"]["sent"]
+                    self.assertEqual(set(snapshot), {"up", "down", "program", "round", "brightness", "offset"})
+                    for lamp, want, (_, topic, payload) in zip(f.TOPICS, pair, client.sent[-2:]):
+                        self.assertEqual(topic, f.TOPICS[lamp] + "/set")
+                        self.assertEqual(payload["state"], "ON")
+                        self.assertEqual(payload["brightness"], 94)
+                        self.assertEqual(payload["transition"], .3 if scene["kind"] in ("steps", "still") else 1.0)
+                        if "ct" in want:
+                            self.assertEqual(set(payload), {"state", "brightness", "transition", "color_temp"})
+                            self.assertEqual(payload["color_temp"], want["ct"])
+                            self.assertIs(type(payload["color_temp"]), int)
+                            self.assertEqual(snapshot[lamp], want)
+                        else:
+                            self.assertEqual(set(payload), {"state", "brightness", "transition", "color"})
+                            self.assertEqual(set(payload["color"]), {"hue", "saturation"})
+                            self.assertEqual(payload["color"]["hue"], want["hue"])
+                            self.assertAlmostEqual(payload["color"]["saturation"], want["sat"])
+                            self.assertEqual(snapshot[lamp], f.hs(payload["color"]["hue"], payload["color"]["saturation"]))
+                if scene["kind"] == "still":
+                    self.assertIsNone(controller.status()["now"]["interval"])
+                    controller.tick()  # Drain the ready receipt without another send.
+                    self.assertIsNone(controller._wait_timeout())
+                    for seconds in (1, 24, 300, 3600):
+                        clock.advance(seconds)
+                        controller.tick()
+                    self.assertEqual(len(client.sent), 2)
+                    controller.configure({})
+                    controller.tick()
+                    self.assertEqual(len(client.sent), 2)
+                    controller.configure({"brightness": 38})
+                    controller.tick()
+                    self.assertEqual(len(client.sent), 4)
+                    self.assertEqual(client.sent[-1][2]["brightness"], 97)
+
+    def test_still_end_foreign_reconnect_and_ignored_controls(self):
+        for offset in (0, 90, 180):
+            for seconds in (8, 300):
+                settings = dict(f.DEFAULTS, program="nightlight", round=seconds, offset=offset)
+                self.assertEqual(f.step_payloads(settings, .75), f.step_payloads(dict(settings, round=48, offset=0), 0))
+        self.c.configure(dict(program="nightlight", duration=15))
+        self.play()
+        self.advance(1)
+        self.assertEqual(self.payloads(), [])
+        self.c.connection(False)
+        self.advance(2)
+        self.c.connection(True)
+        self.c.tick()
+        self.assertEqual(len(self.payloads()), 2)
+        self.assertEqual(self.c.status()["now"]["sent"]["up"], {"ct": 500})
+        self.client.sent.clear()
+        self.command({"color_temp": 300})
+        self.advance(.5)
+        self.assertFalse(self.c.status()["running"])
+        self.assertIsNone(self.c.status()["now"]["sent"])
+        self.assertEqual(self.payloads(), [])
+        self.play()
+        self.advance(900)
+        self.assertEqual(self.payloads(), [f.LOOKS["warm"]] * 2)
+        self.assertEqual(self.c.status()["last_end"]["reason"], "timer")
+        self.advance(1)
+        self.c.configure(dict(program="relax", duration=0))
+        self.play()
+        self.c.shutdown()
+        self.advance(1)  # Respect the look floor after the timer repeat.
+        self.assertEqual(self.payloads(), [f.LOOKS["warm"]] * 2)
+        self.assertEqual(self.c.status()["last_end"]["reason"], "shutdown")
+
+    def test_swing_ct_multiple_stops_and_ring_unwrapped_hues(self):
+        scene = dict(f.PROGRAM_BY_ID["sea"], id="fixture", colours=[{"ct": 153}, {"ct": 300}, {"ct": 500}])
+        with mock.patch.dict(f.PROGRAM_BY_ID, fixture=scene):
+            self.assertTrue(f.valid_programs([scene]))
+            for phase, expected in ((0, 153), (.125, 226), (.25, 300), (.375, 400), (.5, 500), (.75, 300), (1, 153)):
+                self.assertEqual(f.colour("fixture", phase), {"ct": expected})
+            payload = f.step_payloads(dict(f.DEFAULTS, program="fixture", round=24, offset=180), 0)
+            self.assertEqual(payload["up"]["color_temp"], 178)
+            self.assertEqual(payload["down"]["color_temp"], 467)
+            scene.update(kind="ring", colours=[f.hs(350, 50), f.hs(710, 100)])
+            self.assertEqual(f.colour("fixture", .5), f.hs(170, 75))
+            scene.update(colours=[f.hs(0), f.hs(360)])
+            self.assertEqual(f.colour("fixture", .99999), f.hs(0))
+            scene.update(kind="steps", colours=[f.hs(720, 45), {"ct": 200}])
+            self.assertEqual(f.colour("fixture", 0), f.hs(0, 45))
+
+    def test_steps_offsets_for_three_four_and_eight_stops(self):
+        for pid, lower in (("nikolaus", (f.hs(0, 95), f.hs(0, 95), f.hs(42, 80))),
+                           ("krampus", (f.hs(0), f.hs(18), f.hs(345))),
+                           ("carnival", (f.hs(0), f.hs(55), f.hs(175)))):
+            for offset, want in zip((0, 90, 180), lower):
+                payload = f.step_payloads(dict(f.DEFAULTS, program=pid, offset=offset), 0)["down"]
+                self.assertEqual(f.hs(payload["color"]["hue"], payload["color"]["saturation"]), want)
+        self.c.configure(dict(program="carnival", round=8, offset=90))
+        self.play()
+        self.assertEqual(self.c.next_step, 1)
+        self.advance(3.1)
+        self.assertEqual([p["color"]["hue"] for p in self.payloads()], [120, 210])
+        self.assertAlmostEqual(self.c.next_step, 4)
+        self.advance(1)  # Delayed handoffs still keep the one-second floor.
+        self.assertEqual([p["color"]["hue"] for p in self.payloads()[-2:]], [175, 270])
+
     def test_idle_never_starts_and_phase_is_kept(self):
         self.assertFalse(self.c.status()["running"])
         self.assertEqual(self.c.status()["now"]["phase"], 0)
@@ -336,10 +485,10 @@ class ControllerTests(unittest.TestCase):
         for program, expected in vectors.items():
             for phase, hue in zip((0, .25, .5, .75), expected):
                 with self.subTest(program=program, phase=phase):
-                    self.assertAlmostEqual(f.colour(program, phase), hue)
-            self.assertEqual(f.colour(program, 1), expected[0])
+                    self.assertAlmostEqual(f.colour(program, phase)["hue"], hue)
+            self.assertEqual(f.colour(program, 1)["hue"], expected[0])
         for index, hue in enumerate((0, 35, 120, 190, 280, 320)):
-            self.assertEqual(f.colour("party", (index + .5) / 6), hue)
+            self.assertEqual(f.colour("party", (index + .5) / 6)["hue"], hue)
 
     def test_both_lamps_all_offsets_and_fade_target(self):
         # Round 24 gives one second/one twenty-fourth forward for smooth fades.
@@ -357,7 +506,7 @@ class ControllerTests(unittest.TestCase):
                             shift = {0: 0, 90: 1, 180: 3}[offset] if lamp == "down" else 0
                             expected = (0, 35, 120, 190, 280, 320)[(slot + shift) % 6]
                         else:
-                            expected = round(f.colour(program, target), 1)
+                            expected = f.colour(program, target)["hue"]
                         self.assertEqual(payloads[lamp]["color"]["hue"], expected)
                         self.assertEqual(payloads[lamp]["color"]["saturation"], 100)
                         self.assertEqual(payloads[lamp]["transition"], .3 if program == "party" else 1)

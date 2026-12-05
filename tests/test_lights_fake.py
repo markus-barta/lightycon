@@ -257,6 +257,23 @@ class Outcomes(Requests):
             self.assertEqual(self.farbspiel("/api/settings", {"program": invalid})[0], 400)
         self.assertIsNone(self.farbspiel("/api/settings", {"program": "relax", "round": 8, "offset": 180})[1]["now"]["interval"])
 
+    def test_farbspiel_still_snapshot_uses_real_ct_and_hue_payloads(self):
+        self.assertEqual(self.farbspiel("/api/settings", {
+            "program": "nightlight", "duration": 0, "round": 8, "offset": 180})[0], 200)
+        self.assertEqual(self.farbspiel("/api/start")[0], 200)
+        wait_for_worker(self, self.fake, lambda: self.fake.controller.status()["now"]["sent"] is not None,
+                        "still scene was not sent by real worker")
+        code, result = self.json_request("farbspiel", "/api/status")
+        self.assertEqual(code, 200)
+        self.assertIsNone(result["now"]["interval"])
+        self.assertEqual(result["now"]["sent"]["up"], {"ct": 500})
+        self.assertEqual(result["now"]["sent"]["down"], {"hue": 30, "sat": 90})
+        with self.fake.lock:
+            calls = list(self.fake.device_calls)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["body"]["color_temp"], 500)
+        self.assertEqual(calls[1]["body"]["color"], {"hue": 30, "saturation": 90})
+
     def test_pages_and_status_send_no_device_commands(self):
         self.control("farbspiel", clear_calls=True)
         for service, paths in (("farbspiel", ["/", "/api/status", "/scene.js"]),

@@ -213,37 +213,57 @@ def valid_settings(value):
 
 
 def interval(settings):
-    if PROGRAM_BY_ID[settings["program"]]["kind"] == "still":
+    program = PROGRAM_BY_ID[settings["program"]]
+    if program["kind"] == "still":
         return None
-    seconds = settings["round"] / (6 if settings["program"] == "party" else 24)
-    return max(1.0, seconds) if settings["program"] == "party" else min(4.0, max(1.0, seconds))
+    if program["kind"] == "steps":
+        return max(1.0, settings["round"] / len(program["colours"]))
+    return min(4.0, max(1.0, settings["round"] / 24))
+
+
+def normal_colour(value):
+    if "ct" in value:
+        return dict(ct=round(value["ct"]))
+    return hs(round(value["hue"] % 360, 1) % 360, value["sat"])
 
 
 def colour(program, phase):
+    """Interpolate unwrapped stops; only normalize the final lamp colour."""
+    scene = PROGRAM_BY_ID[program]
+    stops, kind = scene["colours"], scene["kind"]
     u = phase % 1
-    if program == "rainbow":
-        return 360 * u
-    if program == "party":
-        return [c["hue"] for c in PROGRAM_BY_ID["party"]["colours"]][math.floor(round(u * 6, 10)) % 6]
-    low, high = (330, 405) if program == "sunset" else (160, 265)
-    return (low + (high - low) * (1 - abs(2 * u - 1))) % 360
+    if kind == "steps":
+        return normal_colour(stops[math.floor(round(u * len(stops), 10)) % len(stops)])
+    if kind == "still":
+        return normal_colour(stops[0])
+    position = u if kind == "ring" else (1 - abs(2 * u - 1)) * (len(stops) - 1)
+    index = min(len(stops) - 2, math.floor(position))
+    start, end = stops[index:index + 2]
+    part = position - index
+    return normal_colour({key: value if value == end[key] else value + (end[key] - value) * part
+                          for key, value in start.items()})
 
 
 def step_payloads(settings, phase):
+    scene = PROGRAM_BY_ID[settings["program"]]
+    kind, stops = scene["kind"], scene["colours"]
     delay = interval(settings)
-    party = settings["program"] == "party"
-    target = phase + delay / settings["round"]
-    slot = math.floor(round((phase % 1) * 6, 10)) % 6
-    def hue(lamp):
-        if party:
-            shift = {0: 0, 90: 1, 180: 3}[settings["offset"]] if lamp == "down" else 0
-            return [c["hue"] for c in PROGRAM_BY_ID["party"]["colours"]][(slot + shift) % 6]
-        return round(colour(settings["program"], target + (
-            settings["offset"] / 360 if lamp == "down" else 0)), 1)
-    return {lamp: dict(state="ON", brightness=max(1, round(settings["brightness"] * 254 / 100)),
-                       color=dict(hue=hue(lamp), saturation=100),
-                       transition=0.3 if party else delay)
-            for lamp in TOPICS}
+    target = phase + (delay / settings["round"] if delay is not None else 0)
+    slot = math.floor(round((phase % 1) * len(stops), 10)) % len(stops)
+    payloads = {}
+    for lamp in TOPICS:
+        offset = settings["offset"] / 360 if lamp == "down" else 0
+        if kind == "still":
+            value = normal_colour(stops[0 if lamp == "up" else 1])
+        elif kind == "steps":
+            value = normal_colour(stops[(slot + math.floor(offset * len(stops))) % len(stops)])
+        else:
+            value = colour(scene["id"], target + offset)
+        colour_payload = (dict(color_temp=value["ct"]) if "ct" in value else
+                          dict(color=dict(hue=value["hue"], saturation=value["sat"])))
+        payloads[lamp] = dict(state="ON", brightness=max(1, round(settings["brightness"] * 254 / 100)),
+                              **colour_payload, transition=0.3 if kind in ("steps", "still") else delay)
+    return payloads
 
 
 def credential_value(value):
@@ -486,10 +506,12 @@ class Controller:
 
     def _request_step(self, now):
         self.next_step = now
-        if self.settings["program"] == "party":
+        program = PROGRAM_BY_ID[self.settings["program"]]
+        if program["kind"] == "steps":
+            count = len(program["colours"])
             earliest = max(now, self.last_step + 1)
-            position = round(self.phase * 6, 10)
-            slot = self.settings["round"] / 6
+            position = round(self.phase * count, 10)
+            slot = self.settings["round"] / count
             boundary = now + (math.ceil(position) - position) * slot
             if boundary + 1e-9 < earliest:
                 boundary += slot
@@ -503,6 +525,7 @@ class Controller:
                 raise ValueError()
             now = self.clock.monotonic()
             self._advance(now)
+            changed = any(self.settings[key] != value for key, value in changes.items())
             self.settings.update(changes)
             if self.running:
                 self.end_mono = (self.started_mono + self.settings["duration"] * 60
@@ -510,7 +533,8 @@ class Controller:
                 if "duration" in changes and self.end_mono is not None:
                     self.end_mono = max(now, self.end_mono)
                 self._timer(now)
-            self._request_step(now)
+            if changed or PROGRAM_BY_ID[self.settings["program"]]["kind"] != "still":
+                self._request_step(now)
             self.dirty = True
             result = self._status()
         self.wake.set()
@@ -678,12 +702,14 @@ class Controller:
                 payloads = step_payloads(step_settings, self.phase)
                 step = True
                 delay = interval(self.settings)
-                if self.settings["program"] == "party":
+                program = PROGRAM_BY_ID[self.settings["program"]]
+                if program["kind"] == "steps":
                     # Snap only numerical noise at a boundary, so an exact
                     # slot neither repeats nor gets postponed by the floor.
-                    position = round(self.phase * 6, 10)
-                    delay = (math.floor(position) + 1 - position) * self.settings["round"] / 6
-                self.next_step = now + delay
+                    count = len(program["colours"])
+                    position = round(self.phase * count, 10)
+                    delay = (math.floor(position) + 1 - position) * self.settings["round"] / count
+                self.next_step = now + delay if delay is not None else math.inf
             generation = self.generation
         if payloads:
             self.receipts = []
@@ -748,7 +774,7 @@ class Controller:
                         due.append(max(self.pending["due"], self.last_look + 1))
                     if self.foreign is not None:
                         due.append(self.foreign["due"])
-                    if self.running:
+                    if self.running and math.isfinite(self.next_step):
                         due.append(max(self.next_step, self.last_step + 1))
             return max(0, min(due) - now) if due else None
 

@@ -296,6 +296,10 @@
         grid-template-columns: 1fr 1fr;
         gap: 8px;
       }
+      .prog-group {
+        grid-column: 1 / -1;
+        margin: 12px 0 0;
+      }
       .opt {
         position: relative;
         display: block;
@@ -625,12 +629,7 @@
       "use strict";
       (function () {
         const $ = (id) => document.getElementById(id);
-        const LABEL = {
-          rainbow: "Regenbogen",
-          sunset: "Sonnenuntergang",
-          sea: "Meer",
-          party: "Party",
-        };
+        const GROUP = { season: "Saison", mood: "Stimmung", nature: "Natur", colour: "Farben" };
         const REASON = {
           user: "manuell beendet",
           timer: "nach der eingestellten Zeit beendet",
@@ -644,7 +643,7 @@
         const FRESH_MS = 7000; // older than this, the last status is no longer shown as live
         const LIMIT_MS = 4000;
         const MISSED_MS = 6000;
-        const PARTY_SHIFT = { 0: 0, 90: 1, 180: 3 };
+        let catalogueKey = "";
 
         let status = null; // last status from the service
         let anchor = 0; // performance.now() that belongs to status.server_time
@@ -684,15 +683,33 @@
         // Colours: the same functions as the service (contract in farbspiel.py).
         const tri = (u) => 1 - Math.abs(2 * u - 1);
         const frac = (x) => ((x % 1) + 1) % 1;
-        function hueAt(program, u) {
-          const h = program.hues;
-          if (program.kind === "ring") return (h[0] + (h[1] - h[0]) * u) % 360;
-          if (program.kind === "swing") return (h[0] + (h[1] - h[0]) * tri(u)) % 360;
-          return h[Math.min(h.length - 1, Math.floor(u * h.length))];
+        function colourAt(program, phase) {
+          const stops = program.colours;
+          const u = frac(phase);
+          if (program.kind === "still") return stops[0];
+          if (program.kind === "steps")
+            return stops[Math.floor(Number((u * stops.length).toFixed(10))) % stops.length];
+          const position = program.kind === "ring" ? u : tri(u) * (stops.length - 1);
+          const index = Math.min(stops.length - 2, Math.floor(position));
+          const part = position - index;
+          const start = stops[index], end = stops[index + 1];
+          if ("ct" in start) return { ct: Math.round(start.ct + (end.ct - start.ct) * part) };
+          return { hue: start.hue + (end.hue - start.hue) * part,
+                   sat: start.sat + (end.sat - start.sat) * part };
         }
         // sRGB, 0..1 per channel: one value for the page and for the 3D preview.
-        function paintOf(program, hue) {
-          const chroma = (0.9 * program.saturation) / 100; // 1 - |2 * 0.55 - 1|
+        function paintOf(colour) {
+          if ("ct" in colour) {
+            // Approximate black-body colour from mired, for the preview only.
+            const t = 10000 / colour.ct;
+            const clamp = (v) => Math.max(0, Math.min(255, v)) / 255;
+            return [clamp(t <= 66 ? 255 : 329.698727446 * Math.pow(t - 60, -0.1332047592)),
+                    clamp(t <= 66 ? 99.4708025861 * Math.log(t) - 161.1195681661
+                                  : 288.1221695283 * Math.pow(t - 60, -0.0755148492)),
+                    clamp(t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307)];
+          }
+          const hue = frac(colour.hue / 360) * 360;
+          const chroma = (0.9 * colour.sat) / 100; // 1 - |2 * 0.55 - 1|
           const channel = (n) => {
             const k = (n + hue / 30) % 12;
             return 0.55 - (chroma / 2) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
@@ -700,17 +717,46 @@
           return [channel(0), channel(8), channel(4)];
         }
         const toCss = (rgb) => "rgb(" + rgb.map((x) => (255 * x).toFixed(1)).join(" ") + ")";
-        const css = (program, u) => toCss(paintOf(program, hueAt(program, u)));
         function strip(program) {
-          const steps = program.kind === "steps" ? program.hues.length : 24;
+          if (program.kind === "still")
+            return "linear-gradient(to right, " + program.colours.map((c) => toCss(paintOf(c))).join(", ") + ")";
+          const steps = program.kind === "steps" ? program.colours.length : 24;
           const parts = [];
           for (let i = 0; i < steps; i++) {
-            const colour = css(program, (i + 0.5) / steps);
+            const colour = toCss(paintOf(colourAt(program, (i + 0.5) / steps)));
             if (program.kind === "steps")
               parts.push(colour + " " + (100 * i) / steps + "% " + (100 * (i + 1)) / steps + "%");
             else parts.push(colour);
           }
           return "linear-gradient(to right, " + parts.join(", ") + ")";
+        }
+        function inSeason(program, today) {
+          return program.season !== null && program.season.from <= today && today <= program.season.to;
+        }
+        function programmeOptions() {
+          const parts = new Intl.DateTimeFormat("en", {
+            timeZone: "Europe/Vienna", year: "numeric", month: "2-digit", day: "2-digit",
+          }).formatToParts(new Date(serverNow() * 1000));
+          const part = (key) => parts.find((p) => p.type === key).value;
+          const today = [part("year"), part("month"), part("day")].join("-");
+          const key = today + JSON.stringify(status.programs);
+          if (catalogueKey === key) return;
+          catalogueKey = key;
+          const box = $("progs");
+          box.textContent = "";
+          for (const [group, title] of Object.entries(GROUP)) {
+            const heading = document.createElement("div");
+            heading.className = "lab prog-group";
+            heading.textContent = title;
+            box.append(heading);
+            const choices = status.programs.filter((p) => p.group === group)
+              .sort((a, b) => Number(inSeason(b, today)) - Number(inSeason(a, today)));
+            const holder = document.createElement("div");
+            options(holder, "program", choices.map((p) => ({
+              value: p.id, text: p.name + (inSeason(p, today) ? " · In Saison" : ""), strip: strip(p),
+            })), "prog");
+            box.append(...holder.children);
+          }
         }
 
         // Tempo slider: logarithmic, right is faster.
@@ -970,7 +1016,7 @@
             say("st1", "Endzeit erreicht");
             say("st2", "Wird aktualisiert");
           } else if (running) {
-            const name = LABEL[status.settings.program];
+            const name = status.programs.find((p) => p.id === status.settings.program).name;
             say("st1", broker ? name + " läuft" : name + " wartet auf den Broker");
             say(
               "st2",
@@ -986,17 +1032,7 @@
               last ? when(last.at) + " " + (REASON[last.reason] || "beendet") : "Noch nicht gestartet",
             );
           }
-          if (!$("progs").childElementCount)
-            options(
-              $("progs"),
-              "program",
-              status.programs.map((p) => ({
-                value: p.id,
-                text: LABEL[p.id] || p.id,
-                strip: strip(p),
-              })),
-              "prog",
-            );
+          programmeOptions();
           check("program", setting("program"));
           check("offset", setting("offset"));
           check("duration", setting("duration"));
@@ -1042,31 +1078,35 @@
             if (!sent) return show();
             // The service's phase already runs at a tempo that was not sent yet: the last
             // colours that were sent stay until the next step.
-            if (sent.round !== status.settings.round) {
-              tint(paintOf(program, sent.up), paintOf(program, sent.down));
+            if (program.kind === "still" || ["program", "round", "offset"].some((key) => sent[key] !== status.settings[key])) {
+              tint(paintOf(sent.up), paintOf(sent.down));
               return show();
             }
           }
           const first = status.running ? status.now.phase : 0;
           const run = status.running ? (now - anchor) / 1000 / set.round : walked;
           const phase = frac(first + run);
-          let up = paintOf(program, hueAt(program, phase));
-          let down = paintOf(program, hueAt(program, frac(phase + set.offset / 360)));
+          let up = paintOf(colourAt(program, phase));
+          let down = paintOf(colourAt(program, frac(phase + set.offset / 360)));
+          if (program.kind === "still") {
+            up = paintOf(program.colours[0]);
+            down = paintOf(program.colours[1]);
+          }
           if (program.kind === "steps") {
-            const n = program.hues.length;
+            const n = program.colours.length;
             const slot = Math.floor((first + run) * n);
             const start = Math.floor(first * n);
             const sent = status.running ? status.now.sent : null;
             const at = (k) => {
               if (k === start && sent) return [sent.up, sent.down];
               const i = ((k % n) + n) % n;
-              return [program.hues[i], program.hues[(i + PARTY_SHIFT[set.offset]) % n]];
+              return [program.colours[i], program.colours[(i + Math.floor(set.offset / 360 * n)) % n]];
             };
             const mix = (i) => {
-              const own = paintOf(program, at(slot)[i]);
+              const own = paintOf(at(slot)[i]);
               const part = (((first + run) * n - slot) * set.round) / n / FADE_S;
               if (slot === start || part >= 1) return own;
-              const before = paintOf(program, at(slot - 1)[i]);
+              const before = paintOf(at(slot - 1)[i]);
               return own.map((value, channel) => before[channel] + (value - before[channel]) * part);
             };
             up = mix(0);
