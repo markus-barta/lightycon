@@ -161,6 +161,78 @@ class HACall:
     fields: dict
 
 
+class HAEntitySubscription:
+    """In-memory subscribe_entities consumer; no state is usable before init.
+
+    The private compressed cache models HA's a/c/r and nested +/- attribute
+    deltas. Entity IDs are filtered again here, independently of the sender.
+    """
+    def __init__(self, entities, callback, identity=1):
+        self.entities, self.callback = frozenset(entities), callback
+        self.identity = identity
+        self.states, self.acknowledged, self.ready = {}, False, False
+        self.unsubscribe = lambda: None
+
+    def __call__(self):
+        self.unsubscribe()
+        self.receive({"type": "disconnected"})
+
+    def receive(self, message):
+        if message.get("type") == "disconnected":
+            self.states, self.acknowledged, self.ready = {}, False, False
+            return
+        if message.get("id") != self.identity:
+            self.ready = False
+            raise AdapterError("device-unreachable")
+        if message.get("type") == "result":
+            self.acknowledged = message.get("success") is True
+            self.states, self.ready = {}, False
+            if not self.acknowledged:
+                raise AdapterError("needs-secret")
+            return
+        if message.get("type") != "event" or not self.acknowledged:
+            raise AdapterError("device-unreachable")
+        event = message.get("event", {})
+        candidate = deepcopy(self.states)
+        changed = set()
+        for entity, state in event.get("a", {}).items():
+            if entity in self.entities:
+                if not isinstance(state.get("s"), str) or not isinstance(state.get("a"), dict):
+                    raise AdapterError("device-unreachable")
+                candidate[entity] = deepcopy(state)
+                changed.add(entity)
+        for entity, diff in event.get("c", {}).items():
+            if entity not in self.entities:
+                continue
+            if entity not in candidate:
+                self.ready = False
+                raise AdapterError("device-unreachable")
+            state = candidate[entity]
+            for key, value in diff.get("+", {}).items():
+                if key in ("a", "c") and isinstance(value, dict):
+                    if not isinstance(state.get(key), dict):
+                        state[key] = {"id": state[key]} if key == "c" and isinstance(state.get(key), str) else {}
+                    state[key].update(deepcopy(value))
+                else:
+                    state[key] = deepcopy(value)
+            for key, removed in diff.get("-", {}).items():
+                for attribute in removed:
+                    state.get(key, {}).pop(attribute, None)
+            changed.add(entity)
+        for entity in event.get("r", []):
+            if entity in self.entities:
+                candidate.pop(entity, None)
+                changed.add(entity)
+        initial = not self.ready and not self.states
+        self.states = candidate
+        self.ready = self.entities <= candidate.keys()
+        if initial and not self.ready:
+            raise AdapterError("device-unreachable")
+        for entity in sorted(changed):
+            state = candidate.get(entity)
+            self.callback(entity, dict(state["a"], state=state["s"]) if state else None)
+
+
 class FakeHACore:
     """Closed HA call table, explicit binding and locally filtered subscription.
 
@@ -178,7 +250,13 @@ class FakeHACore:
         self._entities, self._guard = tuple(entities), guard
         self._states = {entity: {"state": "on", "effect": None, "effect_list": ["Reference"]}
                         for entity in entities}
+        if guard:
+            self._states[guard] = {"state": "off"}
         self._subscriptions = []
+        self._subscription_sequence = 0
+        self._ws_requests = []
+        self.subscription_authorized = True
+        self.denied_entities = set()
         self.calls: list[HACall] = []
 
     def request(self, method, path, body=None):
@@ -225,25 +303,69 @@ class FakeHACore:
         self.calls.append(HACall(service, tuple(f"entity:{self._entities.index(e)}" for e in entities), fields))
         return []  # HA-shaped accepted response; no physical/state confirmation
 
-    def subscribe(self, entities, callback):
-        allowed = {*self._entities, self._guard} - {None}
-        if (not isinstance(entities, (list, tuple)) or not entities
-                or any(entity not in allowed for entity in entities) or len(set(entities)) != len(entities)):
+    def websocket(self, message, callback):
+        if not isinstance(message, dict) or message.get("type") != "subscribe_entities":
+            raise AdapterError("unsupported")
+        if message.keys() != {"id", "type", "entity_ids"} or not _integer(message["id"], 1, 9007199254740991):
             raise AdapterError("bad-request")
-        subscription = (frozenset(entities), callback)
+        entities = message["entity_ids"]
+        allowed = {*self._entities, self._guard} - {None}
+        if (not isinstance(entities, list) or not entities
+                or any(not isinstance(entity, str) or entity not in allowed for entity in entities)
+                or len(set(entities)) != len(entities)):
+            raise AdapterError("bad-request")
+        self._ws_requests.append(deepcopy(message))
+        callback(dict(id=message["id"], type="result", success=self.subscription_authorized, result=None))
+        if not self.subscription_authorized:
+            return lambda: None
+        selected = frozenset(entities) - self.denied_entities
+        callback(dict(id=message["id"], type="event", event={"a": {
+            entity: self._compressed(self._states[entity]) for entity in selected if entity in self._states}}))
+        subscription = (selected, callback, message["id"])
         self._subscriptions.append(subscription)
-        return lambda: self._subscriptions.remove(subscription)
+        return lambda: self._subscriptions.remove(subscription) if subscription in self._subscriptions else None
+
+    def subscribe(self, entities, callback):
+        if not isinstance(entities, list) or not entities or any(not isinstance(entity, str) for entity in entities):
+            raise AdapterError("bad-request")
+        self._subscription_sequence += 1
+        subscription = HAEntitySubscription(entities, callback, self._subscription_sequence)
+        subscription.unsubscribe = self.websocket(dict(id=self._subscription_sequence,
+            type="subscribe_entities", entity_ids=entities), subscription.receive)
+        return subscription
+
+    def disconnect(self):
+        subscriptions, self._subscriptions = self._subscriptions, []
+        for _, callback, _ in subscriptions:
+            callback({"type": "disconnected"})
+
+    @staticmethod
+    def _compressed(state):
+        return dict(s=state["state"], a={key: deepcopy(value) for key, value in state.items() if key != "state"})
 
     def emit(self, entity, state):
         if entity not in {*self._entities, self._guard} - {None}:
             return
-        self._states[entity] = deepcopy(state)
-        for selected, callback in tuple(self._subscriptions):
+        old = self._states.get(entity)
+        if state is None:
+            self._states.pop(entity, None)
+            event = {"r": [entity]}
+        elif old is None:
+            self._states[entity] = deepcopy(state)
+            event = {"a": {entity: self._compressed(state)}}
+        else:
+            self._states[entity] = deepcopy(state)
+            before, after = self._compressed(old), self._compressed(state)
+            plus = {"a": {key: value for key, value in after["a"].items() if before["a"].get(key) != value}}
+            if before["s"] != after["s"]:
+                plus["s"] = after["s"]
+            event = {"c": {entity: {"+": plus, "-": {"a": list(before["a"].keys() - after["a"].keys())}}}}
+        for selected, callback, identity in tuple(self._subscriptions):
             if entity in selected:
-                callback(entity, deepcopy(state))
+                callback(dict(id=identity, type="event", event=deepcopy(event)))
 
     def effects(self):
-        states = [self._states[entity] for entity in self._entities]
+        states = [self._states.get(entity, {}) for entity in self._entities]
         if any("effect_list" not in state for state in states):
             return None, None  # unsupported differs from an empty supported list
         selectors = set(states[0]["effect_list"])
@@ -402,7 +524,7 @@ class MemoryAdapter:
 
     def __init__(self, config: AdapterConfig, *, clock=None, pairing=None,
                  authorized=True, direct_authorized=None, ha_bound=True, verified_direct=False, ha=None,
-                 ordered_recovery=False):
+                 ordered_recovery=False, temporary_display_verified=True, orientation_confirmed=False):
         self._lock = RLock()
         self._admission = Condition()
         self._transport_busy, self._look_waiters = False, 0
@@ -425,6 +547,8 @@ class MemoryAdapter:
         self._offline = False
         self._native_current = None
         self._verified_direct = verified_direct
+        self.temporary_display_verified = temporary_display_verified
+        self.orientation_confirmed = orientation_confirmed
         self._ordered_recovery = ordered_recovery  # synthetic synchronous barrier only
         self._generation = self._epoch = self._dispatch_sequence = 0
         self._quarantine = self._reconciliation = None
@@ -678,7 +802,10 @@ class MemoryAdapter:
         layout = self.read_layout(at=now)
         classified = not (layout.geometry and layout.geometry.get("type") == "nanoleaf"
                           and any(p["shape"] == "unknown" for p in layout.geometry["panels"]))
-        return capabilities(self.config, self.truth(at=now), self._support,
+        support = self._support
+        if self.config.adapter == "nanoleaf" and self.route == "direct" and not self.temporary_display_verified:
+            support = replace(support, colour=False, spatial=False)
+        return capabilities(self.config, self.truth(at=now), support,
                             layout.status == "ready" and classified,
                             self.effect_list_valid(at=now)
                             and self.read_effects(at=now).reason != "size-limit")
@@ -784,7 +911,7 @@ class MemoryAdapter:
         elif self._layout:
             result = self._layout.read(now)
             if (self.config.adapter == "nanoleaf" and result.geometry
-                    and result.geometry.get("global_orientation") not in (0, 90, 180, 270)):
+                    and result.geometry.get("global_orientation") != 0 and not self.orientation_confirmed):
                 result = Layout("unavailable", reason="orientation-unconfirmed")
         else:
             result = Layout("unavailable", reason="device-unreachable")
@@ -903,7 +1030,7 @@ class MemoryAdapter:
     @_mutation()
     def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False):
         self._allow(recovery=self._ordered_recovery and stop is True and on is False)
-        if on and self.config.adapter == "nanoleaf" and self.route == "direct":
+        if on and self.config.adapter == "nanoleaf" and self.route == "direct" and not self.temporary_display_verified:
             raise AdapterError("unsupported")  # temporary-display path unverified
         if not self.capabilities().on_off:
             raise AdapterError("unsupported")

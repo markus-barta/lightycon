@@ -13,6 +13,14 @@ are enforced listed-only. Device references are synthetic. Initial authorities
 are validated; use unauthorized followed by pairing/start and button to exercise
 button jobs. Pairing has no job ID, token, or library transaction. Buttons on
 listed-only devices refuse without any mutation.
+The synthetic Nanoleaf temporary-display path is verified by default, so
+default/warm looks, colour frames and spatial Start are available. This is
+fixture evidence only. Pendant has no reviewed HA recovery profile: HA selection
+and fallback=true refuse 400 ha-unbound without changing its direct route or
+lease. Its direct status remains ready with ha_bound=false and blocked=null;
+if HA is the selected route, the §2 projection is unsupported, paired=false,
+reachable=false, active=null and blocked=ha-unbound, subject to ordered safety
+precedence.
 
 All six GET and 21 POST application routes use `service/api_v3.py`. POST uses
 exact Host/Origin checks, `X-Farbspiel: 1`, `Content-Type: application/json`, one
@@ -42,7 +50,8 @@ Faults: none, offline, unauthorized, throttle, external-sync, claim-race,
 timeout-before-write, timeout-after-write, disk-before-replace,
 disk-after-replace, disk-directory-fsync, layout-change, unknown-current,
 orientation-unconfirmed, sync-unknown, ha-unbound, layout-size-limit,
-cache-stale, deadline-exceeded, active-fallback, colour-frame, library-pending.
+cache-stale, deadline-exceeded, active-fallback, colour-frame, library-pending,
+temporary-display-unverified.
 These extra QA fault names are explicitly supported by this fixture; application
 schemas and production routes are unchanged.
 
@@ -87,26 +96,32 @@ Additional reader fixtures:
 - `orientation-unconfirmed` supplies an unconfirmed 45-degree direct panel
   observation: unavailable/orientation-unconfirmed, null payload/time/revision,
   spatial=false, spatial Start 400 unsupported, house refused/unsupported.
-  Effects and off retain their ordinary rules. The direct Nanoleaf default look
-  refuses 400 unsupported until a temporary-display path is verified. `none` returns
+  Effects, default and off retain their ordinary rules. `none` returns
   the confirmed zero-rotation fixture. HA and auth/size failures retain priority.
+- `temporary-display-unverified` removes the synthetic direct Nanoleaf
+  temporary-display verification: colour=false and spatial=false; default/warm,
+  colour frames and spatial Start all refuse 400 unsupported. Stop still cancels
+  locally. Off and native effects remain available; on_off=true describes the
+  remaining power-off capability. `none` restores the verified fixture. This
+  fault does not disable HA's separate output path.
 
 The complete additional QA-only fault set under contract §11 A5 is the following
-nine kinds. Their combinations retain ordinary ordered truth precedence; this
+ten kinds. Their combinations retain ordinary ordered truth precedence; this
 table describes each kind by itself on an applicable, paired fixture. None adds
 an application error word or production route.
 
 | QA-only kind | Reader-facing projection and refusal words |
 | --- | --- |
-| `orientation-unconfirmed` | Direct Nanoleaf layout unavailable/orientation-unconfirmed with null time, revision and payload; spatial=false. Spatial Start: 400 unsupported; house: refused/unsupported. Effects and off remain available; default: 400 unsupported. HA layout remains unsupported/home-assistant; unpaired/not-paired and size-limit retain precedence. |
-| `sync-unknown` | state offline, connection blocked/reason sync-unknown; Start/effect/Stop: 503 sync-unknown; house refused/sync-unknown. |
-| `ha-unbound` | On HA: state unpaired, active null, blocked/reason ha-unbound; control/pairing/connection: 400 ha-unbound; house refused/ha-unbound. Direct output remains under its ordinary truth. |
+| `orientation-unconfirmed` | Direct Nanoleaf layout unavailable/orientation-unconfirmed with null time, revision and payload; spatial=false. Spatial Start: 400 unsupported; house: refused/unsupported. Effects, default and off remain available. HA layout remains unsupported/home-assistant; unpaired/not-paired and size-limit retain precedence. Any non-zero global rotation, including 90° and 270°, needs explicit per-device direction confirmation. |
+| `sync-unknown` | state offline, connection blocked=sync-unknown; connection reason keeps its ordinary configured/direct-unavailable/null value. Start/effect/Stop: 503 sync-unknown; house refused/sync-unknown. |
+| `ha-unbound` | On selected HA: state unsupported, paired=false, reachable=false, active=null, blocked=ha-unbound; connection reason keeps its ordinary configured/direct-unavailable/null value. Control/pairing/HA selection or fallback=true: 400 ha-unbound; house refused/ha-unbound. Direct output remains under its ordinary truth. |
 | `layout-size-limit` | Layout unavailable/size-limit, null payload; spatial=false. Spatial Start: 400 layout-size-limit; house refused/size-limit. Effects and off keep ordinary rules. |
 | `cache-stale` | Typed stale layout/effects; required spatial/list Start: 503 cache-stale; house refused/cache-stale. Offline-independent settings/looks retain their rules. |
 | `deadline-exceeded` | Expired single-light Start/Stop/effect/pairing: 503 deadline-exceeded. Native house output returns per-member refused/device-unreachable; pure accepted scene intent need not dispatch immediately. No stale or busy word. |
 | `active-fallback` | Eligible saved fallback selects active=home-assistant, connection reason=direct-unavailable, transport=ha-rest, layout unsupported/home-assistant, spatial=false. No fault-specific error; ineligible/owned direct work stays on its route and follows ordinary device-unreachable refusal. |
 | `colour-frame` | A fixed CT370 complete receipt with ordered samples, hash and interval=1 on the selected visible program; pendant has up/down and online lamp receipts. Listed-only: 400 listed-only. Required invalid/orientation layout: 400 unsupported; unavailable/size-limit: 400 layout-size-limit; stale cache: 503 cache-stale; ordinary truth/dispatch guards still apply. Capture capacity: 400 size-limit. |
 | `library-pending` | library_pending=true in status/house/targets over the committed revision; no fault-specific error and no candidate publication. Cleared by none or reset. |
+| `temporary-display-unverified` | Direct Nanoleaf colour=false, spatial=false, on_off=true. Default/warm, colour-frame and spatial Start: 400 unsupported; house spatial target: refused/unsupported. Stop cancels locally; off and native effects retain ordinary rules. HA output is unaffected. Cleared by none or reset. |
 
 Both synthetic panel controllers publish the required `side_source` on every
 panel: a device-reported 100-unit Canvas square, a zero-reporting Canvas square
@@ -123,9 +138,27 @@ layout/list observations every 300 seconds, and explicit synthetic Hue guard
 observations every second. All background calls carry a bounded context. A local
 permit skip stays due and is retried at the next eligible tick, without changing
 success timestamps or cache failure state; GET never refreshes.
+Large advances coalesce unobservable intermediate ticks, retaining the final
+observation of each surface, the complete 60-second read window and exact timer
+boundaries. Due observations and quarantine reconciliation are never skipped.
 Reset clears fake runtime/capture/operation history only. Disk faults exercise
 real file-fsync/replace/directory-fsync in an isolated private temporary directory
 and repair the prior committed image after refusal.
+Device actions serialize per controller (shared credential owner); house actions
+acquire only eligible members in fixed controller order. Library writes take no
+device permit and queue participation looks and replans for the engine seam;
+`take_intents()` drains that work after durable acceptance. A library request
+that misses admission before staging returns 500 persistence-failed with no
+candidate or delayed commit.
+
+The in-memory HA core models only `subscribe_entities` with an explicit non-empty
+allowlist, including an optional verified guard. The consumer validates the
+acknowledgement and complete initial snapshot, merges compressed additions,
+changes and entity/attribute removals, and locally filters every entity again.
+Missing entities or permission failures leave it unready; disconnect discards
+its cache, and reconnect requires a fresh acknowledged subscription/snapshot.
+These are synthetic in-process messages, with no public entity IDs or real WS
+transport. The adapter's passive observations remain explicit QA refreshes.
 
 This is a core composition fixture, not a complete producer or a hardware pass.
 Scene Start records an accepted controller intent; it does not run an alternate

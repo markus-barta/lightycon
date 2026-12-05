@@ -600,18 +600,24 @@ Wire time projection (`base.public_times`) and canonical hashes use the same
 nearest-even four-place timestamps. Reference Nanoleaf geometry includes each
 required `side_source`; its third panel is classified as a known non-emitting
 accessory. An unclassified `unknown` panel disables spatial output. Unconfirmed
-orientation gives unavailable/orientation-unconfirmed. The memory direct
-Nanoleaf default look is `unsupported` until a temporary-display path is verified;
-Stop still cancels locally and off retains its ordinary safety rules.
+non-zero orientation (including 90°/270°) gives unavailable/orientation-unconfirmed
+unless the per-device direction is explicitly confirmed. The memory fixture
+defaults to a synthetic verified temporary-display path. With verification
+disabled, direct Nanoleaf default looks, colour frames and spatial output all
+refuse `unsupported`; colour/spatial capabilities are false. Stop still cancels
+locally, and off/native effects retain their ordinary safety rules.
 
 The controller binds the real `house.House` to live views of API-owned playback,
-phase and generation tables. It serializes play/house publication, checks every
+phase and generation tables. It serializes actions per controller and house run
+publication, checks every
 returned result, reports failures before invalidation, and calls house start,
 stop, participation and replan hooks. The house module owns run membership and
 plans only; it performs no adapter mutation. `ControllerLayouts` binds the real
 layout-overlay stage/composition functions to the committed library. Effective
 layout changes of owned members always go through replan, preserving run, phase
-and timers. The v3 library remains the existing protocol/stand-in in this slice.
+and timers. Library transactions queue device intents without waiting on I/O;
+the engine seam drains them after durable acceptance. The v3 library remains
+the existing protocol/stand-in in this slice.
 
 `base.HAClient` is the single HA worker protocol, retaining its exact binding,
 authority, request/deadline/current-fence, states/subscription/events, echo and

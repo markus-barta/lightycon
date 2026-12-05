@@ -395,6 +395,8 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.get("/api/house/status")[1]["run_library_revision"], initial)
         self.assertEqual(self.post("/api/lights/participation", light="strip", enabled=False)[0], 200)
         self.assertFalse(self.api.playbacks["strip"]["running"])
+        # Durable library acceptance queues its look; the engine drains it.
+        self.api.take_intents()
         self.assertEqual(self.adapter("strip").events[-1].operation, "colour")
         self.runtime.library.fault = "disk-before-replace"
         self.error("/api/lights/participation", "persistence-failed", 500, light="strip", enabled=True)
@@ -919,6 +921,7 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.post("/api/lights/participation", light="strip", enabled=False)[0], 200)
         member = next(m for m in self.api.house.status()["members"] if m["light"] == "strip")
         self.assertEqual((member["state"], member["reason"]), ("detached", "opt-out"))
+        self.api.take_intents()
         self.assertEqual(self.adapter("strip").events[-1].operation, "off")
         code, reply = self.post("/api/house/stop", look="off")
         self.assertEqual(code, 200)
@@ -1040,6 +1043,109 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.api.house.status()["program"], "read")
         self.assertEqual(self.api.playbacks["strip"]["settings"]["program"], "read")
         self.assertEqual(self.api.generations["strip"], self.api.house.playbacks["strip"].generation)
+
+    def test_slow_controller_does_not_block_other_light_or_library(self):
+        entered, release = threading.Event(), threading.Event()
+        adapter = self.adapter("strip")
+        original = adapter._before_write
+        results = {}
+        def held(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(8))
+            return original(*args, **kwargs)
+        with patch.object(adapter, "_before_write", side_effect=held):
+            worker = threading.Thread(target=lambda: results.update(slow=self.api.handle(request(
+                "/api/effects/play", dict(contract_version=3, light="strip", effect="wled:0"), client="aaaaaaaaaaaaaaaa"))))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.post("/api/start", light="area")[0], 200)
+                self.assertEqual(self.post("/api/chosen", chosen="5")[0], 200)
+                self.assertFalse(release.is_set())
+                self.assertTrue(worker.is_alive())
+                self.assertTrue(self.api.playbacks["area"]["running"])
+                self.assertEqual(self.runtime.library.view()["light_states"]["pendant"]["chosen"], "5")
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results["slow"][0], 200)
+        self.assertTrue(self.api.playbacks["area"]["running"])
+
+    def test_house_excluded_controller_does_not_serialize_other_members(self):
+        owner = self.adapter("strip").config.credential_owner
+        self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
+        self.api.controller_permits[owner].acquire()
+        try:
+            code, reply = self.post("/api/house/start", program="rainbow", exclude=["strip"])
+        finally:
+            self.api.controller_permits[owner].release()
+        self.assertEqual(code, 200)
+        self.assertEqual(next(r for r in reply["results"] if r["light"] == "strip")["reason"], "excluded")
+
+    def test_library_refuses_before_staging_when_state_lock_misses_deadline(self):
+        before = self.runtime.library.view()
+        entered, release = threading.Event(), threading.Event()
+        def hold():
+            with self.api.lock:
+                entered.set()
+                release.wait(5)
+        worker = threading.Thread(target=hold)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            value = request("/api/chosen", dict(contract_version=3, chosen="5"))
+            value["received_at"] = -2.95
+            self.assertEqual(self.api.handle(value), (500, {"error": "persistence-failed"}))
+            self.assertEqual(self.runtime.library.view(), before)
+            self.assertEqual(self.runtime.library.writes, [])
+        finally:
+            release.set()
+            worker.join(5)
+        self.assertEqual(self.runtime.library.view(), before)
+        self.assertEqual(self.api.handle(request("/api/chosen", dict(contract_version=3, chosen="5"))), (409, {"error": "stale"}))
+
+    def test_expired_library_request_is_definite_persistence_refusal(self):
+        value = request("/api/chosen", dict(contract_version=3, chosen="5"))
+        value["received_at"] = -3
+        self.assertEqual(self.api.handle(value), (500, {"error": "persistence-failed"}))
+        self.assertEqual(self.runtime.library.writes, [])
+        self.assertEqual(self.runtime.library.view()["library_revision"], 0)
+
+    def test_library_participation_queues_look_without_device_io(self):
+        self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
+        self.post("/api/house/start", program="rainbow")
+        with patch.object(self.adapter("strip"), "set_power", side_effect=AssertionError("library dispatched device I/O")):
+            self.assertEqual(self.post("/api/lights/participation", light="strip", enabled=False)[0], 200)
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+        self.assertTrue(any(i.light == "strip" and i.operation == "look" for i in self.api.house.intents))
+        self.api.take_intents()
+        self.assertEqual(self.adapter("strip").events[-1].operation, "colour")
+
+    def test_independent_failed_playback_has_user_end_reason(self):
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        self.assertFalse(self.api.house._owned("strip"))
+        self.runtime.control(dict(action="fault", light="strip", kind="timeout-after-write"))
+        p = self.api.playbacks["strip"]
+        self.assertFalse(p["running"])
+        self.assertEqual(p["last_end"], dict(at=self.runtime.clock().wall, reason="user", look="none"))
+
+    def test_house_generation_setter_cancels_adapter_generation_and_frame(self):
+        self.runtime.colour_fixture("strip")
+        adapter = self.adapter("strip")
+        previous = adapter.snapshot().generation
+        self.assertIsNotNone(adapter.read_frame()["frame"])
+        with self.api.lock:
+            self.api.house.playbacks["strip"].generation += 1
+        self.assertGreater(adapter.snapshot().generation, previous)
+        self.assertIsNone(adapter.read_frame()["frame"])
+        self.assertNotIn("strip", self.api.intents)
+
+    def test_successful_stop_does_not_invoke_failure_path(self):
+        self.post("/api/start", light="strip")
+        with patch.object(self.api, "fail_playback", side_effect=AssertionError("successful stop failed")):
+            self.assertEqual(self.post("/api/stop", light="strip", look="off")[0], 200)
+        self.assertEqual(self.api.playbacks["strip"]["last_end"]["look"], "off")
 
 
 if __name__ == "__main__":

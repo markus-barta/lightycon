@@ -45,6 +45,75 @@ class FakeControlsTests(unittest.TestCase):
             self.assertGreaterEqual(event["at"], 0)
         self.assertNotIn("light.reference", json.dumps(capture))
 
+    def test_verified_panels_default_and_unverified_temporary_output(self):
+        api = self.runtime.api
+        def post(path, counter, **value):
+            return self.runtime.handle(request(path, dict(contract_version=3, **value), counter=counter))
+        self.assertEqual(post("/api/stop", 1, light="panels", look="default")[0], 200)
+        self.assertEqual(self.control(dict(action="fault", light="panels", kind="colour-frame"))[0], 200)
+        self.assertEqual(post("/api/start", 2, light="panels")[0], 200)
+        self.assertEqual(self.control(dict(action="fault", light="panels", kind="temporary-display-unverified"))[0], 200)
+        light = next(l for l in api.status()["lights"] if l["id"] == "panels")
+        self.assertTrue(light["capabilities"]["on_off"])
+        self.assertFalse(light["capabilities"]["colour"])
+        self.assertFalse(light["capabilities"]["spatial"])
+        before = self.runtime.capture()
+        self.assertEqual(post("/api/start", 3, light="panels"), (400, {"error": "unsupported"}))
+        self.assertEqual(post("/api/stop", 4, light="panels", look="default"), (400, {"error": "unsupported"}))
+        self.assertEqual(post("/api/stop", 5, light="panels", look="warm"), (400, {"error": "unsupported"}))
+        self.assertEqual(self.control(dict(action="fault", light="panels", kind="colour-frame")), (400, {"error": "unsupported"}))
+        self.assertEqual(self.runtime.capture(), before)
+        self.assertFalse(api.playbacks["panels"]["running"])
+        self.assertEqual(post("/api/effects/play", 6, light="panels", effect=self.runtime.registry.get("panels").adapter.read_effects().items[0].id)[0], 200)
+        self.assertEqual(post("/api/stop", 7, light="panels", look="off")[0], 200)
+        self.control(dict(action="fault", light="panels", kind="none"))
+        self.assertEqual(post("/api/stop", 8, light="panels", look="default")[0], 200)
+        # A QA kind cannot become an application control or leak in status.
+        self.assertEqual(post("/api/start", 9, light="panels", kind="temporary-display-unverified"), (400, {"error": "bad-request"}))
+        self.assertNotIn("temporary-display-unverified", encode_response(api.status()).decode())
+
+    def test_pendant_has_no_reviewed_ha_profile_and_refusal_preserves_direct(self):
+        api = self.runtime.api
+        before = deepcopy((api.playbacks, api.generations, self.runtime.library.view()))
+        for counter, mode, fallback in ((1, "home-assistant", False), (2, "direct", True)):
+            value = dict(contract_version=3, light="pendant", mode=mode, fallback=fallback)
+            self.assertEqual(self.runtime.handle(request("/api/lights/connection", value, counter=counter)), (400, {"error": "ha-unbound"}))
+        self.assertEqual((api.playbacks, api.generations, self.runtime.library.view()), before)
+        light = api.status()["lights"][0]
+        self.assertEqual((light["state"], light["connection"]["active"], light["connection"]["blocked"], light["connection"]["ha_bound"]), ("ready", "direct", None, False))
+        adapter = self.runtime.registry.get("pendant").adapter
+        # Model a previously configured HA route whose review profile is absent.
+        adapter.config = replace(adapter.config, mode="home-assistant")
+        adapter._obs = replace(adapter._obs, selected="home-assistant")
+        light = api.status()["lights"][0]
+        self.assertEqual((light["state"], light["paired"], light["reachable"], light["connection"]["active"], light["connection"]["blocked"]), ("unsupported", False, False, None, "ha-unbound"))
+
+    def test_capture_retains_actual_control_older_than_read_window(self):
+        self.runtime.handle(request("/api/effects/play", dict(contract_version=3, light="strip", effect="wled:0")))
+        event = next(e for e in self.runtime.capture()["events"] if e["operation"] == "effect")
+        self.runtime.advance(3600)
+        self.assertIn(event, self.runtime.capture()["events"])
+        self.assertTrue(all(e["operation"] != "read" or e["at"] >= 3540 for e in self.runtime.capture()["events"]))
+
+    def test_large_advance_matches_incremental_observations_and_timer(self):
+        other = fake.Runtime()
+        self.addCleanup(other.close)
+        for runtime in (self.runtime, other):
+            runtime.handle(request("/api/settings", dict(contract_version=3, light="strip", duration=1, end="off")))
+            runtime.handle(request("/api/start", dict(contract_version=3, light="strip")))
+        self.runtime.advance(1000)
+        for _ in range(1000):
+            other.advance(1)
+        self.assertEqual(self.runtime.api.status(), other.api.status())
+        self.assertEqual(self.runtime.capture(), other.capture())
+
+    def test_idle_advance_coalesces_unobservable_ticks(self):
+        with patch.object(self.runtime, "_refresh", wraps=self.runtime._refresh) as refresh:
+            self.runtime.advance(86400)
+        self.assertLess(refresh.call_count, 500)
+        self.assertEqual(self.runtime.clock().mono, 86400)
+        self.assertTrue(all(entry.adapter.observe().checked_at == self.runtime.clock().wall for entry in self.runtime.registry))
+
     def test_virtual_refresh_is_independent_of_reader_polls(self):
         self.control({"action": "advance", "seconds": 301})
         api = self.runtime.api

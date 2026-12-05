@@ -9,6 +9,7 @@ Scene starts accept intent; the shared engine must dispatch subsequent frames.
 """
 
 from collections import OrderedDict
+from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 from decimal import Decimal
 import ipaddress
@@ -319,7 +320,9 @@ class APIv3:
         self.allowed_hosts = frozenset(allowed_hosts)
         self.id_factory = id_factory or (lambda: "mine-" + secrets.token_hex(8))
         self.lock, self.operations = RLock(), OperationLedger()
-        self.action_permit = Lock()
+        self.operation_lock = Lock()
+        self.house_permit = Lock()
+        self.controller_permits = {entry.config.adapter.credential_owner: Lock() for entry in registry}
         self.dispatching = set()
         self.playbacks, self.phase_at = {}, {}
         self.generations = {}
@@ -672,7 +675,7 @@ class APIv3:
             self.dispatching.discard(light)
         if not isinstance(result, DispatchResult):
             raise AdapterError("internal")
-        if result.cancelled and generation == self.generations[light]:
+        if result.cancelled and result.error and generation == self.generations[light]:
             reason = result.error or "cache-stale"
             self.fail_playback(light, reason)
         if result.error:
@@ -778,6 +781,57 @@ class APIv3:
         if self.clock().mono >= deadline:
             raise AdapterError("persistence-failed" if library else "deadline-exceeded")
 
+    @contextmanager
+    def _permit(self, permit, deadline, *, library=False):
+        if not permit.acquire(timeout=max(0, deadline - self.clock().mono)):
+            raise AdapterError("persistence-failed" if library else "deadline-exceeded")
+        try:
+            self._check_deadline(deadline, library=library)
+            yield
+        finally:
+            permit.release()
+
+    def _action_owners(self, path, value):
+        if path in LIBRARY_ROUTES or path == "/api/settings":
+            return set()
+        if path.startswith("/api/house/"):
+            if path.endswith("stop"):
+                lights = [lid for lid in self.house.ids if self.house._owned(lid)]
+            else:
+                view = self.house_library()
+                program = value.get("program")
+                exclude = value.get("exclude", [])
+                if not isinstance(program, str) or not isinstance(exclude, list):
+                    raise AdapterError("bad-request")
+                targets = view.targets.get(program, {})
+                lights = [lid for lid in self.house.ids if lid in targets
+                          and view.participation.get(lid, False) and lid not in exclude
+                          and not self.registry.get(lid).config.adapter.listed_only]
+        else:
+            light = value.get("light", "pendant")
+            self.registry.require_control(light)
+            lights = [light]
+        return {self.registry.get(lid).config.adapter.credential_owner for lid in lights}
+
+    @contextmanager
+    def _actions(self, path, value, deadline):
+        # House run publication is ordered, but only its eligible controllers
+        # are held during dispatch. A library transaction never takes these.
+        with ExitStack() as house:
+            if path.startswith("/api/house/"):
+                house.enter_context(self._permit(self.house_permit, deadline))
+            while True:
+                with self._permit(self.lock, deadline, library=path in LIBRARY_ROUTES):
+                    owners = self._action_owners(path, value)
+                with ExitStack() as controllers:
+                    for owner in sorted(owners):
+                        controllers.enter_context(self._permit(self.controller_permits[owner], deadline))
+                    with self._permit(self.lock, deadline, library=path in LIBRARY_ROUTES):
+                        if not self._action_owners(path, value) <= owners:
+                            continue  # committed participation/targets changed while waiting
+                        yield
+                        return
+
     def handle(self, request):
         path, method = request.get("path", ""), request.get("method", "")
         try:
@@ -853,9 +907,8 @@ class APIv3:
         if type(received) not in (int, float) or not math.isfinite(received) or received > at.mono:
             raise AdapterError("bad-request")
         deadline = received + 3
-        self._check_deadline(deadline)
         if method == "GET":
-            with self.lock:
+            with self._permit(self.lock, deadline):
                 if path == "/api/status":
                     return 200, self.status(at=at)
                 if path == "/api/house/status":
@@ -887,15 +940,22 @@ class APIv3:
         operation = parse_operation(headers.get("x-farbspiel-op", []))
         if path not in INHERITED and operation is None:
             raise AdapterError("bad-request")
-        with self.lock:
-            lane = "library" if path in LIBRARY_ROUTES else "settings" if path == "/api/settings" else "play"
-            if path == "/api/pairing/start":
-                # Unknown light is a semantic refusal after a valid counter.
-                lid = value.get("light")
-                lane = "pairing:" + (self.registry.get(lid).config.adapter.credential_owner
-                    if isinstance(lid, str) and lid in self.playbacks else "invalid")
+        lane = "library" if path in LIBRARY_ROUTES else "settings" if path == "/api/settings" else "play"
+        if path == "/api/pairing/start":
+            # Unknown light is a semantic refusal after a valid counter.
+            lid = value.get("light")
+            lane = "pairing:" + (self.registry.get(lid).config.adapter.credential_owner
+                if isinstance(lid, str) and lid in self.playbacks else "invalid")
+        # Counter consumption has no disk or device work in its critical section.
+        # It remains independent of state admission, including refused writes.
+        with self.operation_lock:
             self.operations.consume(operation, lane)
+        with self._permit(self.lock, deadline, library=path in LIBRARY_ROUTES):
             self._check_deadline(deadline, library=path in LIBRARY_ROUTES)
+            if "contract_version" not in value:
+                self._legacy(path, value)
+            elif type(value["contract_version"]) is not int or value["contract_version"] != 3:
+                raise AdapterError("bad-request")
             if path == "/api/stop":
                 legacy_stop = "contract_version" not in value
                 if legacy_stop:
@@ -908,16 +968,9 @@ class APIv3:
                 light = value.get("light", "pendant")
                 self.registry.require_control(light)
                 self.clear(light, self.clock(), "user", "default" if value["look"] == "warm" else value["look"])
-        # Never wait for action/transport admission with the snapshot lock held.
-        queued = path != "/api/settings"
-        if queued and not self.action_permit.acquire(timeout=max(0, deadline - self.clock().mono)):
-            raise AdapterError("deadline-exceeded")
-        try:
-            with self.lock:
-                return self._execute_post(path, value, at, deadline)
-        finally:
-            if queued:
-                self.action_permit.release()
+        # Never wait for controller/transport admission with the state lock held.
+        with self._actions(path, value, deadline):
+            return self._execute_post(path, value, at, deadline)
 
     def _execute_post(self, path, value, at, deadline):
         self._check_deadline(deadline, library=path in LIBRARY_ROUTES)
@@ -1228,12 +1281,11 @@ class APIv3:
             commit()
             prepared = self.house.prepare_participation(edit, deadline=deadline)
             self.house.publish_participation(prepared, library=self.house_library())
-            self.collect_house_intents(deadline=deadline)
         else:
             commit()
-            self.playbacks = runtime
         if repaired:
             for lid in affected:
+                self.playbacks[lid] = runtime[lid]
                 if not runtime[lid]["running"]:
                     self.phase_at[lid] = at.mono
                 self.generations[lid] += 1
@@ -1275,7 +1327,6 @@ class APIv3:
                         current.get("kind"), current.get("colours"), current.get("effect")):
                     if self.house._owned(lid):
                         self.house.replan(lid, deadline=deadline)
-                        self.collect_house_intents(deadline=deadline)
                     else:
                         self.generations[lid] += 1
                         p["now"]["sent"] = None
@@ -1285,7 +1336,6 @@ class APIv3:
             lid = value["light"]
             if self.house._owned(lid):
                 self.house.replan(lid, deadline=deadline)
-                self.collect_house_intents(deadline=deadline)
             elif self.playbacks[lid]["running"]:
                 self.generations[lid] += 1
                 self.local_result(self.registry.get(lid).adapter.cancel())

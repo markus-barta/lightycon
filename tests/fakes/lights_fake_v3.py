@@ -18,6 +18,7 @@ import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
+from threading import RLock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,7 +40,7 @@ FAULTS = frozenset(("none", "offline", "unauthorized", "throttle", "external-syn
     "timeout-before-write", "timeout-after-write", "disk-before-replace", "disk-after-replace",
     "disk-directory-fsync", "layout-change", "unknown-current", "orientation-unconfirmed",
     "sync-unknown", "ha-unbound", "layout-size-limit", "cache-stale", "deadline-exceeded",
-    "active-fallback", "colour-frame", "library-pending"))
+    "active-fallback", "colour-frame", "library-pending", "temporary-display-unverified"))
 _FACTORY_SOURCE = None
 
 
@@ -291,6 +292,7 @@ class Runtime:
         self.temporary = tempfile.TemporaryDirectory(prefix="lightycon-v3-")
         os.chmod(self.temporary.name, 0o700)
         self.allowed_hosts = tuple(allowed_hosts)
+        self.control_permit = RLock()
         self.reset()
 
     def reset(self):
@@ -313,7 +315,8 @@ class Runtime:
             configs.append(LightConfig(config, "Reference " + light, {"pendant": "pendant", "hue": "hue-area", "wled": "wled"}.get(adapter, "effects"), refs, (light,)))
         def factory(config):
             adapter = FixtureAdapter(config, clock=self.clock, pairing=self.pairing,
-                                     direct_authorized=config.adapter != "lametric-sky")
+                                     direct_authorized=config.adapter != "lametric-sky",
+                                     ha_bound=config.adapter != "pendant", temporary_display_verified=True)
             for surface in ("health", "layout", "effect-list", "current"):
                 result = adapter.refresh(surface, context=DispatchContext(self.clock().mono + 2, lambda: True))
                 if result.error:
@@ -386,6 +389,18 @@ class Runtime:
     def advance(self, seconds):
         end = self.clock().mono + seconds
         while min(self.next_health, self.next_static, self.next_guard) <= end:
+            # Observations in an idle interval have no intermediate consumer.
+            # Keep the last observation of each surface plus the complete read
+            # retention window before the next timer/end. Never skip due work
+            # or reconciliation, whose first eligible tick matters.
+            if not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry):
+                timers = [self.clock().mono + p["ends_at"] - self.clock().wall
+                          for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
+                cutoff = min([end] + timers) - 60
+                for name, period in (("next_health", 10), ("next_static", 300), ("next_guard", 1)):
+                    due = getattr(self, name)
+                    if due < cutoff:
+                        setattr(self, name, due + math.floor((cutoff - due) / period) * period)
             target = min(self.next_health, self.next_static, self.next_guard)
             self.clock.advance(target - self.clock().mono)
             if self.next_static == target:
@@ -464,6 +479,7 @@ class Runtime:
             self.library.pending_fixture = False
         self.faults[value["light"]] = adapter.faults
         faults = adapter.faults
+        adapter.temporary_display_verified = "temporary-display-unverified" not in faults
         adapter.fault(offline=bool(faults & {"offline", "throttle", "timeout-before-write"}),
             unauthorized="unauthorized" in faults, external_sync=bool(faults & {"external-sync", "claim-race"}),
             guard_known="sync-unknown" not in faults, ambiguous="timeout-after-write" in faults)
@@ -538,7 +554,7 @@ class Runtime:
                     or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or int(lengths[0]) != len(body)):
                 raise AdapterError("bad-request")
             value = parse_body(body)
-            with self.api.action_permit:
+            with self.control_permit:
                 self.control(value)
             return 200, {"ok": True}
         except (AdapterError, TypeError, KeyError) as exc:

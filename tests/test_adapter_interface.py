@@ -366,6 +366,9 @@ class BoundaryTests(ErrorAssertions, unittest.TestCase):
             self.assertRefused("bad-request", lambda: ha.call("turn_on", data))
         received = []
         unsubscribe = ha.subscribe(["light.reference_a"], lambda entity, state: received.append(state))
+        self.assertTrue(unsubscribe.ready)
+        self.assertEqual(received, [dict(state="on", effect=None, effect_list=["Reference"])])
+        received.clear()
         ha.emit("light.other", {"state": "off"})
         ha.emit("light.reference_b", {"state": "off", "effect_list": []})
         ha.emit("light.reference_a", {"state": "on", "effect": None, "effect_list": ["Reference"]})
@@ -763,9 +766,11 @@ class InterfaceV2Tests(ErrorAssertions, unittest.TestCase):
         self.assertEqual([(p["side_source"], p["side_length"]) for p in geometry["panels"]],
                          [("device", 100), ("nominal", 100), ("placeholder", 1)])
         self.assertEqual(geometry["panels"][-1]["shape"], "accessory")
+        adapter.temporary_display_verified = False
         before = list(adapter.events)
         self.assertRefused("unsupported", lambda: _call(adapter, 'set_power', True, stop=True))
         self.assertEqual(adapter.events, before)
+        adapter.temporary_display_verified = True
         adapter._layout = replace(adapter._layout, geometry=dict(geometry, global_orientation=45))
         self.assertEqual(adapter.read_layout().reason, "orientation-unconfirmed")
         self.assertFalse(adapter.capabilities().spatial)
@@ -785,6 +790,91 @@ class InterfaceV2Tests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(verified.verified_direct)
         self.assertIsNone(verified.connection_refusal(mode="direct", fallback=False))
         self.assertEqual(verified.configure_connection(mode="direct", fallback=False).outcome, "accepted")
+
+    def test_every_nonzero_nanoleaf_rotation_needs_device_confirmation(self):
+        adapter = make_memory_adapter("nanoleaf")
+        for surface in ("health", "layout"):
+            _call(adapter, "refresh", surface)
+        geometry = adapter._layout.geometry
+        for angle in (45, 90, 180, 270):
+            with self.subTest(angle=angle):
+                adapter.orientation_confirmed = False
+                adapter._layout = replace(adapter._layout, geometry=dict(geometry, global_orientation=angle))
+                layout = adapter.read_layout()
+                self.assertEqual((layout.status, layout.reason, layout.observed_at, layout.revision, layout.geometry, layout.path),
+                                 ("unavailable", "orientation-unconfirmed", None, None, None, None))
+                self.assertFalse(adapter.capabilities().spatial)
+                adapter.orientation_confirmed = True
+                self.assertEqual(adapter.read_layout().status, "ready")
+                self.assertTrue(adapter.capabilities().spatial)
+        adapter.orientation_confirmed = False
+        adapter._layout = replace(adapter._layout, geometry=dict(geometry, global_orientation=0))
+        self.assertEqual(adapter.read_layout().status, "ready")
+
+    def test_ha_subscribe_entities_snapshot_compressed_deltas_and_reconnect(self):
+        entity, guard = "light.reference_a", "binary_sensor.reference_guard"
+        ha = FakeHACore((entity,), guard)
+        received = []
+        subscription = ha.subscribe([entity, guard], lambda entity, state: received.append((entity, state)))
+        self.assertTrue(subscription.acknowledged and subscription.ready)
+        self.assertEqual(ha._ws_requests[-1], dict(id=1, type="subscribe_entities", entity_ids=[entity, guard]))
+        self.assertEqual(len(received), 2)
+        ha.emit(entity, dict(state="off", effect_list=["Other"], brightness=12))
+        self.assertEqual(received[-1], (entity, dict(state="off", effect_list=["Other"], brightness=12)))
+        self.assertNotIn("effect", subscription.states[entity]["a"])
+        ha.emit(guard, dict(state="on"))
+        self.assertEqual(received[-1], (guard, dict(state="on")))
+        before = deepcopy(subscription.states)
+        subscription.receive(dict(id=1, type="event", event={"a": {"light.other": {"s": "on", "a": {}}},
+            "c": {"light.other": {"+": {"s": "off"}}}, "r": ["light.other"]}))
+        self.assertEqual(subscription.states, before)
+        ha.emit(entity, None)
+        self.assertFalse(subscription.ready)
+        self.assertEqual(received[-1], (entity, None))
+        ha.emit(entity, dict(state="on", effect=None, effect_list=["Reference"]))
+        self.assertTrue(subscription.ready)
+        ha.disconnect()
+        self.assertFalse(subscription.ready or subscription.acknowledged)
+        self.assertEqual(subscription.states, {})
+        count = len(received)
+        ha.emit(entity, dict(state="off"))
+        self.assertEqual(len(received), count)
+        fresh = ha.subscribe([entity, guard], lambda *args: received.append(args))
+        self.assertTrue(fresh.ready)
+        self.assertEqual(ha._ws_requests[-1]["id"], 2)
+        self.assertEqual(fresh.states[entity]["s"], "off")
+        fresh()
+        self.assertFalse(fresh.ready)
+
+    def test_ha_subscription_missing_ack_entities_or_permissions_fails_closed(self):
+        from service.adapters.memory import HAEntitySubscription
+        entity = "light.reference_a"
+        for entities in (None, [], ["*"], [entity, entity], ["light.other"]):
+            with self.subTest(entities=entities):
+                ha = FakeHACore((entity,))
+                self.assertRefused("bad-request", lambda: ha.websocket(dict(id=1, type="subscribe_entities", entity_ids=entities), lambda message: None))
+                self.assertEqual(ha._ws_requests, [])
+        ha = FakeHACore((entity,))
+        self.assertRefused("unsupported", lambda: ha.websocket(dict(id=1, type="subscribe_events", event_type="state_changed"), lambda message: None))
+        for failure in ("ack", "missing", "permission"):
+            with self.subTest(failure=failure):
+                ha = FakeHACore((entity,))
+                if failure == "ack":
+                    ha.subscription_authorized = False
+                elif failure == "missing":
+                    ha._states.clear()
+                else:
+                    ha.denied_entities.add(entity)
+                received = []
+                self.assertRefused("needs-secret" if failure == "ack" else "device-unreachable",
+                    lambda: ha.subscribe([entity], lambda *args: received.append(args)))
+                self.assertEqual(received, [])
+                self.assertEqual(ha._subscriptions, [])
+        subscription = HAEntitySubscription([entity], lambda *args: None)
+        self.assertRefused("device-unreachable", lambda: subscription.receive(dict(id=1, type="event", event={"a": {entity: {"s": "on", "a": {}}}})))
+        self.assertFalse(subscription.ready)
+        self.assertRefused("device-unreachable", lambda: subscription.receive(dict(id=2, type="result", success=True, result=None)))
+        self.assertFalse(subscription.acknowledged)
 
     def test_late_reply_reclassifies_without_clearing_or_publishing(self):
         self.adapter.queue_dispatch("uncertain", draining=True)
