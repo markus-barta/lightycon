@@ -585,7 +585,7 @@ The sequence, normatively specified in the repository's adapter interface docume
 
 Constraints:
 - **Playback stays stopped.** There is no automatic resume, no replay of the uncertain command, no mid-run failover and no bypass of ownership guards.
-- **Suspected late writes.** A suspected late write within the 10-minute diagnostic period re-quarantines the output and disables the relaxation for it until commissioning review.
+- **Suspected late writes.** A suspected late write within the 10-minute diagnostic period re-quarantines the output. The relaxation then runs again with a backed-off window (§11 A9); it is never disabled.
 - **Reader view.** The reader sees the existing words: `ambiguous-command` while quarantined, under the existing ordered precedence (listed-only, external sync and guard states keep priority), and the light becomes controllable again after clearance.
 - **HA profiles are part of the binding.** A reviewed integration profile is part of the "complete reviewed HA binding" (§2, §6).
   - Without a reviewed profile for its integration, a light's HA route is unbound:
@@ -609,4 +609,11 @@ Constraints:
     - Readers present the Sky's off as a minimum-brightness approximation.
     - If the display endpoint cannot be validated, `on_off` is `false` and off looks are `(400, unsupported)`.
 - **Unchanged.** No wire shape changes. The §9 fake's Sky route follows this amendment.
+
+**A9. Suspected late writes back off; nothing locks permanently (§11 A7).** A device usually cannot tell a delayed old write apart from a person's identical change, such as a lamp switched off in a vendor app. A suspected late write therefore never disables recovery:
+- **Re-quarantine.** The output is re-quarantined (`ambiguous-command`, under the ordered precedence). The suspicion is recorded as a bounded log and journal entry, without asserting its origin.
+- **Backed-off window.** The next relaxation for that output uses the window `W_k = max(S, min(2^k × S, 600 s))`, where k counts the suspicions since the last reset (k = 1, 2, 3, …) and S is the output's normal window (device class or HA profile). The backoff never shortens S; it lengthens a short window up to 10 minutes.
+- **Reset.** k resets to 0 after 24 hours without a suspected late write for that output.
+- **Never disabled.** Nothing disables the relaxation pending review, and no state is permanent. Repeated suspicions show up as a pattern in the log for a human to look at.
+- **Reader view.** Readers see the existing words while the output is quarantined; there are no new fields.
 

@@ -413,7 +413,8 @@ This controller drives lights. A late old write shows a wrong colour or power st
 4. **Clearance.** The existing epoch, binding, ownership and atomic-clearance checks apply. Clearance is recorded as **"cleared by relaxation"**, distinct from a proof-based clearance, and it leaves playback stopped.
 5. **Suspected late write.** For a diagnostic monitoring period of 10 minutes after a relaxation clearance, an observed state that qualifyingly matches the cleared uncertain command but not the current intent records a **suspected late-write violation**, without asserting its origin.
    - Current local output is cancelled without a look, and the output is re-quarantined.
-   - A suspected violation disables automatic relaxation for the affected profile and output until commissioning review approves revised parameters.
+   - The relaxation then runs again with the backed-off window of contract v3 §11 A9: `W_k = max(S, min(2^k × S, 600 s))`. k counts the suspicions for that output since its last reset and resets after 24 hours without one. The backoff never shortens S.
+   - No suspicion disables the relaxation, and no state is permanent. Each suspicion and re-quarantine is logged as a bounded code with the output's local id and k, never raw values, so repetition shows up as a pattern for human review.
    - The monitoring period is diagnostic coverage, not an execution-lifetime bound.
 6. **Restarts.**
    - A restart alone never clears ambiguity.
