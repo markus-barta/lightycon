@@ -153,7 +153,7 @@ These are ceilings, reduced by validated firmware support, layout/effect validit
 | wled / direct | yes | yes | catalogue-dependent | validated segments/map only | none / wled-json |
 | ANY adapter / home-assistant | explicit entities' intersection | supported colour intersection | effect-list intersection | no | none / ha-rest |
 
-Pendant accepts explicit HA mode/fallback and retains upper/lower semantics. Other lights use whole-device HA approximation. Sky initially selects HA and requires no optional direct key.
+Pendant accepts explicit HA mode/fallback and retains upper/lower semantics. Other lights use whole-device HA approximation. Sky initially selects its direct route with an owner-provided device key, unless a reviewed HA Sky light binding exists (§11 A8).
 
 ## 3. Layouts, TV editor, geometry and frame samples
 
@@ -595,4 +595,14 @@ Constraints:
   - Such a light is never left quarantined without recovery, and readers can show that its HA route needs a check.
   - lightycon ships reviewed profiles for every HA integration it binds in the reference installation: LaMetric (the Sky's default route), and Hue, Nanoleaf and WLED where HA fallback is configured.
 - **Restarts.** A device restart replaces the window only under an adapter-specific reviewed barrier. A lightycon restart preserves unresolved quarantine.
+
+**A8. The Sky's initial route (§2, §8).** In the reference installation, Home Assistant exposes no light entity for the LaMetric Sky; its HA integration covers other LaMetric devices only. So the earlier "Sky initially selects HA" premise does not hold.
+- **Initial route.** The Sky's initial route is direct, with `pairing:"owner-secret"` and its device API key as the owner secret.
+- **Before the key exists.** Until the key is provisioned, the Sky's state is `needs-secret` and its connection shows `blocked:"needs-secret"`, both existing words. No pairing button or key field is offered to readers: the owner secret is provisioned privately.
+- **Optional HA route.** The HA route for the Sky stays optional. It is eligible only where a reviewed HA Sky light binding, with its integration profile (A7), exists; otherwise HA mode or fallback for the Sky is `400 ha-unbound`.
+- **Capabilities on the direct route:**
+  - frames and colour use the device streaming protocol, in pixel mode;
+  - `effects` is false (`not-supported`) until a reviewed firmware fixture proves an effect surface;
+  - `on_off` means stop streaming and dim to the device's minimum brightness, because the device API documents no screen-off. This is a documented approximation, not a true off.
+- **Unchanged.** No wire shape changes. The §9 fake's Sky route follows this amendment.
 
