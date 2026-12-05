@@ -80,7 +80,11 @@ and `POST /control` with JSON. A control body selects `service: "farbspiel"`,
 optional `state` (`settings`, `mqtt`, `running`, `lamps`), optional `queue` and
 boolean `clear_calls`/`clear_queue`. Outcomes are `mqtt_disconnected`,
 `foreign_end`, `timer_end`, `stale`, `internal_error`, `slow_reply` and
-`connection_refused`; only the last two accept `seconds` in `(0,30]`.
+`connection_refused`; only the last two accept `seconds` in `(0,30]`. Contract 2
+also accepts `file_fsync_failed`, `replace_failed` and `directory_fsync_failed`: a
+one-shot failure at the real snapshot store, followed by its normal repair path.
+Scene/favourite request text is redacted in captures. Contract 1.1 keeps its
+frozen routes and outcomes.
 For example, `{"service":"farbspiel","queue":["mqtt_disconnected"]}` disconnects
 the next controller-bound request. The control listener refuses browser Origins.
 The service listener additionally accepts explicit documentation-only fixture
@@ -92,7 +96,7 @@ hosts and maps them to its selected port; it keeps the real same-origin checks.
 ./scripts/test.sh
 ```
 
-The script runs both suites and checks the page's inline JavaScript and scene
+The script runs the controller, fake, adapter and library suites and checks the page's inline JavaScript and scene
 module with Node. The suites can also run individually from the repository root:
 
 ```sh
@@ -114,7 +118,7 @@ repository bootstrap does not download dependencies or produce that bundle.
 
 ## Contract and deployment
 
-The service and default fake implement the play-settings portion of
+The service and default fake implement the library and playback portions of
 [the agreed v2 contract](docs/contract-v2.md): moving/still recipes with
 positioned stops; softness, loop/pingpong and direction; one shared engine;
 and the exact v2 status shape with `contract_version:2`, one pendant and
@@ -131,15 +135,33 @@ change only when supplied. Both request formats execute the v2 engine. The
 [wire diff manifest](docs/goldens-v2-diff.md) records intentional changes to
 stepped lower offsets, rounded positions and fade targets.
 
-This is an intermediate feature-branch build. Own scenes, built-in library
-writes and favourite/chosen writes remain unimplemented and return 404.
-Their status fields contain their initial values: no hidden/own scenes,
-unedited built-ins, six factory favourites, chosen `4`, revision `0` and
-pending `false` for fresh/imported state. The default look is labelled `default`
-(accepting `warm` as an input alias) but retains the existing 427-mired command
-until the separate default-light change. These fields do not claim library
-durability or chosen-look behaviour. This intermediate producer must not be
-deployed; the combined v2 fake and dual-version reader gates remain required.
+The library supports up to 32 own scenes, full scene replacement/deletion,
+built-in overrides, reset, hide and restore, and six editable favourites with a
+chosen slot. Status exposes effective visible and hidden entries, edited markers,
+`library_revision` and `library_pending`. All nine library routes use
+`contract_version:2`, the shared library operation lane and optional `expect`
+revision; the page always supplies `expect`. Create returns 201 `{id,status}`;
+other writes return 200 status only after file fsync, atomic replace and directory
+fsync. Pending candidates remain private. A failed durable save returns fixed
+`persistence_failed`, discards its in-memory effects and repairs a possibly
+replaced disk image before accepting further library commits.
+
+The German page includes an own-scene editor, built-in edit/reset/hide/restore,
+and favourites with a separate choice button. After a confirmed write from this
+page, unchanged editor data advance to that revision without losing unsaved
+edits; the saved scene itself refreshes from the reply. Hiding or restoring a
+scene also preserves its unsaved edits. Changes from elsewhere keep the drafts
+locked until explicitly reconciled and replace the saved notice with a lock
+message. Colour-temperature inputs show whole Kelvin and round-trip every
+supported integer CT value by rounding the reciprocal in both directions.
+An uncertain reply disables further library writes until the user checks and
+explicitly adopts the refreshed state; the page never repeats a write
+automatically. Creating/editing/choosing does not start playback or turn lamps on.
+“Licht an” sends `POST /api/stop` with v2 `look:default` and applies the chosen
+favourite at brightness 200 over two seconds. The initial Warm choice is 370
+mired. Timer, Stop and shutdown capture that colour once for their intent,
+including repeats/reconnect retries. The foreign bare-ON correction stays 427
+mired without a brightness override.
 
 `--contract 1.1` uses the frozen baseline service/page under
 `tests/fakes/v1_1/`, imported through the same fail-closed fake boundary.
@@ -150,10 +172,16 @@ maintained production implementation.
 State saves use the v2 envelope. Valid unversioned settings import without
 starting playback or writing on load; the first migration save preserves a
 private, create-only `settings-v1.json` backup. Unknown/corrupt formats and v2
-snapshots containing unimplemented library data fall back to safe defaults
+snapshots failing full library/settings validation fall back to safe defaults
 without an automatic rewrite. Settings/play acknowledgments retain in-memory
 semantics; a failed background save does not undo an accepted press.
-Contract changes still go through the agreed review and rollout gates.
+Busy background writers retry after 50 ms. Failed background saves and repairs
+back off for 1, 2, 4 seconds up to 60 seconds, logging once per failure streak
+and once on recovery. Playback deadlines remain independent of this backoff;
+shutdown can make a final save attempt within its remaining drain budget.
+Contract changes still go through the agreed review and rollout gates. Producer
+v2 requires two consecutive dual-reader releases and the contract review group’s
+readiness signal; local integration does not authorize rollout.
 
 Deployment is owned by nixcfg through an immutable pinned lightycon input.
 That module supplies deployment-specific network options, lamp topics,
