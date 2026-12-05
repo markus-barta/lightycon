@@ -195,6 +195,80 @@ class Requests:
 
 
 class Outcomes(Requests):
+    def test_library_routes_use_real_service_and_preserve_layers_and_choices(self):
+        scene = dict(name="Test scene", kind="still", colours=[dict(ct=270), dict(ct=370)],
+                     tempo=None, bri=40, transition=0, plays="loop", direction="forward")
+        code, result = self.farbspiel("/api/scenes/create", dict(contract_version=2, expect=0, scene=scene))
+        self.assertEqual(code, 201)
+        pid = result["id"]
+        status = result["status"]
+        self.assertEqual(status["programs"][-1]["id"], pid)
+        self.assertEqual(status["programs"][-1]["group"], "mine")
+        self.assertEqual(status["library_revision"], 1)
+        self.assertFalse(status["running"])
+        scene["name"] = "Changed scene"
+        code, status = self.farbspiel("/api/scenes/update", dict(contract_version=2, expect=1, id=pid, scene=scene))
+        self.assertEqual(code, 200)
+        self.assertEqual(status["programs"][-1]["names"], dict(en="Changed scene", de="Changed scene"))
+        for action in ("override", "hide", "reset", "restore"):
+            value = dict(contract_version=2, expect=status["library_revision"], id="party")
+            if action == "override": value["scene"] = scene
+            code, status = self.farbspiel("/api/scenes/" + action, value)
+            self.assertEqual(code, 200)
+            hidden = action in ("hide", "reset")
+            target = next(p for p in status["hidden_programs" if hidden else "programs"] if p["id"] == "party")
+            self.assertEqual(target["edited"], action in ("override", "hide"))
+        favourites = status["favourites"]
+        favourites[0] = dict(id="1", name="Favourite", colour=dict(hue=270, sat=50))
+        for route, value in (("favourites", dict(favourites=favourites)), ("chosen", dict(chosen="1"))):
+            code, status = self.farbspiel("/api/" + route, dict(contract_version=2, expect=status["library_revision"], **value))
+            self.assertEqual(code, 200)
+        self.assertEqual(status["chosen"], "1")
+        self.assertEqual(list(self.fake.device_calls), [])
+        self.assertNotIn("Changed scene", json.dumps(list(self.fake.calls)))
+        self.assertNotIn('"name": "Favourite"', json.dumps(list(self.fake.calls)))
+        self.control("farbspiel", state={"settings":dict(contract_version=2, program=pid)})
+        self.assertEqual(self.farbspiel("/api/settings", dict(contract_version=2, program=pid))[0], 200)
+        self.assertEqual(self.farbspiel("/api/start", dict(contract_version=2))[0], 200)
+        code, status = self.farbspiel("/api/scenes/delete", dict(contract_version=2, id=pid, expect=status["library_revision"]))
+        self.assertEqual(code, 200)
+        self.assertFalse(status["running"])
+        self.assertEqual(status["last_end"]["look"], "none")
+        self.assertIsNone(self.fake.controller.pending)
+        self.assertEqual(self.farbspiel("/api/scenes/delete", dict(contract_version=2, id=pid))[0], 400)
+
+    def test_library_storage_faults_refuse_without_effect_or_replay(self):
+        for index, fault in enumerate(sorted(lights.LIBRARY_FAULTS), 1):
+            self.queue("farbspiel", fault)
+            operation = "a" * 16 + "." + str(index)
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as logs:
+                code, error = self.farbspiel("/api/chosen", dict(contract_version=2, chosen="1", expect=0),
+                                            [("X-Farbspiel-Op", operation)])
+            self.assertEqual((code, error), (500, dict(error="persistence_failed")))
+            self.assertIn("farbspiel: state persistence failed", logs.getvalue())
+            self.assertNotIn("synthetic", logs.getvalue())
+            self.assertEqual(self.farbspiel("/api/chosen", dict(contract_version=2, chosen="1"),
+                             [("X-Farbspiel-Op", operation)]), (409, dict(error="stale")))
+            code, status = self.json_request("farbspiel", "/api/status")
+            self.assertEqual(status["chosen"], "4")
+            self.assertEqual(status["library_revision"], 0)
+            # Each injection tests a new failure streak. Durably repair the
+            # unchanged committed image between faults, so each must log its
+            # first failure even with failure-streak log suppression enabled.
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                self.assertTrue(self.fake.controller.library.repair(blocking=False))
+            self.assertFalse(self.fake.controller.library.repair_pending)
+        self.assertEqual(self.farbspiel("/api/chosen", dict(contract_version=2, chosen="1", expect=0))[0], 200)
+
+    def test_library_stale_and_disconnected_outcomes_still_use_library_lane(self):
+        self.queue("farbspiel", "stale")
+        self.assertEqual(self.farbspiel("/api/chosen", dict(contract_version=2, chosen="1"),
+                         [("X-Farbspiel-Op", "a" * 16 + ".1")]), (409, dict(error="stale")))
+        self.queue("farbspiel", "mqtt_disconnected")
+        self.assertEqual(self.farbspiel("/api/chosen", dict(contract_version=2, chosen="1"))[0], 200)
+        self.assertEqual(self.fake.controller.status()["mqtt"], "disconnected")
+        self.assertEqual(self.fake.controller.status()["chosen"], "1")
+
     def test_v2_shape_controls_capture_and_legacy_refusals(self):
         code,status=self.json_request("farbspiel","/api/status")
         self.assertEqual(code,200)
@@ -441,8 +515,55 @@ class MemoryHandlerTests(Outcomes, unittest.TestCase):
         response.begin()
         return decoded(response)
 
+    def test_pending_library_commit_keeps_candidate_private_and_allows_independent_press(self):
+        entered, release = threading.Event(), threading.Event()
+        original = self.fake.controller.store.write
+        results = []
+        def write(snapshot):
+            original(snapshot)
+            if snapshot["chosen"] == "1":
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("library barrier not released")
+        with mock.patch.object(self.fake.controller.store, "write", side_effect=write):
+            thread = threading.Thread(target=lambda: results.append(self.farbspiel("/api/chosen", dict(contract_version=2, chosen="1", expect=0))))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                code, status = self.json_request("farbspiel", "/api/status")
+                self.assertEqual(code, 200)
+                self.assertTrue(status["library_pending"])
+                self.assertEqual(status["chosen"], "4")
+                self.assertEqual(status["library_revision"], 0)
+                self.assertEqual(results, [])
+                self.assertEqual(self.farbspiel("/api/settings", dict(brightness=17))[0], 200)
+            finally:
+                release.set(); thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(results[0][0], 200)
+        self.assertEqual(results[0][1]["chosen"], "1")
+        self.assertEqual(results[0][1]["settings"]["brightness"], 17)
+        self.assertEqual(results[0][1]["library_revision"], 1)
+        self.assertFalse(results[0][1]["library_pending"])
+
 
 class SafetyAndContractTests(unittest.TestCase):
+    def test_file_loaded_service_resolves_its_sibling_without_checkout_on_sys_path(self):
+        code = """
+import importlib.util,sys
+from pathlib import Path
+path=Path(sys.argv[1])
+spec=importlib.util.spec_from_file_location('isolated_fake',path)
+fake=importlib.util.module_from_spec(spec);spec.loader.exec_module(fake)
+service,=fake.load_services('2')
+assert Path(service.lib.__file__)==path.parents[2]/'service/library.py'
+assert service.LOOKS['default']['color_temp']==370
+"""
+        result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(SCRIPT)],
+                                cwd=tempfile.gettempdir(), capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_frozen_v1_1_pin_and_v2_share_the_fail_closed_fake_boundary(self):
         for contract in ("1.1","2"):
             fake=lights.LightsFake(contract=contract)
@@ -580,6 +701,7 @@ class SafetyAndContractTests(unittest.TestCase):
                 root = Path(temporary)
                 source_root = root / "service"
                 source_root.mkdir(parents=True)
+                (source_root / "library.py").write_bytes((ROOT / "service/library.py").read_bytes())
                 for filename in service_files.values():
                     source = (ROOT / "service" / filename).read_text()
                     if filename == service_files[service]:

@@ -4,6 +4,15 @@ Generated offline with `python3 -B scripts/capture-v2-goldens.py`.
 Old source: `96825eb43`; refactor: `892e41c3b`; capture base: `175c5b6`.
 V2 source: commit `3dec335` plus the uncommitted r3 corrections; the builder report binds the delivered patch SHA256. Exact source-file SHA256 values are in the manifest provenance.
 
+Library integration verification retains every captured animation payload, digest,
+first-two-step trace and scheduler trace below without re-capture. The manifest's
+`capture_v2_source_sha256` preserves the original capture source hashes;
+`v2_source_sha256` binds the integrated source verified against those same bytes.
+Default/warm end intents now use the chosen favourite (initially 370 mired,
+brightness 200, transition 2 seconds) rather than the previous fixed 427-mired
+look. These end intents are outside the animation capture product and are pinned
+by controller integration tests. The foreign bare-ON correction remains 427.
+
 The immutable v1.1 pin is test evidence only. Production has one v2 engine.
 The full machine-readable manifest, including every unchanged case, is [payloads-v2.json](../tests/fixtures/payloads-v2.json).
 The original input product and old serialized payloads remain in [payloads-v1_1.json](../tests/fixtures/payloads-v1_1.json).
