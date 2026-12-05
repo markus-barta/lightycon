@@ -19,6 +19,7 @@ No running flags, frames, house runs or adapter recovery journals are persisted.
 """
 
 from copy import deepcopy
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,7 @@ LIGHT_KEYS = CONNECTION_KEYS | {"settings", "last_end", "favourites", "chosen"}
 ENTRY_KEYS = v2.ENTRY_KEYS - {"targets"}
 INVALID_STATE = "lightycon: saved state invalid; using safe defaults"
 PERSISTENCE_FAILURE = "lightycon: state persistence failed"
+V2_ROLLFORWARD = "lightycon: v2 roll-forward backup preserved"
 
 
 def _encoded(value):
@@ -76,6 +78,7 @@ class SnapshotStore:
         self.writer = threading.Lock()
         self.checkpoint = checkpoint
         self.legacy = {}
+        self.log = lambda _: None
 
     def _directory(self):
         return os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -88,11 +91,14 @@ class SnapshotStore:
 
     def _read_file(self, directory, name, *, sync=False):
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        with os.fdopen(fd, "rb") as stream:
-            self._private(os.fstat(stream.fileno()))
-            data = stream.read(MAX_BYTES + 1)
-            if sync:
-                os.fsync(stream.fileno())
+        try:
+            self._private(os.fstat(fd))
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                data = stream.read(MAX_BYTES + 1)
+                if sync:
+                    os.fsync(stream.fileno())
+        finally:
+            os.close(fd)
         if len(data) > MAX_BYTES:
             raise ValueError()
         return data
@@ -100,7 +106,10 @@ class SnapshotStore:
     def read(self):
         directory = self._directory()
         try:
-            raw = self._read_file(directory, "settings.json")
+            try:
+                raw = self._read_file(directory, "settings.json")
+            except FileNotFoundError:
+                return None, None  # only an absent snapshot in an existing directory is fresh
             return _decoded(raw), raw
         finally:
             os.close(directory)
@@ -110,7 +119,7 @@ class SnapshotStore:
         directory = self._directory()
         try:
             for name in os.listdir(directory):
-                if not re.fullmatch(r"\.settings-v3-(?:backup-)?[0-9a-f]{32}", name):
+                if not re.fullmatch(r"\.settings-(?:v3-)?(?:backup-)?[0-9a-f]{32}", name):
                     continue
                 info = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
@@ -151,6 +160,15 @@ class SnapshotStore:
                 existing = self._read_file(directory, name, sync=True)
             except FileNotFoundError:
                 existing = None
+            if existing is not None and existing != raw and version == 2:
+                # v2 can have saved newer bytes during an intentional rollback.
+                # Keep the original backup and preserve this exact input too.
+                name = "settings-v2." + hashlib.sha256(raw).hexdigest() + ".json"
+                self.log(V2_ROLLFORWARD)
+                try:
+                    existing = self._read_file(directory, name, sync=True)
+                except FileNotFoundError:
+                    existing = None
             if existing is not None:
                 if existing != raw:
                     # Preserve both pieces of evidence; never replace a backup.
@@ -248,6 +266,7 @@ class Library:
         self.store = store
         self.factory = factory if callable(factory) else lambda _: deepcopy(factory)
         self.clock, self.log = clock, log
+        self.store.log = log
         self.lock = lock if lock is not None else threading.RLock()
         self.capture, self.project, self.apply = capture, project, apply
         self.saved = None
@@ -255,6 +274,7 @@ class Library:
         self.configs = {config.light: config for config in configs}
         self.serial = threading.Lock()
         self.pending, self.repair_pending, self.invalid = False, False, False
+        self._active = None
         self._factory = deepcopy(self.factory(self.clock()))
         if (len(self._factory) != 31 or not v2.valid_catalogue(
                 [dict(p, targets=deepcopy(v2.TARGETS)) for p in self._factory])
@@ -285,7 +305,7 @@ class Library:
     def _default_light(self, lid):
         config = self.configs.get(lid)
         prefs = dict(mode="direct" if config is None or config.adapter == "lametric-sky" else config.mode,
-                     fallback=False, house_enabled=bool(config and config.house_enabled and not config.listed_only))
+                     fallback=False, house_enabled=bool(config and config.house_enabled))
         if lid != "pendant":
             prefs.update(settings=dict(v2.DEFAULT_SETTINGS, light=lid), last_end=None,
                          favourites=v2.default_favourites(), chosen="4")
@@ -319,9 +339,8 @@ class Library:
             lights.setdefault(lid, self._default_light(lid))
         lights.setdefault("pendant", self._default_light("pendant"))
         lights["pendant"].update(favourites=deepcopy(state["favourites"]), chosen=state["chosen"])
-        for lid, config in self.configs.items():
-            if config.listed_only:
-                lights[lid]["house_enabled"] = False
+        # Keep stored preferences in candidates. runtime() and API status mask
+        # listed-only policy without persisting that effective false value.
         return dict(programs=visible, hidden_programs=hidden,
                     library_revision=state["library_revision"], library_pending=self.pending,
                     builtin_overrides=deepcopy(state["builtin_overrides"]), light_states=lights,
@@ -441,11 +460,11 @@ class Library:
             self.log("lightycon: temporary state cleanup failed")
         try:
             value, raw = self.store.read()
-        except FileNotFoundError:
-            return
         except Exception:
             self.invalid = True
             self.log(INVALID_STATE)
+            return
+        if raw is None:
             return
         try:
             version = value.get("storage_version") if isinstance(value, dict) else None
@@ -497,17 +516,21 @@ class Library:
             hidden_builtins=[sid for sid in self.factory_ids if any(p["id"] == sid for p in hidden)],
             builtin_overrides=deepcopy(candidate["builtin_overrides"]),
             scene_targets=deepcopy(candidate["scene_targets"]), layout_overlays=deepcopy(candidate["layout_overlays"]))
-        if self.configs:
-            for sid, targets in state["scene_targets"].items():
-                old = self.state["scene_targets"].get(sid)
-                if old is None and targets != v2.TARGETS:
+        for sid, targets in state["scene_targets"].items():
+            old = self.state["scene_targets"].get(sid)
+            if old is None and targets != v2.TARGETS:
+                raise AdapterError("bad-request")
+            for lid, target in targets.items():
+                if lid != "pendant" and lid not in self.configs and (old is None or old.get(lid) != target):
                     raise AdapterError("bad-request")
-                for lid, target in targets.items():
-                    if lid not in self.configs and (old is None or old.get(lid) != target):
-                        raise AdapterError("bad-request")
+        for lid, overlay in state["layout_overlays"].items():
+            if lid not in self.configs and overlay != self.state["layout_overlays"].get(lid):
+                raise AdapterError("bad-request")
         # Complete stored shapes, while API candidates carry pendant prefs in
         # light_states for its playback projection (root is the disk authority).
         for lid, prefs in candidate["light_states"].items():
+            if lid != "pendant" and lid not in self.configs and prefs != self.state["light_states"].get(lid):
+                raise AdapterError("bad-request")
             allowed = CONNECTION_KEYS | {"favourites", "chosen"} if lid == "pendant" else LIGHT_KEYS
             if not isinstance(prefs, dict) or prefs.keys() - allowed:
                 raise AdapterError("bad-request")
@@ -615,12 +638,14 @@ class Library:
                 except (ValueError, KeyError, TypeError, UnicodeError, RecursionError, OverflowError):
                     raise AdapterError("bad-request") from None
                 self.pending = True
+                self._active = fence
             worker = threading.Thread(target=self._commit_worker, args=(staged, expect, fence, transaction), daemon=True)
             try:
                 worker.start()
             except Exception:
                 with self.lock:
                     self.pending = False
+                    self._active = None
                 raise AdapterError("persistence-failed") from None
             fence.done.wait(fence.remaining())
             with fence.guard:
@@ -628,6 +653,7 @@ class Library:
                     fence.rejected = True
                     with self.lock:
                         self.pending, self.repair_pending = False, True
+                        self._active = None
                     raise AdapterError("persistence-failed")
                 if fence.error:
                     raise AdapterError(fence.error)
@@ -637,7 +663,6 @@ class Library:
     def _commit_worker(self, staged, expect, fence, transaction=None):
         acquired, published, wrote_candidate = False, False, False
         refusal = None
-        at = self.clock()
         def revalidate():
             nonlocal refusal
             if transaction is not None:
@@ -647,6 +672,7 @@ class Library:
                     refusal = error.word
                     raise
         try:
+            at = self.clock()
             acquired = self.store.writer.acquire(timeout=fence.remaining())
             if not acquired:
                 raise AdapterError("persistence-failed")
@@ -675,6 +701,7 @@ class Library:
                     elif self.apply:
                         self.apply(deepcopy(effects))
                     self.pending = False
+                    self._active = None
                     fence.done.set()
                     return
             raise AdapterError("persistence-failed")
@@ -684,12 +711,17 @@ class Library:
             needs_repair = wrote_candidate or isinstance(error, SnapshotFailure) and error.replaced
             with fence.guard, self.lock:
                 fence.rejected = True
-                self.pending = False
-                self.repair_pending = needs_repair
+                if self._active is fence:
+                    self.pending = False
+                    self._active = None
+                # A rejected old worker may raise the repair barrier, but only
+                # a successful same-writer repair may lower it.
+                self.repair_pending = self.repair_pending or needs_repair
+                repair = self.repair_pending
                 fence.error = word
                 fence.done.set()
             self.log(PERSISTENCE_FAILURE)
-            if acquired and needs_repair:
+            if acquired and repair:
                 self._repair_owned()
         finally:
             if acquired:

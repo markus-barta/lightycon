@@ -3,8 +3,9 @@
 from copy import deepcopy
 import threading
 import unittest
+from unittest import mock
 
-from service.adapters.base import AdapterError
+from service.adapters.base import AdapterError, Moment
 from service import library_v3 as lib
 import test_library_v3 as fixture
 
@@ -296,6 +297,132 @@ class ConcurrencyTests(fixture.Base):
         self.store.checkpoint = lambda _: None
         self.assertTrue(self.library.repair())
         self.assertEqual(self.disk()["library_revision"], 0)
+
+    def test_deadline_after_write_before_publish_never_applies_a_refused_candidate(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        write = self.store.write
+        late_projects = []
+        def project(view, _):
+            if entered.is_set() and view["library_revision"] == 1:
+                late_projects.append(True)
+            return {}
+        self.library.project = project
+        def delayed(*args, **kwargs):
+            write(*args, **kwargs)
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(3))
+        self.store.write = delayed
+        before = self.library.view()
+        result, done, thread = self.start(lambda: fixture.commit(self.library, self.hide(), seconds=.1))
+        self.assertTrue(entered.wait(2))
+        self.assertTrue(done.wait(2))
+        self.assertEqual(result, [(500, {"error": "persistence-failed"})])
+        release.set()
+        fixture.settle(self.library)
+        thread.join(3)
+        self.assertEqual(self.library.view(), before)
+        self.assertEqual(self.host.applied, [])
+        self.assertEqual(late_projects, [])
+        self.assertEqual(self.disk()["library_revision"], 0)
+
+    def test_deadline_during_final_projection_is_checked_before_publication(self):
+        # Expire only after the durable write, inside final controller projection.
+        now = [0.]
+        def clock():
+            return Moment(fixture.WALL, now[0])
+        wrote = []
+        write = self.store.write
+        def durable(*args, **kwargs):
+            write(*args, **kwargs)
+            wrote.append(True)
+        def project(*_):
+            if wrote:
+                now[0] = 2.
+            return {}
+        self.store.write, self.library.project = durable, project
+        self.error("persistence-failed", lambda: self.library.commit(self.hide(), expect=0,
+            deadline=1., clock=clock))
+        fixture.settle(self.library)
+        self.assertEqual(self.host.applied, [])
+        self.assertEqual(self.library.view()["library_revision"], 0)
+        self.assertEqual(self.disk()["library_revision"], 0)
+
+    def late_worker(self):
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        actual = self.store.writer
+        class Writer:
+            late = None
+            def acquire(inner, *args, **kwargs):
+                if inner.late is None:
+                    inner.late = threading.current_thread()
+                    entered.set()
+                    if not release.wait(3):
+                        raise RuntimeError("test barrier expired")
+                    return False  # preempted immediately after acquisition timed out
+                return actual.acquire(*args, **kwargs)
+            def release(inner):
+                actual.release()
+        writer = Writer()
+        self.store.writer = writer
+        self.library.log = lambda _: finished.set() if threading.current_thread() is writer.late else None
+        result, done, thread = self.start(lambda: fixture.commit(self.library, seconds=.1))
+        self.assertTrue(entered.wait(2))
+        self.assertTrue(done.wait(2))
+        self.assertEqual(result, [(500, {"error": "persistence-failed"})])
+        self.assertTrue(self.library.repair_pending)
+        self.assertTrue(self.library.save_background()[0])
+        self.assertFalse(self.library.repair_pending)
+        return release, finished
+
+    def test_late_timed_out_worker_cannot_clear_newer_pending(self):
+        late_release, late_finished = self.late_worker()
+        entered, release = self.hold("after-file-fsync")
+        result, done, thread = self.start(lambda: fixture.commit(self.library))
+        self.assertTrue(entered.wait(2))
+        self.assertTrue(self.library.pending)
+        late_release.set()
+        self.assertTrue(late_finished.wait(2))
+        self.assertTrue(self.library.pending)
+        self.assertFalse(done.is_set())
+        release.set()
+        thread.join(3)
+        self.assertEqual(result, [None])
+
+    def test_late_timed_out_worker_cannot_clear_newer_repair_barrier(self):
+        late_release, late_finished = self.late_worker()
+        def fail(stage):
+            if stage == "after-replace":
+                raise OSError()
+        self.store.checkpoint = fail
+        self.error("persistence-failed", lambda: fixture.commit(self.library, self.hide()))
+        fixture.settle(self.library)
+        self.assertTrue(self.library.repair_pending)
+        late_release.set()
+        self.assertTrue(late_finished.wait(2))
+        self.assertTrue(self.library.repair_pending)
+        self.error("persistence-failed", lambda: fixture.commit(self.library))
+
+    def test_worker_clock_exception_sets_done_without_waiting_out_deadline(self):
+        owner = threading.current_thread()
+        def clock():
+            if threading.current_thread() is not owner:
+                raise ValueError("synthetic clock failure")
+            return fixture.WALL
+        self.library.clock = clock
+        # Assert signaling directly; do not rely on thread scheduling speed.
+        fence = lib._Fence(fixture.clock().mono + 1, fixture.clock)
+        staged = self.library._from_view(self.library.view())
+        fence.done = mock.Mock()
+        result, done, thread = self.start(lambda: self.library._commit_worker(staged, None, fence))
+        self.assertTrue(done.wait(2))
+        thread.join(3)
+        self.assertEqual(result, [None])
+        fence.done.set.assert_called_once_with()
+        self.assertEqual(fence.error, "persistence-failed")
+        self.assertFalse(self.library.repair_pending)
 
 
 if __name__ == "__main__":

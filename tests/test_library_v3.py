@@ -1,6 +1,7 @@
 """Storage-v3 schema, real migration, hostile files and process-crash evidence."""
 
 from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -102,6 +103,8 @@ class StorageTests(Base):
         self.assertFalse(restarted.view()["library_pending"])
 
     def test_global_revision_noops_expect_and_exhaustion(self):
+        for bad in (True, 1., -1, "1", lib.MAX_REVISION + 1):
+            self.error("bad-request", lambda: commit(self.library, expect=bad))
         for expected in range(3):
             commit(self.library, expect=expected)
             self.assertEqual(self.disk()["library_revision"], expected + 1)
@@ -182,6 +185,57 @@ class StorageTests(Base):
         with self.assertRaises(lib.SnapshotFailure):
             self.store.write(data)
         self.assertEqual((self.directory / "settings.json").stat().st_size, lib.MAX_BYTES)
+
+    def test_valid_snapshot_at_read_bound_loads_but_one_extra_byte_is_refused(self):
+        raw = lib._encoded(self.library.state)
+        bounded = raw + b" " * (lib.MAX_BYTES - len(raw))
+        self.write(bounded)
+        self.assertFalse(self.open().invalid)
+        self.write(bounded + b" ")
+        self.assertTrue(self.open().invalid)
+        self.assertEqual((self.directory / "settings.json").read_bytes(), bounded + b" ")
+
+    def test_nonregular_fstat_refuses_otherwise_valid_snapshot_bytes(self):
+        self.write(self.library.state)
+        actual = os.fstat
+        def nonregular(fd):
+            values = list(actual(fd))
+            values[0] = stat.S_IFIFO | 0o600
+            return os.stat_result(values)
+        with mock.patch.object(lib.os, "fstat", side_effect=nonregular):
+            self.assertTrue(self.open().invalid)
+
+    def test_directory_at_read_names_does_not_leak_descriptors(self):
+        directory = self.store._directory()
+        self.addCleanup(os.close, directory)
+        actual_open, actual_close = os.open, os.close
+        opened, closed = [], []
+        def track_open(*args, **kwargs):
+            fd = actual_open(*args, **kwargs)
+            opened.append(fd)
+            return fd
+        def track_close(fd):
+            closed.append(fd)
+            return actual_close(fd)
+        for name in ("settings.json", "settings-v2.json"):
+            (self.directory / name).mkdir()
+            with mock.patch.object(lib.os, "open", side_effect=track_open), mock.patch.object(lib.os, "close", side_effect=track_close):
+                with self.assertRaises((ValueError, OSError)):
+                    self.store._read_file(directory, name)
+        self.assertEqual(closed, opened)
+
+    def test_missing_state_directory_is_invalid_even_if_it_appears_later(self):
+        missing = self.directory / "late-state"
+        loaded = self.open(lib.SnapshotStore(missing))
+        self.assertTrue(loaded.invalid)
+        missing.mkdir()
+        newer = deepcopy(self.library.state)
+        newer["library_revision"] = 5
+        lib.SnapshotStore(missing).write(newer)
+        before = (missing / "settings.json").read_bytes()
+        self.error("persistence-failed", lambda: commit(loaded))
+        self.assertEqual(loaded.save_background(), (False, None))
+        self.assertEqual((missing / "settings.json").read_bytes(), before)
 
     def test_symlink_fifo_directory_public_file_and_foreign_owner_refuse(self):
         path = self.directory / "settings.json"
@@ -302,13 +356,13 @@ class StorageTests(Base):
         self.assertNotIn("archived", self.disk()["scene_targets"]["rainbow"])
 
     def test_large_valid_historical_state_refuses_before_staging_two_mib(self):
-        candidate = self.library.view()
-        prefs = deepcopy(candidate["light_states"]["area"])
+        prefs = self.library._default_light("area")
         for favourite in prefs["favourites"]:
             favourite["name"] = "\U0010ffff" * 32
         for i in range(1700):
             lid = "archived-" + str(i)
-            candidate["light_states"][lid] = dict(deepcopy(prefs), settings=dict(prefs["settings"], light=lid))
+            self.library.state["light_states"][lid] = dict(deepcopy(prefs), settings=dict(prefs["settings"], light=lid))
+        candidate = self.library.view()
         self.error("size-limit", lambda: commit(self.library, candidate, seconds=10))
         self.assertFalse(self.library.pending)
         self.assertEqual(list(self.directory.iterdir()), [])
@@ -354,6 +408,44 @@ class StorageTests(Base):
         self.assertTrue(folder.is_dir())
         self.assertEqual(unexpected.read_bytes(), b"retain")
 
+    def test_candidates_never_invent_unconfigured_state_targets_or_overlays(self):
+        for configured in (configs(), ()):
+            for kind in ("light_states", "scene_targets", "layout_overlays"):
+                with self.subTest(configured=bool(configured), kind=kind):
+                    library = lib.Library(lib.SnapshotStore(self.directory), factory,
+                        configs=configured, clock=lambda: WALL)
+                    candidate = library.view()
+                    if kind == "light_states":
+                        candidate[kind]["unknown"] = library._default_light("unknown")
+                    elif kind == "scene_targets":
+                        candidate[kind]["rainbow"]["unknown"] = {"source": "self"}
+                        next(p for p in candidate["programs"] if p["id"] == "rainbow")["edited"] = True
+                    else:
+                        candidate[kind]["unknown"] = {"base_geometry": "a" * 64, "points": []}
+                    self.error("bad-request", lambda: commit(library, candidate))
+        self.assertEqual(list(self.directory.iterdir()), [])
+
+    def test_historical_state_and_overlays_can_be_retained_but_not_changed(self):
+        self.library.state["light_states"]["archived"] = self.library._default_light("archived")
+        self.library.state["layout_overlays"]["archived"] = {"base_geometry": "a" * 64, "points": []}
+        commit(self.library)
+        for kind in ("light_states", "layout_overlays"):
+            candidate = self.library.view()
+            if kind == "light_states":
+                candidate[kind]["archived"]["chosen"] = "6"
+            else:
+                candidate[kind]["archived"]["base_geometry"] = "b" * 64
+            self.error("bad-request", lambda: commit(self.library, candidate))
+
+    def test_listed_only_house_preference_survives_commits_and_restarts(self):
+        self.library.state["light_states"]["panels-listed"] = self.library._default_light("panels-listed")
+        self.library.state["light_states"]["panels-listed"]["house_enabled"] = True
+        for _ in range(2):
+            self.assertFalse(self.library.runtime()["panels-listed"]["house_enabled"])
+            commit(self.library)
+            self.assertTrue(self.disk()["light_states"]["panels-listed"]["house_enabled"])
+            self.library = self.open()
+
 
 class MigrationTests(Base):
     def legacy(self):
@@ -397,10 +489,11 @@ class MigrationTests(Base):
         backup.write_bytes(b"different evidence")
         backup.chmod(0o600)
         loaded = self.open()
-        self.error("persistence-failed", lambda: commit(loaded))
+        commit(loaded)
         settle(loaded)
         self.assertEqual(backup.read_bytes(), b"different evidence")
-        self.assertEqual((self.directory / "settings.json").read_bytes(), raw)
+        self.assertEqual((self.directory / ("settings-v2." + hashlib.sha256(raw).hexdigest() + ".json")).read_bytes(), raw)
+        self.write(raw)
         backup.unlink()
         backup.symlink_to(self.directory / "settings.json")
         linked = self.open()
@@ -432,6 +525,134 @@ class MigrationTests(Base):
         commit(self.open())
         self.assertEqual(backup.stat().st_ino, identity)
         self.assertEqual(backup.read_bytes(), raw)
+
+    def test_migration_syscall_order_syncs_backup_before_candidate(self):
+        self.legacy()
+        events = []
+        actual_sync, actual_link, actual_replace = os.fsync, os.link, os.replace
+        def sync(fd):
+            events.append("directory-fsync" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file-fsync")
+            return actual_sync(fd)
+        def link(*args, **kwargs):
+            events.append("backup-link")
+            return actual_link(*args, **kwargs)
+        def replace(*args, **kwargs):
+            events.append("replace")
+            return actual_replace(*args, **kwargs)
+        with mock.patch.object(lib.os, "fsync", side_effect=sync), mock.patch.object(lib.os, "link", side_effect=link), mock.patch.object(lib.os, "replace", side_effect=replace):
+            commit(self.open())
+        self.assertEqual(events, ["file-fsync", "backup-link", "directory-fsync",
+                                  "file-fsync", "replace", "directory-fsync"])
+
+    def test_concurrent_backup_creator_is_never_overwritten(self):
+        self.legacy()
+        original = (self.directory / "settings.json").read_bytes()
+        loaded = self.open()
+        backup = self.directory / "settings-v2.json"
+        def create(stage):
+            if stage == "before-backup-link":
+                with backup.open("xb") as stream:
+                    stream.write(b"concurrent evidence")
+                backup.chmod(0o600)
+        loaded.store.checkpoint = create
+        self.error("persistence-failed", lambda: commit(loaded))
+        settle(loaded)
+        self.assertEqual(backup.read_bytes(), b"concurrent evidence")
+        self.assertEqual((self.directory / "settings.json").read_bytes(), original)
+
+    def test_rollback_v2_changes_roll_forward_and_restarts_keep_every_backup(self):
+        self.legacy()
+        first_v2 = (self.directory / "settings.json").read_bytes()
+        commit(self.open())
+        protected = self.directory / "settings-v3.saved"
+        (self.directory / "settings.json").rename(protected)
+        protected_raw = protected.read_bytes()
+        self.write(first_v2)  # restore the exact backup BEFORE starting v2
+        v2_host = inherited.Host(self.directory)
+        v2_host.runtime["settings"]["brightness"] = 47
+        self.assertTrue(v2_host.library.save_background()[0])
+        v2_host = inherited.Host(self.directory)  # a v2 restart during rollback
+        self.assertEqual(v2_host.runtime["settings"]["brightness"], 47)
+        second_v2 = (self.directory / "settings.json").read_bytes()
+        name = "settings-v2." + hashlib.sha256(second_v2).hexdigest() + ".json"
+        for background in (True, False):
+            self.write(second_v2)
+            rolled = self.open()
+            self.assertFalse(rolled.invalid)
+            self.assertEqual(rolled.state["settings"]["brightness"], 47)
+            if background:
+                self.assertTrue(rolled.save_background()[0])
+            else:
+                commit(rolled)
+            backup = self.directory / name
+            self.assertEqual(backup.read_bytes(), second_v2)
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+            self.assertEqual(backup.stat().st_nlink, 1)
+            restarted = self.open()
+            commit(restarted)
+            self.assertTrue(restarted.save_background()[0])
+            self.assertEqual(self.disk()["settings"]["brightness"], 47)
+            self.assertEqual((self.directory / "settings-v2.json").read_bytes(), first_v2)
+            self.assertEqual(protected.read_bytes(), protected_raw)
+        self.assertIn("lightycon: v2 roll-forward backup preserved", self.logs)
+
+    def test_content_named_backup_remains_private_and_create_only(self):
+        self.legacy()
+        raw = (self.directory / "settings.json").read_bytes()
+        original = self.directory / "settings-v2.json"
+        original.write_bytes(b"first rollback state")
+        original.chmod(0o600)
+        backup = self.directory / ("settings-v2." + hashlib.sha256(raw).hexdigest() + ".json")
+        for hostile in ("content", "directory", "symlink", "mode", "race"):
+            with self.subTest(hostile=hostile):
+                loaded = self.open()
+                if hostile == "directory":
+                    backup.mkdir()
+                elif hostile == "symlink":
+                    backup.symlink_to(original)
+                elif hostile != "race":
+                    backup.write_bytes(b"other evidence" if hostile == "content" else raw)
+                    backup.chmod(0o644 if hostile == "mode" else 0o600)
+                if hostile == "race":
+                    def race(stage):
+                        if stage == "before-backup-link":
+                            with backup.open("xb") as stream:
+                                stream.write(b"concurrent evidence")
+                            backup.chmod(0o600)
+                    loaded.store.checkpoint = race
+                self.error("persistence-failed", lambda: commit(loaded))
+                settle(loaded)
+                self.assertEqual(original.read_bytes(), b"first rollback state")
+                self.assertEqual((self.directory / "settings.json").read_bytes(), raw)
+                if hostile == "directory":
+                    backup.rmdir()
+                else:
+                    if hostile == "race":
+                        self.assertEqual(backup.read_bytes(), b"concurrent evidence")
+                    elif hostile == "content":
+                        self.assertEqual(backup.read_bytes(), b"other evidence")
+                    backup.unlink()
+
+    def test_v2_crash_backup_links_are_cleaned_before_v3_import(self):
+        settings = {k: v2.DEFAULT_SETTINGS[k] for k in ("program", "round", "brightness", "offset", "duration", "end")}
+        self.write(dict(settings=settings, last_end=None))
+        raw = (self.directory / "settings.json").read_bytes()
+        backup = self.directory / "settings-v1.json"
+        backup.write_bytes(raw)
+        backup.chmod(0o600)
+        residue = self.directory / (".settings-backup-" + "a" * 32)
+        os.link(backup, residue)
+        candidate = self.directory / (".settings-" + "b" * 32)
+        candidate.write_bytes(b"incomplete")
+        candidate.chmod(0o600)
+        self.assertEqual(backup.stat().st_nlink, 2)
+        loaded = self.open()
+        self.assertFalse(residue.exists())
+        self.assertFalse(candidate.exists())
+        self.assertEqual(backup.stat().st_nlink, 1)
+        commit(loaded)
+        self.assertEqual(backup.read_bytes(), raw)
+        self.assertFalse(self.open().invalid)
 
     def test_v2_import_retains_original_reader_size_limit(self):
         self.legacy()

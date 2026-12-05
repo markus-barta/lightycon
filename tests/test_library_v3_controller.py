@@ -5,6 +5,7 @@ from dataclasses import replace
 from itertools import count
 import threading
 import unittest
+from unittest import mock
 
 from service.api_v3 import APIv3, MemoryLibrary
 from service import library_v3 as lib
@@ -399,6 +400,36 @@ class ControllerTests(fixture.Base):
         self.assertEqual(second, [(409, {"error": "stale"})])
         self.assertEqual(self.disk()["chosen"], "5")
         self.assertEqual(self.disk()["library_revision"], 1)
+
+    def test_api_calls_commit_with_controller_lock_released(self):
+        commit = self.library.commit
+        def unlocked(*args, **kwargs):
+            acquired = threading.Event()
+            def other_thread():
+                with self.api.lock:
+                    acquired.set()
+            probe = threading.Thread(target=other_thread)
+            probe.start()
+            try:
+                self.assertTrue(acquired.wait(1), "commit called under controller lock")
+            finally:
+                probe.join(2)
+            return commit(*args, **kwargs)
+        with mock.patch.object(self.library, "commit", side_effect=unlocked) as called:
+            self.assertEqual(self.post("/api/chosen", chosen="5")[0], 200)
+            self.assertEqual(self.post("/api/scenes/hide", id="rainbow")[0], 200)
+            self.assertEqual(called.call_count, 2)
+
+    def test_listed_only_stored_house_preference_survives_api_commit(self):
+        lid = next(e.config.adapter.light for e in self.fake.registry if e.config.adapter.listed_only)
+        self.library.state["light_states"][lid] = self.library._default_light(lid)
+        self.library.state["light_states"][lid]["house_enabled"] = True
+        for _ in range(2):
+            status = self.post("/api/chosen", chosen="5")
+            self.assertEqual(status[0], 200)
+            self.assertFalse(next(e for e in status[1]["lights"] if e["id"] == lid)["house_enabled"])
+            self.assertTrue(self.disk()["light_states"][lid]["house_enabled"])
+            self.restart()
 
     def test_deadline_fences_a_blocked_api_writer_and_never_applies_late_effects(self):
         self.assertEqual(self.post("/api/start", light="strip")[0], 200)
