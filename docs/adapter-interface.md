@@ -467,8 +467,11 @@ guard freshness. CLIP light echoes correlate against at most 256 converted
 commands, registered before transport entry and retained through each command's
 transition plus a bounded two-second reporting allowance. Matching uses the exact
 bound resource and all observed light-state fields from one still-plausible
-command; resource metadata (`id_v1`, `metadata`, and capability advertisements
-such as gamut/schema/effect lists) is excluded. A supplied owner must still match
+command; only known resource identity/metadata (`id`, `type`, `id_v1`, `owner`,
+`metadata`, `service_id`, `product_data`) and known capability advertisements
+such as gamut/schema/effect lists are excluded. Unknown fields are treated as
+state and cancel, even beside matching state. Member `mode` is checked separately
+for ownership below. A supplied owner must still match
 the private binding, and changed topology still cancels. Power is exact;
 brightness allows 0.005 percentage points for two-decimal reports, CT allows one
 integer mirek, and direct xy allows 0.0001 per coordinate. Known command companions

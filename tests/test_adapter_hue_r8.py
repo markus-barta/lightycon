@@ -179,6 +179,40 @@ class HueRealEchoTests(unittest.TestCase):
             with self.subTest(fields=fields, own=own):
                 self.correlate(command, dict(id=resource_id(200), type="light", **fields), own=own)
 
+    def test_derived_ct_xy_tolerance_is_bounded_on_both_coordinates(self):
+        # Local Planckian point for the synthetic 370-mirek command. Move one
+        # coordinate at a time so neither coordinate can hide a wider bound.
+        derived = dict(x=.4591, y=.4106)
+        for coordinate in ("x", "y"):
+            for delta, own in ((-.0021, False), (.0021, False),
+                               (-.0019, True), (.0019, True)):
+                with self.subTest(coordinate=coordinate, delta=delta, own=own):
+                    xy = dict(derived)
+                    xy[coordinate] += delta
+                    update = dict(id=resource_id(200), type="light", color=dict(xy=xy))
+                    self.correlate(CT_COMMAND, update, own=own)
+
+    def test_brightness_echo_must_remain_in_zero_to_one_hundred_range(self):
+        # These out-of-range reports are inside the .005 quantisation bound,
+        # so numerical proximity alone must not accept them at either end.
+        for wanted, actual, own in ((0, 0, True), (0, .001, True),
+                                    (0, -.001, False), (100, 100, True),
+                                    (100, 99.999, True), (100, 100.001, False)):
+            with self.subTest(wanted=wanted, actual=actual, own=own):
+                self.correlate(dict(dimming=dict(brightness=wanted)),
+                               dict(id=resource_id(200), type="light",
+                                    dimming=dict(brightness=actual)), own=own)
+
+    def test_unknown_light_state_cancels_with_or_without_a_matching_echo(self):
+        for state in (dict(content_configuration=dict(source="synthetic")),
+                      dict(future_state={}), dict(future_state=None)):
+            for shape in (None, "ct"):
+                with self.subTest(state=state, shape=shape):
+                    update = (dict(id=resource_id(200), type="light") if shape is None
+                              else light_event(shape, self.adapter.binding.elements[0]))
+                    update.update(state)
+                    self.correlate(CT_COMMAND, update, own=False)
+
     def test_companions_cannot_hide_a_persons_state_change(self):
         changes = (
             dict(on=dict(on=False)),

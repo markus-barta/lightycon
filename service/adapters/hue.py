@@ -2085,21 +2085,18 @@ class HueAdapter:
 
     @staticmethod
     def _echo_state(update):
-        # Resource identity/metadata and advertised capabilities are not light
-        # state. Keep every supported state surface, including those we never
-        # command: e.g. a person's gradient/effect must still cancel a look.
-        state_keys = {"on", "dimming", "dimming_delta", "color", "color_delta",
-                      "color_temperature", "color_temperature_delta", "dynamics",
-                      "alert", "signaling", "gradient", "effects", "effects_v2",
-                      "timed_effects", "powerup", "identify"}
+        # Exclude only known resource identity/metadata. Unknown fields remain
+        # state and cannot silently ride along on an otherwise matching echo.
+        non_state_keys = {"id", "type", "id_v1", "owner", "metadata", "service_id", "product_data"}
         capabilities = {"dimming": {"min_dim_level"}, "color": {"gamut", "gamut_type"},
                         "color_temperature": {"mirek_schema"}, "dynamics": {"status_values"},
                         "effects": {"status_values", "effect_values"},
                         "alert": {"action_values"}, "signaling": {"signal_values"},
                         "gradient": {"points_capable", "pixel_count"}}
         fields = {}
-        for key in state_keys.intersection(update):
-            value = update[key]
+        for key, value in update.items():
+            if key in non_state_keys or key == "mode":  # mode has its own ownership check
+                continue
             if isinstance(value, dict):
                 value = {k: v for k, v in value.items() if k not in capabilities.get(key, ())}
                 if key == "effects_v2":
@@ -2109,7 +2106,7 @@ class HueAdapter:
                             value[part].pop("effect_values", None)
                             if not value[part]:
                                 value.pop(part)
-                if not value:
+                if not value and (key in capabilities or key == "effects_v2"):
                     continue
             fields[key] = value
         return fields

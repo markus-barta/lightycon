@@ -392,7 +392,13 @@ class HueTLSCloseTests(unittest.TestCase):
                     if abort:
                         # The worker's next read observes that D has passed;
                         # the response is deliberately incomplete.
-                        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                        try:
+                            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                        except (BrokenPipeError, ConnectionResetError):
+                            # The client's RST can arrive before this write.
+                            # Either error proves an abort, never close_notify.
+                            peer_result.append("reset")
+                            return
                     else:
                         payload = json.dumps(dict(errors=[], data=[dict(rid=resource_id(200), rtype="light")])).encode()
                         close = b"Connection: close\r\n" if connection_close else b""
@@ -476,6 +482,20 @@ class HueTLSCloseTests(unittest.TestCase):
 
     def test_aborted_tls_exchange_sends_reset_and_closes_wrappers(self):
         self.exchange(abort=True)
+
+    def test_aborted_tls_peer_write_reset_is_counted_as_reset_over_local_ipc(self):
+        sendall = ssl.SSLSocket.sendall
+        for error in (BrokenPipeError, ConnectionResetError):
+            with self.subTest(peer_write_error=error.__name__):
+                writes = []
+                def peer_sendall(peer, data, *args, **kwargs):
+                    if data.startswith(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n"):
+                        writes.append(error.__name__)
+                        raise error()
+                    return sendall(peer, data, *args, **kwargs)
+                with patch.object(ssl.SSLSocket, "sendall", peer_sendall):
+                    self.exchange(abort=True, ipc=True)
+                self.assertEqual(writes, [error.__name__])
 
     def test_completed_tls_exchange_closes_gracefully_over_local_ipc(self):
         self.exchange(abort=False, ipc=True)
