@@ -575,7 +575,7 @@ The reason value itself stays `invalid-layout`, so readers can tell it apart fro
 - The §9 fake requirements follow the same row.
 - No reader-facing field changes.
 
-**A7. Availability relaxation for uncertain writes (§7).** An uncertain write quarantines the affected output (§7: quarantine, cancel, reconcile). Strictly, no HTTP device can prove that an old write can no longer act, so this amendment permits one named recovery sequence. It is an **availability relaxation, not an ordering proof**, and it is acceptable because the worst case for lights is a wrong colour or power state, which the next qualifying observation shows. One accepted consequence (A9): a real late write can end a run, after which playback stays stopped until a new Start.
+**A7. Availability relaxation for uncertain writes (§7).** An uncertain write quarantines the affected output (§7: quarantine, cancel, reconcile). Strictly, no HTTP device can prove that an old write can no longer act, so this amendment permits one named recovery sequence. It is an **availability relaxation, not an ordering proof**, and it is acceptable because the worst case for lights is a wrong colour or power state, which a later qualifying observation shows when the state is observable and survives until observed (adapter interface R2/R4). One accepted consequence (A9): a real late write can end a run, after which playback stays stopped until a new Start.
 
 The sequence, normatively specified in the repository's adapter interface document (section "Recovery relaxation, HA correlation and playback ownership"):
 1. A late reply within a drain window reclassifies the dispatch: 30 s for direct devices, 60 s for HA.
