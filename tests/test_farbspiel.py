@@ -81,6 +81,13 @@ class LegacyPayloadTests(unittest.TestCase):
                          dict(changed=2,unchanged=4,identical=1,representation_only=1,float_noise_only=2))
         manifest = json.loads((ROOT / "tests/fixtures/payloads-v2.json").read_text())
         self.assertIn("3dec335", manifest["provenance"]["v2"])
+        # To update these pins after an intentional edit, first run
+        # `python3 -B scripts/capture-v2-goldens.py` in a scratch copy and review
+        # every case, summary, vector and scheduler diff. If behaviour is
+        # unchanged, rehash each EXISTING v2_source_sha256 path with
+        # hashlib.sha256((ROOT/path).read_bytes()).hexdigest(), updating only
+        # those values. Preserve capture_v2_source_sha256 and the old fixtures
+        # as historical evidence; never accept changed payloads by hash alone.
         for path, digest in manifest["provenance"]["v2_source_sha256"].items():
             self.assertEqual(hashlib.sha256((ROOT/path).read_bytes()).hexdigest(), digest)
         for pid, summary in manifest["summaries"].items():
@@ -2449,7 +2456,7 @@ assert.equal(colourAt(p,.125,{...p,direction:"reverse"}).hue,120);
 const assert = require("node:assert/strict");
 const GROUP={season:1,mood:1,nature:1,colour:1,mine:1}, REASON={user:1,timer:1,foreign:1,shutdown:1};
 let seq=0,op=0,page="0123456789abcdef",settled=0,seenAt=0,seenWall=0,anchor=0,seenClock=0,fault="",missed=0,again=0;
-let libraryBusy=false,libraryUncertain=false,libraryNotice="",editorRevision=0;
+let libraryBusy=false,libraryUncertain=false,libraryNotice="",editorRevision=0,favouriteRevision=0,editorId="rainbow";
 const dirty=new Map(),LIMIT_MS=1000,clientId=()=>page,render=()=>{},poll=()=>{},isLive=()=>true;
 ''' + decoder + client + writer + "\nlet status=" + json.dumps(self.c.status()) + r''';
 (async()=>{
@@ -2461,7 +2468,7 @@ assert.equal(libraryBusy,true);
 await libraryWrite("/api/chosen",{chosen:"2"},0);
 assert.equal(calls.length,1);
 release({ok:true,text:async()=>JSON.stringify({...base,library_revision:1})});
-assert.equal(await first,true);assert.equal(libraryBusy,false);assert.equal(editorRevision,0);
+assert.equal(await first,true);assert.equal(libraryBusy,false);assert.equal(editorRevision,1);assert.equal(favouriteRevision,1);
 assert.deepEqual(calls[0].body,{chosen:"1",expect:0,contract_version:2});
 const own={...base.programs[28],id:"mine-0123456789abcdef",group:"mine",names:{en:"Test",de:"Test"},season:null};
 let answer={id:own.id,status:{...base,library_revision:2,programs:[...base.programs,own]}};
@@ -2483,6 +2490,12 @@ for (const positions of [[0,0],[.5,.2],[0,1],[0,.12345]])
 assert.equal(validSceneDraft({...scene,plays:"pingpong",colours:[{ct:270,position:0},{ct:370,position:1}]}),true);
 assert.equal(validSceneDraft({...scene,name:" \u0085"}),false);
 assert.equal(validSceneDraft({...scene,name:"💡".repeat(32)}),true);
+const still={...scene,kind:"still",colours:[{ct:270},{ct:370}],tempo:null,transition:0,plays:"loop",direction:"forward"};
+assert.equal(validSceneDraft(still),true);
+for (const index of [0,1]) {
+ const draft=structuredClone(still);draft.colours[index].position=0;
+ assert.equal(validSceneDraft(draft),false);
+}
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
         result = subprocess.run(["node"], input=checks, text=True, capture_output=True, timeout=10)
@@ -2528,6 +2541,10 @@ assert.equal(validSceneDraft({...scene,name:"💡".repeat(32)}),true);
         original=(self.root/"settings.json").read_bytes()
         for failure in ("file_fsync","replace","directory_fsync"):
             (self.root/"settings.json").write_bytes(original)
+            # Each injection starts a separate failure streak, not a retry
+            # before the previous failure's backoff has elapsed.
+            self.c = f.Controller(self.client, self.root, self.clock)
+            self.client.controller = self.c
             self.c.configure({"brightness":30})
             real_sync=f.os.fsync
             count=0
@@ -2595,6 +2612,43 @@ class LibraryIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.c.started_at)
         self.assertIsNone(self.c.end_mono)
         self.assertIsNone(self.c.sent)
+
+    def test_page_library_editors_preserve_drafts_and_rebase_only_confirmed_own_writes(self):
+        # Supply real controller replies, then require the page's actual DOM
+        # handlers to produce the exact requests accepted by that controller.
+        base, steps = self.c.status(), []
+        def step(route, **body):
+            value = dict(body, expect=self.c.status()["library_revision"])
+            code, reply = self.write(route, **value)
+            self.assertIn(code, (200, 201))
+            steps.append(dict(path="/api/" + route, body=dict(value, contract_version=2), reply=reply))
+            return reply
+        step("chosen", chosen="2")
+        favourites = deepcopy(self.c.status()["favourites"])
+        favourites[0]["name"] = "Lesen"
+        step("favourites", favourites=deepcopy(favourites))
+        scene = dict(name="Entwurf", kind="moving", colours=[dict(ct=270, position=0), dict(ct=370, position=.5)],
+                     tempo=48, bri=80, transition=100, plays="loop", direction="forward")
+        own = step("scenes/create", scene=deepcopy(scene))["id"]
+        scene["name"] = "Entwurf zwei"
+        step("scenes/update", id=own, scene=scene)
+        favourites[0]["name"] = "Abend"
+        step("favourites", favourites=favourites)
+        rainbow = next(p for p in self.c.status()["programs"] if p["id"] == "rainbow")
+        step("scenes/override", id="rainbow", scene=dict(name="Regen", **{k:deepcopy(rainbow[k]) for k in f.lib.RECIPE_KEYS}))
+        step("scenes/reset", id="rainbow")
+        step("scenes/hide", id="rainbow")
+        step("scenes/restore", id="rainbow")
+        step("scenes/delete", id=own)
+        foreign = self.write("chosen", chosen="3")[1]
+        step("chosen", chosen="4")
+        step("chosen", chosen="5")
+        overtaken = self.write("chosen", chosen="6")[1]
+        result = subprocess.run(["node", str(ROOT / "tests/page-library-editor.cjs"), str(ROOT / "service/farbspiel-page.html")],
+                                input=json.dumps(dict(base=base, steps=steps, foreign=foreign, overtaken=overtaken)),
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), dict(requests=12, ct_roundtrips=348))
 
     def test_effective_own_recipe_runs_and_factory_remains_immutable(self):
         factory = deepcopy(f.PROGRAMS)
@@ -2738,6 +2792,114 @@ class LibraryIntegrationTests(unittest.TestCase):
         self.assertFalse(self.c.dirty)
         saved = json.loads((self.root / "settings.json").read_bytes())
         self.assertEqual(saved["last_end"]["reason"], "shutdown")
+
+    def test_worker_shutdown_spends_only_remaining_budget_waiting_for_held_writer(self):
+        # The pending look consumes one second of the shared two-second drain.
+        # A controlled lock timeout proves _work passes the remaining budget,
+        # without making a functional assertion depend on machine speed.
+        self.c.start(); self.c.last_look = self.clock.now; self.c.shutdown()
+        self.c.sleep = self.clock.advance
+        writer, clock, waits = self.c.store.writer, self.clock, []
+        class HeldWriter:
+            def acquire(self, *, blocking=True, timeout=None):
+                if timeout is not None:
+                    waits.append(timeout)
+                    clock.advance(timeout)
+                return writer.acquire(blocking=False)
+            def release(self):
+                writer.release()
+        writer.acquire()
+        try:
+            with mock.patch.object(self.c.store, "writer", HeldWriter()):
+                self.c._work()
+            self.assertEqual(waits, [1.0])
+            self.assertEqual(self.clock.now, 2.0)
+            self.assertTrue(self.c.dirty)
+            self.assertFalse((self.root / "settings.json").exists())
+            self.assertEqual(len(self.client.sent), 2)
+        finally:
+            writer.release()
+        self.c._save(timeout=1)
+        self.assertFalse(self.c.dirty)
+        saved = json.loads((self.root / "settings.json").read_bytes())
+        self.assertEqual(saved["last_end"]["reason"], "shutdown")
+
+    def test_legacy_press_refuses_own_scene_without_changing_settings_or_playback(self):
+        pid = self.create()
+        for selected in ("rainbow", pid):
+            self.c.configure(dict(contract_version=2, program=selected))
+            self.c.start(); self.c.tick()
+            before = self.c.status()
+            with self.assertRaises(ValueError):
+                self.c.configure(dict(program=pid, brightness=50))
+            self.assertEqual(self.c.status(), before)
+        # Explicit v2 still accepts the same existing own id.
+        self.c.configure(dict(contract_version=2, program=pid, brightness=50))
+        self.assertEqual(self.c.settings["program"], pid)
+        self.assertEqual(self.c.settings["brightness"], 50)
+
+    def test_read_only_background_and_repair_back_off_and_log_once_until_recovery(self):
+        for repair in (False, True):
+            with self.subTest(repair=repair):
+                root = self.root / str(repair)
+                root.mkdir()
+                clock = Clock()
+                controller = f.Controller(self.client, root, clock)
+                controller.library.repair_pending = repair
+                if not repair:
+                    controller.configure(dict(brightness=20))
+                root.chmod(0o500)
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()) as logs, mock.patch.object(
+                            controller.store, "write", wraps=controller.store.write) as writes:
+                        if repair:
+                            self.assertFalse(controller.library.repair(blocking=False))
+                        controller.tick()
+                        self.assertEqual(writes.call_count, 1)
+                        self.assertEqual(controller._wait_timeout(), 1)
+                        for attempt, delay in enumerate((1, 2, 4, 8, 16, 32, 60, 60), 2):
+                            self.assertEqual(controller._wait_timeout(), delay)
+                            # Settings and wakeups cannot cancel the backoff.
+                            for brightness in range(10, 20):
+                                controller.configure(dict(brightness=brightness))
+                                controller.tick()
+                            clock.advance(delay / 2); controller.tick()
+                            self.assertEqual(writes.call_count, attempt - 1)
+                            clock.advance(delay / 2); controller.tick()
+                            self.assertEqual(writes.call_count, attempt)
+                        self.assertEqual(logs.getvalue(), "farbspiel: state persistence failed\n")
+                        self.assertTrue(controller.dirty)
+                        self.assertEqual(controller.library.repair_pending, repair)
+                        root.chmod(0o700)
+                        clock.advance(controller._wait_timeout()); controller.tick()
+                        self.assertEqual(writes.call_count, 10)
+                        self.assertFalse(controller.dirty)
+                        self.assertFalse(controller.library.repair_pending)
+                        self.assertEqual(logs.getvalue(), "farbspiel: state persistence failed\nfarbspiel: state persistence recovered\n")
+                        saved = json.loads((root / "settings.json").read_bytes())
+                        self.assertEqual(saved["settings"]["brightness"], 19)
+                        root.chmod(0o500)
+                        controller.configure(dict(brightness=30)); controller.tick()
+                        self.assertEqual(controller._wait_timeout(), 1)
+                        self.assertEqual(logs.getvalue().count("state persistence failed"), 2)
+                finally:
+                    root.chmod(0o700)
+
+    def test_busy_background_writer_retries_at_50ms_without_failure_backoff(self):
+        self.c.connection(False)
+        self.c.configure(dict(brightness=20))
+        self.assertEqual(self.c._wait_timeout(), 0)
+        self.c.store.writer.acquire()
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as logs:
+                self.c.tick()
+            self.assertEqual(logs.getvalue(), "")
+            self.assertEqual(self.c._wait_timeout(), .05)
+            self.assertEqual(self.c.library.retry_delay, 1)
+        finally:
+            self.c.store.writer.release()
+        self.c.tick()
+        self.assertFalse(self.c.dirty)
 
 
 class RuntimeOptionsTests(unittest.TestCase):

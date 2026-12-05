@@ -252,6 +252,12 @@ class Outcomes(Requests):
             code, status = self.json_request("farbspiel", "/api/status")
             self.assertEqual(status["chosen"], "4")
             self.assertEqual(status["library_revision"], 0)
+            # Each injection tests a new failure streak. Durably repair the
+            # unchanged committed image between faults, so each must log its
+            # first failure even with failure-streak log suppression enabled.
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                self.assertTrue(self.fake.controller.library.repair(blocking=False))
+            self.assertFalse(self.fake.controller.library.repair_pending)
         self.assertEqual(self.farbspiel("/api/chosen", dict(contract_version=2, chosen="1", expect=0))[0], 200)
 
     def test_library_stale_and_disconnected_outcomes_still_use_library_lane(self):

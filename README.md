@@ -147,9 +147,13 @@ fsync. Pending candidates remain private. A failed durable save returns fixed
 replaced disk image before accepting further library commits.
 
 The German page includes an own-scene editor, built-in edit/reset/hide/restore,
-and favourites with a separate choice button. Drafts retain their original
-revision. An uncertain reply disables further library writes until the user
-checks and explicitly adopts the refreshed state; the page never repeats a write
+and favourites with a separate choice button. After a confirmed write from this
+page, unchanged editor data advance to that revision without losing unsaved
+edits; the saved scene itself refreshes from the reply. Changes from elsewhere
+keep the drafts locked until explicitly reconciled. Colour-temperature inputs
+show Kelvin and round-trip the stored integer CT values through the exact
+reciprocal conversion. An uncertain reply disables further library writes until
+the user checks and explicitly adopts the refreshed state; the page never repeats a write
 automatically. Creating/editing/choosing does not start playback or turn lamps on.
 “Licht an” sends `POST /api/stop` with v2 `look:default` and applies the chosen
 favourite at brightness 200 over two seconds. The initial Warm choice is 370
@@ -169,6 +173,10 @@ private, create-only `settings-v1.json` backup. Unknown/corrupt formats and v2
 snapshots failing full library/settings validation fall back to safe defaults
 without an automatic rewrite. Settings/play acknowledgments retain in-memory
 semantics; a failed background save does not undo an accepted press.
+Busy background writers retry after 50 ms. Failed background saves and repairs
+back off for 1, 2, 4 seconds up to 60 seconds, logging once per failure streak
+and once on recovery. Playback deadlines remain independent of this backoff;
+shutdown can make a final save attempt within its remaining drain budget.
 Contract changes still go through the agreed review and rollout gates. Producer
 v2 requires two consecutive dual-reader releases and the contract review group’s
 readiness signal; local integration does not authorize rollout.

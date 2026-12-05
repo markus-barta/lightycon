@@ -603,13 +603,15 @@ class Controller:
         self.lamps = dict.fromkeys(TOPICS, "unknown")
         self.thread = None
         self.dirty = False
+        self._writer_busy = False
         self.busy = False
         self._engine_revision = None
         self.store = lib.SnapshotStore(self.state_dir)
         self.library = lib.Library(self.store, catalogue, lock=self.lock,
                                    capture=self._capture_runtime, status=self._status,
                                    apply=self._apply_library, consume=self._operation,
-                                   stale_exception=StaleOperation, clock=self.clock.time, log=log)
+                                   stale_exception=StaleOperation, clock=self.clock.time, log=log,
+                                   monotonic=self.clock.monotonic)
         self.settings, self.last_end = self.library.load()
 
     def _programs(self, view=None):
@@ -657,9 +659,12 @@ class Controller:
         with self.lock:
             if not self.dirty and not self.library.repair_pending:
                 return
+            if timeout is None and self.clock.monotonic() < self.library.retry_at:
+                return
         success, saved = self.library.save_background(blocking=False, timeout=timeout)
-        if success:
-            with self.lock:
+        with self.lock:
+            self._writer_busy = not success and saved is None
+            if success:
                 if self.settings == saved["settings"] and self.last_end == saved["last_end"]:
                     self.dirty = False
 
@@ -1049,9 +1054,11 @@ class Controller:
             now = self.clock.monotonic()
             if self.closing:
                 return 0
-            if self.dirty or self.library.repair_pending:
-                return 0.05
             due = [self.end_mono] if self.running and self.end_mono is not None else []
+            if self.dirty or self.library.repair_pending:
+                # Poll a busy writer at 50 ms; failed writes have their own
+                # backoff, without postponing playback or end-look deadlines.
+                due.append(max(now + (0.05 if self._writer_busy else 0), self.library.retry_at))
             if self.connected:
                 if self.busy:
                     due.append(now + 0.05)

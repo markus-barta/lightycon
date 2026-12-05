@@ -428,12 +428,16 @@ class Library:
     """
 
     def __init__(self, store, factory, *, lock, capture, status, apply,
-                 consume=None, stale_exception=(), clock=time.time, log=lambda _: None):
+                 consume=None, stale_exception=(), clock=time.time, log=lambda _: None,
+                 monotonic=time.monotonic):
         self.store, self.factory, self.lock = store, factory, lock
         self.capture, self.make_status, self.apply = capture, status, apply
         self.consume = consume or OperationLedger().consume
         self.stale_exception = stale_exception
         self.clock, self.log = clock, log
+        self.monotonic = monotonic
+        self.retry_at, self.retry_delay = 0.0, 1.0
+        self.failure_streak = False
         self.serial = threading.Lock()
         self.pending = False
         self.repair_pending = False
@@ -445,6 +449,21 @@ class Library:
                 or "rainbow" not in {p["id"] for p in baseline}):
             raise ValueError("invalid factory catalogue")
         self.factory_ids = tuple(p["id"] for p in baseline)
+
+    def _persistence_result(self, success):
+        # Caller holds the sole writer and the state lock. Maintenance uses
+        # monotonic deadlines; explicit library requests still attempt once.
+        if success:
+            if self.failure_streak:
+                self.log("farbspiel: state persistence recovered")
+            self.retry_at, self.retry_delay = 0.0, 1.0
+            self.failure_streak = False
+        else:
+            if not self.failure_streak:
+                self.log("farbspiel: state persistence failed")
+            self.failure_streak = True
+            self.retry_at = self.monotonic() + self.retry_delay
+            self.retry_delay = min(60.0, self.retry_delay * 2)
 
     def _baseline(self):
         return deepcopy(self.factory(self.clock()))
@@ -694,13 +713,15 @@ class Library:
                                     # even if they reuse a public refusal type.
                                     raise RuntimeError("host callback failed") from None
                                 self.pending = False
+                                self._persistence_result(True)
                                 # Return the validated projection from this same
                                 # lock boundary; never refuse after publication
                                 # because a fresh clock/phase serialization grew.
                                 return (201, dict(id=generated, status=status)) if generated else (200, status)
                         raise LibraryError(500, "persistence_failed")
                     except SnapshotFailure as failure:
-                        self.log("farbspiel: state persistence failed")
+                        with self.lock:
+                            self._persistence_result(False)
                         if failure.replaced or wrote_candidate:
                             with self.lock:
                                 self.repair_pending = True
@@ -734,10 +755,12 @@ class Library:
         try:
             self.store.write(snapshot)
         except SnapshotFailure:
-            self.log("farbspiel: state persistence failed")
+            with self.lock:
+                self._persistence_result(False)
             return False
         with self.lock:
             self.repair_pending = False
+            self._persistence_result(True)
         return True
 
     def repair(self, *, blocking=True):
@@ -768,13 +791,14 @@ class Library:
             try:
                 self.store.write(snapshot)
             except SnapshotFailure as failure:
-                self.log("farbspiel: state persistence failed")
-                if failure.replaced:
-                    with self.lock:
+                with self.lock:
+                    self._persistence_result(False)
+                    if failure.replaced:
                         self.repair_pending = True
                 return False, runtime
             with self.lock:
                 self.repair_pending = False
+                self._persistence_result(True)
             return True, runtime
         finally:
             self.store.writer.release()
