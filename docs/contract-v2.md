@@ -358,3 +358,27 @@ The supplied decisions-r1.md is binding: decision 1 and decision 12 replace r1's
 15. **Built-in CRUD:** immutable factory data plus overrides and hidden-ID layers, four explicit POST routes, edited marker and full hidden_programs restore list. Reset preserves visibility; restore preserves overrides. Owner name is copied into both languages; group/season policy stays with the factory ID.
 16. **Light model:** initial pendant entry, per-light playback object plus consistent reader-checked default-light top-level aliases, explicit optional light routing defaulting to pendant, and targets.pendant.source=self. Other kinds/target payloads and house operations are reserved for OPS-867 under a new contract version, with no room field or repository dependency. Scene writes never carry targets; the service keeps them.
 17. **Device references:** the exact one-key ieee/mac/z2m union, exactly two pendant refs upper then lower, ieee where known, runtime-only real references, placeholder-only contract/fake/examples and live matching/rooms owned by the reader application without reader storage/log/export. Unmatched devices stay unmatched rather than guessed. No key/pairing material is part of these refs.
+
+## 9. Amendments and clarifications after agreement
+
+Recorded 2026-12-05 with the contract review group (reader side). They refine
+the agreed text without changing any wire shape.
+
+1. **Release gate (amends §7).** The producer switches to v2 only after two
+   consecutive hausnetz releases carry the dual-version reader. A host's automatic
+   rollback targets the previous release, so that release must read v2 as well.
+   The same rule applies to contract v3 (docs/contract-v3.md).
+2. **Hue tie arithmetic (clarifies §4, hue↔hue).** With endpoint hues `a` and `b`
+   (any value, including above 360), compute `d = round(((b mod 360) - (a mod 360)) mod 360, 4)`.
+   - `d < 180`: the step is `d`.
+   - `d == 180` (the tie): the step is `+180` on the forward track.
+   - `d > 180`: the step is `d - 360`.
+   Contract hues have at most four decimals, so the tie test is exact. Reverse
+   traverses the same path backwards. Reference vectors at blend weight 0.5:
+   - `410.4 → 230.4` gives 140.4, as does `50.4 → 230.4`;
+   - `230.4 → 50.4` gives 320.4;
+   - `230.3999 → 50.4`, just off the tie, takes the short way.
+3. **Versioned presses.** A press without `contract_version` follows v1.1 rules,
+   so an unversioned stop accepts only the v1.1 end looks. Readers that send v2
+   look names (`default`) send `contract_version: 2` on every v2 press, including
+   stop.
