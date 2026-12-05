@@ -96,9 +96,9 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         return WledAdapter(AdapterConfig("strip", "wled"), journal=self.journal,
             transport=WledTransport(self.binding, clock=self.fake.clock, wait=self.fake.clock.advance))
 
-    def frame(self):
+    def frame(self, **settings):
         layout = self.adapter.read_layout()
-        return ColourFrame(0, PlaySettings(), tuple(Sample(p["id"], dict(hue=0, sat=100))
+        return ColourFrame(0, PlaySettings(**settings), tuple(Sample(p["id"], dict(hue=0, sat=100))
                            for p in layout.path["points"]), layout.revision)
 
     def uncertain(self):
@@ -114,6 +114,33 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.fake.clock.advance(3)
         self.assertTrue(self.adapter.reconcile())
         self.binding.pending = False
+
+    def monitor(self, brightness=80):
+        self.adapter.cancel()
+        self.adapter.refresh("layout", force=True)
+        self.binding.pending = True
+        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame(brightness=brightness)))
+        self.fake.state["bri"] = 22
+        self.finish_relaxation()
+
+    def suspect(self, brightness=204):
+        self.fake.state.update(on=True, bri=brightness)
+        self.fake.state["seg"][0].update(on=True, bri=255)
+        self.adapter.refresh("layout", force=True)
+        return self.adapter.quarantine_status()
+
+    def finish_suspicion(self):
+        self.fake.clock.advance(max(0, self.adapter._suspicion_until-self.fake.clock().mono))
+        self.assertTrue(self.adapter.reconcile())
+        self.assertIsNone(self.adapter.read_frame()["frame"])
+
+    def restart(self, *, wall=50, mono=0):
+        self.journal.close()
+        self.journal = RecoveryJournal(self.path)
+        self.fake.clock = ManualClock(wall=wall, mono=mono)
+        self.binding = ControlledBinding(self.fake)
+        self.adapter = self.make_adapter()
+        return self.adapter
 
     def test_drain_keeps_single_lane_and_late_reply_reclassifies_without_publication(self):
         pending = self.uncertain()
@@ -131,6 +158,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.fake.clock.advance(33)
         self.assertTrue(self.adapter.reconcile())
         self.assertEqual(self.adapter.recovery_status()["clearance"]["method"], "cleared by relaxation")
+        self.assertEqual(self.journal.load()["monitor"], [])  # observed accepted; never a late-write signature
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), 1)
 
@@ -216,7 +244,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         restored = self.make_adapter()
         self.assertTrue(restored.observe().ambiguous)
         self.assertIsNone(restored.read_frame()["frame"])
-        self.fake.clock.advance(35.999)
+        self.fake.clock.advance(2.999)
         self.assertFalse(restored.reconcile())
         self.fake.clock.advance(.001)
         self.assertTrue(restored.reconcile())
@@ -364,20 +392,117 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(scratch.is_symlink())
         self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
 
-    def test_accepted_frames_use_one_save_and_crash_restores_last_mark(self):
-        with patch.object(self.journal, "save", wraps=self.journal.save) as save:
-            for _ in range(5):
-                self.adapter.apply_colours(self.frame())
-            self.assertEqual(save.call_count, 5)
+    def test_accepted_frames_retire_durably_before_success_and_restart_without_monitor(self):
+        for _ in range(5):
+            self.adapter.apply_colours(self.frame())
+            self.assertIsNone(self.journal.load()["pending"])
         self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), 5)
-        marked = self.journal.load()["pending"]
-        self.assertEqual(tuple(marked["writes"]), (self.adapter.dispatch_status().writes[-1],))
+        self.assertIsNone(self.journal.load()["pending"])
         self.assertFalse(self.adapter.observe().ambiguous)
         self.journal.close()
         self.journal = RecoveryJournal(self.path)
         restored = self.make_adapter()
-        self.assertTrue(restored.observe().ambiguous)
+        self.assertFalse(restored.observe().ambiguous)
         self.assertIsNone(restored.read_frame()["frame"])
+        restored.refresh("health")
+        restored.set_power(False)
+        self.fake.state.update(on=True, bri=204)
+        self.fake.state["seg"][0].update(on=True, bri=255)
+        self.fake.clock.advance(10)
+        restored.refresh("health")
+        self.assertFalse(restored.observe().ambiguous)
+        self.assertFalse(restored.recovery_status()["suspected_late_write"])
+        self.assertEqual(self.journal.load()["monitor"], [])
+        restored.set_power(False)
+
+    def test_clean_spatial_run_end_restarts_without_quarantine_or_startup_delay(self):
+        self.adapter.apply_colours(self.frame())
+        self.adapter.cancel()  # clean end without a closing look
+        self.restart()
+        self.assertIsNone(self.adapter.quarantine_status())
+        self.adapter.refresh("health")
+        self.adapter.set_power(False)
+        self.assertFalse(self.fake.state["on"])
+        self.assertLess(self.fake.clock().mono, 3)
+
+    def test_restored_recorded_acceptance_is_not_uncertain_or_monitored(self):
+        records, save = [], self.journal.save
+        def capture(value, **kwargs):
+            records.append(deepcopy(value))
+            return save(value, **kwargs)
+        with patch.object(self.journal, "save", side_effect=capture):
+            self.adapter.apply_colours(self.frame())
+        accepted = records[0]
+        accepted["pending"].update(outcome="accepted", components=["accepted"], cancelled=False)
+        accepted["late"] = {str(accepted["sequence"]): "accepted"}
+        self.journal.save(accepted)
+        self.restart()
+        self.assertIsNone(self.adapter.quarantine_status())
+        self.assertEqual(self.adapter._journal_commands, [])
+        self.assertEqual(self.adapter._monitors, [])
+        self.adapter.refresh("health")
+        self.adapter.set_power(False)
+
+    def test_retirement_save_failure_reports_delivered_off_as_accepted_and_logs_issue(self):
+        save = self.journal.save
+        def failed_retirement(value, **kwargs):
+            if value["pending"] is None:
+                raise OSError("synthetic private storage diagnostic")
+            return save(value, **kwargs)
+        with patch.object(self.journal, "save", side_effect=failed_retirement), self.assertLogs(
+                "service.adapters.wled", level="WARNING") as log:
+            self.adapter.set_power(False)
+        self.assertFalse(self.fake.state["on"])
+        self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
+        self.assertTrue(self.adapter.recovery_status()["storage_failed"])
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertEqual(log.output, ["WARNING:service.adapters.wled:wled-retirement-save-failed light=strip"])
+        self.adapter.set_power(True)
+        self.assertFalse(self.adapter.recovery_status()["storage_failed"])
+        self.assertIsNone(self.journal.load()["pending"])
+
+    def test_retirement_timeout_does_not_report_delivered_off_as_deadline_exceeded(self):
+        save = self.journal.save
+        def slow_retirement(value, **kwargs):
+            if value["pending"] is None:
+                self.fake.clock.advance(3)
+            return save(value, **kwargs)
+        with patch.object(self.journal, "save", side_effect=slow_retirement), self.assertLogs(
+                "service.adapters.wled", level="WARNING"):
+            self.adapter.set_power(False)
+        self.assertFalse(self.fake.state["on"])
+        self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
+        self.assertTrue(self.adapter.recovery_status()["storage_failed"])
+
+    def test_retirement_failure_preserves_accepted_native_effect_reply(self):
+        self.adapter.refresh("effect-list")
+        save = self.journal.save
+        def failed_retirement(value, **kwargs):
+            if value["pending"] is None:
+                raise OSError()
+            return save(value, **kwargs)
+        with patch.object(self.journal, "save", side_effect=failed_retirement), self.assertLogs(
+                "service.adapters.wled", level="WARNING"):
+            frame = self.adapter.play_effect("wled:1", PlaySettings())
+        self.assertEqual(frame["sent"]["effect"]["id"], "wled:1")
+        self.assertEqual(self.fake.state["seg"][0]["fx"], 1)
+        self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
+
+    def test_retirement_timeout_preserves_accepted_frame_and_effect_reply(self):
+        self.adapter.refresh("effect-list")
+        save = self.journal.save
+        def slow_retirement(value, **kwargs):
+            if value["pending"] is None:
+                self.fake.clock.advance(3)
+            return save(value, **kwargs)
+        for operation in (lambda: self.adapter.apply_colours(self.frame()),
+                          lambda: self.adapter.play_effect("wled:1", PlaySettings())):
+            with self.subTest(operation=operation), patch.object(self.journal, "save", side_effect=slow_retirement), self.assertLogs(
+                    "service.adapters.wled", level="WARNING"):
+                accepted = operation()
+            self.assertEqual(accepted, self.adapter.read_frame()["frame"])
+            self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
+            self.assertTrue(self.adapter.recovery_status()["storage_failed"])
 
     def test_uncertain_write_stays_ambiguous_when_bookkeeping_save_fails_then_recovers(self):
         self.uncertain()
@@ -449,31 +574,260 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertGreaterEqual(writes[-1][0]-writes[-2][0], 1)
         self.assertTrue(all(b[0]-a[0] >= .5 for a, b in zip(self.fake.requests, self.fake.requests[1:])))
 
-    def test_suspected_late_control_write_requarantines_and_persists_disabled_profile(self):
-        self.uncertain()
-        self.fake.state["bri"] = 22
-        self.finish_relaxation()
+    def test_suspected_late_write_recovers_after_doubled_window_without_sending_a_look(self):
+        self.monitor()
         self.adapter.set_power(False)
         before = len([r for r in self.fake.requests if r[1] == "POST"])
         # This matches the old command, contradicts current off, and does not
         # claim whether a person or the old request actually caused it.
-        self.fake.state.update(on=True, bri=204)
-        self.fake.state["seg"][0].update(on=True, bri=255)
-        self.fake.clock.advance(10)
-        self.adapter.refresh("health")
+        old_epoch = self.adapter.recovery_status()["epoch"]
+        pending = self.suspect()
+        self.assertGreater(pending.epoch, old_epoch)
         self.assertTrue(self.adapter.recovery_status()["suspected_late_write"])
         self.assertTrue(self.adapter.observe().ambiguous)
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), before)
-        self.fake.clock.advance(3600)
+        started = self.fake.clock().mono
+        self.fake.clock.advance(5.999)
         self.assertFalse(self.adapter.reconcile())
-        self.journal.close()
-        self.journal = RecoveryJournal(self.path)
-        self.binding = ControlledBinding(self.fake)
-        restored = self.make_adapter()
-        self.assertTrue(restored.recovery_status()["relaxation_disabled"])
-        self.fake.clock.advance(36)
-        self.assertFalse(restored.reconcile())
+        self.fake.clock.advance(.001)
+        before_reads = len(self.fake.requests)
+        self.assertTrue(self.adapter.reconcile())
+        self.assertEqual(self.adapter.recovery_status()["k"], 1)
+        self.assertEqual(self.adapter.recovery_status()["window"], 6)
+        self.assertTrue(all(r[0] >= started+6 for r in self.fake.requests[before_reads:]))
+        self.assertEqual(self.adapter.last_end(), "foreign")
+        self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), before)
+        self.assertIsNone(self.adapter.read_frame()["frame"])
+        self.adapter.set_power(False)
+        self.assertFalse(self.fake.state["on"])
+
+    def test_running_suspicion_ends_foreign_without_look_and_new_start_works_after_clearance(self):
+        self.monitor()
+        self.adapter.cancel()
+        self.adapter.apply_colours(self.frame(brightness=30))
+        self.assertIsNotNone(self.adapter.read_frame()["frame"])
+        before = len([r for r in self.fake.requests if r[1] == "POST"])
+        with self.assertLogs("service.adapters.wled", level="WARNING") as log:
+            self.suspect()
+            self.assertEqual(self.adapter.last_end(), "foreign")
+            self.assertIsNone(self.adapter.read_frame()["frame"])
+            self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), before)
+        self.assertEqual(len(log.output), 1)
+        self.assertIn("wled-suspected-late-write light=strip k=1 epoch=", log.output[0])
+        self.finish_suspicion()
+        self.assertEqual(self.adapter.last_end(), "foreign")
+        self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame()))
+        self.adapter.cancel()  # explicit new Start
+        self.adapter.apply_colours(self.frame())
+        self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
+
+    def test_unchanged_clearance_baseline_is_not_a_new_transition(self):
+        self.uncertain()  # fake already applied bri=204
+        self.finish_relaxation()
+        self.adapter.set_power(False)
+        self.fake.state.update(on=True, bri=204)
+        self.fake.state["seg"][0].update(on=True, bri=255)
+        # No observed transition since the matching clearance baseline.
+        for _ in range(3):
+            self.fake.clock.advance(10)
+            self.adapter.refresh("health", force=True)
+            self.assertFalse(self.adapter.observe().ambiguous)
+        self.fake.state["bri"] = 22
+        self.adapter.refresh("health", force=True)
+        self.suspect()
+        self.finish_suspicion()
+        epoch = self.adapter.recovery_status()["epoch"]
+        # The consumed command cannot fire again, unchanged or after another
+        # observed away/back transition that contradicts a later off intent.
+        self.adapter.set_power(False)
+        self.adapter.refresh("health", force=True)
+        self.fake.state.update(on=True, bri=204)
+        self.fake.state["seg"][0].update(on=True, bri=255)
+        for _ in range(3):
+            self.adapter.refresh("health", force=True)
+            self.assertFalse(self.adapter.observe().ambiguous)
+            self.assertEqual(self.adapter.recovery_status()["epoch"], epoch+1)  # only the accepted off mark
+        self.assertEqual(self.adapter.recovery_status()["k"], 1)
+
+    def test_suspicion_backoff_and_consumption_persist_with_fresh_monotonic_origin(self):
+        self.monitor()
+        self.suspect()
+        saved = self.journal.load()
+        self.restart(wall=1, mono=0)
+        self.assertEqual(self.adapter.recovery_status()["k"], 1)
+        self.assertEqual(self.adapter.recovery_status()["epoch"], saved["epoch"])
+        self.assertEqual(self.adapter.recovery_status()["last_suspicion"], saved["backoff"]["last_wall"])
+        self.assertTrue(self.adapter.observe().ambiguous)
+        self.assertEqual(self.adapter.last_end(), "foreign")
+        self.fake.clock.advance(5.999)
+        self.assertFalse(self.adapter.reconcile())
+        self.fake.clock.advance(.001)
+        self.assertTrue(self.adapter.reconcile())
+        self.assertEqual(self.adapter.last_end(), "foreign")
+        self.assertEqual(self.journal.load()["monitor"], [])
+        self.adapter.set_power(False)
+        self.fake.state.update(on=True, bri=204)
+        self.fake.state["seg"][0].update(on=True, bri=255)
+        self.adapter.refresh("health", force=True)
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertEqual(self.adapter.recovery_status()["k"], 1)
+
+    def test_repeated_suspicions_double_windows_saturate_and_keep_journal_bounded(self):
+        for k in range(1, 36):
+            with self.subTest(k=k):
+                self.monitor()
+                self.suspect()
+                status = self.adapter.recovery_status()
+                self.assertEqual(status["k"], k)
+                self.assertEqual(status["window"], min(3 * 2**k, 600))
+                started = self.fake.clock().mono
+                self.assertAlmostEqual(self.adapter._suspicion_until, started+status["window"])
+                self.fake.clock.advance(status["window"]-.001)
+                self.assertFalse(self.adapter.reconcile())
+                before = len(self.fake.requests)
+                self.finish_suspicion()
+                self.assertTrue(all(r[0] >= started+status["window"] for r in self.fake.requests[before:]))
+                saved = self.journal.load()
+                self.assertLessEqual(len(saved["monitor"]), 32)
+                self.assertEqual(len(saved["incidents"]), min(k, 32))
+                self.assertLessEqual(self.path.stat().st_size, 131072)
+        self.assertEqual(saved["incidents"][0]["k"], 4)
+
+    def test_backoff_never_shortens_a_base_window_above_600_seconds(self):
+        self.monitor()
+        self.adapter.transport.relaxation_seconds = 900  # exercise A9's lower bound independently of WLED's S
+        self.suspect()
+        self.assertEqual(self.adapter.recovery_status()["window"], 900)
+        self.fake.clock.advance(899.999)
+        self.assertFalse(self.adapter.reconcile())
+        self.finish_suspicion()
+
+    def test_backoff_resets_after_24_hours_of_monotonic_quiet_and_persists_reset(self):
+        self.monitor()
+        self.suspect()
+        self.finish_suspicion()
+        self.fake.clock.wall += 86400  # a wall jump cannot reset k
+        self.adapter.refresh("health", force=True)
+        self.assertEqual(self.adapter.recovery_status()["k"], 1)
+        self.fake.clock.advance(86400)
+        self.adapter.refresh("health", force=True)
+        self.assertEqual(self.adapter.recovery_status()["k"], 0)
+        self.assertEqual(self.journal.load()["backoff"], dict(k=0, last_wall=None, epoch=None))
+        self.monitor()
+        self.suspect()
+        self.assertEqual(self.adapter.recovery_status()["k"], 1)
+
+    def test_second_suspicion_during_running_window_supersedes_epoch_and_restarts_window(self):
+        self.monitor(80)
+        self.monitor(60)
+        older = self.suspect(204)
+        first_until = self.adapter._suspicion_until
+        self.fake.clock.advance(1)
+        newer = self.suspect(153)
+        self.assertGreater(newer.epoch, older.epoch)
+        self.assertEqual(self.adapter.recovery_status()["k"], 2)
+        self.assertEqual(self.adapter.recovery_status()["window"], 12)
+        before = len(self.fake.requests)
+        self.assertFalse(self.adapter.reconcile(epoch=older.epoch))
+        self.assertEqual(len(self.fake.requests), before)
+        self.fake.clock.advance(max(0, first_until-self.fake.clock().mono))
+        self.assertFalse(self.adapter.reconcile())
+        self.assertEqual(self.adapter.quarantine_status().epoch, newer.epoch)
+        self.finish_suspicion()
+
+    def test_health_observations_continue_during_a_long_suspicion_window(self):
+        self.monitor(80)
+        self.monitor(60)
+        self.adapter.transport.relaxation_seconds = 20
+        older = self.suspect(204)
+        self.fake.state["bri"] = 153
+        self.fake.clock.advance(10)
+        with self.assertLogs("service.adapters.wled", level="WARNING"):
+            self.adapter.refresh("health")
+        self.assertGreater(self.adapter.quarantine_status().epoch, older.epoch)
+        self.assertEqual(self.adapter.recovery_status()["k"], 2)
+        self.assertEqual(self.adapter.recovery_status()["window"], 80)
+        self.finish_suspicion()
+
+    def test_clearance_racing_newer_suspicion_never_clears_the_new_epoch(self):
+        self.monitor(80)
+        self.monitor(60)
+        older = self.suspect(204)
+        self.fake.clock.advance(6)
+        save, fired = self.journal.save, []
+        def race(value, **kwargs):
+            result = save(value, **kwargs)
+            if value["pending"] is None and not fired:
+                fired.append(True)
+                self.fake.state["bri"] = 153
+                with self.adapter._snapshot_lock:
+                    self.assertTrue(self.adapter._commit_snapshot(
+                        deepcopy(self.fake.info), deepcopy(self.fake.state), self.fake.clock()))
+                self.adapter._save_recovery()
+            return result
+        with patch.object(self.journal, "save", side_effect=race), self.assertLogs(
+                "service.adapters.wled", level="WARNING"):
+            self.assertFalse(self.adapter.reconcile(epoch=older.epoch))
+        newer = self.adapter.quarantine_status()
+        self.assertGreater(newer.epoch, older.epoch)
+        self.assertTrue(self.adapter.observe().ambiguous)
+        self.assertEqual(self.journal.load()["pending"]["epoch"], newer.epoch)
+        self.assertEqual(self.journal.load()["backoff"]["k"], 2)
+        self.finish_suspicion()
+
+    def test_suspicion_retains_actual_unresolved_work_in_superseding_epoch(self):
+        self.monitor(80)
+        self.adapter.cancel()
+        self.binding.pending = True
+        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame(brightness=60)))
+        outstanding = self.adapter.quarantine_status()
+        commands = deepcopy(self.journal.load()["commands"])
+        attempt = self.binding.last_attempt
+        self.fake.clock.advance(attempt.drain_until-self.fake.clock().mono)
+        self.assertFalse(self.adapter.reconcile())  # abort the actual in-flight work first
+        newer = self.suspect(204)
+        self.assertGreater(newer.epoch, outstanding.epoch)
+        self.assertEqual(newer.writes, outstanding.writes)
+        self.assertEqual(self.journal.load()["commands"], commands)
+        self.finish_suspicion()
+        self.assertEqual([c["write"] for m in self.journal.load()["monitor"] for c in m["commands"]],
+                         list(outstanding.writes))
+
+    def test_accepted_preparation_component_is_excluded_from_late_write_monitors(self):
+        self.fake.state["on"] = False
+        self.adapter.refresh("health", force=True)
+        posts = []
+        def second_pending(method, path, body):
+            if method == "POST":
+                posts.append(True)
+                self.binding.pending = len(posts) == 2
+        self.fake.hook = second_pending
+        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+        pending = self.adapter.quarantine_status()
+        self.assertEqual(pending.components, ("accepted", "uncertain"))
+        self.fake.state["bri"] = 22
+        self.finish_relaxation()
+        commands = [c["write"] for m in self.journal.load()["monitor"] for c in m["commands"]]
+        self.assertEqual(commands, [pending.writes[1]])
+
+    def test_legacy_recovery_record_upgrades_into_finite_suspicion_window(self):
+        self.uncertain()
+        saved = self.journal.load()
+        saved.pop("backoff")
+        saved.pop("incidents")
+        saved.update(version=1, disabled=True)
+        self.journal.save(saved)
+        self.restart()
+        self.assertEqual(self.adapter.recovery_status()["k"], 1)
+        self.assertTrue(self.adapter.observe().ambiguous)
+        self.fake.clock.advance(5.999)
+        self.assertFalse(self.adapter.reconcile())
+        self.fake.clock.advance(.001)
+        self.assertTrue(self.adapter.reconcile())
+        self.assertEqual(self.journal.load()["version"], 2)
+        self.assertNotIn("disabled", self.journal.load())
+        self.adapter.set_power(False)
 
     def test_pixels_are_unobservable_and_never_fabricate_receipt_or_late_write_match(self):
         self.adapter.apply_colours(self.frame())

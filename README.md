@@ -201,10 +201,13 @@ the existing journal. A missing, corrupt, mismatched or untrusted journal
 refuses construction. The lock prevents concurrent journal owners. Each
 dispatch is marked with file-fsync/replace/directory-fsync **before** transmission;
 unretired dispatches quarantine on startup, including crashes before timeout
-classification. An accepted spatial frame's retirement is batched into the next
-durable mark, saving one file/directory fsync pair per frame. A crash before that
-next mark conservatively quarantines the last marked frame; recovery still leaves
-playback stopped. Native looks retire immediately. A failed or slow **pre-send**
+classification. Every accepted dispatch, including a spatial frame, retires
+immediately with a second durable save before success. Recorded acceptance is
+never restored as uncertain or used as a late-write signature. A crash between
+the device reply and the retirement commit still conservatively quarantines the
+unresolved mark; recovery leaves playback stopped. If retirement storage fails,
+the accepted look stays accepted and a bounded diagnostic records the storage
+issue; the next durable mark retries storage. A failed or slow **pre-send**
 commit is `not-sent` / `deadline-exceeded`, creates no command ambiguity and leaves
 a retryable storage-dirty flag. Every later send still requires a successful
 durable mark, which clears that flag. A potentially late storage worker is
@@ -247,8 +250,11 @@ and alone does not clear quarantine. An injected reviewed
 Otherwise contract A7 enables the **availability relaxation**, which is not an
 ordering proof: after verified closure, wait S=3 seconds, conservatively also
 retain the original D window after an early late reply, then begin the complete
-evidence observation. Startup reruns a fresh 3+30+3-second allowance, never
-reuses persisted monotonic timestamps, and never treats uptime as a barrier.
+evidence observation. Under the reviewed process-restart rule, startup counts
+as the old process's verified abortive close (its sockets already had zero
+linger). An unresolved mark then waits a fresh S=3 seconds and requires the
+complete evidence observation; restarting alone never clears it. Persisted
+monotonic timestamps and device uptime are never used as barriers.
 
 | Uncertain command | Required observation and identity | Unobservable / clearance |
 | --- | --- | --- |
@@ -256,9 +262,19 @@ reuses persisted monotonic timestamps, and never treats uptime as a barrier.
 
 For 10 minutes after relaxation, a qualifying observable match to a cleared
 uncertain command that contradicts current intent records a suspected late
-write, cancels without a look, re-quarantines and durably disables automatic
-relaxation for the output/profile until commissioning review. It does not
-attribute the change's origin. Pixel-only changes are unobservable and cannot
+write only on a new observed transition. The command can raise one suspicion;
+the triggering observation becomes the new baseline. A running output ends
+with reason `foreign` and no look, and a new quarantine epoch starts. A9 never
+disables recovery: its window starts at the suspicion and is
+`max(S, min(2^k * S, 600 seconds))`, with k incremented per suspicion and reset
+after 24 hours without one. The private journal persists k, the last suspicion,
+epoch, transition baselines and at most 32 incident/monitor entries. On restart
+the ages and any active suspicion window start conservatively from a fresh
+monotonic origin; wall clock changes cannot shorten them. A newer suspicion
+supersedes the window and prevents an older clearance from retiring its epoch.
+Clearance still requires fresh evidence, leaves playback stopped and admits
+an explicit new Start. The detector does not attribute the change's origin.
+Pixel-only changes are unobservable and cannot
 trigger this detector; neither can changes overwritten before observation.
 Monitoring survives restart with a fresh conservative 10-minute interval.
 Off can reconcile first, but cannot race an outstanding uncertain write.

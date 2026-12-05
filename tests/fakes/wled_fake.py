@@ -221,8 +221,19 @@ class WledFake:
             seg.update(deepcopy({k: v for k, v in command.items() if k != "i"}))
             if "col" in command:
                 seg["col"] = deepcopy(command["col"]) + previous_colours[len(command["col"]):]
+            # Contract writes cover the complete bound segment. Capture each
+            # logical emitting group, including mirrored groups and map gaps,
+            # rather than collapsing a whole strip to its first point.
+            matrix = self.info["leds"].get("matrix")
+            occupied = seg["stop"] - seg["start"]
+            if matrix:
+                occupied = sum(self.mapping is None or self.mapping["map"][y*matrix["w"]+x] != -1
+                    for y in range(seg["startY"], seg["stopY"])
+                    for x in range(seg["start"], seg["stop"]))
+            groups = (occupied + seg["grp"] + seg["spc"] - 1) // (seg["grp"] + seg["spc"])
+            count = (groups + 1) // 2 if seg["mi"] else groups
             self.events.append(Event(self.light, operation, self.clock().mono,
-                                     (f"seg:{seg['id']}:0",)))
+                                     tuple(f"seg:{seg['id']}:{i}" for i in range(count))))
         self.state.update({k: v for k, v in body.items() if k in ("on", "bri")})
         self.state["on"] = on
 

@@ -20,6 +20,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 import colorsys
 import json
+import logging
 import math
 import re
 import threading
@@ -253,6 +254,8 @@ class WledTransport:
     binding. No request path, response or exception is logged/captured here.
     """
 
+    relaxation_seconds = 3
+
     def __init__(self, request, *, clock=None, wait=None, max_write_bytes=131072,
                  writes_settled=None, binding_id="configured", response_timeout=.25,
                  build_firmware="0.15.3"):
@@ -313,12 +316,13 @@ class WledTransport:
         attempt.add_done_callback(completed)
 
     def restore_uncertain(self, writes):
-        # A previous process's monotonic clock is never reused. Re-run the
-        # entire delay after startup; SO_LINGER was set before its first send.
+        # The old process's sockets closed abortively on exit: zero linger
+        # was installed before connecting. The coordinator-reviewed restart
+        # barrier uses this process start as the verified close, followed by S.
         if self.relaxation_profile:
             with self._recovery_lock:
                 for sequence in writes:
-                    self._recoveries[sequence] = self.clock().mono + 3 + 30 + 3
+                    self._recoveries[sequence] = self.clock().mono + self.relaxation_seconds
 
     def relaxation_ready(self, writes):
         if not self.relaxation_profile:
@@ -331,7 +335,7 @@ class WledTransport:
                     if now < attempt:
                         return False
                 elif (attempt is None or not attempt.closure_verified or attempt.closed_at is None
-                      or now < max(attempt.drain_until, attempt.closed_at) + 3):
+                      or now < max(attempt.drain_until, attempt.closed_at) + self.relaxation_seconds):
                     return False
             return bool(writes)
 
@@ -717,6 +721,7 @@ class WledAdapter:
         self._info = self._state = None
         self._state_at = self._info_at = None
         self._state_observed = None
+        self._contact_failed = True
         self._layout_map_id = self._layout_firmware = None
         self._layout_map = None
         self._last_layout_attempt = self._last_list_attempt = None
@@ -735,7 +740,10 @@ class WledAdapter:
         self._journal_commands = []
         self._late_results = {}
         self._monitors = []
-        self._relaxation_disabled = False
+        self._backoff_k = 0
+        self._last_suspicion_wall = self._last_suspicion_mono = None
+        self._suspicion_epoch = self._suspicion_until = None
+        self._incidents = []
         self._storage_failed = False
         self._last_clearance = None
         self._intent = None
@@ -749,22 +757,26 @@ class WledAdapter:
         if quarantine is not None:
             # The controller restores this private journal before admitting
             # output after restart. Construction never reads private storage.
+            suspicion_only = (isinstance(quarantine, DispatchStatus)
+                              and quarantine.epoch == self._suspicion_epoch and not quarantine.writes)
             _need(isinstance(quarantine, DispatchStatus) and quarantine.outcome == "uncertain"
                   and quarantine.route == "direct" and quarantine.segments == self.segment_ids
                   and quarantine.binding == self._binding
                   and _integer(quarantine.epoch, 1, 2**63-1) and quarantine.cancelled
-                  and "uncertain" in quarantine.components and bool(quarantine.writes)
-                  and 1 <= len(quarantine.components) == len(quarantine.writes) <= 2
+                  and (suspicion_only or "uncertain" in quarantine.components and bool(quarantine.writes))
+                  and (0 if suspicion_only else 1) <= len(quarantine.components) == len(quarantine.writes) <= 2
                   and all(c in ("accepted", "definitely-rejected", "uncertain") for c in quarantine.components)
                   and len(set(quarantine.writes)) == len(quarantine.writes)
                   and all(_integer(i, 1, 2**63-1) for i in quarantine.writes))
             self._quarantine = self._dispatch_status = quarantine
             self._epoch = quarantine.epoch
-            self.transport._sequence = max(self.transport._sequence, *quarantine.writes)
+            self.transport._sequence = max((self.transport._sequence, *quarantine.writes))
             self._obs = replace(self._obs, ambiguous=True)
             self._run_ended = True
+            self._last_end = "foreign" if quarantine.epoch == self._suspicion_epoch else "unknown"
             self._journal_pending = quarantine
-            self.transport.restore_uncertain(quarantine.writes)
+            self.transport.restore_uncertain(tuple(w for w, c in zip(quarantine.writes, quarantine.components)
+                                                   if c == "uncertain"))
 
     @staticmethod
     def _valid_controls(value):
@@ -795,20 +807,47 @@ class WledAdapter:
 
     def _restore_recovery(self, saved):
         try:
+            # Upgrade the old private journal in memory. Its former permanent
+            # lock becomes a normal first-suspicion window, never an opt-out.
+            if isinstance(saved, dict) and saved.get("version") == 1:
+                _need(saved.keys() == {"version", "binding", "epoch", "sequence", "pending",
+                    "commands", "late", "monitor", "disabled", "last_clearance", "intent"}
+                    and type(saved["disabled"]) is bool)
+                saved = deepcopy(saved)
+                suspected = saved.pop("disabled")
+                saved.update(version=2, backoff=dict(k=int(suspected),
+                    last_wall=self.clock().wall if suspected else None,
+                    epoch=saved["epoch"] if suspected else None), incidents=[])
+                for monitor in saved["monitor"]:
+                    # The old format had no transition baseline. A restored
+                    # match alone cannot establish a new transition.
+                    monitor["baseline"] = [True] * len(monitor["commands"])
             _need(isinstance(saved, dict) and saved.keys() == {
                 "version", "binding", "epoch", "sequence", "pending", "commands", "late", "monitor",
-                "disabled", "last_clearance", "intent"})
-            _need(saved["version"] == 1 and saved["binding"] == self._binding
-                  and _integer(saved["epoch"], 0, 2**63-1) and _integer(saved["sequence"], 0, 2**63-1)
-                  and type(saved["disabled"]) is bool)
+                "backoff", "incidents", "last_clearance", "intent"})
+            _need(saved["version"] == 2 and saved["binding"] == self._binding
+                  and _integer(saved["epoch"], 0, 2**63-1) and _integer(saved["sequence"], 0, 2**63-1))
+            backoff = saved["backoff"]
+            _need(isinstance(backoff, dict) and backoff.keys() == {"k", "last_wall", "epoch"}
+                  and _integer(backoff["k"], 0, 2**63-1))
+            _need((backoff["k"] == 0 and backoff["last_wall"] is None and backoff["epoch"] is None)
+                  or backoff["k"] > 0 and _number(backoff["last_wall"], 0, 1e12)
+                  and _integer(backoff["epoch"], 1, saved["epoch"]))
             pending = saved["pending"]
             if pending is not None:
                 _need(isinstance(pending, dict) and pending.keys() == asdict(DispatchStatus()).keys())
                 pending = DispatchStatus(**dict(pending, components=tuple(pending["components"]),
                     segments=tuple(pending["segments"]), writes=tuple(pending["writes"]),
                     reclassified=tuple(tuple(v) for v in pending["reclassified"])))
-                _need(pending.epoch == saved["epoch"] and bool(pending.writes)
-                      and max(pending.writes) <= saved["sequence"])
+                _need(pending.epoch == saved["epoch"] and pending.binding == self._binding
+                      and pending.route == "direct" and pending.segments == self.segment_ids
+                      and type(pending.cancelled) is bool
+                      and len(pending.writes) == len(pending.components) <= 2
+                      and len(set(pending.writes)) == len(pending.writes)
+                      and all(_integer(w, 1, saved["sequence"]) for w in pending.writes)
+                      and (pending.outcome == "accepted" and bool(pending.writes)
+                           and all(c == "accepted" for c in pending.components)
+                           or pending.outcome == "uncertain"))
             _need(isinstance(saved["commands"], list) and len(saved["commands"]) <= 2)
             for command in saved["commands"]:
                 self._validate_command_record(command)
@@ -816,19 +855,29 @@ class WledAdapter:
                   or pending is not None and tuple(c["write"] for c in saved["commands"]) == pending.writes)
             _need(isinstance(saved["late"], dict) and len(saved["late"]) <= 2)
             for write, outcome in saved["late"].items():
-                _need(write.isdecimal() and outcome in ("accepted", "definitely-rejected", "uncertain"))
+                _need(write.isdecimal() and _integer(int(write), 1, saved["sequence"])
+                      and outcome in ("accepted", "definitely-rejected", "uncertain"))
             _need(isinstance(saved["monitor"], list) and len(saved["monitor"]) <= 32)
             monitors = []
             for monitor in saved["monitor"]:
-                _need(isinstance(monitor, dict) and monitor.keys() == {"epoch", "commands", "until_wall"}
+                _need(isinstance(monitor, dict) and monitor.keys() == {"epoch", "commands", "until_wall", "baseline"}
                       and _integer(monitor["epoch"], 1, saved["epoch"])
                       and _number(monitor["until_wall"], 0, 1e12)
-                      and isinstance(monitor["commands"], list) and len(monitor["commands"]) <= 2)
+                      and isinstance(monitor["commands"], list) and len(monitor["commands"]) <= 2
+                      and isinstance(monitor["baseline"], list)
+                      and len(monitor["baseline"]) == len(monitor["commands"])
+                      and all(type(b) is bool for b in monitor["baseline"]))
                 for command in monitor["commands"]:
                     self._validate_command_record(command)
                 # Restart extends diagnostic coverage rather than trusting an
                 # earlier process's monotonic clock or a changed wall clock.
                 monitors.append(dict(deepcopy(monitor), until_mono=self.clock().mono + 600))
+            _need(isinstance(saved["incidents"], list) and len(saved["incidents"]) <= 32)
+            for incident in saved["incidents"]:
+                _need(isinstance(incident, dict) and incident.keys() == {"code", "epoch", "k", "at"}
+                      and incident["code"] == "suspected-late-write"
+                      and _integer(incident["epoch"], 1, saved["epoch"])
+                      and _integer(incident["k"], 1, 2**63-1) and _number(incident["at"], 0, 1e12))
             clearance = saved["last_clearance"]
             _need(clearance is None or isinstance(clearance, dict) and clearance.keys() == {"epoch", "method"}
                   and _integer(clearance["epoch"], 1, saved["epoch"])
@@ -838,7 +887,19 @@ class WledAdapter:
             self.transport._sequence = max(self.transport._sequence, saved["sequence"])
             self._journal_pending, self._journal_commands = pending, deepcopy(saved["commands"])
             self._late_results = {int(k): v for k, v in saved["late"].items()}
-            self._monitors, self._relaxation_disabled = monitors, saved["disabled"]
+            self._monitors, self._incidents = monitors, deepcopy(saved["incidents"])
+            self._backoff_k = backoff["k"]
+            self._last_suspicion_wall, self._suspicion_epoch = backoff["last_wall"], backoff["epoch"]
+            if self._backoff_k:
+                # Do not reuse another process's monotonic clock or trust wall
+                # clock jumps. Restart conservatively starts both ages afresh.
+                self._last_suspicion_mono = self.clock().mono
+                self._suspicion_until = self.clock().mono + self._backoff_window()
+            if pending is not None and pending.outcome == "accepted":
+                # Recorded acceptance is authoritative even if a writer had
+                # not compacted the record before crashing. No monitor, replay
+                # or pixel receipt is manufactured from this bookkeeping.
+                self._journal_pending, self._journal_commands, self._late_results = None, [], {}
             self._last_clearance, self._intent = deepcopy(clearance), deepcopy(saved["intent"])
         except Exception:
             # Untrusted recovery state never becomes a clean startup.
@@ -860,11 +921,12 @@ class WledAdapter:
         try:
             _need(acquired, "ambiguous-command")
             with self._snapshot_lock:
-                saved = dict(version=1, binding=self._binding, epoch=self._epoch, sequence=self.transport._sequence,
+                saved = dict(version=2, binding=self._binding, epoch=self._epoch, sequence=self.transport._sequence,
                     pending=asdict(self._journal_pending) if self._journal_pending else None,
                     commands=deepcopy(self._journal_commands), late={str(k): v for k, v in self._late_results.items()},
                     monitor=[{k: deepcopy(v) for k, v in m.items() if k != "until_mono"} for m in self._monitors],
-                    disabled=self._relaxation_disabled, last_clearance=deepcopy(self._last_clearance),
+                    backoff=dict(k=self._backoff_k, last_wall=self._last_suspicion_wall, epoch=self._suspicion_epoch),
+                    incidents=deepcopy(self._incidents), last_clearance=deepcopy(self._last_clearance),
                     intent=deepcopy(self._intent))
             self._journal.save(saved, deadline=deadline, mono=lambda: self.clock().mono)
             with self._snapshot_lock:
@@ -883,8 +945,13 @@ class WledAdapter:
         """Bounded private diagnostic model, with no raw device data."""
         with self._snapshot_lock:
             return dict(epoch=self._epoch, clearance=deepcopy(self._last_clearance),
-                        relaxation_disabled=self._relaxation_disabled, storage_failed=self._storage_failed,
-                        suspected_late_write=self._relaxation_disabled)
+                        storage_failed=self._storage_failed, suspected_late_write=self._backoff_k > 0,
+                        k=self._backoff_k, last_suspicion=self._last_suspicion_wall,
+                        window=self._backoff_window())
+
+    def _backoff_window(self):
+        seconds = self.transport.relaxation_seconds
+        return max(seconds, min(seconds * 2**min(self._backoff_k, 63), 600))
 
     @staticmethod
     def _command_controls(body):
@@ -904,27 +971,59 @@ class WledAdapter:
                         for s in controls.get("seg", [])))
 
     def _detect_late_write(self, state):
+        before = deepcopy(self._monitors)
         self._monitors = [m for m in self._monitors if self.clock().mono <= m["until_mono"]]
-        if self._quarantine or self._intent is None:
-            return
+        reset = (self._last_suspicion_mono is not None
+                 and self.clock().mono - self._last_suspicion_mono >= 86400)
+        if reset:
+            self._backoff_k = 0
+            self._last_suspicion_wall = self._last_suspicion_mono = None
+            self._suspicion_epoch = self._suspicion_until = None
+        suspected = False
         for monitor in self._monitors:
-            for command in monitor["commands"]:
+            keep, baseline = [], []
+            for command, matched_before in zip(monitor["commands"], monitor["baseline"]):
                 controls = command["controls"]
                 # i is unobservable. id-only signatures cannot diagnose pixel
                 # replay, nor can a match also consistent with current intent.
                 meaningful = bool(controls.keys() - {"seg"}) or any(set(s)-{"id"} for s in controls["seg"])
-                if meaningful and self._matches(controls, state) and not self._matches(controls, self._intent):
-                    self._epoch += 1
-                    self._end_run()
-                    self._relaxation_disabled = True
-                    self._obs = replace(self._obs, ambiguous=True)
-                    self._last_end = "unknown"
-                    self._quarantine = self._journal_pending = DispatchStatus("uncertain", ("uncertain",), True,
-                        self._epoch, self.segment_ids, writes=(command["write"],), binding=self._binding)
-                    self._journal_commands = [deepcopy(command)]
-                    self._dispatch_status = self._quarantine
-                    return True
-        return False
+                matched = self._matches(controls, state)
+                if (meaningful and matched and not matched_before and self._intent is not None
+                        and not self._matches(controls, self._intent)):
+                    # Consume every qualifying signature on this transition.
+                    # A cleared command can raise at most one suspicion, even
+                    # after a second recovery or another process restart.
+                    suspected = True
+                else:
+                    keep.append(command)
+                    baseline.append(matched)
+            monitor["commands"], monitor["baseline"] = keep, baseline
+        self._monitors = [m for m in self._monitors if m["commands"]]
+        if suspected:
+            self._epoch += 1
+            self._backoff_k = min(self._backoff_k + 1, 2**63-1)
+            now = self.clock()
+            self._last_suspicion_wall, self._last_suspicion_mono = now.wall, now.mono
+            self._suspicion_epoch, self._suspicion_until = self._epoch, now.mono + self._backoff_window()
+            previous = self._quarantine
+            self._end_run()
+            self._expected = None
+            self._owned_freezes.clear()
+            self._intent = self._controls(state)  # triggering observation is the new baseline
+            self._obs = replace(self._obs, ambiguous=True)
+            self._last_end = "foreign"
+            # A suspicion itself sends no write. Keep any actual outstanding
+            # work, but never re-arm the consumed signature at its clearance.
+            self._quarantine = self._journal_pending = (replace(previous, epoch=self._epoch) if previous
+                else DispatchStatus("uncertain", (), True, self._epoch, self.segment_ids, binding=self._binding))
+            if previous is None:
+                self._journal_commands, self._late_results = [], {}
+            self._dispatch_status = self._quarantine
+            self._incidents = (self._incidents + [dict(code="suspected-late-write",
+                epoch=self._epoch, k=self._backoff_k, at=now.wall)])[-32:]
+            logging.getLogger(__name__).warning("wled-suspected-late-write light=%s k=%s epoch=%s",
+                                               self.config.light, self._backoff_k, self._epoch)
+        return suspected or reset or before != self._monitors
 
     def _late_reply(self, sequence, outcome):
         with self._snapshot_lock:
@@ -960,7 +1059,14 @@ class WledAdapter:
             return self._last_end
 
     def truth(self, *, at=None):
-        return connection_truth(self.config, self.observe(), at or self.clock())
+        obs = self.observe()
+        truth = connection_truth(self.config, obs, at or self.clock())
+        if truth.connection["blocked"] == "sync-unknown" and self._contact_failed:
+            # Failed/no WLED contact is an outage. Keep the guard false and
+            # output refused; only the diagnostic word changes. A guard lost
+            # on an otherwise observed route still projects sync-unknown.
+            truth = replace(truth, connection=dict(truth.connection, blocked="device-unreachable"))
+        return truth
 
     def capabilities(self, *, at=None):
         with self._snapshot_lock:
@@ -1046,7 +1152,15 @@ class WledAdapter:
             seen.add(seg["id"])
 
     def _read_snapshot(self, deadline, fence):
-        both = self._get("/json/si", deadline, fence)
+        try:
+            both = self._get("/json/si", deadline, fence)
+        except WledCallError as error:
+            if not error.skipped:
+                with self._snapshot_lock:
+                    self._contact_failed = True
+            raise
+        with self._snapshot_lock:
+            self._contact_failed = False
         _need(isinstance(both, dict), "device-unreachable")
         info, state = both.get("info"), both.get("state")
         self._validate_snapshot(info, state)
@@ -1088,6 +1202,7 @@ class WledAdapter:
             self._last_end = "foreign"
         persist = isolated and not syncing and not layout_changed and self._detect_late_write(state)
         self._info, self._state = info, state
+        self._contact_failed = False
         if self._effects:
             items = tuple(ref for ref in self._effects.items if _effect_supported(info, state, int(ref.id[5:])))
             if items != self._effects.items:
@@ -1215,10 +1330,19 @@ class WledAdapter:
                 # pre-send save must finish before a retirement supersedes it.
                 if self._storage_failed:
                     self._save_recovery(deadline)
-                proof = self.transport.settled(pending.writes)
-                relaxation = (not self._storage_failed and not self._relaxation_disabled
-                              and self._journal is not None and self.transport.relaxation_ready(pending.writes))
-                if self._storage_failed or not (proof or relaxation):
+                suspicion = pending.epoch == self._suspicion_epoch
+                uncertain_writes = tuple(w for w, c in zip(pending.writes, pending.components) if c == "uncertain")
+                window_ready = not suspicion or self.clock().mono >= self._suspicion_until
+                proof = bool(pending.writes) and self.transport.settled(pending.writes)
+                relaxation = (not self._storage_failed and self._journal is not None
+                              and self.transport.relaxation_profile
+                              and (not uncertain_writes or self.transport.relaxation_ready(uncertain_writes)))
+                if self._storage_failed or not window_ready or not (proof or relaxation):
+                    # Health remains scheduled during an A9 window. These
+                    # diagnostic observations can supersede an epoch, but can
+                    # never serve as its post-window clearance evidence.
+                    if suspicion and not fresh(self._state_at, self.clock().mono, 9.999999):
+                        self._snapshot(deadline, current, force=True)
                     return False
                 info, state = self._read_snapshot(deadline, current)
                 raw = self._active_map(state.get("ledmap", 0), deadline, current)
@@ -1232,12 +1356,12 @@ class WledAdapter:
                 if proof and not self.transport.settled(pending.writes):
                     return False
                 if relaxation and (latest_info.get("ver") != "0.15.3"
-                        or not self.transport.relaxation_ready(pending.writes)):
+                        or uncertain_writes and not self.transport.relaxation_ready(uncertain_writes)):
                     return False
                 with self._snapshot_lock:
                     if not current():
                         return False
-                    if self._storage_failed or relaxation and self._relaxation_disabled:
+                    if self._storage_failed:
                         return False
                     # Preserve current external-sync and explicit membership
                     # guards. Clearance never makes an unsafe route writable.
@@ -1249,28 +1373,36 @@ class WledAdapter:
                     self._owned_freezes.clear()
                     self._expected = None
                     self._commit_snapshot(latest_info, latest_state, observed)
-                    self._intent = self._controls(latest_state)
-                    if relaxation and not proof:
-                        self._monitors = [m for m in self._monitors if observed.mono <= m["until_mono"]]
-                        if len(self._monitors) >= 32:
-                            return False
-                        self._monitors.append(dict(epoch=pending.epoch, commands=deepcopy(self._journal_commands),
-                            until_wall=observed.wall + 600, until_mono=observed.mono + 600))
-                    self._last_clearance = dict(epoch=pending.epoch,
-                        method="proof" if proof else "cleared by relaxation")
-                    self._journal_pending = None
-                    self._journal_commands = []
-                    self._late_results = {}
+                    superseded = not current()
+                    if not superseded:
+                        self._intent = self._controls(latest_state)
+                        if relaxation and not proof:
+                            outcomes = dict(zip(pending.writes, pending.components)) | self._late_results
+                            commands = [deepcopy(c) for c in self._journal_commands
+                                        if outcomes.get(c["write"]) == "uncertain"]
+                            if commands:
+                                self._monitors = [m for m in self._monitors if observed.mono <= m["until_mono"]][-31:]
+                                self._monitors.append(dict(epoch=pending.epoch, commands=commands,
+                                    baseline=[self._matches(c["controls"], latest_state) for c in commands],
+                                    until_wall=observed.wall + 600, until_mono=observed.mono + 600))
+                        self._last_clearance = dict(epoch=pending.epoch,
+                            method="proof" if proof else "cleared by relaxation")
+                        self._journal_pending = None
+                        self._journal_commands = []
+                        self._late_results = {}
                 # Durable retirement precedes the public atomic clearance.
+                # If this observation found another transition, persist that
+                # new quarantine instead; never retire it with an older epoch.
                 self._save_recovery(deadline)
                 with self._snapshot_lock:
-                    if not current() or self._storage_failed:
+                    if superseded or not current() or self._storage_failed:
                         return False
                     self._obs = replace(self._obs, ambiguous=False)
                     self._quarantine = None
                     self._frame = None
                     self._run_ended = True
-                    self._last_end = "unknown"
+                    if not suspicion:
+                        self._last_end = "unknown"
                     with self.transport._recovery_lock:
                         for write in pending.writes:
                             self.transport._recoveries.pop(write, None)
@@ -1453,7 +1585,7 @@ class WledAdapter:
             {k: deepcopy(s[k]) for k in ("id", "on", "bri", "fx", "frz", "col")}
             for s in state["seg"] if s["id"] in self.segment_ids])
 
-    def _dispatch(self, body, fence, deadline, *, layout_revision=None, effect_id=None):
+    def _dispatch(self, body, fence, deadline, *, layout_revision=None, effect_id=None, complete=None):
         components, writes = [], []
         reading = False
         required_components = 1
@@ -1506,6 +1638,7 @@ class WledAdapter:
             writes.append(sequence)
             with self._snapshot_lock:
                 self._record_accepted(payload, sequence)
+                self._late_results[sequence] = "accepted"
             # Definite responses remain definite. Only publication is fenced.
             _need(fence(), "stale")
             _need(self.clock().mono < deadline, "deadline-exceeded")
@@ -1562,12 +1695,18 @@ class WledAdapter:
                     self._journal_pending = None
                     self._journal_commands = []
                     self._late_results = {}
-                # Retire accepted frame marks with the next durable mark,
-                # rather than paying a second fsync pair for every frame.
-                # A crash in this interval conservatively restores quarantine.
-                if layout_revision is None:
+                # Construct/publish the accepted response within its deadline,
+                # before retirement can spend the remaining storage budget.
+                # A retirement timeout must not relabel a delivered look.
+                result = complete(sequence) if complete is not None else sequence
+                # Immediate durable retirement avoids restoring a completed
+                # spatial run as uncertain. A storage miss cannot turn an
+                # already delivered look into a deadline-exceeded response.
+                try:
                     self._save_recovery(deadline)
-                return sequence
+                except AdapterError:
+                    logging.getLogger(__name__).warning("wled-retirement-save-failed light=%s", self.config.light)
+                return result
         except AdapterError as error:
             if not components:
                 components.append("not-sent")
@@ -1640,8 +1779,10 @@ class WledAdapter:
         body = self._pixel_body(colours, plan, initial=initial)
         if initial or brightness_changed:
             body["bri"] = round(frame.settings.brightness*255/100)
-        write = self._dispatch(body, fence, deadline, layout_revision=layout.revision)
-        return self._complete(frame.samples, frame.settings, fence, write=write, deadline=deadline)
+        result = self._dispatch(body, fence, deadline, layout_revision=layout.revision,
+            complete=lambda write: self._complete(frame.samples, frame.settings, fence, write=write, deadline=deadline))
+        _need(fence(), "stale")
+        return result
 
     def play_effect(self, effect, settings):
         deadline = self.clock().mono + 3
@@ -1656,9 +1797,11 @@ class WledAdapter:
         self._publish((), settings, ref)  # complete answer bound before I/O
         segments = [dict(id=sid, on=True, bri=255, fx=int(ref.id[5:]),
                          **({"frz": False} if sid in self._owned_freezes else {})) for sid in self.segment_ids]
-        write = self._dispatch(dict(on=True, bri=round(settings.brightness*255/100), seg=segments),
-                               fence, deadline, effect_id=effect)
-        return self._complete((), settings, fence, effect=ref, write=write, deadline=deadline)
+        result = self._dispatch(dict(on=True, bri=round(settings.brightness*255/100), seg=segments),
+            fence, deadline, effect_id=effect,
+            complete=lambda write: self._complete((), settings, fence, effect=ref, write=write, deadline=deadline))
+        _need(fence(), "stale")
+        return result
 
     def set_power(self, on, *, colour=None, brightness=200, transition=2):
         deadline = self.clock().mono + 3

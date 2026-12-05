@@ -266,6 +266,44 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.assertEqual(len(self.writes()), before)
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
+    def test_unreachable_wled_projects_device_unreachable_and_keeps_guards_closed(self):
+        for previously_healthy in (False, True):
+            with self.subTest(previously_healthy=previously_healthy):
+                fake = WledFake()
+                adapter = fake.adapter()
+                if previously_healthy:
+                    adapter.refresh("health")
+                fake.offline = True
+                adapter.refresh("health", force=True)
+                truth = adapter.truth()
+                self.assertEqual((truth.state, truth.reachable, truth.connection["blocked"]),
+                                 ("offline", False, "device-unreachable"))
+                self.assertFalse(adapter.observe().guard_known)
+                self.assertRefused("device-unreachable", lambda: adapter.set_power(False))
+                self.assertFalse(any(r[1] == "POST" for r in fake.requests))
+                fake.offline = False
+                adapter.refresh("health", force=True)
+                self.assertEqual(adapter.truth().state, "ready")
+                adapter._obs = replace(adapter.observe(), guard_known=False)
+                self.assertEqual(adapter.truth().connection["blocked"], "sync-unknown")
+                self.assertRefused("sync-unknown", lambda: adapter.set_power(False))
+
+    def test_fake_capture_lists_every_strip_group_and_matrix_point(self):
+        matrix, evidence = matrix_fixture()
+        for fake, wire in ((WledFake(), None), (grouped_strip(), None), (matrix, evidence)):
+            with self.subTest(kind="matrix" if wire else "strip", count=fake.info["leds"]["count"]):
+                layout = self.ready(fake, wire)
+                expected = {p["id"] for p in layout.path["points"]}
+                self.adapter.apply_colours(self.frame())
+                captured = [p for e in fake.capture()["events"] if e["operation"] == "colour" for p in e["points"]]
+                self.assertEqual(set(captured), expected)
+                self.assertEqual(len(captured), len(expected))
+                fake.events.clear()
+                self.adapter.set_power(False)
+                captured = [p for e in fake.capture()["events"] if e["operation"] == "off" for p in e["points"]]
+                self.assertEqual(set(captured), expected)
+                self.assertEqual(len(captured), len(expected))
+
     def test_matrix_invalid_dimensions_duplicate_map_and_bad_destination(self):
         for change in ("duplicate", "range", "short", "dimensions", "identity-race", "overlap"):
             fake, evidence = matrix_fixture()
