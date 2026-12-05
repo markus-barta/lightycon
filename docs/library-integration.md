@@ -1,0 +1,199 @@
+# Library integration
+
+`service/library.py` implements the v2 library layer as a separate, device-free
+module. It is not connected to `farbspiel.py` in this patch. The HTTP service,
+page and fake retain their current behavior until the controller integration
+is completed and the combined v2 gate passes. No producer rollout is authorized.
+
+## Controller boundary
+
+Create one `SnapshotStore(existing_state_directory)` and one `Library` per
+controller. Do not accept a directory or filename from an HTTP request. Supply:
+
+```python
+library = Library(
+    store,
+    factory_catalogue,        # timestamp -> copies of all 31 unedited v2 entries
+    lock=controller.lock,
+    capture=capture_runtime,
+    status=project_status,
+    apply=apply_effects,
+    consume=consume_operation,
+    clock=clock.time,
+    log=log,
+)
+```
+
+The factory callback keeps shipped recipes immutable and resolves seasons at
+the supplied timestamp. Overrides inherit the factory group and resolved season;
+hidden entries keep their factory order. Never change the global factory map to
+implement edits. Engine scene lookup must use the committed effective catalogue,
+including hidden entries where the controller retains an idle selection.
+
+All callbacks below run with the controller state lock held. They must be pure
+reads or bounded state changes: no disk/network I/O, lock acquisition in the
+opposite order, or synchronous handoffs. Call `request`, `save_background` and
+`repair` with that lock **released**. Library requests and every persistence
+writer acquire serialization locks before acquiring the state lock.
+
+`capture_runtime()` returns a detached dict containing `settings`, `last_end`,
+`running` and `sent` (the current `now.sent`). The ten settings fields and canonical
+end/look labels must already be v2. The library snapshots and rebases against
+current settings/end state; it never restores an old running state or generation.
+
+`project_status(view, effects)` returns a complete detached StatusV2. `view` has
+`programs`, `hidden_programs`, `favourites`, `chosen`, `library_revision` and
+`library_pending`. `effects` is either None, or a proposed controller update as
+described below. Projection must not change controller state. Overlay proposed
+settings/last_end and stop/clear-sent behavior in both top-level playback and
+`lights[0].playback`. Build aliases from one playback snapshot, with current phase
+at server_time, current light readiness and the two runtime device references.
+Read `library.view()` only with the controller lock held. Its copies always
+contain the committed library; pending candidates are never exposed there.
+
+`apply_effects(effects)` applies these instructions atomically under the same
+lock after durable persistence:
+
+| Field | Host action |
+| --- | --- |
+| `settings`, `last_end` | Install the projected values. Ordinary edits preserve user settings. Selection repair changes only program/transition/plays/direction and, when stopping a running scene, last_end. |
+| `stop` | Advance/freeze phase at the current monotonic time, cancel running/timer state, queued looks, foreign work, retries and receipts; invalidate the handoff generation. Publish nothing and do not start a replacement. |
+| `clear_sent` | Clear now.sent even when its named scene is not the selected one. Do not clear an unrelated sent snapshot. |
+| `repaint` | Invalidate outstanding animation receipts/handoffs and request a repaint under the existing one-second floor. Preserve current phase, running timer and user settings. Schedule work; do not publish from this callback. |
+
+`stop` never requests a look. `repaint` is true only for an active selected
+recipe's changed kind/colours. Names, defaults, favourites and choice have no lamp
+effect. Accepted no-ops still persist a new revision. An already hidden scene's
+hide no-op does not cancel an unrelated pending look or reload defaults.
+
+The host callback must not raise after partially applying instructions. An
+unexpected callback/server exception yields `internal`, whose outcome is unknown;
+only the fixed `persistence_failed` refusal promises in-memory library rollback.
+The module emits only fixed diagnostics and returns no payload/path/exception on
+refusal. It never publishes or automatically starts playback.
+
+## HTTP and shared validation
+
+Keep the existing peer/Host/Origin/Sec-Fetch-Site boundary and exactly-one header
+checks. Recognize only the nine exact paths in `ROUTES`. New routes require one
+decimal Content-Length matching `[0-9]{1,4}`, at most 4096 bytes, no transfer
+encoding, `X-Farbspiel: 1` and `Content-Type: application/json`. Enforce the limit
+before reading; require exactly the declared bytes. Existing route limits stay
+1024. GET on these write-only paths is 404. Unsupported methods retain their
+existing refusal. No query, fragment, trailing-slash or alternate-path aliases.
+
+Use `parse_body(bytes)` after the header/body boundary. It refuses invalid UTF-8,
+non-object JSON, duplicate keys, nonfinite constants and oversize bodies before
+operation consumption. Use `parse_operation(headers.get_all("X-Farbspiel-Op", []))`
+before dispatch. Pass the parsed object and tuple (or None) to:
+
+```python
+code, body = library.request(path, value, operation)
+```
+
+Return that exact body/code with the existing JSON/no-store/nosniff headers.
+Create returns 201 `{id, status}` only after durable commit; other successful
+routes return 200 StatusV2. Every semantic route requires integer
+`contract_version:2`, allows optional nonnegative integer `expect`, and uses the
+exact contract action keys. Light routing is allowed only on favourites/chosen,
+and only for pendant. Fixed refusal words are `bad_request`, `stale`,
+`persistence_failed` and `internal` with codes 400/404, 409 and 500 respectively.
+
+Supply the controller's existing shared operation-consumption callback as
+`consume(operation, lane)`. It runs inside the controller serialization boundary;
+all library routes use lane `library`. Semantic refusals, expect conflicts and
+persistence failures consume their operation numbers. Do not roll back the
+ledger/LRU. Adapt the controller's stale exception to `LibraryError(409, "stale")`
+if needed. `OperationLedger` is supplied for hosts/tests without an existing
+ledger; do not install a second independent ledger beside the controller's.
+Settings, play and library lanes share the 32-client LRU and retain independent
+counters. No automatic replay, deduplication-result cache or new busy response.
+
+Use the exported `valid_name`, `valid_colour`, `valid_entry`, `valid_catalogue`
+and `valid_scene_input` helpers for **both** factory/status catalogue validation
+and library validation. The engine's existing `valid_programs` can delegate to
+`valid_catalogue`; the full catalogue call takes visible and hidden arrays, checks
+their combined 63-entry bound and own capacity, and enforces ownership/order.
+SceneInput and stored/effective entries pass the same recipe validator, including
+canonical still defaults and the strict own-loop span. A settings plays override
+is separate and may loop a 0/1-stop pingpong recipe with the agreed hard seam.
+No input sorting, rounding, clamping, trimming or partial imports occur.
+
+Use `encode_status(status)` for **every** final status serialization and for
+the status inside a create response. It bounds exactly the default escaped UTF-8
+JSON serialization at 131072 bytes. The entire projected successful status,
+including both playback/favourite aliases, is checked before a library write and
+again after rebasing. Library-only or snapshot-only size checks are insufficient.
+Do not append response fields or change whitespace/escaping after preflight.
+
+## Storage, concurrency and recovery
+
+Call `load()` only at startup and install its `(settings, last_end)` result with
+running false, no timer, sent snapshot, retry or pending look. Missing/corrupt
+state yields safe defaults. Invalid files remain untouched with a fixed
+diagnostic. Only bounded UTF-8 regular files are accepted, without following
+symlinks. Unknown storage versions are refused as a whole. Import of unversioned
+v1 data canonicalizes warm to default, derives scene defaults, initializes empty
+library layers and six favourites, and performs no startup write. The first
+explicit save preserves original v1 bytes in private, create-only
+`settings-v1.json`; temporary write/fsync and create-only link prevent a partial
+backup. An existing backup is never replaced. This filename agrees with the
+parallel engine build's migration backup.
+
+Every snapshot has exactly storage_version, library_revision, settings, last_end,
+scenes, builtin_overrides, hidden_builtins, favourites and chosen. Runtime pending
+is not stored. The sole writer creates a private same-directory temporary file,
+flushes, fsyncs the file, atomically replaces settings.json, then fsyncs the
+directory. It cleans up only its own temporary file. Settings and selection
+repair persist together, with no dangling IDs. Successful library calls survive
+restart; failures never queue their rejected candidate for background retry.
+
+Replace the old background `_save` path with `save_background()`; retaining a
+second writer would violate ordering. It captures committed library/current
+runtime only **after** acquiring the shared writer. It returns `(success,
+saved_runtime)`. Clear dirty under the state lock only if success is true and
+the current persisted settings/last_end still equal that returned capture.
+Otherwise keep dirty. Background save failures never roll back accepted
+settings/play. Keep today's pending-look priority and bounded shutdown; do not
+call a synchronous library request from the MQTT/timer safety worker.
+
+During a library save, status keeps the prior library with pending true. Other
+lanes, MQTT cancellation and timers may use the controller lock normally. If
+new settings/end changes affect the staged snapshot, the module recomputes
+selection repair/effects and durably rewrites the rebased snapshot before
+success. A queued library request stages against the latest committed revision;
+an obsolete expect is refused. No library candidate affects default-look capture.
+
+A failure after replace can leave the complete candidate on disk. The module
+discards it in memory and attempts a fresh durable snapshot of committed library
+plus current independent settings/end state, under the same writer. Failure
+returns 500 persistence_failed regardless of repair outcome. If repair also
+fails, `repair_pending` stays true and further library commits return the same
+refusal. The controller's background worker should call `repair()` until it
+succeeds, without blocking safety processing or retrying the rejected mutation.
+A successful fresh `save_background()` also repairs the committed image. Do not
+retry library requests automatically. If the process crashes before repair is
+durable, restart may find either complete snapshot; a failed directory fsync
+does not prove the old disk image survived.
+
+## Default-look intents and rollout
+
+At creation of a user/timer/shutdown default-look intent, under the state lock,
+call `capture_look(look, view["favourites"], view["chosen"])`. Store its detached
+wire payload **in that intent**, and reuse it for both lamps, repeats and
+reconnect retries. Never re-read the choice for an old intent. `warm` and
+`default` capture the same chosen colour; serialize only the default label.
+Initial choice is slot 4, Warm at 370 mired. ON uses fixed brightness 200 and
+transition 2; off remains OFF/transition 2. Choosing/editing never turns lamps
+on. Keep the existing foreign bare-ON correction at 427, without a brightness
+override; do not route foreign colour/OFF intent through this helper.
+
+The combined controller/fake must exercise the same module and storage seam,
+with isolated state and in-memory devices. Keep all existing environment,
+loopback, request and capture guards. This patch does not change those guards or
+claim integrated HTTP/lamp acceptance. After integration, run the complete local
+gate plus library tests, then the combined reader/fake gates. Preserve both fake
+pins. Producer v2 waits for **two consecutive reader releases** carrying the
+dual reader and the contract review group's explicit readiness signal. Preserve
+the prior artifact/state backup and reader rollback floor. No push, release,
+deployment or version-migration work is part of this module handoff.
