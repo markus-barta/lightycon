@@ -36,16 +36,20 @@ class HARecoveryProfile:
                                   self.deferred_seconds, self.device_seconds, self.report_seconds))
                 and type(self.fetch_seconds) in (int, float)
                 and math.isfinite(self.fetch_seconds) and 0 <= self.fetch_seconds <= 86400
-                and self.observation_rule in ("attested", "reported", "continuous-events")
-                # The bounded history also covers a 3600-second transition.
+                and self.observation_rule in ("attested", "reported", "continuous-events", "direct-hue")
                 and self.report_seconds <= 300 and self.attempt_seconds > 0 and self.device_seconds > 0)
 
     @property
     def window(self):
+        return self.window_for(0)
+
+    def window_for(self, transition):
+        if type(transition) not in (int, float) or not math.isfinite(transition) or not 0 <= transition <= 3600:
+            raise ValueError()
         # Intentionally conservative: the complete allowance follows closure,
         # including attempts that might already have executed during D.
         allowance = (self.admission_seconds + self.attempts * self.attempt_seconds
-                     + self.backoff_seconds + self.deferred_seconds + self.device_seconds)
+                     + self.backoff_seconds + self.deferred_seconds + transition + self.device_seconds)
         return math.ceil(2 * allowance / 10) * 10
 
     @property

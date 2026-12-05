@@ -1,13 +1,13 @@
 {
   "schema_version": 2,
-  "review_revision": 2,
+  "review_revision": 3,
   "core_release": "2026.11.3",
   "status": "reviewed-assumptions",
   "activation": "Private binding review must select the providing integration, exact profile and dedicated non-admin lightycon HA user. Profile presence is not commissioning or physical acceptance. No lametric profile: core lametric has no light platform. Optional Sky route needs an actual reviewed light entity from a providing integration; no Sky light is claimed in any installation. MQTT/pendant fallback has no shipped profile.",
-  "window_formula": "S = ceil10(2 * (admission_seconds + attempts * attempt_seconds + backoff_seconds + deferred_seconds + device_seconds)); no cap. Values above 300 seconds require commissioning review and are used in full.",
+  "window_formula": "S(t) = ceil10(2 * (admission_seconds + attempts * attempt_seconds + backoff_seconds + deferred_seconds + t + device_seconds)); t is the maximum recorded transition in the epoch pending bodies (absent = 0); no cap. S_seconds describes t=0.",
   "common_review": {
-    "observation": "After verified local close + full S, GET /api/ obtains HA Date A. Then individual evidence GETs after A+1+F; reported profiles also require last_reported >= A+1+F. Never use last_updated or context as provenance. Require all evidence fields, available on/off, assumed_state != true, no restored attribute.",
-    "push_continuity": "A complete acknowledged filtered subscription and continuous entity availability are required. On startup/gap, the effective close boundary is conservatively delayed to a new available initial snapshot and a full S begins there. Restart start is the original socket-close bound under single-instance assumption, never a clearance by itself.",
+    "observation": "Hue: approved direct Hue read-only provider starts a complete CLIP v2 bound light-state read after verified local close + S(t), with no HA anchor or F. Without bridge pairing/read-only provider no relaxation is eligible. Other profiles: after close + S(t), GET /api/ obtains HA Date A. Individual evidence GETs after A+1+F, each carrying its own Date; reported profiles also require last_reported >= A+1+F. Never use last_updated or context as provenance. Require complete available on/off evidence, assumed_state != true, no restored attribute.",
+    "push_continuity": "WLED only: complete acknowledged filtered subscription and continuous entity availability required. Any upstream WLED websocket loss triggers a full device read and polling; a local startup/gap delays effective close to a new available initial snapshot and a full S(t) begins there. Restart start bounds original socket close under single-instance assumption, never clearance by itself. Hue uses direct bridge reads, without an HA event-continuity claim.",
     "diagnostic": "Same qualifying observation definition for 600 seconds after relaxation; suspected old command matching outside current intent cancels and disables relaxation until commissioning review.",
     "bounds": "All admission, scheduling, device and read-to-write latency allowances are explicit availability assumptions, not proved execution bounds. No replay, resume, failover or guard bypass.",
     "sources": [
@@ -19,26 +19,25 @@
   },
   "integrations": {
     "hue": {
-      "profile_version": "hue-core-2026.11.3-aiohue-4.9.0-review-2",
+      "profile_version": "hue-core-2026.11.3-aiohue-4.9.0-review-3",
       "eligible": true,
       "admission_seconds": 60,
       "attempts": 25,
       "attempt_seconds": 300,
       "backoff_seconds": 81,
-      "deferred_seconds": 3660,
+      "deferred_seconds": 60,
       "device_seconds": 5,
       "report_seconds": 300,
-      "fetch_seconds": 7590,
-      "observation_rule": "continuous-events",
+      "fetch_seconds": 0,
+      "observation_rule": "direct-hue",
       "commissioning_review": true,
-      "S_seconds": 22620,
-      "arithmetic": "ceil10(2 * (60 + 25 * 300 + 81 + 3660 + 5)) = 22620; uncapped",
+      "S_seconds": 15420,
+      "arithmetic": "S(t) = ceil10(2 * (60 + 25 * 300 + 81 + 60 + t + 5)); S(0) = 15420; uncapped",
       "assumptions": {
         "admission_seconds": "60: event-loop, service admission and connector contention combined; assumption, not a source bound.",
-        "deferred_seconds": "3660: maximum accepted 3600-second transition plus 60 seconds of deferred delivery/scheduling; assumption. Retries on the observation event stream do not resend commands.",
+        "deferred_seconds": "60 seconds scheduling/delivery allowance plus the actual maximum transition recorded in this epoch (absent = 0); transitions are never replaced with the largest accepted 3600-second input. Observation retries do not resend commands.",
         "device_seconds": "5: underlying device-class allowance from A7/R2; operational assumption.",
         "report_seconds": "300: accepted-call reporting delay assumption for the bounded command history, in addition to transitions.",
-        "clock": "HA clock monotonic: HA wall time does not step backwards between anchor and reports. Date is HA-origin time at one-second resolution; a proxy-generated Date is outside this review.",
         "attempt_seconds": "300 per aiohue attempt, including body and connector waits: explicit availability assumption; lightycon does not control HA library defaults."
       },
       "sources": [
@@ -79,28 +78,28 @@
         "optimistic_or_cache": "Resource, device and connectivity callbacks can rewrite cached light fields; a newer last_reported alone cannot distinguish them. No optimistic local PUT model update is relied upon."
       },
       "downstream_transport": "aiohue HueBridgeV2.request: 25 attempts; 0.25*n backoff for n=2..25 totals 81. HTTPS connector limit_per_host=3. create_request creates its own aiohttp ClientSession without a timeout override.",
-      "observation_path": "Named event-maintained-state assumption: a complete available entity read after A+1+F reflects the bridge/device while the filtered lightycon subscription has been continuous since before the effective close boundary. This covers quiet lights and cached metadata callbacks; no claim that last_reported proves a Hue resync. Direct Hue ownership guard remains mandatory (A6).",
-      "fetch_margin": "7590: 25*300 + 81 + 9 seconds read-to-HA-write margin, assumed. Per-attempt 300 seconds is an explicit assumption based on the client default, not a measured bound.",
-      "eligibility_reason": "Eligible under the explicit event-continuity assumption, not under a polling or timestamp-only claim. Reconnect starts a new full S before anchoring; unknown source or broken continuity cannot qualify."
+      "observation_path": "Approved direct Hue adapter read-only interface: complete CLIP v2 light-state read of every explicitly bound resource, started at local time >= T_close + S(t), returned as typed HADeviceEvidence mapped to bound HA entities. The provider owns pairing, membership, read budgets and fences. No HA clock anchor, F, cached HA state or HA event-continuity assumption. Independent direct sync guard remains mandatory (A6).",
+      "fetch_margin": "0: direct post-window bridge read; no HA propagation or command retry chain in F.",
+      "eligibility_reason": "Eligible for relaxation only with approved paired direct bridge read-only provider. Without direct pairing the Hue HA output stays quarantined; missing direct guard already refuses Start with sync-unknown. HA subscription health and Zigbee availability do not establish Hue bridge event-stream continuity."
     },
     "nanoleaf": {
-      "profile_version": "nanoleaf-core-2026.11.3-aionanoleaf2-1.2.1-review-2",
+      "profile_version": "nanoleaf-core-2026.11.3-aionanoleaf2-1.2.1-review-3",
       "eligible": true,
       "admission_seconds": 60,
       "attempts": 27,
       "attempt_seconds": 5,
       "backoff_seconds": 0,
-      "deferred_seconds": 3660,
+      "deferred_seconds": 60,
       "device_seconds": 5,
       "report_seconds": 300,
       "fetch_seconds": 80,
       "observation_rule": "reported",
       "commissioning_review": true,
-      "S_seconds": 7720,
-      "arithmetic": "ceil10(2 * (60 + 27 * 5 + 0 + 3660 + 5)) = 7720; uncapped",
+      "S_seconds": 520,
+      "arithmetic": "S(t) = ceil10(2 * (60 + 27 * 5 + 0 + 60 + t + 5)); S(0) = 520; uncapped",
       "assumptions": {
         "admission_seconds": "60: event-loop, service admission and connector contention combined; assumption, not a source bound.",
-        "deferred_seconds": "3660: maximum accepted 3600-second transition plus 60 seconds of deferred delivery/scheduling; assumption. Retries on the observation event stream do not resend commands.",
+        "deferred_seconds": "60 seconds scheduling/delivery allowance plus the actual maximum transition recorded in this epoch (absent = 0); transitions are never replaced with the largest accepted 3600-second input. Observation retries do not resend commands.",
         "device_seconds": "5: underlying device-class allowance from A7/R2; operational assumption.",
         "report_seconds": "300: accepted-call reporting delay assumption for the bounded command history, in addition to transitions.",
         "clock": "HA clock monotonic: HA wall time does not step backwards between anchor and reports. Date is HA-origin time at one-second resolution; a proxy-generated Date is outside this review."
@@ -153,23 +152,23 @@
       "fetch_margin": "80: at most 5 get_info requests * 3 attempts * 5 seconds plus 5 seconds HA write latency assumption. All exposed fields assumed fetched or device-event-maintained, not stale omitted-property defaults."
     },
     "wled": {
-      "profile_version": "wled-core-2026.11.3-wled-1.1.1-review-2",
+      "profile_version": "wled-core-2026.11.3-wled-1.1.1-review-3",
       "eligible": true,
       "admission_seconds": 60,
       "attempts": 3,
       "attempt_seconds": 8,
       "backoff_seconds": 3,
-      "deferred_seconds": 3660,
+      "deferred_seconds": 60,
       "device_seconds": 3,
       "report_seconds": 300,
-      "fetch_seconds": 250,
+      "fetch_seconds": 10,
       "observation_rule": "continuous-events",
       "commissioning_review": true,
-      "S_seconds": 7500,
-      "arithmetic": "ceil10(2 * (60 + 3 * 8 + 3 + 3660 + 3)) = 7500; uncapped",
+      "S_seconds": 300,
+      "arithmetic": "S(t) = ceil10(2 * (60 + 3 * 8 + 3 + 60 + t + 3)); S(0) = 300; uncapped",
       "assumptions": {
         "admission_seconds": "60: event-loop, service admission and connector contention combined; assumption, not a source bound.",
-        "deferred_seconds": "3660: maximum accepted 3600-second transition plus 60 seconds of deferred delivery/scheduling; assumption. Retries on the observation event stream do not resend commands.",
+        "deferred_seconds": "60 seconds scheduling/delivery allowance plus the actual maximum transition recorded in this epoch (absent = 0); transitions are never replaced with the largest accepted 3600-second input. Observation retries do not resend commands.",
         "device_seconds": "3: underlying device-class allowance from A7/R2; operational assumption.",
         "report_seconds": "300: accepted-call reporting delay assumption for the bounded command history, in addition to transitions.",
         "clock": "HA clock monotonic: HA wall time does not step backwards between anchor and reports. Date is HA-origin time at one-second resolution; a proxy-generated Date is outside this review.",
@@ -214,9 +213,9 @@
         "optimistic_or_cache": "POST json/state with v=True updates a shared model from the device reply. Partial responses/events and catalogue refresh can retain cached fields; do not treat last_reported alone as a full fetch."
       },
       "downstream_transport": "WLED.request: 3 attempts, timeout 8 seconds includes body, exponential full-jitter waits bounded by 1+2=3 seconds; connection errors and 503 retried. HA PARALLEL_UPDATES=1. Segment or master control issues one state POST. No presets/config writes authorized.",
-      "observation_path": "Named event-maintained-state assumption across the reviewed bound segment/main membership: continuously available state reflects the device after A+1+F with continuous filtered lightycon subscription. Applies to quiet websocket-only operation; raw timestamp is not a resync detector.",
-      "fetch_margin": "250: conservative assumption for up to 9 reads including repeated empty root reads, presets and catalogue/config refresh: 9*(3*8+3)=243 plus 7 seconds HA model-write latency. No individual pixel confirmation is claimed.",
-      "eligibility_reason": "Eligible under explicit event-continuity and full model-state assumptions; not timestamp-only cached-state provenance."
+      "observation_path": "WLED event-maintained-state assumption: a continuously available complete bound segment/main read after A+1+F reflects the device, with continuous filtered lightycon subscription. On every upstream websocket loss HA schedules a full device read and resumes polling, including short gaps. Quiet websocket operation needs no new last_reported; timestamps alone cannot certify resync.",
+      "fetch_margin": "10 seconds: explicit event-delivery and HA model-write latency assumption for the active push path; no repeated command retry chain or catalogue reads. Any upstream websocket loss schedules a full device read and polling before event-maintained state is trusted.",
+      "eligibility_reason": "Eligible under explicit event delivery, continuous availability and complete model-state assumptions, including full device re-read on every upstream websocket loss; never timestamp-only cached-state provenance."
     }
   }
 }

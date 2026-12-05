@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import selectors
 import socket
 import ssl
 import stat
@@ -145,6 +146,14 @@ class HTTPReply:
     ha_date: float | None = None
 
 
+@dataclass(frozen=True, repr=False)
+class _ReadReply:
+    value: object
+    ha_date: float | None
+    reported: object = None
+    restored: bool = False
+
+
 class HARequestError(AdapterError):
     """Value-free transport outcome. Never retain the underlying exception."""
     def __init__(self, word, outcome):
@@ -173,14 +182,17 @@ class _Exchange:
         return self.done.wait(timeout)
 
     def abort(self):
-        self.cancelled.set()
         with self._close_lock:
+            self.cancelled.set()
             sock = self.sock
             if sock:
                 try:
                     # Preserve the fd until the reader leaves recv/poll. RD
                     # wakes even a subsequent recv without sending a clean FIN.
-                    sock.shutdown(socket.SHUT_RD)
+                    if isinstance(sock, ssl.SSLSocket):
+                        socket.socket.shutdown(sock, socket.SHUT_RD)
+                    else:
+                        sock.shutdown(socket.SHUT_RD)
                 except OSError:
                     pass
         if self.worker_ident != threading.get_ident():
@@ -193,24 +205,72 @@ class _Exchange:
     def _close(self):
         with self._close_lock:
             sock = self.sock
+            if self.cancelled.is_set() and isinstance(sock, ssl.SSLSocket):
+                # Discard TLS state without SSL_shutdown/unwrap before closing
+                # response wrappers; the TCP socket keeps abortive linger.
+                sock._sslobj = None
             # HTTPConnection may detach its socket when getresponse sees
             # Connection: close, while HTTPResponse.makefile still owns the fd.
-            descriptor = self.socket_descriptor
             if self.response:
                 self.response.close()
             if self.connection:
                 self.connection.close()
             if sock:
                 sock.close()
-            # fileno alone can hide a still-open makefile descriptor.
-            if descriptor == -1:
-                return  # Do not mint evidence for a socket we never checked.
-            self.closed_verified = False
-            if descriptor >= 0:
+            # Inspect the socket OBJECT and its makefile references: a numeric
+            # fd can already belong to an unrelated thread by this point.
+            self.closed_verified = bool(sock is not None and self.socket_descriptor >= 0
+                and self.linger_verified and sock.fileno() == -1
+                and getattr(sock, "_io_refs", None) == 0
+                and (self.response is None or self.response.isclosed()))
+
+
+class _AbortableSSLSocket(ssl.SSLSocket):
+    """Keep abort wakeups outside OpenSSL so EOF cannot send a TLS alert."""
+
+    def _io(self, operation, *args):
+        exchange = getattr(self, "_exchange", None)
+        if exchange is None:  # TLS handshake precedes the exchange handoff.
+            return operation(*args)
+        timeout = self.gettimeout()
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            with exchange._close_lock:
+                if exchange.cancelled.is_set():
+                    raise OSError("request-cancelled")
+                # Only a nonblocking SSL call may hold the abort mutex. The
+                # raw SHUT_RD cannot race an SSL read into generating an alert.
+                self.setblocking(False)
                 try:
-                    os.fstat(descriptor)
-                except OSError as exc:
-                    self.closed_verified = self.linger_verified and exc.errno == 9 and sock.fileno() == -1
+                    return operation(*args)
+                except ssl.SSLWantReadError:
+                    reading = True
+                    if timeout == 0:
+                        raise
+                except ssl.SSLWantWriteError:
+                    reading = False
+                    if timeout == 0:
+                        raise
+                finally:
+                    self.settimeout(timeout)
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("request-timeout")
+            # SHUT_RD wakes read readiness immediately. A backpressured write
+            # also checks cancellation within the abort's one-second bound.
+            wait = remaining if reading else min(0.1, remaining if remaining is not None else 0.1)
+            with selectors.DefaultSelector() as selector:
+                selector.register(self, selectors.EVENT_READ if reading else selectors.EVENT_WRITE)
+                ready = selector.select(wait)
+            if not ready and (reading or remaining is not None and wait >= remaining):
+                raise TimeoutError("request-timeout")
+            # Recheck cancellation under the mutex before reentering OpenSSL.
+
+    def read(self, length=1024, buffer=None):
+        return self._io(super().read, length, buffer)
+
+    def send(self, data, flags=0):
+        return self._io(super().send, data, flags)
 
 
 class HAIO(Protocol):
@@ -420,9 +480,13 @@ class HAHTTPTransport:
                     self._host, self._port, timeout=timeout + 60)
                 exchange.connection = connection
                 connection.set_debuglevel(0)
+                if self._tls:
+                    connection._context.sslsocket_class = _AbortableSSLSocket
                 connection._create_connection = self._open_abortive_socket
                 connection.connect()
                 exchange.sock = connection.sock
+                if self._tls:
+                    exchange.sock._exchange = exchange
                 exchange.socket_descriptor = exchange.sock.fileno()
                 exchange.linger_verified = exchange.sock.getsockopt(
                     socket.SOL_SOCKET, socket.SO_LINGER, 8) == struct.pack("ii", 1, 0)
@@ -626,8 +690,7 @@ class HomeAssistantClient:
         self._wire = self._subscription = None
         self._continuous_since = None
         self._recovery_anchor = None
-        self._last_http_date = None
-        self._report_metadata = {}
+        self._hue_recovery = None
         self._last_receive_idle = False
         self._recovery_event_drain = None
         self._next_id, self._next_connect, self._failures = 1, 0, 0
@@ -644,7 +707,7 @@ class HomeAssistantClient:
         self.dedicated_user = dedicated_user
         self._bound_user = dedicated_user
         self._history = deque(maxlen=4096)
-        self._buffered = deque(maxlen=128)
+        self._buffered = {}  # latest observation per configured entity; at most five
         self._request_active = False
         self.binding_signature = revision([binding.entities,
             asdict(binding.profile) if binding.bound else None, dedicated_user])
@@ -673,7 +736,7 @@ class HomeAssistantClient:
         return (not self.recovery.failed and user == self._bound_user and isinstance(user, str)
                 and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", user) is not None
                 and (callable(self._observe_recovery) or self.binding.bound
-                     and self.binding.profile.observation_rule in ("reported", "continuous-events")))
+                     and self.binding.profile.observation_rule in ("reported", "continuous-events", "direct-hue")))
 
     def validate_selection(self):
         """Pure pre-commit route gate; failure changes no route or lease."""
@@ -744,6 +807,10 @@ class HomeAssistantClient:
         return True, None
 
     def request(self, method, path, body=None, *, deadline=None, is_current=lambda: True):
+        reply = self._request(method, path, body, deadline=deadline, is_current=is_current)
+        return reply.value if isinstance(reply, _ReadReply) else reply
+
+    def _request(self, method, path, body=None, *, deadline=None, is_current=lambda: True):
         if method == "POST":
             self.last_dispatch = DispatchResult("not-sent")
             self.last_identifier = None
@@ -855,17 +922,15 @@ class HomeAssistantClient:
             return []  # acceptance only; discard changed-state payloads
         if self._clock().mono >= deadline or not current():
             raise HARequestError("deadline-exceeded", "not-sent")
-        self._last_http_date = reply.ha_date
         if entity:
             state = _state(reply.value, entity)
-            self._report_metadata[entity] = (reply.value.get("last_reported"),
-                                            "restored" in reply.value["attributes"])
             self._states[entity] = (state, self._clock())
-            return deepcopy(state)
+            return _ReadReply(deepcopy(state), reply.ha_date, reply.value.get("last_reported"),
+                              "restored" in reply.value["attributes"])
         if path == "/api/services":
             self._service_fields = _services(reply.value)
-            return deepcopy(self._service_fields)
-        return {"ok": True}
+            return _ReadReply(deepcopy(self._service_fields), reply.ha_date)
+        return _ReadReply({"ok": True}, reply.ha_date)
 
     def _retire(self, identifier):
         try:
@@ -905,7 +970,14 @@ class HomeAssistantClient:
         if not self.recovery_capable or not current():
             return None
         try:
-            observer = self._observe_recovery if callable(self._observe_recovery) else self._profile_observation
+            if self.binding.profile.observation_rule == "direct-hue":
+                # Only the approved direct Hue read-only provider may supply
+                # this evidence. HA caches/events and generic observers cannot.
+                observer = self._hue_recovery
+            else:
+                observer = self._observe_recovery if callable(self._observe_recovery) else self._profile_observation
+            if not callable(observer):
+                return None
             result = observer(epoch=epoch, binding=self.binding_signature,
                 profile=self.binding.profile, after=after, deadline=deadline, is_current=current)
             if (not isinstance(result, HADeviceEvidence) or type(result.epoch) is not int
@@ -967,8 +1039,8 @@ class HomeAssistantClient:
             return None
         key = (epoch, binding, profile.version, after, continuity)
         if self._recovery_anchor is None or self._recovery_anchor[0] != key:
-            self.request("GET", "/api/", deadline=deadline, is_current=is_current)
-            anchor = self._last_http_date
+            reply = self._request("GET", "/api/", deadline=deadline, is_current=is_current)
+            anchor = reply.ha_date
             if not _number(anchor, 0, math.inf) or not is_current():
                 return None
             self._recovery_anchor = (key, anchor, self._clock().mono)
@@ -978,8 +1050,8 @@ class HomeAssistantClient:
             return None
         started, states = self._clock(), {}
         for entity in self.binding.entities:
-            raw = self.request("GET", "/api/states/" + entity, deadline=deadline, is_current=is_current)
-            reported, restored = self._report_metadata[entity]
+            reply = self._request("GET", "/api/states/" + entity, deadline=deadline, is_current=is_current)
+            raw, reported, restored = reply.value, reply.reported, reply.restored
             # last_updated is not an observation-start timestamp and is never
             # a fallback. Even unchanged device reports have last_reported.
             try:
@@ -990,8 +1062,8 @@ class HomeAssistantClient:
             except (AttributeError, TypeError, ValueError, OverflowError):
                 return None
             if (restored or raw["state"] not in ("on", "off")
-                    or not _number(self._last_http_date, anchor + 1 + profile.fetch_seconds, math.inf)
-                    or stamp > self._last_http_date + 1):
+                    or not _number(reply.ha_date, anchor + 1 + profile.fetch_seconds, math.inf)
+                    or stamp > reply.ha_date + 1):
                 return None
             if profile.observation_rule == "reported" and stamp < anchor + 1 + profile.fetch_seconds:
                 return None
@@ -1012,7 +1084,15 @@ class HomeAssistantClient:
         if (self.recovery.failed or value["disabled"] or not pending or epoch != value["epoch"]
                 or set(pending) - self._closed_dispatches.keys()):
             return None
-        after = max(self._closed_dispatches[key] for key in pending) + self.binding.profile.window
+        try:
+            transitions = [command["body"].get("transition", 0) for command in pending.values()]
+            if any(not _number(t, 0, 3600) for t in transitions):
+                return None
+            transition = max(transitions)
+            window = self.binding.profile.window_for(transition)
+        except (TypeError, ValueError):
+            return None
+        after = max(self._closed_dispatches[key] for key in pending) + window
         if self.binding.profile.observation_rule == "continuous-events" and not callable(self._observe_recovery):
             if self._continuous_since is None:
                 self.disconnect()
@@ -1021,7 +1101,7 @@ class HomeAssistantClient:
                 return None
             # A startup or stream gap may establish continuity only later than
             # the socket closure. Restart the FULL S at that later boundary.
-            after = max(after, self._continuous_since + self.binding.profile.window)
+            after = max(after, self._continuous_since + window)
         if self._clock().mono < after:
             return None
         return self._device_evidence(epoch, after, deadline, is_current)
@@ -1271,9 +1351,9 @@ class HomeAssistantClient:
                     for entity, observation in tuple(changes.items()):
                         if (observation[0]["state"] in ("unknown", "unavailable")
                                 or entity == self.binding.guard and observation[0]["state"] != "off"):
-                            self._buffered = deque(((e, s) for e, s in self._buffered if e != entity), maxlen=128)
+                            self._buffered.pop(entity, None)
                             continue  # safety signals never wait for correlation
-                        self._buffered.append((entity, observation))
+                        self._buffered[entity] = observation
                         del changes[entity]
             return changes
         except Exception:
@@ -1467,6 +1547,8 @@ class HomeAssistantAdapter:
         self.component_outcomes = ()
         self._component_ids = []
         self._hue_guard = hue_guard
+        if config.adapter == "hue":
+            client._hue_recovery = getattr(hue_guard, "read_light_state", None)
         self._health_due = False
         self._request_context = threading.local()
         self._intent_serial = 0
@@ -1710,9 +1792,8 @@ class HomeAssistantAdapter:
             if not self.client.stream_healthy or self.client._last_receive_idle:
                 return
         self.client.disconnect()
-        if self._frame is not None:
-            self.cancel()
-            self._on_foreign()
+        # A bounded queue drain reset is loss of continuity evidence, not
+        # foreign intent. Events already processed still enforce safety rules.
 
     def _cache_effects(self, states, *, include_list):
         if not self._support.effects:

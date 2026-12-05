@@ -168,20 +168,10 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         self.assertEqual((ha.reads, ha.calls, adapter.events), before)
         self.assertEqual(set(ha.reads), {"/api/", "/api/services", "/api/states/" + ENTITIES[0]})
 
-    def test_direct_is_declared_unsupported_with_zero_ha_or_direct_io(self):
-        adapter, ha, _ = make_adapter(mode="direct")
-        for surface in ("health", "layout", "effect-list", "current"):
-            adapter.refresh(surface)
-        self.assertFalse(adapter.observe().supported)
-        self.assertFalse(adapter.pairing_status())
-        self.assertEqual(adapter.read_layout().reason, "not-supported")
-        caps = adapter.capabilities()
-        self.assertEqual((caps.on_off, caps.colour, caps.effects, caps.spatial), (False,) * 4)
-        for action in (adapter.pairing_start, lambda: adapter.set_power(False),
-                       lambda: adapter.play_effect("invalid", PlaySettings()),
-                       lambda: adapter.apply_colours(self.frame())):
-            self.assertRefused("unsupported", action)
-        self.assertEqual((ha.calls, ha.reads, adapter.events), ([], [], []))
+    def test_ha_class_never_constructs_the_direct_sky_route(self):
+        before = (list(self.ha.calls), list(self.ha.reads))
+        self.assertRefused("unsupported", lambda: make_adapter(mode="direct", ha=self.ha))
+        self.assertEqual((self.ha.calls, self.ha.reads), before)
 
     def test_invalid_binding_and_wrong_adapter_fail_before_client_calls(self):
         for entities in (("all",), ("light.*",), ("light.reference",) * 2,
@@ -518,7 +508,7 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         self.assertRefused("unsupported", lambda: adapter.set_power(True))
 
     def test_listed_only_wins_over_invalid_inputs_direct_and_external_sync(self):
-        for mode in ("home-assistant", "direct"):
+        for mode in ("home-assistant",):
             adapter, ha, _ = make_adapter(listed_only=True, mode=mode)
             adapter.update_guard(external_sync=True, known=False)
             for surface in ("health", "layout", "effect-list", "current"):

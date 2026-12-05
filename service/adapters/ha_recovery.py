@@ -164,7 +164,8 @@ class HADeviceEvidence:
 
     The provider must start an actual complete device observation after `after`.
     The shipped profile observer uses the named A7 availability assumptions,
-    HA-clock anchoring and source classification; none proves ordering. A GET,
+    direct Hue bridge reads or HA-clock anchoring and source classification;
+    none proves ordering. A GET,
     timestamp, context or absent assumed_state alone cannot mint evidence.
     Provider authority is private configuration, never a reader-controlled flag.
     """
