@@ -57,6 +57,24 @@ FORBIDDEN_BUNDLE_FORMS = (
 
 
 class LegacyPayloadTests(unittest.TestCase):
+    def test_rounding_at_hue_wrap_sends_zero_in_payload_and_snapshot(self):
+        # These phases previously rounded to 360.0; the contract requires < 360.
+        for program, phase in (("rainbow", .8749), ("sunset", .0747)):
+            with self.subTest(program=program), tempfile.TemporaryDirectory() as directory:
+                settings = dict(f.DEFAULTS, program=program, round=8, offset=0)
+                payloads = f.step_payloads(settings, phase)
+                self.assertEqual([p["color"]["hue"] for p in payloads.values()], [0.0, 0.0])
+                clock = Clock()
+                client = Client(clock)
+                controller = f.Controller(client, directory, clock)
+                controller.connection(True)
+                controller.configure(settings)
+                controller.phase = phase
+                controller.start()
+                controller.tick()
+                for lamp in f.TOPICS:
+                    self.assertEqual(controller.status()["now"]["sent"][lamp], f.hs(0.0))
+
     def test_payload_bytes_captured_before_catalogue_refactor(self):
         # Captured from the unmodified service at 96825eb43 (567 pairs per id).
         expected = {'rainbow': '95aa5c5bcb0d18ea14521b56ffffc7d1dcdec6f505211218e8f1d02360d9e73c', 'sunset': '00efb64e39691802e31ff802589194565e9dca1a2ad7f60e0a1f111eb75dee25', 'sea': 'd5bf3585bb4ebb1c674e3ac217db1854897309e54ac3dc1edb2e15f18e9c0632', 'party': '1d58578bb1e42b43b5a6adf30fe09ce724ab1654f9a3a7e6725c5784fb7a6741'}
@@ -82,13 +100,52 @@ class CatalogueTests(unittest.TestCase):
                           for group in ("season", "mood", "nature", "colour")], [13, 9, 6, 3])
         self.assertTrue(f.valid_programs(programs))
         for p in programs:
-            self.assertEqual(set(p), {"id", "name", "group", "kind", "colours", "tempo", "bri", "season"})
+            self.assertEqual(set(p), {"id", "names", "group", "kind", "colours", "tempo", "bri", "season"})
+            self.assertEqual(set(p["names"]), {"en", "de"})
+            for name in p["names"].values():
+                self.assertIsInstance(name, str)
+                self.assertTrue(1 <= len(name) <= 32)
+                self.assertFalse(any(ord(c) < 32 or ord(c) == 127 for c in name))
             self.assertNotIn("hues", p)
             self.assertTrue(f.valid_settings({"program": p["id"]}))
         for pid in ("", "unknown", "RAINBOW", None, 1, [], {}):
             self.assertFalse(f.valid_settings({"program": pid}))
         self.assertEqual(f.PROGRAM_BY_ID["rainbow"]["colours"], [{"hue": 0, "sat": 100}, {"hue": 360, "sat": 100}])
         self.assertIsNone(next(p for p in programs if p["id"] == "birthday")["season"])
+
+    def test_exact_english_and_german_names(self):
+        english = ["Krampus", "Nikolaus", "Advent", "Christmas", "Silent night", "New Year's Eve",
+                   "Winter", "Carnival", "Valentine's", "Easter", "Halloween", "Austria", "Birthday",
+                   "Relax", "Read", "Concentrate", "Energize", "Nightlight", "Dinner", "Cosy", "Romance",
+                   "Movie night", "Northern lights", "Forest", "Dawn", "Fireplace", "Sea", "Sunset",
+                   "Rainbow", "Party", "Disco"]
+        german = ["Krampus", "Nikolaus", "Advent", "Weihnachten", "Stille Nacht", "Silvester", "Winter",
+                  "Fasching", "Valentinstag", "Ostern", "Halloween", "Nationalfeiertag", "Geburtstag",
+                  "Entspannen", "Lesen", "Konzentrieren", "Energie", "Nachtlicht", "Abendessen",
+                  "Gemütlich", "Romantik", "Kinoabend", "Nordlicht", "Wald", "Morgenrot", "Kaminfeuer",
+                  "Meer", "Sonnenuntergang", "Regenbogen", "Party", "Disco"]
+        self.assertEqual([p["names"] for p in f.PROGRAMS],
+                         [dict(en=en, de=de) for en, de in zip(english, german)])
+        copy = f.catalogue(0)
+        copy[0]["names"]["de"] = "Changed"
+        self.assertEqual(f.PROGRAMS[0]["names"]["de"], "Krampus")
+
+    def test_names_require_exact_languages_and_valid_strings(self):
+        base = f.PROGRAM_BY_ID["rainbow"]
+        for names in (None, "Rainbow", [], {}, {"en": "Rainbow"}, {"de": "Regenbogen"},
+                      {"en": "Rainbow", "de": "Regenbogen", "fr": "Arc"}):
+            with self.subTest(names=names):
+                self.assertFalse(f.valid_programs([dict(base, names=names)]))
+        for language in ("en", "de"):
+            for value in ("", "a" * 33, 1, None, True, [], {},
+                          *("a" + chr(n) for n in (*range(32), 127))):
+                with self.subTest(language=language, value=value):
+                    self.assertFalse(f.valid_programs([dict(base, names=dict(base["names"], **{language: value}))]))
+            for value in ("ä", "ä" * 32):
+                self.assertTrue(f.valid_programs([dict(base, names=dict(base["names"], **{language: value}))]))
+        legacy = dict(base, name="Rainbow")
+        del legacy["names"]
+        self.assertFalse(f.valid_programs([legacy]))
 
     def test_colour_forms_and_bounds(self):
         for colour in ({"hue": 0, "sat": 0}, {"hue": 720, "sat": 100}, {"hue": .1, "sat": .5},
@@ -106,7 +163,7 @@ class CatalogueTests(unittest.TestCase):
         base = deepcopy(f.PROGRAM_BY_ID["rainbow"])
         for key, values in {
             "id": ("", "A", "a" * 25, "two words", 1),
-            "name": ("", "a" * 33, "line\nfeed", "delete\x7f", 1),
+            "names": ("", {}, {"en": "Rainbow"}, {"de": "Regenbogen"}),
             "group": ("unknown", None), "kind": ("unknown", None),
             "colours": ([], [f.hs(0)], [f.hs(0)] * 3, [{"ct": 200}, {"ct": 300}], None),
             "tempo": (None, 7, 301, 8.0, True), "bri": (4, 101, 5.0, True),
@@ -421,6 +478,195 @@ class ControllerTests(unittest.TestCase):
         self.advance(1)  # Respect the look floor after the timer repeat.
         self.assertEqual(self.payloads(), [f.LOOKS["warm"]] * 2)
         self.assertEqual(self.c.status()["last_end"]["reason"], "shutdown")
+
+    def test_still_retries_only_the_failed_or_unconfirmed_lamp(self):
+        for lamp in f.TOPICS:
+            for failure in ("rc", "exception", "missing", "unconfirmed", "receipt-error"):
+                with self.subTest(lamp=lamp, failure=failure), tempfile.TemporaryDirectory() as directory:
+                    clock = Clock()
+                    client = Client(clock)
+                    controller = f.Controller(client, directory, clock)
+                    client.controller = controller
+                    controller.connection(True)
+                    controller.configure(dict(program="dinner", duration=0))
+                    publish, failed = client.publish, False
+                    unconfirmed = Receipt()
+                    unconfirmed.ready = False
+
+                    def check_receipt():
+                        self.assertTrue(controller.lock.acquire(blocking=False), "receipt inspection under lock")
+                        controller.lock.release()
+                        raise RuntimeError("fixture failure")
+
+                    def fail_once(topic, *args, **kwargs):
+                        nonlocal failed
+                        receipt = publish(topic, *args, **kwargs)
+                        if topic == f.TOPICS[lamp] + "/set" and not failed:
+                            failed = True
+                            if failure == "exception":
+                                raise RuntimeError("fixture failure")
+                            return {"rc": SimpleNamespace(rc=4), "missing": None,
+                                    "unconfirmed": unconfirmed,
+                                    "receipt-error": SimpleNamespace(rc=0, is_published=check_receipt)}[failure]
+                        return receipt
+
+                    with mock.patch.object(client, "publish", side_effect=fail_once), contextlib.redirect_stderr(io.StringIO()):
+                        controller.start()
+                        controller.tick()
+                        self.assertEqual(len(client.sent), 2)
+                        self.assertIsNone(controller.status()["now"]["sent"])
+                        self.assertTrue(0 < controller._wait_timeout() <= 2)
+                        clock.advance(1.999)
+                        controller.tick()
+                        self.assertEqual(len(client.sent), 2)
+                        clock.advance(.001)
+                        controller.tick()
+                    self.assertEqual(len(client.sent), 3)
+                    self.assertEqual(client.sent[-1][1], f.TOPICS[lamp] + "/set")
+                    self.assertEqual(controller.status()["now"]["sent"],
+                                     dict(up={"ct": 415}, down=f.hs(32, 60), program="dinner",
+                                          round=48, brightness=80, offset=0))
+                    self.assertIsNone(controller._wait_timeout())
+                    clock.advance(5000)
+                    controller.tick()
+                    self.assertEqual(len(client.sent), 3)
+
+    def test_still_retry_backoff_is_bounded_and_stops_after_recovery(self):
+        self.c.configure(dict(program="nightlight", duration=0))
+        publish = self.client.publish
+        failing = True
+
+        def partial(topic, *args, **kwargs):
+            receipt = publish(topic, *args, **kwargs)
+            return SimpleNamespace(rc=4) if failing and topic == f.TOPICS["down"] + "/set" else receipt
+
+        with mock.patch.object(self.client, "publish", side_effect=partial):
+            self.c.start()
+            self.c.tick()
+            for delay in (2, 5, 10, 30, 30):
+                count = len(self.client.sent)
+                self.assertAlmostEqual(self.c._wait_timeout(), delay)
+                self.advance(delay - .001)
+                self.assertEqual(len(self.client.sent), count)
+                self.advance(.001)
+                self.assertEqual(len(self.client.sent), count + 1)
+                self.assertIsNone(self.c.status()["now"]["sent"])
+            attempts = [at for at, topic, _ in self.client.sent if topic == f.TOPICS["down"] + "/set"]
+            self.assertEqual(len(attempts), 6)
+            for actual, expected in zip(attempts, (0, 2, 7, 17, 47, 77)):
+                self.assertAlmostEqual(actual, expected)
+            failing = False
+            self.advance(30)
+        self.assertEqual(self.c.status()["now"]["sent"]["down"], f.hs(30, 90))
+        self.assertEqual(sum(topic == f.TOPICS["up"] + "/set" for _, topic, _ in self.client.sent), 1)
+        self.assertIsNone(self.c._wait_timeout())
+
+    def test_still_late_receipt_confirms_without_a_duplicate_send(self):
+        self.c.configure(dict(program="read", duration=0))
+        self.client.receipt.ready = False
+        self.c.start()
+        self.c.tick()
+        self.assertIsNone(self.c.status()["now"]["sent"])
+        self.assertAlmostEqual(self.c._wait_timeout(), .05)
+        self.advance(1)
+        self.assertEqual(len(self.client.sent), 2)
+        self.client.receipt.ready = True
+        self.advance(.1)
+        self.assertEqual(self.c.status()["now"]["sent"]["up"], {"ct": 250})
+        self.advance(50)
+        self.assertEqual(len(self.client.sent), 2)
+        self.assertIsNone(self.c._wait_timeout())
+
+    def test_still_stuck_receipts_keep_retrying_while_connected(self):
+        self.c.configure(dict(program="read", duration=0))
+        self.client.receipt.ready = False
+        self.c.start()
+        self.c.tick()
+        for delay in (2, 5, 10, 30, 30):
+            self.advance(delay)
+        self.assertEqual([at for at, topic, _ in self.client.sent if topic == f.TOPICS["up"] + "/set"],
+                         [0, 2, 7, 17, 47, 77])
+        self.assertIsNone(self.c.status()["now"]["sent"])
+        self.assertEqual(len(self.c.still_step["receipts"]), 2)
+        self.client.receipt.ready = True
+        self.c.tick()
+        self.assertIsNotNone(self.c.status()["now"]["sent"])
+        self.assertIsNone(self.c._wait_timeout())
+
+    def test_still_retry_cancellation_and_reconnect_drop_old_receipts(self):
+        for action in ("stop", "foreign", "timer", "shutdown", "disconnect"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                clock = Clock()
+                client = Client(clock)
+                controller = f.Controller(client, directory, clock)
+                client.controller = controller
+                controller.connection(True)
+                controller.configure(dict(program="nightlight", duration=15 if action == "timer" else 0))
+                client.receipt.ready = False
+                controller.start()
+                controller.tick()
+                original_payloads = [payload for _, _, payload in client.sent]
+                client.sent.clear()
+                if action == "stop":
+                    controller.stop("off")
+                elif action == "foreign":
+                    controller.message(f.TOPICS["up"] + "/set", b'{"color_temp":300}')
+                elif action == "timer":
+                    clock.advance(900)
+                elif action == "shutdown":
+                    controller.shutdown()
+                else:
+                    controller.connection(False)
+                client.receipt.ready = True
+                controller.tick()
+                clock.advance(60)
+                controller.tick()
+                self.assertIsNone(controller.status()["now"]["sent"])
+                self.assertIsNone(controller.still_step)
+                self.assertFalse(any(payload in original_payloads for _, _, payload in client.sent))
+                if action == "disconnect":
+                    client.sent.clear()
+                    controller.connection(True)
+                    controller.tick()
+                    self.assertEqual(len(client.sent), 2)
+                    self.assertEqual(controller.status()["now"]["sent"]["up"], {"ct": 500})
+
+    def test_still_settings_change_between_handoffs_discards_partial_snapshot(self):
+        self.c.configure(dict(program="dinner", duration=0))
+        changes = dict(program="nightlight", brightness=10, round=300, offset=180)
+
+        def configure():
+            self.client.hook = None
+            self.c.configure(changes)
+
+        self.client.hook = configure
+        self.c.start()
+        self.c.tick()
+        self.assertIsNone(self.c.status()["now"]["sent"])
+        self.advance(1)
+        snapshot = self.c.status()["now"]["sent"]
+        self.assertEqual(snapshot, dict(up={"ct": 500}, down=f.hs(30, 90), **changes))
+        self.assertEqual([p["brightness"] for p in self.payloads()[-2:]], [25, 25])
+        self.advance(60)
+        self.assertEqual(len(self.client.sent), 4)
+        self.assertEqual(self.c.status()["now"]["sent"], snapshot)
+
+    def test_still_unconfirmed_snapshot_cannot_replace_new_settings(self):
+        self.c.configure(dict(program="dinner", duration=0))
+        old_receipt = self.client.receipt
+        old_receipt.ready = False
+        self.c.start()
+        self.c.tick()
+        self.c.configure(dict(program="read", brightness=37))
+        self.client.receipt = Receipt()
+        self.advance(1)
+        snapshot = self.c.status()["now"]["sent"]
+        self.assertEqual(snapshot, dict(up={"ct": 250}, down={"ct": 250}, program="read",
+                                        round=48, brightness=37, offset=0))
+        old_receipt.ready = True
+        self.advance(60)
+        self.assertEqual(self.c.status()["now"]["sent"], snapshot)
+        self.assertEqual(len(self.client.sent), 4)
 
     def test_swing_ct_multiple_stops_and_ring_unwrapped_hues(self):
         scene = dict(f.PROGRAM_BY_ID["sea"], id="fixture", colours=[{"ct": 153}, {"ct": 300}, {"ct": 500}])

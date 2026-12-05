@@ -336,6 +336,14 @@
         outline: 2px solid var(--focus);
         outline-offset: 2px;
       }
+      .opt input:disabled {
+        cursor: not-allowed;
+      }
+      .opt input:disabled + span,
+      .range:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
       .prog > span {
         flex-direction: column;
         align-items: stretch;
@@ -602,17 +610,18 @@
           </fieldset>
           <div>
             <label class="lab" for="r-round">Tempo <span class="val" id="o-round" aria-hidden="true"></span></label>
-            <input class="range" id="r-round" type="range" min="0" max="100" step="1" />
+            <input class="range" id="r-round" type="range" min="0" max="100" step="1" aria-describedby="still-note" />
             <div class="ends"><span>ruhig</span><span>schnell</span></div>
           </div>
           <div>
             <label class="lab" for="r-bri">Helligkeit <span class="val" id="o-bri" aria-hidden="true"></span></label>
             <input class="range" id="r-bri" type="range" min="5" max="100" step="1" />
           </div>
-          <fieldset>
+          <fieldset aria-describedby="still-note">
             <legend class="lab">Farben oben und unten</legend>
             <div class="row3" id="offs"></div>
           </fieldset>
+          <p id="still-note" hidden>Dieses Programm steht still. Tempo und Farbversatz sind deaktiviert.</p>
           <fieldset>
             <legend class="lab">Endet nach</legend>
             <div class="row3" id="durs"></div>
@@ -753,7 +762,7 @@
               .sort((a, b) => Number(inSeason(b, today)) - Number(inSeason(a, today)));
             const holder = document.createElement("div");
             options(holder, "program", choices.map((p) => ({
-              value: p.id, text: p.name + (inSeason(p, today) ? " · In Saison" : ""), strip: strip(p),
+              value: p.id, text: p.names.de + (inSeason(p, today) ? " · In Saison" : ""), strip: strip(p),
             })), "prog");
             box.append(...holder.children);
           }
@@ -838,7 +847,14 @@
 
         function change(key, value, now) {
           if (!status) return;
-          dirty.set(key, { value: value, version: ++version });
+          const changes = { [key]: value };
+          if (key === "program") {
+            const scene = status.programs.find((p) => p.id === value);
+            changes.brightness = scene.bri;
+            if (scene.tempo !== null) changes.round = scene.tempo;
+          }
+          for (const [field, next] of Object.entries(changes))
+            dirty.set(field, { value: next, version: ++version });
           render();
           clearTimeout(sendTimer);
           sendTimer = setTimeout(save, now ? 0 : 350);
@@ -1016,7 +1032,7 @@
             say("st1", "Endzeit erreicht");
             say("st2", "Wird aktualisiert");
           } else if (running) {
-            const name = status.programs.find((p) => p.id === status.settings.program).name;
+            const name = status.programs.find((p) => p.id === status.settings.program).names.de;
             say("st1", broker ? name + " läuft" : name + " wartet auf den Broker");
             say(
               "st2",
@@ -1037,6 +1053,10 @@
           check("offset", setting("offset"));
           check("duration", setting("duration"));
           check("end", setting("end"));
+          const still = status.programs.find((p) => p.id === setting("program")).kind === "still";
+          $("r-round").disabled = still;
+          for (const input of document.getElementsByName("offset")) input.disabled = still;
+          $("still-note").hidden = !still;
           const round = setting("round");
           const bri = setting("brightness");
           slider("r-round", toSlider(round));

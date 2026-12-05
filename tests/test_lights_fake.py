@@ -252,7 +252,16 @@ class Outcomes(Requests):
         self.assertTrue(real.valid_programs(result["programs"]))
         self.assertEqual(len(result["programs"]), 31)
         for program in result["programs"]:
+            self.assertEqual(set(program), {"id", "names", "group", "kind", "colours", "tempo", "bri", "season"})
+            self.assertEqual(set(program["names"]), {"en", "de"})
+            for name in program["names"].values():
+                self.assertIsInstance(name, str)
+                self.assertTrue(1 <= len(name) <= 32)
+                self.assertFalse(any(ord(c) < 32 or ord(c) == 127 for c in name))
             self.assertEqual(self.farbspiel("/api/settings", {"program": program["id"]})[0], 200)
+        names = {p["id"]: p["names"] for p in result["programs"]}
+        self.assertEqual(names["cosy"], {"en": "Cosy", "de": "Gemütlich"})
+        self.assertEqual(names["christmas"], {"en": "Christmas", "de": "Weihnachten"})
         for invalid in ("unknown", "", True, 1):
             self.assertEqual(self.farbspiel("/api/settings", {"program": invalid})[0], 400)
         self.assertIsNone(self.farbspiel("/api/settings", {"program": "relax", "round": 8, "offset": 180})[1]["now"]["interval"])
