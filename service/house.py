@@ -23,11 +23,17 @@ Integration contract:
   Every layout/recipe/mapping/settings repaint of an owned member MUST use replan
   instead of a bare generation bump. Apply settings/phase continuity with the
   shared evaluator first, under this lock; replan preserves the captured timer.
-* Inject the controller lock, live Playback objects, monotonic clock and a bounded
-  authoritative guard callback. A callback may refuse with a fixed AdapterError;
-  it owns the request's shared <=2s read budget across every call/replan, and must
-  not log raw data, select fallback after dispatch or steal an owner. Every
-  superseding engine intent advances Playback.generation under that same lock.
+* Inject the controller lock, live Playback objects, monotonic clock and pure
+  read_guard(light, at=Moment). It only snapshots a verified ordered background
+  GuardObservation; it MUST NOT do I/O or wait for rate permits. Refresh at <=1s
+  outside the controller lock; house refuses observations older than 2s. The
+  transport still performs its authoritative serialized dispatch recheck outside
+  snapshot locks. Request reads share the original <=2s total budget; background
+  dispatch/replan work gets one new <=2s budget, shared by every retry.
+* A superseding member repaint advances generation through replan. Before any
+  other engine invalidation report failed(intent, "ambiguous-command"), ended(),
+  or detach(), as appropriate, under the same lock. Quarantine/cancellation stay
+  atomic with that report; no old house callback may cancel independent work.
 
 This module does not activate v3 HTTP, implement a second engine or write storage.
 """
@@ -35,6 +41,7 @@ This module does not activate v3 HTTP, implement a second engine or write storag
 from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_EVEN
+from enum import Enum
 import json
 import math
 import re
@@ -48,6 +55,33 @@ MAX_REVISION = 9007199254740991
 SAFETY = frozenset(("device-unreachable", "syncing", "sync-unknown", "cache-stale",
                     "not-paired", "needs-secret", "unsupported", "ambiguous-command",
                     "ha-unbound", "size-limit"))
+BACKGROUND_BUDGET = 2.0
+
+
+@dataclass(frozen=True)
+class GuardObservation:
+    """Immutable, verified guard snapshot, published in order by its owner.
+
+    `at` is the successful observation time, never the time this is read.
+    A missing event cannot renew it. Route/binding changes invalidate the owner's
+    snapshot; `route` also fences a snapshot from the previous selected route.
+    """
+    at: Moment
+    route: str
+    reason: str | None = None
+    ordered: bool = True
+
+
+class DispatchDecision(Enum):
+    READY = "ready"
+    REPLAN_QUEUED = "replan-queued"
+    NOT_MEMBER = "not-member"
+    DEFERRED = "deferred"
+    SKIPPED = "skipped"
+
+    def __bool__(self):
+        # Existing boolean gates remain safe: only READY permits dispatch.
+        return self is DispatchDecision.READY
 
 
 def identifier(value):
@@ -317,9 +351,9 @@ class PublicationResult:
 
 class House:
     def __init__(self, registry, playbacks, read_library: Callable[[], LibraryView], *,
-                 clock, guard=None, lock=None, run_id=None, read_layout=None):
+                 clock, read_guard=None, lock=None, run_id=None, read_layout=None):
         self.registry, self.playbacks, self.read_library = registry, playbacks, read_library
-        self.clock, self.guard = clock, guard
+        self.clock, self.read_guard = clock, read_guard
         if read_layout is None and any(entry.config.adapter.adapter == "hue" for entry in registry):
             raise AdapterError("bad-request")  # an overlay-aware reader is mandatory for Hue
         self.read_layout = read_layout or (lambda light, *, at: registry.get(light).adapter.read_layout(at=at))
@@ -333,6 +367,31 @@ class House:
     def _deadline(self, deadline):
         if self.clock().mono >= deadline:
             raise AdapterError("deadline-exceeded")
+
+    def _background_deadline(self, deadline):
+        cap = self.clock().mono + BACKGROUND_BUDGET
+        return cap if deadline is None else min(deadline, cap)
+
+    def _check_guard(self, light, route, at):
+        """Bounded snapshot work only; read_guard never reads the transport."""
+        if self.read_guard is None:
+            if self.registry.get(light).config.adapter.adapter == "hue":
+                raise AdapterError("sync-unknown")
+            return
+        try:
+            observation = self.read_guard(light, at=at)
+        except AdapterError:
+            raise
+        except Exception:
+            raise AdapterError("internal") from None
+        if (not isinstance(observation, GuardObservation) or observation.ordered is not True
+                or not isinstance(observation.at, Moment) or observation.route != route
+                or not 0 <= at.mono - observation.at.mono <= 2):
+            raise AdapterError("sync-unknown")
+        if observation.reason is not None:
+            if observation.reason not in SAFETY:
+                raise AdapterError("sync-unknown")
+            raise AdapterError(observation.reason)
 
     def _owned(self, light):
         member = self.members.get(light)
@@ -380,7 +439,7 @@ class House:
                 state, reason = "detached", "user"
         return dict(light=light, state=state, reason=reason)
 
-    def _preflight(self, light, target, look, at, deadline, *, check_guard=True):
+    def _preflight(self, light, target, look, at, deadline):
         self._deadline(deadline)
         entry = self.registry.require_control(light)
         adapter = entry.adapter
@@ -420,15 +479,7 @@ class House:
                 if not caps.spatial:
                     raise AdapterError("unsupported")
                 layout_revision = layout.revision
-        if entry.config.adapter.adapter == "hue" and self.guard is None:
-            raise AdapterError("sync-unknown")  # cached truth is never claim proof
-        if self.guard is not None and check_guard:
-            try:
-                self.guard(light, deepcopy(target), look, at, deadline)
-            except AdapterError:
-                raise
-            except Exception:
-                raise AdapterError("internal") from None
+        self._check_guard(light, truth.connection["active"], at)
         self._deadline(deadline)
         return truth.connection["active"], layout_revision
 
@@ -539,12 +590,12 @@ class House:
                 if (current.revision != library.revision or current.participation != library.participation
                         or stamp != (self.run, tuple((light, self.playbacks[light].generation) for light in self.ids))):
                     continue
-                # Guards may consume time. Start timers at acceptance, and recheck
-                # passive cache/health ages at that time without a further read.
+                # Snapshot passes may cross a freshness boundary. Start timers
+                # at acceptance and recheck ages without refreshing anything.
                 at = self.clock()
                 for light, (target, route) in tuple(accepted.items()):
                     try:
-                        if self._preflight(light, target, None, at, deadline, check_guard=False) != route:
+                        if self._preflight(light, target, None, at, deadline) != route:
                             raise AdapterError("device-unreachable")
                     except AdapterError as error:
                         accepted.pop(light)
@@ -660,7 +711,7 @@ class House:
                         route, layout_revision = self._preflight(edit.light, target, None, at, deadline)
                 at = self.clock()
                 if target is not None or look is not None:
-                    if self._preflight(edit.light, target, look, at, deadline, check_guard=False) != (route, layout_revision):
+                    if self._preflight(edit.light, target, look, at, deadline) != (route, layout_revision):
                         raise AdapterError("cache-stale")
                 return ParticipationPublication(edit, self.run, generation, at,
                                                 deepcopy(target), look, colour, route, layout_revision)
@@ -785,7 +836,7 @@ class House:
         return {"layout-size-limit": "size-limit", "mqtt-disconnected": "device-unreachable"}.get(
             word, word if word in SAFETY else "cache-stale")
 
-    def replan(self, light, *, deadline):
+    def replan(self, light, *, deadline=None):
         """Queue current-phase replacement work for a still-owned member.
 
         The engine applies accepted settings/tempo changes with its shared phase
@@ -793,7 +844,15 @@ class House:
         This hook reads the committed target/effective layout, rechecks safety,
         fences old batches and retags ownership. Run identity, start/end times,
         chosen colour and last_end survive. It never adopts independent work.
+        Omit deadline for a new background budget of <=2s; an explicit deadline
+        can only shorten it. Retries share it. Expiry defers without cancelling
+        playback or relabelling a healthy cache; the engine reschedules the work.
         """
+        budget_error = None
+        try:
+            deadline = self._background_deadline(deadline)
+        except Exception as error:
+            budget_error = error
         with self.lock:
             if not self._owned(light):
                 return False
@@ -801,6 +860,8 @@ class House:
             stamp = self.run, playback.generation
             at = None
             try:
+                if budget_error is not None:
+                    raise budget_error
                 for _ in range(16):
                     if (self.run, playback.generation) != stamp or not self._owned(light):
                         return False
@@ -809,20 +870,33 @@ class House:
                     library = deepcopy(self.read_library())
                     participating = library.participation.get(light, False)
                     target = self._effective(library, self.program, light) if self.program in library.visible else None
-                    if not participating or target is None:
-                        self._cancel(light, at, "detached", "user" if participating else "opt-out")
+                    if not participating:
+                        look = playback.settings["end"]
+                        colour = deepcopy(playback.chosen_colour) if look == "default" else None
+                        route, _ = self._preflight(light, None, look, at, deadline)
+                        # A snapshot accessor may expose a newer committed view.
+                        if (self.run, playback.generation) != stamp or not self._owned(light):
+                            return False
+                        if self.read_library() != library:
+                            continue
+                        self._cancel(light, self.clock(), "detached", "opt-out", look=look,
+                                     colour=colour, route=route)
+                        return False
+                    if target is None:
+                        self._cancel(light, at, "detached", "user")
                         return False
                     route, layout_revision = self._preflight(light, target, None, at, deadline)
                     if (self.run, playback.generation) != stamp or not self._owned(light):
                         return False
                     at = self.clock()
-                    if self._preflight(light, target, None, at, deadline, check_guard=False) != (route, layout_revision):
+                    if self._preflight(light, target, None, at, deadline) != (route, layout_revision):
                         continue  # still-ready layout/route changed during the guard
                     if (self.run, playback.generation) != stamp or not self._owned(light):
                         return False
                     current = self.read_library()
                     if (current.revision != library.revision or current.participation != library.participation
-                            or current.targets != library.targets or current.roots != library.roots):
+                            or current.targets != library.targets or current.roots != library.roots
+                            or current.visible != library.visible):
                         continue
                     phase = playback.phase_now(at)
                     intent = Intent(light, playback.generation + 1, self.run, "replan", route, at, phase,
@@ -835,6 +909,8 @@ class House:
                     return True
                 raise AdapterError("deadline-exceeded")
             except Exception as error:
+                if isinstance(error, AdapterError) and error.word == "deadline-exceeded":
+                    return False
                 if (self.run, playback.generation) == stamp and self._owned(light):
                     reason = self._runtime_reason(error)
                     if at is not None:
@@ -845,30 +921,47 @@ class House:
                         self.members[light] = ("failed", reason, playback.generation)
                 return False
 
-    def dispatch_ready(self, intent, *, deadline):
-        """Rate-queue gate; old intents are dropped without touching the device."""
+    def dispatch_ready(self, intent, *, deadline=None):
+        """Only READY is truthy. No decision touches the device.
+
+        REPLAN_QUEUED owns a replacement; NOT_MEMBER means the engine must repaint
+        independent work itself. DEFERRED keeps ownership but needs rescheduling
+        with a new background budget. Never reuse an expired HTTP deadline.
+        """
+        budget_error = None
+        try:
+            deadline = self._background_deadline(deadline)
+        except Exception as error:
+            budget_error = error
         with self.lock:
             playback = self.playbacks[intent.light]
             if playback.generation != intent.generation:
-                return False
+                return DispatchDecision.SKIPPED
             owned = self._owned(intent.light)
             try:
+                if budget_error is not None:
+                    raise budget_error
                 route, layout_revision = self._preflight(intent.light, intent.target, intent.look, self.clock(), deadline)
-                # The authoritative guard may consume time or publish a newer
-                # cache. Pin the passive result at dispatch, not before it.
+                # Pin the complete passive result immediately before dispatch.
                 route, layout_revision = self._preflight(intent.light, intent.target, intent.look,
-                                                         self.clock(), deadline, check_guard=False)
+                                                         self.clock(), deadline)
                 if playback.generation != intent.generation or owned and not self._owned(intent.light):
-                    return False
+                    return DispatchDecision.SKIPPED
                 if route != intent.route:
                     raise AdapterError("device-unreachable")
                 if layout_revision != intent.layout_revision:
-                    self.replan(intent.light, deadline=deadline)
-                    return False
+                    if not self._owned(intent.light):
+                        return DispatchDecision.NOT_MEMBER
+                    if self.replan(intent.light, deadline=deadline):
+                        return DispatchDecision.REPLAN_QUEUED
+                    return (DispatchDecision.DEFERRED if self._owned(intent.light)
+                            else DispatchDecision.SKIPPED)
             except Exception as error:
+                if isinstance(error, AdapterError) and error.word == "deadline-exceeded":
+                    return DispatchDecision.DEFERRED
                 self.failed(intent, self._runtime_reason(error))
-                return False
-            return True
+                return DispatchDecision.SKIPPED
+            return DispatchDecision.READY
 
     def take_intents(self):
         with self.lock:

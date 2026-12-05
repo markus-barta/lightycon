@@ -164,25 +164,64 @@ operation counters and HTTP routing are integration work, not claimed here.
 TODO hooks in `service/lights.py` identify the house/overlay integration points.
 
 For house members the engine MUST route every layout, recipe, mapping and
-settings repaint through `House.replan(light, deadline=shared_deadline)` under
-the controller lock, instead of advancing the generation itself. Apply accepted
+settings repaint through `House.replan(light)` instead of advancing the
+generation itself. Apply accepted
 settings changes and checkpoint phase with the shared evaluator before changing
-tempo. Replan reads the committed effective target/layout, rechecks membership
-and guards, advances generation and queues an `Intent(operation="replan")` at
+tempo, in the same bounded controller commit as replan. Replan reads the committed
+effective target/layout, rechecks membership and the cached guard snapshot,
+advances generation and queues an `Intent(operation="replan")` at
 the current phase. Consume it through the same evaluator/rate queues as Start;
 keep the existing run, start time and timer deadline. `dispatch_ready` drops an
 obsolete layout batch and invokes this hook for a still-owned member. A true
-return from `replan` means replacement work was queued, never device dispatch;
-`dispatch_ready` returns false for the obsolete batch. Fence old
+return from `replan` means replacement work was queued, never device dispatch.
+`dispatch_ready` returns a `DispatchDecision`: only `READY` is truthy;
+`REPLAN_QUEUED` means replacement work is queued, while `NOT_MEMBER` means the
+obsolete light now runs independently and the engine must repaint it through
+its own path. `SKIPPED` fences obsolete/refused work. `DEFERRED` keeps ownership
+and requires rescheduling under a new background budget. Fence old
 callbacks and completions, and retain the adapter's separate physical-membership
 and device-revision checks; replan grants no newly discovered output ownership.
+
+`read_guard(light, at=Moment)` is a **pure snapshot accessor**, replacing the old
+authoritative-read callback. It returns an immutable `GuardObservation` with the
+successful observation time, selected route, ordered-continuity flag and optional
+fixed safety reason. It MUST NOT perform network I/O, refresh data or wait for a
+rate permit, including Start acceptance, Stop, dispatch, every replan retry and
+participation staging/final preparation. The background owner maintains verified
+ordered observations at intervals <=1s, invalidates them on route/binding or event
+continuity changes, and never renews a timestamp on a passive read. House checks
+age <=2s inclusive, order and route; absent, stale, future, unordered or wrong-route
+observations give `sync-unknown`. The engine/transport's authoritative serialized
+dispatch recheck still occurs outside controller/cache locks, under its transport
+permit, followed by generation/route/ownership revalidation (shared rule §6).
+
+HTTP preflight shares its original total <=2s authoritative-read window, including
+all replans/retries. Background `replan`/`dispatch_ready` work started later gets
+one budget of at most 2s from invocation, including lock waits. Omit `deadline`
+for that new budget; an explicit monotonic deadline only shortens the cap. A
+dispatch-triggered replan and every retry share the same absolute deadline. An
+expired deadline defers work without stopping a member or reporting `cache-stale`;
+the engine reschedules with a new budget, coalescing obsolete frames. Never pass
+an originating HTTP deadline to work scheduled minutes later. Genuine guard/cache
+expiry retains its normal safety refusal. A missed committed opt-out discovered
+by replan captures the member's then-look and chosen default colour, checks safety
+and queues that look as Stop does; target removal/hide remains no-look detachment.
+
+On an uncertain write, the engine MUST atomically report the member through
+`House.failed(intent, "ambiguous-command")` **before** any engine-side generation
+invalidation, while quarantining/cancelling as shared rule §2 requires. Report
+ordinary timer/user/foreign ends through `ended()` before invalidation, or call
+`detach()` before independent playback supersedes it. These hooks fence house
+work; bare generation bumps must not erase the member's failure/end reason.
+Neither a replan nor clearing quarantine authorizes replay or automatic recovery.
 
 House spatial refusals map `orientation-unconfirmed` and `invalid-layout` to
 `unsupported`: these need explicit configuration/overlay repair. Absent/expired
 required data stays `cache-stale`; oversize spatial data stays `size-limit`.
 Native effects and end looks keep their ordinary rules without a layout.
 For participation writes, hold the controller lock across final preparation,
-committed-view swap and publication. Same-generation opt-outs use the initial
+committed-view swap and publication; final preparation checks only cached
+observations, never transport reads or waits. Same-generation opt-outs use the initial
 staged end look/colour. If disk I/O crossed a new run, final preparation stages
 that member's current look/colour before its guard; publication consumes only
 that capture. Preparation failures after durability return a repair/safety plan,
