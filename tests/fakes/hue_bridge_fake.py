@@ -10,8 +10,6 @@ from dataclasses import dataclass
 import io
 from pathlib import Path
 import ssl
-import subprocess
-import tempfile
 
 from service.adapters.base import AdapterConfig, AdapterError
 from service.adapters.hue import ClipReply, HueAdapter, HueBinding, HueBridge, HueElement, HueHTTPS
@@ -269,9 +267,9 @@ def make_hue(clock=None, listed_only=False, *, authorized=True, reviewed=True, s
 class HueTLSFake:
     """Real verified TLS + HTTP framing over an in-memory wire, no sockets.
 
-    Keys stay in a private temporary directory and are never captured/printed.
+    Committed public test-only credentials are never trusted in production.
     The configured address must be loopback. No network or production material.
-    OpenSSL is required: verification tests must fail rather than skip silently.
+    Runtime uses Python ssl only; certificate generation is not a test dependency.
     """
 
     bridge_id = "020000fffe000001"
@@ -282,35 +280,14 @@ class HueTLSFake:
         self.content_type = "application/json"
         self.chunked = False
         self.server_names = []
+        self.before_read = None
 
     def __enter__(self):
-        self._directory = tempfile.TemporaryDirectory(prefix="hue-tls-fake-")
-        root = Path(self._directory.name)
-        (root / "ca.cnf").write_text(
-            "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ca\n"
-            "[dn]\nCN=Synthetic test CA\n[ca]\nbasicConstraints=critical,CA:TRUE\n"
-            "keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n")
-        (root / "leaf.cnf").write_text(
-            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
-            "extendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
-        commands = [
-            ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve",
-             "-nodes", "-sha256", "-days", "1", "-config", "ca.cnf", "-keyout", "ca.key", "-out", "ca.pem"],
-            ["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve",
-             "-nodes", "-subj", "/CN=" + self.bridge_id, "-keyout", "leaf.key", "-out", "leaf.csr"],
-            ["x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-             "-set_serial", "2", "-days", "1", "-sha256", "-extfile", "leaf.cnf", "-out", "leaf.pem"],
-        ]
-        for arguments in commands:
-            result = subprocess.run(["openssl", *arguments], cwd=root, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=10)
-            if result.returncode:
-                self._directory.cleanup()
-                raise AssertionError("synthetic TLS certificate generation failed")
+        root = Path(__file__).parents[1] / "fixtures" / "hue-test-only"
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.context.load_verify_locations(cafile=str(root / "ca.pem"))
         server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        server_context.load_cert_chain(str(root / "leaf.pem"), str(root / "leaf.key"))
+        server_context.load_cert_chain(str(root / "server.pem"), str(root / "server-key.pem"))
         server_context.set_servername_callback(lambda sock, name, ctx: self.server_names.append(name))
         self._server_context = server_context
         self.endpoint = "https://127.0.0.1:443"
@@ -320,19 +297,25 @@ class HueTLSFake:
         """Exercise production connect()/request()/HTTPResponse through real TLS.
 
         Only TCP creation and SSL socket plumbing are substituted. The real SSL
-        context verifies our generated CA/CN and negotiates actual TLS records.
+        context verifies the synthetic CA/CN and negotiates actual TLS records.
         No authorization header or request body is retained in this fake.
         """
         create = transport._connection
         fake = self
 
         class Wire:
+            closed = False
+            options = None
+            def fileno(self):
+                return -1 if self.closed else 99
             def settimeout(self, value):
                 pass
             def setsockopt(self, *args):
-                pass
+                self.options = args[-1]
+            def getsockopt(self, *args):
+                return self.options
             def close(self):
-                pass
+                self.closed = True
 
         class TLSReader(io.RawIOBase):
             def __init__(self, client):
@@ -340,6 +323,8 @@ class HueTLSFake:
             def readable(self):
                 return True
             def readinto(self, target):
+                if fake.before_read is not None:
+                    fake.before_read()
                 data = self.client.read(len(target))
                 target[:len(data)] = data
                 return len(data)
@@ -428,4 +413,4 @@ class HueTLSFake:
         return transport
 
     def __exit__(self, *args):
-        self._directory.cleanup()
+        pass

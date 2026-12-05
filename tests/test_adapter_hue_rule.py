@@ -326,7 +326,7 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
             return original(method, path, *args, **kwargs)
         self.fake.request = slow_guard
         arrival = self.clock().mono
-        self.assertRefused("sync-unknown", lambda: self.adapter.set_power(True))
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(True))
         self.assertLess(self.clock().mono - arrival, 3)
         self.assertLess(len(self.fake.commands), 3)
         self.assertFalse(self.adapter.observe().ambiguous)
@@ -358,9 +358,12 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
         # success cannot steal its capacity and renew its health by implication.
         with self.bridge._io_lock:
             self.assertRefused("deadline-exceeded", lambda: self.bridge._read("light", self.clock().mono + 2))
-        self.assertRefused("device-unreachable", lambda: self.adapter.set_power(True))
-        self.reconcile()
+        reads = []
+        self.fake.before_request = lambda method, path: reads.append((method, path))
         self.adapter.set_power(True)
+        first_write = next(i for i, (method, _) in enumerate(reads) if method == "PUT")
+        self.assertTrue(any(path.endswith("/light") for _, path in reads[:first_write]))
+        self.assertNotIn("current", self.bridge._pending_observations)
 
     def test_controller_cancellation_is_explicit_and_never_under_cache_lock(self):
         outcomes, locked = [], []
@@ -400,10 +403,13 @@ class HueSharedRuleTests(ErrorAssertions, unittest.TestCase):
             light["on"]["on"] = True
         original = self.adapter._record_support
         def newer_write(lights, **kwargs):
+            self.adapter._record_support = original  # one controlled completion race
             self.adapter.set_power(False)
+            self.adapter._observe_lights(self.clock().mono + 3, tickets={})
             return original(lights, **kwargs)
         self.adapter._record_support = newer_write
         self.reconcile()
+        self.assertEqual(len(self.fake.commands), 3)
         self.assertTrue(all(not state["on"] for state in self.adapter.observed_state))
 
     def test_collection_read_invalidates_only_the_missing_members_area(self):

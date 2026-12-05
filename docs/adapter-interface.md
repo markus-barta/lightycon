@@ -282,10 +282,14 @@ Signify public root certificates from the [vendor HTTPS guidance](https://develo
 using the [OpenHue public mirror](https://github.com/openhue/openhue-go/blob/main/certs.go).
 No system CA or verification-disabled fallback is used. A private injected
 context must retain `CERT_REQUIRED` and hostname checking; tests trust only a
-disposable generated CA. TLS failures refuse `device-unreachable` before any
-write. Construction with no identity remains inert and cannot connect. Share
+committed public test-only CA and server credentials. Runtime tests use Python
+`ssl` and do not invoke the OpenSSL CLI. TLS failures refuse
+`device-unreachable` before any write. Construction with no identity remains inert and cannot connect. Share
 one `HueBridge` per physical bridge; duplicate live transport/bridge identities
-are refused so guard, credential custody and rate budgets cannot split.
+are refused so guard, credential custody and rate budgets cannot split. For
+in-process reconfiguration call `bridge.close()` first: it refuses active I/O
+or drains, cancels local work without a remote release, persists recovery and
+makes old adapters inert before retiring the registry entry.
 
 `apply_colours(..., deadline=...)` and `set_power(..., deadline=...)` accept an
 absolute monotonic deadline. The HTTP controller must pass complete request
@@ -297,16 +301,21 @@ Expiry fences late acceptance, including frame serialization. The cache lock
 covers bounded snapshot/commit work, never network I/O, rate waits or controller
 callbacks. Each physical request uses a separate capacity-one permit, released
 between batch components; stream sends use that permit too. Non-preemptible
-mutations are bounded to one second. A skipped guard/current read reserves the
-next opportunity before dependent writes; it neither changes successful times
-nor ages a good layout. Health/current and layout failures affect their own
+mutations are bounded to one second. Permit waiters are bounded by the original
+deadline, outside snapshot locks;
+scheduled observations have FIFO priority over controls. A skipped guard/current
+read stays due and reserves the next opportunity before dependent writes; a
+control may service that observation within its own deadline. A local scheduling
+refusal is `deadline-exceeded`, never `sync-unknown` or a health failure. It
+neither changes successful times nor ages a good layout. Health/current and layout
+failures affect their own
 surfaces; a missing bound member, revoked authority, takeover or guard failure
 cancels immediately. There is no two-failure offline threshold. Health still
 expires after thirty seconds without a successful observation.
 
 `HueDispatch` and `HueCommandError.dispatch` explicitly report `not-sent`,
 `accepted`, `definitely-rejected`, `known-partial-result` or `uncertain`, component
-counts, cancellation and a value-free epoch. `adapter.dispatch_outcome` retains
+counts, cancellation, dispatch serial and a value-free epoch. `adapter.dispatch_outcome` retains
 the last operation result without changing public frame envelopes. The injected
 bounded `on_cancel(outcome)` callback lets the controller invalidate its own
 generation and discard unsent work; it runs outside the cache lock. The controller
@@ -338,7 +347,49 @@ never an unbudgeted network request. `HueHTTPS` supplies no such proof for an
 unresolved timed-out request: unsupported ordering evidence stays quarantined.
 The synchronous in-memory fake supplies a fence solely for its own model.
 
-| Uncertain command | Required observations after completion proof | Unobservable / evidence limit |
+Contract §11 A7 also enables the named Hue availability relaxation, independently
+of proof-based clearance. A timed-out CLIP PUT keeps its connection and one-request
+capacity until a validated reply or D = caller deadline + 30 seconds. Late replies
+are classified by `_write_class`, independently of the cancelled generation, and
+reported in bounded `late_results`; they never publish a frame or clear an epoch
+alone. The transport sets and verifies `SO_LINGER(1,0)` before TLS, closes response
+and file wrappers plus the original descriptor, verifies closure, and never reuses
+a connection. Direct `http.client` transport has no proxy, redirect or retry path.
+Early EOF or malformed replies cannot shorten D. A caller timeout before any
+byte is sent atomically prevents later background transmission and remains
+`not-sent`. Only verified closure after the applicable drain allowance starts
+S = 5 seconds; then a complete evidence-row read
+started after S may clear the matching epoch, recorded as `cleared by relaxation`.
+An unverified close cannot start S. Unreviewed stream completion remains ineligible
+for relaxation; it still needs the reviewed stream fence and ownership evidence.
+
+Production construction injects `HueRecoveryJournal` through `HueBridge(recovery=...)`
+with an existing owned 0700 private directory. Records are 0600, no-follow regular
+files, keyed by physical outputs, with file fsync, atomic replacement and directory
+fsync. Lifetime file locks cover each physical output even across changed
+groupings. A new grouping cannot hide an overlapping unresolved record. They contain converted nonsecret work, binding fingerprints, dispatch serials,
+epochs, cancellation/recovery state and diagnostic monitoring, never credentials,
+endpoints or raw replies. Every mutation is marked durably before transport entry.
+Without a journal production dispatch refuses `persistence-failed`. A missing new
+record represents an unused output; malformed state or a torn pending replacement
+is quarantined and requires review. Unretired work is quarantined on startup. A
+previously persisted verified closure starts a new five-second window; an open or
+unattested pre-crash dispatch stays quarantined until reviewed completion evidence
+exists. No previous process monotonic timestamp is reused. Restart alone is never
+a completion or device-restart barrier. The controller must keep this state with
+the physical outputs across routes and must preserve sole ownership of its state
+directory.
+
+After relaxation, qualifying current reads monitor the cleared converted command
+for ten minutes. A match with that command which contradicts current intent records
+`suspected late-write violation`, cancels local work without a look, re-quarantines
+the output and durably disables its automatic relaxation pending commissioning
+review. Power comparison is exact; bounded Hue scalar/XY comparison uses 0.0001
+(the published conversion precision). Duration and streamed pixels are unobservable;
+no origin or detection latency beyond health cadence is asserted. Diagnostic
+monitoring restarts conservatively for ten minutes after a process restart.
+
+| Uncertain command | Required observations after proof or named window | Unobservable / evidence limit |
 | --- | --- | --- |
 | CLIP light on/off/dimming/colour | Typed on and brightness for every allowed member, matching private owner, and each affected CT/xy field; matching epoch, binding and dispatch serial. | Acknowledgement is not delivery; state does not establish transition completion without the ordering proof. |
 | Claim or release | All member control state plus selected and overlapping configuration, current verified ownership, fresh guard and continuous ordered events. | A configuration read alone cannot establish completion or event continuity. |
@@ -365,12 +416,22 @@ inventory that cannot fit even its minimum REST slots is refused before writing.
 
 Run `pump_events` on the dedicated scheduler event worker. The transport handles
 chunked SSE framing, bounded headers and a rolling sixty-second heartbeat idle
-timeout. Batches retain the iterator/socket; EOF or invalid ordering requests a
-fresh guard read without releasing a still-owned stream. Dispatch is suspended
-while guard authority is unknown. Sparse events/heartbeats never renew complete
+timeout. Batches retain the iterator/socket; EOF, invalid ordering or transport
+loss immediately cancels frames and queued
+work, bumps the generation and notifies the controller without releasing another
+owner. Reconnect and fresh guard reads never resume output. An explicit newly
+accepted Start uses the adapter-internal `apply_colours(..., start=True)` handoff;
+ordinary frame ticks cannot re-arm a cancelled run. The controller must discard
+old waiters when consuming `on_cancel`. Sparse events/heartbeats never renew complete
 guard freshness. Actual foreign ownership cancels immediately. Ordinary
-colour/on/off/metadata events never invalidate layout geometry; topology changes
-require a complete refresh. The TV planner retains its reviewed vectors with a
+colour/on/off/metadata events and non-geometric location fields (including
+`equalization_factor`) never invalidate layout geometry; topology changes
+require a complete refresh. Health observations of off or changed brightness
+cancel a run without restoration. Frames never send compensating REST power or
+brightness writes; an observed off refuses further stream output. The strip ends
+may differ in height by at most 0.01 of the area height, with both ends within that
+tolerance of the lower edge and ordered left to right. The TV planner retains its
+reviewed vectors with a
 TODO to adopt `service/layout_overlay.py` after coordinator integration. Hue's
 closed x/z geometry has no non-zero global rotation or panel `side_source` field;
 contract v3 §11 adds neither to Hue. Complete-answer bounds still apply.

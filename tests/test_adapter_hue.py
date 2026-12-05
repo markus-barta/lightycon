@@ -292,17 +292,21 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(len(self.fake.frames), before)
         self.assertFalse(any(c.kind == "release" for c in self.fake.calls))
 
-    def test_event_loss_suspends_dispatch_without_cancelling_owned_stream(self):
+    def test_event_loss_cancels_and_requires_an_explicit_new_start(self):
         self.start()
         before = self.adapter.read_frame()
         generation = self.adapter._generation
         self.bridge.event_lost()
         self.assertRefused("sync-unknown", self.start)
-        self.assertEqual(self.adapter.read_frame(), before)
-        self.assertEqual(self.adapter._generation, generation)
+        self.assertIsNone(self.adapter.read_frame()["frame"])
+        self.assertGreater(self.adapter._generation, generation)
         self.assertIs(self.bridge._leases[self.adapter.binding.area], self.adapter)
         self.adapter.refresh("current")
         self.assertEqual(self.adapter.truth().state, "ready")
+        self.assertRefused("deadline-exceeded", self.start)
+        self.assertEqual(len(self.fake.frames), 1)
+        self.adapter.apply_colours(frame_for(self.adapter), start=True)
+        self.assertEqual(len(self.fake.frames), 2)
         self.assertFalse(any(c.kind == "release" for c in self.fake.calls))
 
     def test_event_duplicate_and_sparse_update_do_not_fabricate_freshness(self):
@@ -663,7 +667,7 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(failures, [])
         self.assertFalse(worker.is_alive() or reader.is_alive())
 
-    def test_control_io_on_first_area_does_not_park_second_area_guard_poll(self):
+    def test_scheduled_health_waits_and_reserves_capacity_between_control_components(self):
         second = self.second()
         entered, finish, polled = threading.Event(), threading.Event(), threading.Event()
         errors = []
@@ -685,7 +689,10 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         try:
             self.assertTrue(entered.wait(2))
             poll.start()
-            self.assertTrue(polled.wait(2), "background guard was queued behind another area")
+            with self.bridge._permit:
+                self.assertTrue(self.bridge._permit.wait_for(
+                    lambda: any(w[1] for w in self.bridge._waiters), 2))
+            self.assertFalse(polled.is_set())
             self.assertEqual(self.bridge._health, health)
             self.assertEqual(second.read_layout().status, "ready")
         finally:
@@ -693,6 +700,8 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
             worker.join(2)
             poll.join(2)
         self.assertEqual(errors, [])
+        self.assertTrue(polled.is_set())
+        self.assertGreater(second.observe().direct_health, health)
         self.assertEqual(self.fake.max_inflight, 1)
         self.fake.before_request = None
         second.refresh("health")
@@ -887,7 +896,7 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.adapter.set_power(True, colour=dict(ct=153))
         self.assertTrue(all(command.fields["color_temperature"] == dict(mirek=200) for command in self.fake.commands[-3:]))
 
-    def test_sse_batches_reuse_connection_and_eof_reconciles_without_cancel(self):
+    def test_sse_batches_reuse_connection_and_eof_cancels_without_release(self):
         self.adapter.apply_colours(frame_for(self.adapter))
         before, generation = self.adapter.read_frame(), self.adapter._generation
         connections = []
@@ -903,8 +912,8 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.bridge.pump_events(limit=1)  # EOF -> REST collection read
         self.assertTrue(self.adapter.observe().guard_known)
         self.assertFalse(self.bridge._events_healthy)
-        self.assertEqual(self.adapter.read_frame(), before)
-        self.assertEqual(self.adapter._generation, generation)
+        self.assertIsNone(self.adapter.read_frame()["frame"])
+        self.assertGreater(self.adapter._generation, generation)
         self.assertIs(self.bridge._leases[self.fake.binding.area], self.adapter)
         self.assertFalse(any(call.kind == "release" for call in self.fake.calls))
         class BrokenReader:
@@ -917,8 +926,9 @@ class HueRevisionTests(ErrorAssertions, unittest.TestCase):
         self.fake.events.source = lambda **kwargs: BrokenReader()
         self.bridge.pump_events(limit=1)
         self.assertTrue(self.adapter.observe().guard_known)
-        self.assertEqual(self.adapter._generation, generation)
-        self.assertEqual(self.adapter.read_frame(), before)
+        self.assertGreater(self.adapter._generation, generation)
+        self.assertIsNone(self.adapter.read_frame()["frame"])
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame_for(self.adapter)))
 
     def test_duplicate_bridge_objects_cannot_split_ownership_or_budgets(self):
         self.assertRefused("bad-request", lambda: HueBridge(self.fake))
@@ -1284,6 +1294,10 @@ class HueTLSAndFramingTests(ErrorAssertions, unittest.TestCase):
         class Socket:
             def settimeout(self, value):
                 timeouts.append(value)
+            def setsockopt(self, *args):
+                self.linger = args[-1]
+            def getsockopt(self, *args):
+                return self.linger
             def close(self):
                 pass
         class Context:

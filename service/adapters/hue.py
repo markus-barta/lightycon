@@ -12,13 +12,18 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, ROUND_HALF_EVEN
 import colorsys
+import fcntl
 import http.client
 import json
 import ipaddress
 import logging
 import math
+import os
 import re
+import socket
 import ssl
+import stat
+import struct
 import threading
 import time
 import weakref
@@ -153,6 +158,7 @@ class HueDispatch:
     rejected: int = 0
     uncertain: int = 0
     partial: int = 0
+    serial: int = 0
 
 
 class HueCommandError(AdapterError):
@@ -208,7 +214,7 @@ def _write_class(reply, path):
 # Match closed, fixed strings; never put the input or an interpolated field in logs.
 _WARNING_CODES = {
     f"device (light) has communication issues, command (.{field}) may not have effect": "clip-delivery-warning"
-    for field in ("on.on", "dimming.brightness", "color.xy")}
+    for field in ("on.on", "dimming.brightness", "color.xy", "color_temperature.mirek", "dynamics.duration")}
 
 
 def _log_warnings(errors):
@@ -290,6 +296,143 @@ class _DeadlineReader:
         self._raw.close()
 
 
+class HueRecoveryJournal:
+    """Private nonsecret recovery records, atomically durable before send.
+
+    Construction is inert. The operator supplies an existing, owned 0700 state
+    directory; no credentials, endpoint or raw reply is stored. One record is
+    keyed by physical outputs, independently of area/route. Missing records are
+    new outputs; corrupt/unsafe records fail closed. No old monotonic time is
+    loaded: restart recovery always starts a new device-class wait.
+    """
+
+    def __init__(self, directory):
+        self.directory = os.fspath(directory)
+        self._locks = {}
+        self._mutex = threading.Lock()
+
+    def _claim(self, key, directory, outputs=()):
+        if (not re.fullmatch(r"[a-f0-9]{64}", key) or len(outputs) > 256
+                or any(not re.fullmatch(r"[a-f0-9]{64}", o) for o in outputs)):
+            raise ValueError()
+        with self._mutex:
+            if key in self._locks:
+                return
+            held = []
+            try:
+                for name in sorted({key} | {"output-" + o for o in outputs}):
+                    fd = os.open(name + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+                    held.append(fd)
+                    info = os.fstat(fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                        raise ValueError()
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._locks[key] = held
+            except Exception:
+                for fd in held:
+                    os.close(fd)
+                raise
+
+    def close(self, key):
+        with self._mutex:
+            for fd in self._locks.pop(key, ()):
+                os.close(fd)
+
+    @contextmanager
+    def _directory(self):
+        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise ValueError()
+            yield fd
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _read_record(directory, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise ValueError()
+            return _decode(source.read(MAX_RAW_BYTES + 1))
+
+    def load(self, key, *, outputs=()):
+        with self._directory() as directory:
+            self._claim(key, directory, outputs)
+            if outputs:
+                names = [name for name in os.listdir(directory) if re.fullmatch(r"[a-f0-9]{64}\.json", name)]
+                if len(names) > 1024:
+                    raise ValueError()
+                for name in names:
+                    if name == key + ".json":
+                        continue
+                    old = self._read_record(directory, name)
+                    if not isinstance(old, dict) or not isinstance(old.get("outputs"), list):
+                        raise ValueError()
+                    if (set(outputs).intersection(old["outputs"])
+                            and (old.get("pending") or old.get("quarantined") or old.get("disabled") or old.get("monitors"))):
+                        raise ValueError()  # regrouping cannot erase physical-output recovery
+            try:
+                os.stat(key + ".pending", dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError()  # a torn replacement is untrusted recovery state
+            try:
+                return self._read_record(directory, key + ".json")
+            except FileNotFoundError:
+                return None
+
+    def save(self, key, record):
+        raw = canonical_bytes(record)
+        if len(raw) > MAX_RAW_BYTES or not re.fullmatch(r"[a-f0-9]{64}", key):
+            raise ValueError()
+        with self._directory() as directory:
+            self._claim(key, directory, record.get("outputs", ()))
+            name = key + ".pending"
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "wb") as target:
+                    target.write(raw)
+                    target.flush()
+                    os.fsync(target.fileno())
+                os.replace(name, key + ".json", src_dir_fd=directory, dst_dir_fd=directory)
+                os.fsync(directory)
+            except Exception:
+                # A failed durable replacement stays fail-closed. Preserve its
+                # pending file for inspection rather than silently deleting it.
+                raise
+
+
+@dataclass
+class _Exchange:
+    done: threading.Event = field(default_factory=threading.Event)
+    reply: ClipReply | None = None
+    error: str | None = None
+    sent: bool = False
+    closed: bool = False
+    closed_at: float | None = None
+    send_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    cancel_send: bool = False
+
+    def before_send(self):
+        with self.send_lock:
+            if self.cancel_send:
+                raise AdapterError("deadline-exceeded")
+            self.sent = True
+
+
+class _TransportError(AdapterError):
+    def __init__(self, word, exchange):
+        super().__init__(word)
+        self.exchange = exchange
+
+
 class HueHTTPS:
     """Direct HTTPS only; verified TLS, no proxies, redirects or protocol logs.
 
@@ -324,6 +467,8 @@ class HueHTTPS:
         except Exception:
             raise AdapterError("bad-request") from None
         self._load = load_credentials
+        self._exchange_lock = threading.Lock()
+        self._exchange = None
 
     def _key(self):
         try:
@@ -390,14 +535,54 @@ class HueHTTPS:
         class Response(http.client.HTTPResponse):
             def __init__(self, sock, *args, **kwargs):
                 super().__init__(sock, *args, **kwargs)
-                self.fp = _DeadlineReader(self.fp, sock, deadline)
+                self.fp = _DeadlineReader(self.fp, sock, getattr(connection, "_read_deadline", deadline))
+                connection.response_wrapper = self
         connection.response_class = Response
         return connection
 
-    def request(self, method, path, body=None, *, timeout=2, application_key=None):
+    def request(self, method, path, body=None, *, timeout=2, application_key=None,
+                drain_deadline=None):
         if not self._allowed(method, path, body) or not _number(timeout, .000001, 3):
             raise AdapterError("unsupported")
-        connection, write_started = None, False
+        with self._exchange_lock:
+            if self._exchange is not None and not self._exchange.done.is_set():
+                raise AdapterError("deadline-exceeded")
+        # A PUT worker owns the connection from first byte to reply/abort. The
+        # caller returns within its request budget; no read is restarted after a
+        # socket timeout (which would corrupt partial HTTP framing).
+        if method == "PUT":
+            with self._exchange_lock:
+                if self._exchange is not None and not self._exchange.done.is_set():
+                    raise AdapterError("deadline-exceeded")
+                exchange = self._exchange = _Exchange()
+            end = drain_deadline if drain_deadline is not None else time.monotonic() + 3 + 30
+            send_deadline = time.monotonic() + timeout
+            worker = threading.Thread(target=self._perform, args=(method, path, body),
+                                      kwargs=dict(timeout=timeout, application_key=application_key,
+                                                  exchange=exchange, drain_deadline=end,
+                                                  send_deadline=send_deadline), daemon=True)
+            worker.start()
+            if not exchange.done.wait(timeout):
+                with exchange.send_lock:
+                    if not exchange.sent:
+                        # Fence a slow handshake/unscheduled worker atomically
+                        # against its first byte, so a not-sent answer can never
+                        # be followed by background transmission.
+                        exchange.cancel_send = True
+                        raise _TransportError("deadline-exceeded", exchange)
+                raise _TransportError("ambiguous-command", exchange)
+            if exchange.error:
+                raise _TransportError(exchange.error, exchange)
+            return exchange.reply
+        exchange = _Exchange()
+        self._perform(method, path, body, timeout=timeout, application_key=application_key,
+                      exchange=exchange, drain_deadline=None)
+        if exchange.error:
+            raise AdapterError(exchange.error)
+        return exchange.reply
+
+    def _perform(self, method, path, body, *, timeout, application_key, exchange, drain_deadline, send_deadline=None):
+        connection, response = None, None
         try:
             key = application_key if application_key is not None else self._key()
             if path != "/api" and key is None:
@@ -408,10 +593,31 @@ class HueHTTPS:
             payload = None if body is None else canonical_bytes(body)
             if payload is not None:
                 headers["Content-Type"] = "application/json"
-            connection = self._connection(timeout)
+            remaining = timeout if send_deadline is None else min(timeout, send_deadline - time.monotonic())
+            if remaining <= 0:
+                raise AdapterError("deadline-exceeded")
+            connection = self._connection(remaining)
+            if isinstance(connection, _BridgeHTTPSConnection):
+                connection._on_send = exchange.before_send if method == "PUT" else lambda: None
             connection.connect()  # TCP/TLS failures before send are definitive
-            write_started = method == "PUT"
-            connection.request(method, path, payload, headers)
+            if method == "PUT" and not isinstance(connection, _BridgeHTTPSConnection):
+                exchange.before_send()  # no reviewed byte boundary on an injected connection
+            try:
+                connection.request(method, path, payload, headers)
+            except Exception:
+                if method != "PUT" or not getattr(connection, "bytes_started", False):
+                    raise
+                # Do not retry a partially sent request. Keep its one connection
+                # readable through D: a valid bridge refusal may still arrive.
+                exchange.sent = True
+            # Production send() records the boundary immediately before sendall;
+            # partial sendall failures may have delivered bytes. Test transports
+            # without a byte boundary are conservatively considered sent.
+            exchange.sent = method == "PUT" and getattr(connection, "bytes_started", True)
+            if method == "PUT":
+                connection._read_deadline = drain_deadline
+                if getattr(connection, "sock", None) is not None:
+                    connection.sock.settimeout(max(.000001, drain_deadline - time.monotonic()))
             response = connection.getresponse()
             raw = response.read(MAX_RAW_BYTES + 1)
             retry = response.getheader("Retry-After")
@@ -423,20 +629,33 @@ class HueHTTPS:
                 body = _decode(raw) if raw else None
             except AdapterError:
                 body = None  # malformed application semantics remain uncertain for a write
-            return ClipReply(response.status, body, retry)
+            exchange.reply = ClipReply(response.status, body, retry)
         except AdapterError as error:
-            if not write_started:
-                raise AdapterError(error.word) from None
-            raise AdapterError("ambiguous-command") from None
+            exchange.sent |= method == "PUT" and bool(getattr(connection, "bytes_started", False))
+            exchange.error = "ambiguous-command" if exchange.sent else error.word
         except Exception:
             # Never include/chains a URL, header, auth response or raw exception.
-            raise AdapterError("ambiguous-command" if write_started else "device-unreachable") from None
+            exchange.sent |= method == "PUT" and bool(getattr(connection, "bytes_started", False))
+            exchange.error = "ambiguous-command" if exchange.sent else "device-unreachable"
         finally:
             if connection is not None:
                 try:
+                    sock = getattr(connection, "sock", None)
+                    # HTTP/1.0 or Connection: close can detach the connection's
+                    # socket before body reads. Keep the opened descriptor too.
+                    opened = getattr(connection, "opened_socket", sock)
+                    response = response or getattr(connection, "response_wrapper", None)
+                    if response is not None:
+                        response.close()
                     connection.close()
+                    if opened is not None:
+                        opened.close()
+                    exchange.closed = (bool(getattr(connection, "abortive", False))
+                                       and opened is not None and opened.fileno() == -1)
+                    exchange.closed_at = time.monotonic()
                 except Exception:
-                    pass
+                    exchange.closed = False
+            exchange.done.set()
 
     def events(self, *, timeout=2, idle_timeout=60):
         """Long-lived SSE connection with bounded headers and heartbeat idle time.
@@ -496,6 +715,9 @@ class _BridgeHTTPSConnection(http.client.HTTPSConnection):
         super().__init__(*args, **kwargs)
         self._bridge_id, self._deadline = bridge_id, deadline
         self.auto_open = 0
+        self.bytes_started = False
+        self.abortive = False
+        self.opened_socket = None
 
     def connect(self):
         # HTTPConnection.connect performs only TCP here: no proxy/tunnel exists.
@@ -505,11 +727,17 @@ class _BridgeHTTPSConnection(http.client.HTTPSConnection):
         self.timeout = remaining
         http.client.HTTPConnection.connect(self)
         try:
+            linger = struct.pack("ii", 1, 0)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+            self.abortive = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, len(linger)) == linger
+            if not self.abortive:
+                raise OSError()
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError()
             self.sock.settimeout(remaining)
             self.sock = self._context.wrap_socket(self.sock, server_hostname=self._bridge_id)
+            self.opened_socket = self.sock
             if time.monotonic() >= self._deadline:
                 raise TimeoutError()
         except Exception:
@@ -521,6 +749,8 @@ class _BridgeHTTPSConnection(http.client.HTTPSConnection):
         if remaining <= 0:
             raise TimeoutError()
         self.sock.settimeout(remaining)
+        getattr(self, "_on_send", lambda: None)()
+        self.bytes_started = True
         super().send(data)
         if time.monotonic() >= self._deadline:
             raise TimeoutError()
@@ -607,8 +837,13 @@ def _area_geometry(area):
                      members=sorted((dict(service=m["service"], index=m["index"])
                                      for m in c["members"]), key=canonical_bytes))
                 for c in area["channels"]]
+    locations = area.get("locations", {})
+    # Equalization and other rendering metadata do not change coordinates.
+    services = locations.get("service_locations", []) if isinstance(locations, dict) else []
+    geometry = [dict(service=s.get("service"), position=s.get("position"), positions=s.get("positions"))
+                for s in services if isinstance(s, dict)]
     return canonical_bytes(dict(channels=sorted(channels, key=lambda c: c["channel_id"]),
-                                locations=area.get("locations")))
+                                locations=sorted(geometry, key=canonical_bytes)))
 
 
 def tv_path(geometry):
@@ -638,8 +873,9 @@ def tv_path(geometry):
     if (vertices[0][0] != min(p[0] for p in vertices)
             or vertices[-1][0] != max(p[0] for p in vertices)
             or vertices[0][0] >= vertices[-1][0]
-            or vertices[0][1] != max(p[1] for p in vertices)
-            or vertices[-1][1] != vertices[0][1]):
+            or _rounded(max(p[1] for p in vertices) - vertices[0][1]) > .01
+            or _rounded(max(p[1] for p in vertices) - vertices[-1][1]) > .01
+            or _rounded(abs(vertices[-1][1] - vertices[0][1])) > .01):
         raise AdapterError("bad-request")
     lengths = [math.dist(a, b) for a, b in zip(vertices, vertices[1:])]
     bottom = math.dist(vertices[-1], vertices[0])
@@ -780,7 +1016,7 @@ class HueBridge:
     _by_identity = weakref.WeakValueDictionary()
 
     def __init__(self, transport, *, owner="reference", clock=system_clock,
-                 wait=time.sleep, store=None, stream=None):
+                 wait=time.sleep, store=None, stream=None, recovery=None):
         # A second object would split guard/credential/rate ownership. Refuse
         # duplicate production identities (even at a different IP), plus reuse
         # of an injected transport. Registries do not keep bridges alive.
@@ -793,11 +1029,17 @@ class HueBridge:
             if identity is not None:
                 self._by_identity[identity] = self
         self._transport, self._owner = transport, owner
+        self._closed = False
+        self._recovery = recovery
         self.clock, self._wait, self._store, self._stream = clock, wait, store, stream
         self._lock = threading.RLock()
         # Readers only need _lock. This separate, capacity-one I/O lane is
         # acquired per request, never across a multi-light operation.
         self._io_lock = threading.Lock()
+        self._permit = threading.Condition()
+        self._waiters = []
+        self._due_current = set()
+        self._draining = None
         self._next_rest = self._next_light = self._next_claim = self._next_stream = -math.inf
         self._backoff_until, self._failures = -math.inf, 0
         self._paired, self._health, self._checked = False, None, None
@@ -808,6 +1050,43 @@ class HueBridge:
         self._event_reader = None
         self._guard_epoch = 0
         self._pending_observations = set()
+
+    def close(self):
+        """Retire an idle bridge before reconfiguration, including live refs.
+
+        No remote release is attempted. Old adapters become inert; a replacement
+        cannot inherit an unverified lease or split a still-active I/O budget.
+        """
+        if self._closed:
+            return
+        if not self._io_lock.acquire(blocking=False):
+            raise AdapterError("deadline-exceeded")
+        try:
+            if self._draining is not None and not self._draining[2].done.is_set():
+                raise AdapterError("deadline-exceeded")
+            self._cancel_all()
+            for adapter in self._adapters:
+                adapter._save_recovery()
+            if self._event_reader is not None:
+                try:
+                    self._event_reader.close()
+                except Exception:
+                    raise AdapterError("deadline-exceeded") from None
+                self._event_reader = None
+            self._closed = True
+            for adapter in self._adapters:
+                if self._recovery is not None:
+                    self._recovery.close(adapter._recovery_key)
+            self._leases.clear()
+            with self._registry_lock:
+                self._by_transport.pop(self._transport, None)
+                identity = getattr(self._transport, "_bridge_id", None)
+                if identity is not None and self._by_identity.get(identity) is self:
+                    self._by_identity.pop(identity, None)
+        finally:
+            self._io_lock.release()
+        for adapter in self._adapters:
+            self._notify_cancellation(adapter)
 
     @property
     def stream_supported(self):
@@ -849,35 +1128,57 @@ class HueBridge:
 
     @contextmanager
     def _lane(self, deadline, *, observation=None, mutation=False):
-        # Refuse local contention promptly, including background polls. A
-        # control on area A cannot park area B's guard poll behind its batch.
-        if self.clock().mono >= deadline or not self._io_lock.acquire(blocking=False):
-            if observation:
-                with self._lock:
-                    self._pending_observations.add(observation)
-            raise AdapterError("deadline-exceeded")
+        # FIFO within each class. Scheduled observations have priority over
+        # mutations and stay due across skips. No snapshot lock spans a wait.
+        waiter = (object(), observation)
+        wall_deadline = time.monotonic() + max(0, deadline - self.clock().mono)
+        acquired = False
+        with self._permit:
+            self._waiters.append(waiter)
+            self._permit.notify_all()
+            try:
+                while True:
+                    if self._closed:
+                        raise AdapterError("device-unreachable")
+                    remaining = min(deadline - self.clock().mono, wall_deadline - time.monotonic())
+                    if remaining <= 0:
+                        if observation:
+                            self._pending_observations.add(observation)
+                        raise AdapterError("deadline-exceeded")
+                    observations = [w for w in self._waiters if w[1]]
+                    first = observations[0] if observations else self._waiters[0]
+                    draining = self._draining is not None and not self._draining[2].done.is_set()
+                    if first is waiter and not draining and self._io_lock.acquire(blocking=False):
+                        acquired = True
+                        break
+                    self._permit.wait(min(.01, remaining))
+            finally:
+                self._waiters.remove(waiter)
         try:
-            if mutation:
-                with self._lock:
-                    pending = set(self._pending_observations)
-                if pending:
-                    raise AdapterError("sync-unknown" if "guard" in pending else "device-unreachable")
+            if mutation and (self._due_current or self._pending_observations):
+                raise AdapterError("deadline-exceeded")
             yield
         finally:
-            self._io_lock.release()
+            if acquired:
+                self._io_lock.release()
+            with self._permit:
+                self._permit.notify_all()
 
     def register(self, adapter):
-        if adapter.config.credential_owner != self._owner:
+        if self._closed or adapter.config.credential_owner != self._owner:
             raise AdapterError("bad-request")
         outputs = {e.light for e in adapter.binding.elements}
         if any(outputs.intersection(e.light for e in other.binding.elements) for other in self._adapters):
             raise AdapterError("bad-request")
         self._adapters.append(adapter)
 
-    def _cancel(self, adapter, *, ambiguous=False, kind="light", fields=()):
+    def _cancel(self, adapter, *, ambiguous=False, kind="light", fields=(), queued=True):
         with self._lock:
             adapter._generation += 1
+            if queued:
+                adapter._queue_epoch += 1
             adapter._frame = None
+            adapter._needs_start = True
             adapter._ambiguous |= ambiguous
             if ambiguous:
                 old = adapter._quarantine
@@ -886,7 +1187,8 @@ class HueBridge:
                 adapter._quarantine_epoch += 1
                 adapter._quarantine = _Quarantine(
                     adapter._quarantine_epoch, adapter.binding,
-                    tuple(sorted(set(old.dispatches if old else ()) | set(adapter._active_writes))),
+                    tuple(sorted(set(old.dispatches if old else ()) | set(adapter._active_writes)
+                                 | {int(s) for s in adapter._pending_work})),
                     frozenset((old.kinds if old else frozenset()) | {kind}),
                     frozenset((old.fields if old else frozenset()) | set(fields)))
             adapter._dispatch_cancelled = True
@@ -937,26 +1239,42 @@ class HueBridge:
     def _request(self, method, path, *, body=None, deadline, kind="read", application_key=None,
                  fence=lambda: True, adapter=None):
         # No cache lock is held during the slot wait, network or controller fence.
+        if method == "PUT":
+            self._serve_current(deadline)
         observation = ("guard" if path.endswith("/entertainment_configuration") else
                        "current" if path.endswith("/light") else None) if method == "GET" else None
         with self._lane(deadline, observation=observation, mutation=method == "PUT"):
             self._slot(kind, deadline)
             if not fence():
                 raise AdapterError("sync-unknown")
-            dispatch = adapter._write_started() if method == "PUT" and adapter is not None else None
+            dispatch = adapter._write_started(fields=body, element=path.rsplit("/", 1)[-1]) if method == "PUT" and adapter is not None else None
             try:
+                if self.clock().mono >= deadline or not fence():
+                    raise AdapterError("deadline-exceeded" if self.clock().mono >= deadline else "sync-unknown")
+                extra = dict(drain_deadline=time.monotonic() + max(0, deadline - self.clock().mono) + 30) if (
+                    method == "PUT" and isinstance(self._transport, HueHTTPS)) else {}
                 reply = self._transport.request(method, path, body,
                                                 timeout=min(1 if method == "PUT" else 2, deadline - self.clock().mono),
-                                                application_key=application_key)
+                                                application_key=application_key, **extra)
             except Exception as error:
                 # Transport reports the send boundary. Unknown third-party PUT
                 # failures remain conservatively ambiguous; local AdapterErrors
                 # and explicit pre-send failures are definitive.
                 uncertain = (method == "PUT" and (not isinstance(error, AdapterError)
                              or error.word == "ambiguous-command"))
+                exchange = getattr(error, "exchange", None)
+                if dispatch is not None and exchange is not None and not exchange.done.is_set():
+                    self._draining = (adapter, dispatch, exchange)
                 if uncertain and adapter is not None:
                     adapter._record_write("uncertain")
                     self._cancel(adapter, ambiguous=True, fields=body.keys())
+                    if exchange is not None:
+                        self._draining = (adapter, dispatch, exchange)
+                        adapter._exchanges[dispatch] = exchange
+                        adapter._drain_until[dispatch] = deadline + 30
+                    adapter._persist_uncertainty()
+                elif dispatch is not None:
+                    adapter._retire(dispatch)
                 word = "ambiguous-command" if uncertain else (
                     error.word if isinstance(error, AdapterError) else "device-unreachable")
                 if word == "not-paired":
@@ -975,6 +1293,13 @@ class HueBridge:
                         adapter._active_writes.add(dispatch)
                     self._cancel(adapter, ambiguous=True, fields=body.keys())
                     adapter._write_finished(dispatch)
+                    exchange = getattr(self._transport, "_exchange", None)
+                    if exchange is not None:
+                        adapter._exchanges[dispatch] = exchange
+                        adapter._drain_until[dispatch] = deadline + 30
+                    adapter._persist_uncertainty()
+                else:
+                    adapter._retire(dispatch, accepted=outcome == "accepted")
             if not isinstance(reply, ClipReply) or not _integer(reply.status, 100, 599):
                 raise AdapterError("ambiguous-command" if method == "PUT" else "device-unreachable")
             if reply.status in (401, 403):
@@ -1006,13 +1331,22 @@ class HueBridge:
             # obsolete. Cancel only its area; never fabricate uncertainty.
             if self.clock().mono >= deadline or not fence():
                 if method == "PUT" and adapter is not None:
-                    self._cancel(adapter)
+                    self._cancel(adapter, queued=False)
                 raise AdapterError("deadline-exceeded" if self.clock().mono >= deadline else "sync-unknown")
             self._failures = 0
             if observation:
                 with self._lock:
                     self._pending_observations.discard(observation)
             return reply.body
+
+    def _serve_current(self, deadline):
+        # If a scheduler tick was skipped, spend the next eligible slot on the
+        # due observation. A fresh light is not made unreachable by a pending
+        # flag, nor must a caller fail merely because its tick lost a permit.
+        if self._due_current or "current" in self._pending_observations:
+            observer = next(iter(self._due_current), self._adapters[0] if self._adapters else None)
+            if observer is not None:
+                observer._observe_lights(deadline, tickets={}, renew_health=True)
 
     def _read(self, kind, deadline, **kwargs):
         return _resources(self._request("GET", "/clip/v2/resource/" + kind,
@@ -1049,9 +1383,13 @@ class HueBridge:
             return False, False
 
     def _read_areas(self, deadline, *, fence=lambda: True):
-        epoch = self._guard_epoch
+        epoch = [None]
+        def capture():
+            if epoch[0] is None:
+                epoch[0] = self._guard_epoch
+            return fence()
         try:
-            areas = self._read("entertainment_configuration", deadline, fence=fence)
+            areas = self._read("entertainment_configuration", deadline, fence=capture)
             # A collection read finds overlapping configurations without guessing IDs.
             for area in areas.values():
                 _services(area)
@@ -1063,7 +1401,7 @@ class HueBridge:
                     self._cancel_all()
             raise
         with self._lock:
-            if epoch != self._guard_epoch:
+            if epoch[0] != self._guard_epoch:
                 raise AdapterError("sync-unknown")
             self._guard_epoch += 1
             self._areas, self._guard_at = areas, self.clock().mono
@@ -1097,7 +1435,7 @@ class HueBridge:
             self._read_areas(min(deadline, start + remaining),
                              fence=lambda: adapter._current(token))
         except AdapterError as error:
-            if error.word == "not-paired" or self.clock().mono >= deadline:
+            if error.word in ("not-paired", "deadline-exceeded") or self.clock().mono >= deadline:
                 if error.word != "not-paired":
                     raise AdapterError("deadline-exceeded") from None
                 raise
@@ -1117,8 +1455,12 @@ class HueBridge:
             self._guard_at = None
             self._last_event = None
             self._guard_epoch += 1
-            # Suspend dispatch until a fresh collection read. Losing a socket
-            # is not evidence of another owner and never releases/cancels a lease.
+            self._cancel_all()
+        # Local cancellation never releases the remote lease. Its existence is
+        # not permission to resume after a reconnect or a fresh guard read.
+        if not self._lock._is_owned():
+            for adapter in self._adapters:
+                self._notify_cancellation(adapter)
 
     def ingest_event(self, event_id, envelope):
         """Locally filter bridge-wide SSE before touching a logical light.
@@ -1127,80 +1469,84 @@ class HueBridge:
         IDs fail closed. Discontinuity/EOF invalidates the guard; a serialized
         collection read is required before dispatch, even with healthy events.
         """
-        with self._lock:
-            if (not isinstance(event_id, str) or not event_id or len(event_id) > 256
-                    or event_id == self._last_event or not isinstance(envelope, list)):
-                self.event_lost()
-                return
-            self._last_event = event_id
-            try:
-                if len(canonical_bytes(envelope)) > MAX_RAW_BYTES:
-                    raise ValueError()
-                for event in envelope:
-                    if not isinstance(event, dict) or not isinstance(event.get("data"), list):
+        try:
+            with self._lock:
+                if (not isinstance(event_id, str) or not event_id or len(event_id) > 256
+                        or event_id == self._last_event or not isinstance(envelope, list)):
+                    self.event_lost()
+                    return
+                self._last_event = event_id
+                try:
+                    if len(canonical_bytes(envelope)) > MAX_RAW_BYTES:
                         raise ValueError()
-                    for update in event["data"]:
-                        if not isinstance(update, dict):
+                    for event in envelope:
+                        if not isinstance(event, dict) or not isinstance(event.get("data"), list):
                             raise ValueError()
-                        identity, kind = update.get("id"), update.get("type")
-                        if kind == "entertainment_configuration":
-                            if identity not in self._areas:
-                                # A new area may overlap. Never enroll it or assume it is safe.
-                                self.event_lost()
-                                continue
-                            self._guard_epoch += 1
-                            old = self._areas[identity]
-                            relevant = [a for a in self._adapters if
-                                        {e.service for e in a.binding.elements}.intersection(_services(old))]
-                            if event.get("type") != "update":
-                                self.event_lost()
-                                continue
-                            self._areas[identity] = dict(old, **deepcopy(update))
-                            # Sparse events never renew complete guard freshness.
-                            for adapter in relevant:
-                                if (self._leases.get(identity) is adapter
-                                        and self._areas[identity].get("status") != "active"):
-                                    self._cancel(adapter)
-                                    self._leases.pop(identity, None)
-                                if ({"channels", "locations"}.intersection(update)
-                                        and _area_geometry(old) != _area_geometry(self._areas[identity])):
-                                    adapter._topology_epoch += 1
-                                    adapter._layout_invalid = True
-                                    self._cancel(adapter)
-                                known, external = self._guard(adapter, self.clock())
-                                if not known or external:
-                                    self._cancel(adapter)
-                        elif kind in ("light", "device", "entertainment"):
-                            for adapter in self._adapters:
-                                allowed = {getattr(e, {"light": "light", "device": "device",
-                                                      "entertainment": "service"}[kind]) for e in adapter.binding.elements}
-                                if identity in allowed:
-                                    # No trustworthy echo classification yet: ordinary external
-                                    # changes cancel owned animation instead of repainting a person.
-                                    self._cancel(adapter)
-                                    topology = bool({"owner", "services", "segments", "renderer",
-                                                     "renderer_reference", "channels", "locations"}.intersection(update))
-                                    gradient = update.get("gradient")
-                                    topology |= isinstance(gradient, dict) and bool(
-                                        {"points_capable", "pixel_count"}.intersection(gradient))
-                                    topology = topology and adapter._topology_changed(kind, update)
-                                    if topology:
-                                        adapter._layout_invalid = True
+                        for update in event["data"]:
+                            if not isinstance(update, dict):
+                                raise ValueError()
+                            identity, kind = update.get("id"), update.get("type")
+                            if kind == "entertainment_configuration":
+                                if identity not in self._areas:
+                                    # A new area may overlap. Never enroll it or assume it is safe.
+                                    self.event_lost()
+                                    continue
+                                self._guard_epoch += 1
+                                old = self._areas[identity]
+                                relevant = [a for a in self._adapters if
+                                            {e.service for e in a.binding.elements}.intersection(_services(old))]
+                                if event.get("type") != "update":
+                                    self.event_lost()
+                                    continue
+                                self._areas[identity] = dict(old, **deepcopy(update))
+                                # Sparse events never renew complete guard freshness.
+                                for adapter in relevant:
+                                    if (self._leases.get(identity) is adapter
+                                            and self._areas[identity].get("status") != "active"):
+                                        self._cancel(adapter)
+                                        self._leases.pop(identity, None)
+                                    if ({"channels", "locations"}.intersection(update)
+                                            and _area_geometry(old) != _area_geometry(self._areas[identity])):
                                         adapter._topology_epoch += 1
-                if self._last_event == event_id:
-                    self._events_healthy = True
-            except Exception:
-                self.event_lost()
-        for adapter in self._adapters:
-            self._notify_cancellation(adapter)
+                                        adapter._layout_invalid = True
+                                        self._cancel(adapter)
+                                    known, external = self._guard(adapter, self.clock())
+                                    if not known or external:
+                                        self._cancel(adapter)
+                            elif kind in ("light", "device", "entertainment"):
+                                for adapter in self._adapters:
+                                    allowed = {getattr(e, {"light": "light", "device": "device",
+                                                          "entertainment": "service"}[kind]) for e in adapter.binding.elements}
+                                    if identity in allowed:
+                                        # No trustworthy echo classification yet: ordinary external
+                                        # changes cancel owned animation instead of repainting a person.
+                                        self._cancel(adapter)
+                                        topology = bool({"owner", "services", "segments", "renderer",
+                                                         "renderer_reference", "channels", "locations"}.intersection(update))
+                                        gradient = update.get("gradient")
+                                        topology |= isinstance(gradient, dict) and bool(
+                                            {"points_capable", "pixel_count"}.intersection(gradient))
+                                        topology = topology and adapter._topology_changed(kind, update)
+                                        if topology:
+                                            adapter._layout_invalid = True
+                                            adapter._topology_epoch += 1
+                    if self._last_event == event_id:
+                        self._events_healthy = True
+                except Exception:
+                    self.event_lost()
+        finally:
+            for adapter in self._adapters:
+                self._notify_cancellation(adapter)
 
     def pump_events(self, *, limit=64):
         """Scheduler-owned long-lived reader; keep the socket between batches.
 
         Run on the dedicated event worker. Heartbeat idle timeout belongs to the
-        transport. EOF/errors invalidate authority and request a fresh REST read,
-        preserving a verified own lease unless that observation proves loss.
+        transport. EOF/errors cancel local work and request a fresh REST read.
+        Playback requires a new explicitly accepted Start after recovery.
         """
+        if self._closed:
+            raise AdapterError("device-unreachable")
         if not _integer(limit, 1, 65535):
             raise AdapterError("bad-request")
         try:
@@ -1227,8 +1573,13 @@ class HueBridge:
             self._read_areas(self.clock().mono + 2)
         except AdapterError:
             pass  # scheduler retries under the shared budgets, no cancel/replay
+        finally:
+            for adapter in self._adapters:
+                self._notify_cancellation(adapter)
 
     def pairing_start(self):
+        if self._closed:
+            raise AdapterError("device-unreachable")
         with self._lock:
             if self._paired:
                 return PairingReply(200, True)
@@ -1355,7 +1706,186 @@ class HueAdapter:
         self._guard_remaining = None
         self._health = None
         self._last_dispatch = HueDispatch()
+        self._control_ticket = 0
+        self._pending_looks = 0
+        self._queue_epoch = 0
+        self._needs_start = False
+        self._ownership_baseline = None
+        self._recovery_loaded = False
+        self._recovery_bad = False
+        self._relaxation_disabled = False
+        self._pending_work = {}
+        self._exchanges = {}
+        self._drain_until = {}
+        self._settled_at = {}
+        self._monitors = []
+        self._recovery_record = None
+        self._late_results = []
+        self._processed_exchanges = set()
+        self._journal_lock = threading.RLock()
+        self._recovery_key = revision(sorted(e.light for e in binding.elements))
+        self._output_keys = sorted(revision(e.light) for e in binding.elements)
         bridge.register(self)
+
+    @property
+    def recovery_record(self):
+        """Bounded value-free diagnostic, never a physical delivery receipt."""
+        with self.bridge._lock:
+            return deepcopy(self._recovery_record)
+
+    @property
+    def late_results(self):
+        with self.bridge._lock:
+            return tuple(self._late_results)
+
+    def _load_recovery(self):
+        if self._recovery_loaded:
+            return
+        with self._journal_lock:
+            if self._recovery_loaded:
+                return
+            if self.bridge._recovery is None:
+                self._recovery_loaded = True
+                return
+            try:
+                record = self.bridge._recovery.load(self._recovery_key, outputs=self._output_keys)
+                if record is None:
+                    return
+                if (not isinstance(record, dict) or record.get("version") != 1
+                        or record.get("binding") != revision(asdict(self.binding))
+                        or record.get("outputs") != self._output_keys
+                        or not _integer(record.get("epoch"), 0, 2**63 - 1)
+                        or not _integer(record.get("serial"), 0, 2**63 - 1)
+                        or not isinstance(record.get("pending"), dict)
+                        or len(record["pending"]) > 256
+                        or type(record.get("disabled")) is not bool
+                        or not isinstance(record.get("monitors"), list) or len(record["monitors"]) > 16):
+                    raise ValueError()
+                pending = record["pending"]
+                for serial, work in pending.items():
+                    if (not serial.isdecimal() or not 1 <= int(serial) <= record["serial"]
+                            or not isinstance(work, dict) or work.get("kind") not in ("light", "claim", "release", "stream")
+                            or not isinstance(work.get("fields"), dict)
+                            or work.get("element") not in {e.light for e in self.binding.elements} | {None}):
+                        raise ValueError()
+                    if work.get("closed") is True:
+                        self._settled_at[int(serial)] = self.clock().mono
+                    if work["kind"] == "light" and not HueHTTPS._allowed(
+                            "PUT", "/clip/v2/resource/light/" + (work["element"] or ""), work["fields"]):
+                        raise ValueError()
+                self._quarantine_epoch, self._write_serial = record["epoch"], record["serial"]
+                self._pending_work = pending
+                self._relaxation_disabled = record["disabled"]
+                # Restart cannot reuse a monotonic timer or prove descriptor
+                # closure. Unretired work needs an actual proof or a new reviewed
+                # transport-close attestation; a restart alone never clears it.
+                self._monitors = record["monitors"]
+                for monitor in self._monitors:
+                    work = monitor.get("work", {}) if isinstance(monitor, dict) else {}
+                    current = monitor.get("current") if isinstance(monitor, dict) else None
+                    if (work.get("kind") != "light" or work.get("element") not in {e.light for e in self.binding.elements}
+                            or not isinstance(work.get("fields"), dict) or not HueHTTPS._allowed(
+                                "PUT", "/clip/v2/resource/light/" + work["element"], work["fields"])
+                            or not isinstance(current, dict) or type(current.get("on")) is not bool
+                            or not _number(current.get("brightness"), 0, 100)):
+                        raise ValueError()
+                self._recovery_record = record.get("diagnostic")
+                if self._recovery_record is not None and (not isinstance(self._recovery_record, dict)
+                        or self._recovery_record.get("result") not in (
+                            "cleared by relaxation", "cleared by proof", "suspected late-write violation")):
+                    raise ValueError()
+                if pending or record.get("quarantined") is True:
+                    self._restore_quarantine()
+                for monitor in self._monitors:
+                    monitor["until"] = self.clock().mono + 600
+            except Exception:
+                self._recovery_bad = self._relaxation_disabled = True
+                self._restore_quarantine()
+            finally:
+                self._recovery_loaded = True
+
+    def _restore_quarantine(self):
+        with self.bridge._lock:
+            self._quarantine_epoch += 1
+            self._ambiguous = self._needs_start = True
+            kinds = frozenset(w["kind"] for w in self._pending_work.values()) or frozenset({"light"})
+            fields = frozenset(k for w in self._pending_work.values() for k in w["fields"])
+            if kinds - {"light"}:
+                fields |= {"color"}  # CLIP cannot attest streamed pixels; retain the full control row
+            self._quarantine = _Quarantine(self._quarantine_epoch, self.binding,
+                                           tuple(int(s) for s in self._pending_work), kinds, fields)
+
+    def _save_recovery(self):
+        if self.bridge._closed:
+            return
+        with self._journal_lock:
+            if self.bridge._recovery is None:
+                if isinstance(self.bridge._transport, HueHTTPS) and self._pending_work:
+                    raise AdapterError("persistence-failed")
+                return
+            with self.bridge._lock:
+                record = dict(version=1, binding=revision(asdict(self.binding)), epoch=self._quarantine_epoch,
+                              outputs=self._output_keys,
+                              serial=self._write_serial, pending=deepcopy(self._pending_work),
+                              quarantined=self._quarantine is not None, disabled=self._relaxation_disabled,
+                              diagnostic=deepcopy(self._recovery_record),
+                              monitors=[{k: deepcopy(v) for k, v in m.items() if k != "until"} for m in self._monitors])
+            try:
+                self.bridge._recovery.save(self._recovery_key, record)
+            except Exception:
+                self._recovery_bad = self._relaxation_disabled = True
+                self._restore_quarantine()
+                self.bridge._cancel(self)
+                raise AdapterError("persistence-failed") from None
+
+    def _persist_uncertainty(self):
+        try:
+            self._save_recovery()
+        except AdapterError:
+            # The durable pre-send marker remains unretired. Storage failure
+            # cannot replace an already uncertain device outcome with a 500.
+            pass
+
+    def _retire(self, dispatch, *, accepted=False):
+        with self.bridge._lock:
+            work = self._pending_work.pop(str(dispatch), None)
+            if accepted and work is not None:
+                for monitor in self._monitors:
+                    if monitor["work"]["element"] == work["element"]:
+                        monitor["current"].update(self._expected(work))
+        self._save_recovery()
+
+    def _poll_recovery(self):
+        self._load_recovery()
+        with self.bridge._lock:
+            exchanges = tuple(self._exchanges.items())
+        for dispatch, exchange in exchanges:
+            if not exchange.done.is_set():
+                continue
+            with self.bridge._lock:
+                if dispatch in self._settled_at or self._exchanges.get(dispatch) is not exchange:
+                    continue
+                element = self._pending_work.get(str(dispatch), {}).get("element") or ""
+            outcome = _write_class(exchange.reply, "/clip/v2/resource/light/" + element) if exchange.reply else (
+                "uncertain" if exchange.sent else "not-sent")
+            with self.bridge._lock:
+                if self._exchanges.get(dispatch) is not exchange:
+                    continue
+                if dispatch not in self._processed_exchanges:
+                    self._processed_exchanges.add(dispatch)
+                    self._late_results.append(HueDispatch(outcome, True, self._quarantine_epoch,
+                        accepted=int(outcome == "accepted"), rejected=int(outcome == "definitely-rejected"),
+                        uncertain=int(outcome == "uncertain"), partial=int(outcome == "known-partial-result"), serial=dispatch))
+                    self._late_results = self._late_results[-16:]
+                # Use this process's clock at observation of verified closure. This
+                # conservative start never shortens S across clock injection.
+                if exchange.closed and (outcome != "uncertain" or self.clock().mono >= self._drain_until.get(dispatch, math.inf)):
+                    self._settled_at[dispatch] = self.clock().mono
+                    if str(dispatch) in self._pending_work:
+                        self._pending_work[str(dispatch)]["closed"] = True
+                if self.bridge._draining is not None and self.bridge._draining[:2] == (self, dispatch):
+                    self.bridge._draining = None
+            self._save_recovery()
 
     @property
     def dispatch_outcome(self):
@@ -1380,11 +1910,22 @@ class HueAdapter:
             elif outcome == "known-partial-result":
                 self._partial += 1
 
-    def _write_started(self):
+    def _write_started(self, *, kind="light", fields=None, element=None):
+        self._load_recovery()
         with self.bridge._lock:
             self._write_serial += 1
             self._active_writes.add(self._write_serial)
-            return self._write_serial
+            dispatch = self._write_serial
+            self._pending_work[str(dispatch)] = dict(kind=kind, fields=deepcopy(fields or {}), element=element)
+        try:
+            # fsync is outside the snapshot lock and must precede any I/O that
+            # can transmit a mutation, including claim/release/stream handoff.
+            self._save_recovery()
+        except AdapterError:
+            self._write_finished(dispatch)
+            self.bridge._cancel(self)
+            raise
+        return dispatch
 
     def _write_finished(self, dispatch):
         with self.bridge._lock:
@@ -1398,9 +1939,27 @@ class HueAdapter:
         return min(arrival + 3, supplied) if supplied is not None else arrival + 3
 
     @contextmanager
-    def _operation(self, deadline):
+    def _operation(self, deadline, *, look=False):
         self._listed()
-        if self.clock().mono >= deadline or not self._control_lock.acquire(blocking=False):
+        with self.bridge._lock:
+            if not look and self._pending_looks:
+                raise HueCommandError("deadline-exceeded", HueDispatch(cancelled=self._dispatch_cancelled,
+                                                                     epoch=self._quarantine_epoch))
+            self._control_ticket += 1
+            ticket = self._control_ticket
+            queue_epoch = self._queue_epoch
+            if look:
+                self._pending_looks += 1
+        remaining = deadline - self.clock().mono
+        try:
+            acquired = remaining > 0 and self._control_lock.acquire(timeout=remaining)
+        finally:
+            if look:
+                with self.bridge._lock:
+                    self._pending_looks -= 1
+        if not acquired or ticket != self._control_ticket or queue_epoch != self._queue_epoch:
+            if acquired:
+                self._control_lock.release()
             raise HueCommandError("deadline-exceeded", HueDispatch(cancelled=self._dispatch_cancelled,
                                                                  epoch=self._quarantine_epoch))
         with self.bridge._lock:
@@ -1521,8 +2080,14 @@ class HueAdapter:
             self._light_features, self._support = features, support
             self._ct_bounds, self._brightness_min = ct_bounds, brightness_min
             self._observed_state = tuple(states)
+            if self._frame is not None and self._ownership_baseline is not None:
+                previous = {s["element"]: s for s in self._ownership_baseline}
+                if any(s["on"] is False or s.get("brightness") != previous[s["element"]].get("brightness")
+                       for s in states):
+                    self.bridge._cancel(self)  # no compensating look or power write
+            self._check_late_write(states)
             if reconciliation is not None:
-                quarantine, serial, guard_epoch = reconciliation
+                quarantine, serial, clearance, guard_epoch = reconciliation
                 required = quarantine.fields
                 complete = all(state["on"] is not None and "brightness" in state
                                and ("color" not in required or "xy" in state)
@@ -1531,18 +2096,73 @@ class HueAdapter:
                 stream_evidence = (quarantine.kinds == frozenset({"light"}) or
                                    self.bridge._events_healthy and guard_epoch == self.bridge._guard_epoch
                                    and self.bridge._guard(self, self.clock()) == (True, False))
-                if (complete and stream_evidence and self._quarantine is quarantine
+                safe = clearance == "proof" or self.bridge._guard(self, self.clock()) == (True, False)
+                if (complete and stream_evidence and safe and self._quarantine is quarantine
                         and serial == self._write_serial and not self._active_writes
-                        and quarantine.binding == self.binding):
+                        and quarantine.binding == self.binding and not self._recovery_bad):
+                    if clearance == "relaxation":
+                        by_id = {e.light: e.id for e in self.binding.elements}
+                        for dispatch, work in self._pending_work.items():
+                            if work["kind"] == "light" and work["element"] in by_id:
+                                current = next(s for s in states if s["element"] == by_id[work["element"]])
+                                self._monitors.append(dict(work=deepcopy(work), dispatch=int(dispatch), current=deepcopy(current),
+                                                           until=self.clock().mono + 600))
+                        self._monitors = self._monitors[-16:]
+                    self._recovery_record = dict(epoch=quarantine.epoch, result=(
+                        "cleared by relaxation" if clearance == "relaxation" else "cleared by proof"))
+                    self._pending_work.clear()
+                    retained = {m["dispatch"] for m in self._monitors}
+                    self._exchanges.clear()
+                    self._processed_exchanges.intersection_update(retained)
+                    self._settled_at = {d: at for d, at in self._settled_at.items() if d in retained}
                     self._quarantine = None
                     self._ambiguous = False
             return True
+
+    @staticmethod
+    def _expected(work):
+        fields = work["fields"]
+        result = {}
+        for key, source, field_name in (("on", "on", "on"), ("brightness", "dimming", "brightness"),
+                                        ("ct", "color_temperature", "mirek"), ("xy", "color", "xy")):
+            if field_name in fields.get(source, {}):
+                result[key] = fields[source][field_name]
+        # dynamics.duration and streamed pixels are not observable in this row.
+        return result
+
+    @staticmethod
+    def _matches(state, expected):
+        def equal(actual, wanted):
+            if isinstance(wanted, dict):
+                return isinstance(actual, dict) and all(k in actual and equal(actual[k], v) for k, v in wanted.items())
+            if type(wanted) in (float, int) and type(actual) in (float, int):
+                return abs(actual - wanted) <= .0001
+            return type(actual) is type(wanted) and actual == wanted
+        return bool(expected) and all(k in state and equal(state[k], v) for k, v in expected.items())
+
+    def _check_late_write(self, states):
+        now = self.clock().mono
+        self._monitors = [m for m in self._monitors if now <= m["until"]]
+        by_light = {e.light: e.id for e in self.binding.elements}
+        for monitor in self._monitors:
+            work = monitor["work"]
+            state = next((s for s in states if s["element"] == by_light.get(work["element"])), None)
+            expected = self._expected(work)
+            current = {k: v for k, v in monitor["current"].items() if k != "element"}
+            if state is not None and self._matches(state, expected) and not self._matches(state, current):
+                self._relaxation_disabled = True
+                self._pending_work[str(monitor["dispatch"])] = deepcopy(work)
+                self.bridge._cancel(self, ambiguous=True, fields=work["fields"])
+                self._recovery_record = dict(epoch=self._quarantine_epoch, result="suspected late-write violation")
+                self._monitors = []  # the disabled profile now requires review
+                break
 
     def _reconciliation_tickets(self):
         tickets = {}
         # A playback generation has been cancelled. Reconciliation instead
         # uses its own immutable epoch and a separate route/binding fence.
         for adapter in self.bridge._adapters:
+            adapter._poll_recovery()
             with self.bridge._lock:
                 quarantine, serial = adapter._quarantine, adapter._write_serial
                 active = bool(adapter._active_writes)
@@ -1556,13 +2176,18 @@ class HueAdapter:
                     barrier = getattr(self.bridge._stream, "reconciliation_fence", None)
                     ordered = ordered and barrier is not None and barrier(
                         quarantine.binding, dispatches=quarantine.dispatches) is True
-                if ordered:
-                    tickets[adapter] = (quarantine, serial)
+                relaxed = (not adapter._relaxation_disabled and not adapter._recovery_bad
+                           and quarantine.kinds == frozenset({"light"})
+                           and bool(quarantine.dispatches)
+                           and all(d in adapter._settled_at and self.clock().mono >= adapter._settled_at[d] + 5
+                                   for d in quarantine.dispatches))
+                if ordered or relaxed:
+                    tickets[adapter] = (quarantine, serial, "proof" if ordered else "relaxation")
             except Exception:
                 pass  # unsupported ordering evidence never turns into success
         return tickets
 
-    def _observe_lights(self, deadline, *, tickets):
+    def _observe_lights(self, deadline, *, tickets, renew_health=False):
         with self.bridge._lock:
             observations = {a: (a._write_serial, a.binding, a._topology_epoch) for a in self.bridge._adapters}
             guard_epoch = self.bridge._guard_epoch
@@ -1579,6 +2204,10 @@ class HueAdapter:
                                                         observation_fence=observations[adapter])
                     if not committed and adapter is self:
                         raise AdapterError("deadline-exceeded")  # obsolete observation, skipped
+                    if committed and renew_health:
+                        with self.bridge._lock:
+                            adapter._health = self.clock().mono
+                            self.bridge._due_current.discard(adapter)
             except AdapterError:
                 if adapter is self:
                     raise
@@ -1609,6 +2238,10 @@ class HueAdapter:
     def refresh(self, surface):
         if surface not in ("health", "layout", "effect-list", "current"):
             raise AdapterError("bad-request")
+        if self.bridge._closed:
+            return
+        if surface in ("current", "health"):
+            self.bridge._due_current.add(self)
         if surface == "effect-list" or not self._refresh_lock.acquire(blocking=False):
             return
         attempt = self.clock()
@@ -1621,7 +2254,8 @@ class HueAdapter:
             with self.bridge._lock:
                 self.bridge._paired = True
             if surface in ("health", "current"):
-                self._observe_lights(deadline, tickets=tickets)
+                self._observe_lights(deadline, tickets=tickets, renew_health=True)
+                self.bridge._due_current.discard(self)
                 if self._is_binding_current() is not True:
                     return
                 with self.bridge._lock:
@@ -1677,6 +2311,10 @@ class HueAdapter:
                 self.bridge._cancel(self)
         finally:
             self._refresh_lock.release()
+            try:
+                self._save_recovery()
+            except AdapterError:
+                self._ambiguous = self._recovery_bad = True
             for adapter in self.bridge._adapters:
                 self.bridge._notify_cancellation(adapter)
 
@@ -1709,6 +2347,9 @@ class HueAdapter:
 
     def _allow(self):
         self._listed()
+        self._load_recovery()
+        if self.bridge._closed:
+            raise AdapterError("device-unreachable")
         now = self.clock()
         with self.bridge._lock:
             observation = self._observation(now)
@@ -1725,24 +2366,33 @@ class HueAdapter:
         return result
 
     def _stream_write(self, kind, deadline, token, invoke):
+        self.bridge._serve_current(deadline)
         with self.bridge._lane(deadline, mutation=True):
             if kind != "stream":
                 self.bridge._slot("claim", deadline)
             known, external = self.bridge._guard(self, self.clock())
             if not known or external or not self._current(token):
                 raise AdapterError("syncing" if external else "sync-unknown")
-            dispatch = self._write_started()
+            dispatch = self._write_started(kind=kind)
+            known, external = self.bridge._guard(self, self.clock())
+            if self.clock().mono >= deadline or not known or external or not self._current(token):
+                self._write_finished(dispatch)
+                self._retire(dispatch)
+                raise AdapterError("deadline-exceeded" if self.clock().mono >= deadline else
+                                   "syncing" if external else "sync-unknown")
             try:
                 result = invoke(min(1, deadline - self.clock().mono))
             except Exception:
                 self._record_write("uncertain")
                 self.bridge._cancel(self, ambiguous=True, kind=kind)
+                self._persist_uncertainty()
                 raise AdapterError("ambiguous-command") from None
             finally:
                 self._write_finished(dispatch)
             if result is not True:
                 if kind in ("claim", "release") and result is False:
                     self._record_write("definitely-rejected")
+                    self._retire(dispatch)
                     self._busy = True
                     self.bridge._guard_at = None
                     self.bridge._cancel(self)
@@ -1752,17 +2402,21 @@ class HueAdapter:
                     self._active_writes.add(dispatch)
                 self.bridge._cancel(self, ambiguous=True, kind=kind)
                 self._write_finished(dispatch)
+                self._persist_uncertainty()
                 raise AdapterError("ambiguous-command")
             self._record_write("accepted")
+            self._retire(dispatch)
             if self.clock().mono >= deadline or not self._current(token):
-                self.bridge._cancel(self)
+                self.bridge._cancel(self, queued=False)
                 raise AdapterError("deadline-exceeded" if self.clock().mono >= deadline else "sync-unknown")
             return True
 
-    def apply_colours(self, frame, *, deadline=None):
+    def apply_colours(self, frame, *, deadline=None, start=False):
         deadline = self._deadline(deadline)
         with self._operation(deadline):
             self._allow()
+            if type(start) is not bool:
+                raise AdapterError("bad-request")
             # Frozen dataclasses still contain caller-owned colour dictionaries.
             # Detach the complete intent before any transport callback can race it.
             try:
@@ -1786,6 +2440,12 @@ class HueAdapter:
             self._snapshot(frame.samples, frame.settings, reserve=True)  # all bounds BEFORE claim or send
             if not self.bridge.stream_supported or not self._support.spatial or not self._support.colour:
                 raise AdapterError("unsupported")
+            if self._needs_start and not start:
+                raise AdapterError("deadline-exceeded")
+            if self._observed_state is None or any(s["on"] is not True for s in self._observed_state):
+                raise AdapterError("device-unreachable")
+            if self._frame is None:
+                self._ownership_baseline = deepcopy(self._observed_state)
             token = self._generation
             if self.clock().mono < self.bridge._next_stream:
                 raise AdapterError("deadline-exceeded")  # scheduler coalesces, no old frame queue
@@ -1811,7 +2471,7 @@ class HueAdapter:
                                                            timeout=timeout))
             result = self._snapshot(frame.samples, frame.settings)
             if self.clock().mono >= deadline:
-                self.bridge._cancel(self)
+                self.bridge._cancel(self, queued=False)
                 raise AdapterError("deadline-exceeded")
             if not self._current(token):
                 raise AdapterError("sync-unknown")
@@ -1819,6 +2479,7 @@ class HueAdapter:
                 if self._generation != token:
                     raise AdapterError("sync-unknown")
                 self._frame = deepcopy(result)
+                self._needs_start = False
             return result
 
     def play_effect(self, effect, settings):
@@ -1857,7 +2518,7 @@ class HueAdapter:
             # expired request's look. Only listed-only leaves local state alone.
             self.bridge._cancel(self)
             self.bridge._notify_cancellation(self)
-        with self._operation(deadline):
+        with self._operation(deadline, look=True):
             self._listed()
             try:
                 colour = deepcopy(colour)
