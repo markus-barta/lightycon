@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -247,11 +249,14 @@ class LibraryTests(FixtureTests):
         pid = h.create()
         h.start(pid)
         h.runtime["settings"].update(round=123, brightness=33, offset=45, duration=3, end="off")
+        h.runtime["settings"].update(transition=55, plays="pingpong", direction="reverse")
         preserved = {k: h.runtime["settings"][k] for k in ("round", "brightness", "offset", "duration", "end")}
         h.request("scenes/delete", id=pid)
         self.assertEqual({k: h.runtime["settings"][k] for k in preserved}, preserved)
         self.assertEqual(h.phase, .37)
         self.assertEqual(h.runtime["settings"]["program"], "rainbow")
+        self.assertEqual({k: h.runtime["settings"][k] for k in ("transition", "plays", "direction")},
+                         dict(transition=100, plays="loop", direction="forward"))
         self.assertEqual(h.runtime["last_end"], dict(at=1800000000., reason="user", look="none"))
         self.assertFalse(h.events[-1]["repaint"])
         self.assertTrue(h.events[-1]["stop"])
@@ -261,11 +266,25 @@ class LibraryTests(FixtureTests):
         pid = h.create()
         h.request("scenes/hide", id="rainbow")
         h.runtime["settings"]["program"] = pid
+        h.runtime["settings"].update(transition=55, plays="pingpong", direction="reverse")
         last = dict(at=100., reason="foreign", look="none")
         h.runtime["last_end"] = deepcopy(last)
         h.request("scenes/delete", id=pid)
         self.assertEqual(h.runtime["settings"]["program"], "krampus")
+        self.assertEqual({k: h.runtime["settings"][k] for k in ("transition", "plays", "direction")},
+                         dict(transition=0, plays="loop", direction="forward"))
         self.assertEqual(h.runtime["last_end"], last)
+
+    def test_selected_hide_loads_replacement_defaults(self):
+        h = self.host
+        h.start("rainbow")
+        h.runtime["settings"].update(transition=55, plays="pingpong", direction="reverse")
+        self.assertEqual(h.request("scenes/hide", id="rainbow")[0], 200)
+        self.assertEqual(h.runtime["settings"]["program"], "krampus")
+        defaults = dict(transition=0, plays="loop", direction="forward")
+        self.assertEqual({k: h.runtime["settings"][k] for k in defaults}, defaults)
+        self.assertEqual(self.disk()["settings"], h.runtime["settings"])
+        self.assertFalse(h.runtime["running"])
 
     def test_hide_or_delete_unselected_sent_program_clears_sent(self):
         h = self.host
@@ -429,6 +448,40 @@ class LibraryTests(FixtureTests):
         self.assertEqual(h.status()["library_revision"], 0)
         self.assertEqual(h.status()["chosen"], "4")
 
+    def test_host_stale_exception_is_adapted_without_masking_other_errors(self):
+        h = self.host
+        class StaleOperation(Exception):
+            pass
+        h.library.stale_exception = StaleOperation
+        def consume(operation, lane):
+            try:
+                h.ledger.consume(operation, lane)
+            except lib.LibraryError:
+                raise StaleOperation() from None
+        h.library.consume = consume
+        self.assertEqual(h.request("chosen", chosen="1", operation=("0" * 16, 1))[0], 200)
+        self.assert_refusal(h.request("chosen", chosen="2", operation=("0" * 16, 1)), 409, "stale")
+        self.assertEqual(h.library.state["library_revision"], 1)
+        with mock.patch.object(h.library, "consume", side_effect=RuntimeError()):
+            self.assert_refusal(h.request("chosen", chosen="2"), 500, "internal")
+
+    def test_commit_returns_validated_projection_without_post_apply_size_refusal(self):
+        h = self.host
+        original = h.library.make_status
+        def project(view, effects):
+            status = original(view, effects)
+            # Simulate a phase/time serialization growing after host application.
+            if h.events and effects is None:
+                status["extra"] = "x" * lib.MAX_BYTES
+            return status
+        with mock.patch.object(h.library, "make_status", side_effect=project):
+            code, status = h.request("chosen", chosen="2")
+        self.assertEqual(code, 200)
+        self.assertEqual(status, h.status())
+        self.assertLessEqual(len(lib.encode_status(status)), lib.MAX_BYTES)
+        self.assertEqual(self.disk()["chosen"], "2")
+        self.assertEqual(status["library_revision"], 1)
+
 
 class ValidationTests(unittest.TestCase):
     def test_names_unicode_scalar_and_control_rules(self):
@@ -445,10 +498,13 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue(lib.valid_scene_input(scene()))
         self.assertTrue(lib.valid_scene_input(still_scene()))
         bad = [dict(still_scene(), tempo=40), dict(still_scene(), transition=1),
+               dict(still_scene(), colours=[dict(ct=370)] * 3),
                dict(still_scene(), transition=False), dict(still_scene(), plays="pingpong"),
                dict(still_scene(), direction="reverse"), dict(still_scene(), colours=[dict(ct=370, position=0)] * 2),
                dict(scene(), tempo=True), dict(scene(), tempo=2.0), dict(scene(), bri=0),
-               dict(scene(), tempo=3601), dict(scene(), transition=101), dict(scene(), targets=lib.TARGETS)]
+               dict(scene(), tempo=1), dict(scene(), tempo=3601), dict(scene(), transition=101),
+               dict(scene(), colours=[dict(hue=30, sat=101, position=0), dict(ct=370, position=.5)]),
+               dict(scene(), targets=lib.TARGETS)]
         for value in bad:
             self.assertFalse(lib.valid_scene_input(value), value)
         for key in scene():
@@ -527,6 +583,159 @@ class ValidationTests(unittest.TestCase):
 
 
 class PersistenceTests(FixtureTests):
+    def test_symlinked_state_directory_load_write_repair_and_v1_import(self):
+        root = Path(self.directory.name)
+        target = root / "private" / "state"
+        target.mkdir(parents=True)
+        link = root / "state"
+        link.symlink_to("private/state", target_is_directory=True)
+        settings = {k: v for k, v in lib.DEFAULT_SETTINGS.items()
+                    if k in ("program", "round", "brightness", "offset", "duration", "end")}
+        settings.update(program="sunset", brightness=35, end="warm")
+        raw = json.dumps(dict(settings=settings, last_end=None)).encode()
+        destination = target / "settings.json"
+        destination.write_bytes(raw)
+        h = Host(link)
+        self.assertEqual(h.logs, [])
+        self.assertEqual(h.runtime["settings"]["program"], "sunset")
+        self.assertEqual(h.runtime["settings"]["plays"], "pingpong")
+        self.assertEqual(destination.read_bytes(), raw)
+        self.assertEqual(h.request("chosen", chosen="1")[0], 200)
+        self.assertEqual((target / "settings-v1.json").read_bytes(), raw)
+        loaded = Host(link)
+        self.assertEqual(loaded.logs, [])
+        self.assertEqual(loaded.status()["chosen"], "1")
+        self.assertEqual(loaded.runtime["settings"]["brightness"], 35)
+        real_fsync = lib.os.fsync
+        def fail_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError()
+            return real_fsync(fd)
+        with mock.patch.object(lib.os, "fsync", side_effect=fail_directory):
+            self.assert_refusal(loaded.request("chosen", chosen="2"), 500, "persistence_failed")
+        self.assertTrue(loaded.library.repair_pending)
+        self.assertTrue(loaded.library.repair(blocking=False))
+        self.assertFalse(loaded.library.repair_pending)
+        self.assertEqual(Host(link).status()["chosen"], "1")
+        # A later retarget of the configured link cannot redirect this store.
+        other = root / "other"
+        other.mkdir()
+        link.unlink()
+        link.symlink_to(other, target_is_directory=True)
+        self.assertEqual(loaded.request("chosen", chosen="3")[0], 200)
+        self.assertEqual(json.loads(destination.read_bytes())["chosen"], "3")
+        self.assertFalse((other / "settings.json").exists())
+
+    def test_startup_sweeps_only_owned_regular_temporary_files(self):
+        root = Path(self.directory.name)
+        self.host.create()
+        before = self.destination.read_bytes()
+        owned = [root / (prefix + "a" * 32) for prefix in (".settings-", ".settings-backup-")]
+        for path in owned:
+            path.write_bytes(b"orphaned candidate")
+        untouched = root / ".settings-not-a-writer-file"
+        untouched.write_bytes(b"keep")
+        linked = root / (".settings-" + "b" * 32)
+        linked.symlink_to(untouched)
+        directory = root / (".settings-" + "c" * 32)
+        directory.mkdir()
+        foreign = root / (".settings-" + "d" * 32)
+        foreign.write_bytes(b"different owner")
+        original_stat = lib.os.stat
+        def stat_file(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if path == foreign.name:
+                fields = list(result)
+                fields[4] = os.geteuid() + 1
+                return os.stat_result(fields)
+            return result
+        with mock.patch.object(lib.os, "stat", side_effect=stat_file):
+            loaded = Host(root)
+        self.assertEqual(loaded.logs, [])
+        self.assertTrue(all(not path.exists() for path in owned))
+        self.assertTrue(linked.is_symlink())
+        self.assertTrue(directory.is_dir())
+        self.assertEqual(foreign.read_bytes(), b"different owner")
+        self.assertEqual(untouched.read_bytes(), b"keep")
+        self.assertEqual(self.destination.read_bytes(), before)
+
+    def test_successful_background_save_repairs_and_clears_flag(self):
+        h = self.host
+        real_fsync = lib.os.fsync
+        def fail_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError()
+            return real_fsync(fd)
+        with mock.patch.object(lib.os, "fsync", side_effect=fail_directory):
+            self.assertFalse(h.library.save_background(blocking=False)[0])
+        self.assertTrue(h.library.repair_pending)
+        h.runtime["settings"]["brightness"] = 23
+        success, saved = h.library.save_background(blocking=False)
+        self.assertTrue(success)
+        self.assertEqual(saved, h.capture())
+        self.assertEqual(self.disk()["settings"]["brightness"], 23)
+        self.assertFalse(h.library.repair_pending)
+        self.assertEqual(h.request("chosen", chosen="2")[0], 200)
+
+    def test_process_exit_leaves_orphans_that_startup_cleans_without_rewriting(self):
+        h = self.host
+        h.create()
+        before = self.destination.read_bytes()
+        crash = '''
+import importlib.util
+import os
+from pathlib import Path
+import sys
+spec = importlib.util.spec_from_file_location("library", Path(sys.argv[1]) / "service/library.py")
+lib = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lib)
+store = lib.SnapshotStore(sys.argv[2])
+def terminate(*args, **kwargs):
+    os._exit(27)  # bypass finally and all Python cleanup
+if sys.argv[3] == "backup":
+    store.legacy_bytes = b"original legacy bytes"
+    lib.os.link = terminate
+else:
+    lib.os.replace = terminate
+store.write({"candidate": True})
+'''
+        for mode, prefix in (("snapshot", ".settings-"), ("backup", ".settings-backup-")):
+            with self.subTest(mode=mode):
+                process = subprocess.run([sys.executable, "-B", "-c", crash, str(ROOT),
+                                          self.directory.name, mode],
+                                         capture_output=True, timeout=5)
+                self.assertEqual(process.returncode, 27, process.stderr)
+                orphans = list(Path(self.directory.name).glob(prefix + "*"))
+                self.assertEqual(len(orphans), 1)
+                self.assertEqual(stat.S_IMODE(orphans[0].stat().st_mode), 0o600)
+                loaded = Host(self.directory.name)
+                self.assertEqual(loaded.logs, [])
+                self.assertEqual(loaded.library.state, h.library.state)
+                self.assertEqual(list(Path(self.directory.name).glob(".settings-*")), [])
+                self.assertEqual(self.destination.read_bytes(), before)
+
+    def test_callback_failure_after_write_repairs_or_blocks_with_internal(self):
+        h = self.host
+        h.create()
+        original_write = h.store.write
+        calls = []
+        def write(snapshot):
+            calls.append(deepcopy(snapshot))
+            if len(calls) == 2:
+                raise lib.SnapshotFailure()
+            return original_write(snapshot)
+        for error in (RuntimeError(), lib.LibraryError(), lib.SnapshotFailure()):
+            calls.clear()
+            with mock.patch.object(h.store, "write", side_effect=write), \
+                 mock.patch.object(h.library, "apply", side_effect=error):
+                self.assert_refusal(h.request("chosen", chosen="1"), 500, "internal")
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(h.library.repair_pending)
+            self.assert_refusal(h.request("chosen", chosen="2"), 500, "persistence_failed")
+            self.assertTrue(h.library.repair(blocking=False))
+            self.assertFalse(h.library.repair_pending)
+            self.assertEqual(self.disk()["library_revision"], h.library.state["library_revision"])
+
     def test_every_route_failure_rolls_back_coupled_state_and_consumes_operation(self):
         h = self.host
         pid = h.create()
@@ -722,7 +931,7 @@ class PersistenceTests(FixtureTests):
 
     def test_v1_import_backup_is_create_only_no_startup_write(self):
         settings = {k: v for k, v in lib.DEFAULT_SETTINGS.items() if k in ("program", "round", "brightness", "offset", "duration", "end")}
-        settings["end"] = "warm"
+        settings.update(end="warm", program="sunset")
         last = dict(at=1234., reason="timer", look="warm")
         raw = json.dumps(dict(settings=settings, last_end=last)).encode()
         self.destination.write_bytes(raw)
@@ -731,13 +940,20 @@ class PersistenceTests(FixtureTests):
         backup = Path(self.directory.name) / "settings-v1.json"
         self.assertFalse(backup.exists())
         self.assertEqual(h.runtime["settings"]["end"], "default")
+        self.assertEqual({k: h.runtime["settings"][k] for k in ("program", "transition", "plays", "direction")},
+                         dict(program="sunset", transition=100, plays="pingpong", direction="forward"))
         self.assertEqual(h.runtime["last_end"]["look"], "default")
         self.assertFalse(h.runtime["running"])
         self.assertEqual(h.request("chosen", chosen="1")[0], 200)
         self.assertEqual(backup.read_bytes(), raw)
         self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.assertIsNone(h.store.legacy_bytes)
+        self.assertEqual(h.request("chosen", chosen="3")[0], 200)
         Host(self.directory.name).request("chosen", chosen="2")
         self.assertEqual(backup.read_bytes(), raw)
+        backup.unlink()  # this test's backup; simulate deliberate removal
+        self.assertEqual(h.request("chosen", chosen="4")[0], 200)
+        self.assertFalse(backup.exists())
 
     def test_backup_failure_prevents_format_replacement_and_preserves_old_bytes(self):
         settings = {k: v for k, v in lib.DEFAULT_SETTINGS.items() if k in ("program", "round", "brightness", "offset", "duration", "end")}
@@ -908,6 +1124,97 @@ class ConcurrencyTests(FixtureTests):
         self.assertFalse(h.events[-1]["stop"])
         self.assertTrue(h.events[-1]["clear_sent"])
 
+    def test_sent_only_change_during_pending_removal_uses_latest_effects(self):
+        h = self.host
+        pid = h.create()
+        for route, target in (("scenes/hide", "party"), ("scenes/delete", pid)):
+            with self.subTest(route=route):
+                h.start(target)
+                h.runtime["settings"]["program"] = "rainbow"
+                def mutate():
+                    with h.lock:
+                        h.runtime["sent"]["program"] = "sunset"
+                result, calls = self.run_paused(lambda: h.request(route, id=target), mutate)
+                self.assertEqual(result[0], 200)
+                # sent is not stored, so no additional disk write is needed.
+                self.assertEqual(len(calls), 1)
+                self.assertIsNotNone(h.runtime["sent"])
+                self.assertEqual(h.runtime["sent"]["program"], "sunset")
+                self.assertEqual(result[1]["now"]["sent"]["program"], "sunset")
+                self.assertFalse(h.events[-1]["clear_sent"])
+
+    def test_running_only_change_during_pending_recipe_edit_uses_latest_effects(self):
+        h = self.host
+        pid = h.create()
+        h.start(pid)
+        sent = deepcopy(h.runtime["sent"])
+        def mutate():
+            with h.lock:
+                h.runtime["running"] = False
+        result, calls = self.run_paused(lambda: h.request("scenes/update", id=pid, scene=still_scene()), mutate)
+        self.assertEqual(result[0], 200)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(h.runtime["running"])
+        self.assertFalse(result[1]["running"])
+        self.assertFalse(h.events[-1]["repaint"])
+        self.assertEqual(h.runtime["sent"], sent)
+
+    def test_background_try_lock_returns_before_pending_library_write_is_released(self):
+        h = self.host
+        responses = []
+        def mutate():
+            with h.lock:
+                h.library.repair_pending = True
+            finished = threading.Event()
+            def background():
+                responses.append(h.library.save_background(blocking=False))
+                responses.append(h.library.repair(blocking=False))
+                finished.set()
+            thread = threading.Thread(target=background)
+            thread.start()
+            try:
+                # Completion is observed while the library writer is still at
+                # the disk barrier. A timeout only aborts a deadlocked mutant.
+                self.assertTrue(finished.wait(5), "background waited for library I/O")
+                self.assertEqual(responses, [(False, None), False])
+                self.assertTrue(h.library.repair_pending)
+                with h.lock:
+                    h.runtime["settings"]["brightness"] = 17
+            finally:
+                # run_paused releases its writer after this callback returns.
+                self.addCleanup(thread.join, 5)
+        result, _ = self.run_paused(lambda: h.request("chosen", chosen="1"), mutate)
+        self.assertEqual(result[0], 200)
+        success, saved = h.library.save_background(blocking=False)
+        self.assertTrue(success)
+        self.assertEqual(saved, h.capture())
+        self.assertFalse(h.library.repair_pending)
+        self.assertEqual(self.disk()["chosen"], "1")
+        self.assertEqual(self.disk()["settings"]["brightness"], 17)
+
+    def test_continuous_settings_changes_bound_rebase_writes_and_repair(self):
+        h = self.host
+        h.create()
+        original = h.store.write
+        calls = []
+        def write(snapshot):
+            calls.append(deepcopy(snapshot))
+            # Abort a regressed unbounded loop independently of wall time.
+            if len(calls) > lib.MAX_REBASE_WRITES + 1:
+                raise AssertionError("unbounded rebase writes")
+            original(snapshot)
+            with h.lock:
+                h.runtime["settings"]["brightness"] += 1
+        with mock.patch.object(h.store, "write", side_effect=write):
+            self.assert_refusal(h.request("chosen", chosen="1"), 500, "persistence_failed")
+        self.assertEqual(len(calls), lib.MAX_REBASE_WRITES + 1)
+        self.assertEqual(h.library.state["library_revision"], 1)
+        self.assertEqual(h.library.state["chosen"], "4")
+        self.assertEqual(self.disk()["chosen"], "4")
+        self.assertEqual(self.disk()["library_revision"], 1)
+        self.assertFalse(h.library.pending)
+        self.assertFalse(h.library.repair_pending)
+
     def test_failed_library_preserves_independent_settings_play_timer_and_pending_look(self):
         h = self.host
         pid = h.create()
@@ -967,11 +1274,6 @@ class ConcurrencyTests(FixtureTests):
         h = self.host
         started = threading.Event()
         second_result, threads = [], []
-        original_consume = h.library.consume
-        def consume(operation, lane):
-            if operation == ("1" * 16, 1):
-                started.set()
-            return original_consume(operation, lane)
         def second():
             started.set()
             second_result.append(h.request("chosen", chosen="2", expect=0, operation=("1" * 16, 1)))
@@ -980,8 +1282,7 @@ class ConcurrencyTests(FixtureTests):
             threads.append(thread)
             thread.start()
             self.assertTrue(started.wait(5))
-        with mock.patch.object(h.library, "consume", side_effect=consume):
-            result, _ = self.run_paused(lambda: h.request("chosen", chosen="1", expect=0), mutate)
+        result, _ = self.run_paused(lambda: h.request("chosen", chosen="1", expect=0), mutate)
         for thread in threads:
             thread.join(5)
             self.assertFalse(thread.is_alive())
@@ -989,6 +1290,7 @@ class ConcurrencyTests(FixtureTests):
         self.assert_refusal(second_result[0], 409, "stale")
         self.assertEqual(h.status()["library_revision"], 1)
         self.assertEqual(h.status()["chosen"], "1")
+        self.assertEqual(h.ledger.clients["1" * 16]["library"], 1)
 
     def test_background_capture_stays_dirty_if_newer_settings_arrive(self):
         h = self.host
@@ -1040,6 +1342,30 @@ class ConcurrencyTests(FixtureTests):
         self.assertEqual(self.disk()["library_revision"], 1)
         self.assertEqual(self.disk()["settings"]["brightness"], 22)
         self.assertFalse(h.library.repair_pending)
+
+    def test_invalid_rebase_with_failed_repair_returns_persistence_failed(self):
+        h = self.host
+        h.create()
+        original_write, original_status = h.store.write, h.library.make_status
+        calls = []
+        def project(view, effects):
+            status = original_status(view, effects)
+            if calls and view["chosen"] == "1":
+                status["extra"] = "x" * lib.MAX_BYTES
+            return status
+        def write(snapshot):
+            calls.append(deepcopy(snapshot))
+            if len(calls) == 2:
+                raise lib.SnapshotFailure()
+            return original_write(snapshot)
+        with mock.patch.object(h.store, "write", side_effect=write), \
+             mock.patch.object(h.library, "make_status", side_effect=project):
+            self.assert_refusal(h.request("chosen", chosen="1"), 500, "persistence_failed")
+        self.assertEqual(h.library.state["chosen"], "4")
+        self.assertEqual(self.disk()["chosen"], "1")
+        self.assertTrue(h.library.repair_pending)
+        self.assertTrue(h.library.repair(blocking=False))
+        self.assertEqual(self.disk()["chosen"], "4")
 
 
 if __name__ == "__main__":

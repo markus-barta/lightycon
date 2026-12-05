@@ -1,4 +1,4 @@
-"""V2 library transactions; no network, devices, startup writes or playback.
+"""V2 library transactions; no network, devices, startup saves or playback.
 
 The host supplies its state lock and small, lock-held callbacks. See
 docs/library-integration.md before connecting this module to an HTTP controller.
@@ -19,6 +19,7 @@ from decimal import Decimal
 
 MAX_BYTES = 128 * 1024
 MAX_BODY = 4096
+MAX_REBASE_WRITES = 3
 SLOTS = tuple(str(i) for i in range(1, 7))
 GROUPS = ("season", "mood", "nature", "colour", "mine")
 TARGETS = {"pendant": {"source": "self"}}
@@ -292,12 +293,27 @@ class SnapshotStore:
     """One instance/writer for *all* library and background replacements."""
 
     def __init__(self, state_dir):
-        self.state_dir = os.fspath(state_dir)
+        # DynamicUser/StateDirectory may expose a symlink to private/<name>.
+        # Resolve that trusted configuration once; never follow snapshot links.
+        self.state_dir = os.path.realpath(state_dir)
         self.writer = threading.Lock()
         self.legacy_bytes = None
 
     def _directory(self):
-        return os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        return os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY)
+
+    def cleanup(self):
+        """Startup only: sweep this writer's regular, user-owned crash residue."""
+        directory = self._directory()
+        try:
+            for name in os.listdir(directory):
+                if re.fullmatch(r"\.settings-(?:backup-)?[0-9a-f]{32}", name) is None:
+                    continue
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                    os.unlink(name, dir_fd=directory)
+        finally:
+            os.close(directory)
 
     def read(self):
         directory = self._directory()
@@ -338,6 +354,7 @@ class SnapshotStore:
                     raise ValueError()
                 os.fsync(stream.fileno())
             os.fsync(directory)
+            self.legacy_bytes = None
             return
         temporary = ".settings-backup-" + secrets.token_hex(16)
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -351,6 +368,7 @@ class SnapshotStore:
             os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory,
                     follow_symlinks=False)
             os.fsync(directory)
+            self.legacy_bytes = None
         finally:
             os.unlink(temporary, dir_fd=directory)
 
@@ -404,10 +422,11 @@ class Library:
     """
 
     def __init__(self, store, factory, *, lock, capture, status, apply,
-                 consume=None, clock=time.time, log=lambda _: None):
+                 consume=None, stale_exception=(), clock=time.time, log=lambda _: None):
         self.store, self.factory, self.lock = store, factory, lock
         self.capture, self.make_status, self.apply = capture, status, apply
         self.consume = consume or OperationLedger().consume
+        self.stale_exception = stale_exception
         self.clock, self.log = clock, log
         self.serial = threading.Lock()
         self.pending = False
@@ -460,11 +479,18 @@ class Library:
                     **deepcopy(state))
 
     def load(self):
-        """Startup only: validate whole file, never write or start playback.
+        """Startup only: sweep crash residue, validate file, never start playback.
 
         Returns (settings, last_end) for the host to install idle. Invalid or
         missing files return defaults. Existing invalid bytes are retained.
         """
+        try:
+            with self.store.writer:
+                self.store.cleanup()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            self.log("farbspiel: temporary state cleanup failed")
         try:
             data, raw = self.store.read()
             if not isinstance(data, dict):
@@ -606,7 +632,7 @@ class Library:
         snapshot = self._snapshot(state, effects["settings"], effects["last_end"])
         # Storage is bounded too; refuse oversize candidates before starting I/O.
         encode_status(snapshot)
-        return effects, snapshot
+        return effects, snapshot, projected
 
     def request(self, path, value, operation=None):
         """Return (HTTP code, JSON body); callers retain their HTTP safety checks."""
@@ -626,7 +652,10 @@ class Library:
         # Never wait for these serialization locks while holding the state lock.
         with self.serial:
             with self.lock:
-                self.consume(operation, "library")
+                try:
+                    self.consume(operation, "library")
+                except self.stale_exception:
+                    raise LibraryError(409, "stale") from None
                 state, generated = self._stage(path, value)
                 if self.repair_pending:
                     raise LibraryError(500, "persistence_failed")
@@ -635,24 +664,31 @@ class Library:
                 with self.store.writer:
                     wrote_candidate = False
                     try:
-                        while True:
+                        for attempt in range(MAX_REBASE_WRITES):
                             with self.lock:
                                 self._expect(value)
                                 at = self.clock()
-                                effects, snapshot = self._prepare(path, value, state, at)
+                                effects, snapshot, _ = self._prepare(path, value, state, at)
                             self.store.write(snapshot)
                             wrote_candidate = True
                             with self.lock:
                                 self._expect(value)
-                                latest, rebased = self._prepare(path, value, state, at)
+                                latest, rebased, status = self._prepare(path, value, state, at)
                                 if rebased != snapshot:
                                     continue
                                 self.state = state
-                                self.apply(latest)
+                                try:
+                                    self.apply(latest)
+                                except Exception:
+                                    # Callback errors have unknown outcomes,
+                                    # even if they reuse a public refusal type.
+                                    raise RuntimeError("host callback failed") from None
                                 self.pending = False
-                                status = self.make_status(self.view(), None)
-                                encode_status(status)
+                                # Return the validated projection from this same
+                                # lock boundary; never refuse after publication
+                                # because a fresh clock/phase serialization grew.
                                 return (201, dict(id=generated, status=status)) if generated else (200, status)
+                        raise LibraryError(500, "persistence_failed")
                     except SnapshotFailure as failure:
                         self.log("farbspiel: state persistence failed")
                         if failure.replaced or wrote_candidate:
@@ -663,6 +699,14 @@ class Library:
                     except LibraryError:
                         # A candidate may have reached disk before a rebase
                         # becomes invalid. Repair the committed state too.
+                        if wrote_candidate:
+                            with self.lock:
+                                self.repair_pending = True
+                            repaired = self._repair_locked()
+                            if not repaired:
+                                raise LibraryError(500, "persistence_failed") from None
+                        raise
+                    except Exception:
                         if wrote_candidate:
                             with self.lock:
                                 self.repair_pending = True
@@ -686,18 +730,25 @@ class Library:
             self.repair_pending = False
         return True
 
-    def repair(self):
-        """Worker retries only committed-state repair, never a rejected candidate."""
-        with self.store.writer:
+    def repair(self, *, blocking=True):
+        """Repair committed state; blocking=False returns False if writer is busy."""
+        if not self.store.writer.acquire(blocking=blocking):
+            return False
+        try:
             return self._repair_locked()
+        finally:
+            self.store.writer.release()
 
-    def save_background(self):
+    def save_background(self, *, blocking=True):
         """Worker save: capture AFTER writer acquisition, preserve in-memory intents.
 
         Return (success, saved_runtime) so the host clears dirty only if its
-        current persisted fields still match. No cached/prebuilt snapshots.
+        current persisted fields still match. With blocking=False, a busy writer
+        returns (False, None): keep dirty and try again next tick.
         """
-        with self.store.writer:
+        if not self.store.writer.acquire(blocking=blocking):
+            return False, None
+        try:
             with self.lock:
                 runtime = self.capture()
                 snapshot = self._snapshot(self.state, runtime["settings"], runtime["last_end"])
@@ -712,3 +763,5 @@ class Library:
             with self.lock:
                 self.repair_pending = False
             return True, runtime
+        finally:
+            self.store.writer.release()

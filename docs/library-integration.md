@@ -19,6 +19,7 @@ library = Library(
     status=project_status,
     apply=apply_effects,
     consume=consume_operation,
+    stale_exception=StaleOperation,  # omit if consume already raises LibraryError
     clock=clock.time,
     log=log,
 )
@@ -40,6 +41,9 @@ writer acquire serialization locks before acquiring the state lock.
 `running` and `sent` (the current `now.sent`). The ten settings fields and canonical
 end/look labels must already be v2. The library snapshots and rebases against
 current settings/end state; it never restores an old running state or generation.
+The host must advance phase and process due timers before capturing runtime,
+under this same state lock, so a due timer end precedes selection repair. Such
+processing may schedule work but must not perform I/O in the callback.
 
 `project_status(view, effects)` returns a complete detached StatusV2. `view` has
 `programs`, `hidden_programs`, `favourites`, `chosen`, `library_revision` and
@@ -103,8 +107,10 @@ Supply the controller's existing shared operation-consumption callback as
 `consume(operation, lane)`. It runs inside the controller serialization boundary;
 all library routes use lane `library`. Semantic refusals, expect conflicts and
 persistence failures consume their operation numbers. Do not roll back the
-ledger/LRU. Adapt the controller's stale exception to `LibraryError(409, "stale")`
-if needed. `OperationLedger` is supplied for hosts/tests without an existing
+ledger/LRU. Pass the controller's stale exception class (or tuple of classes)
+as `stale_exception`; only that exception from consumption is converted to
+`LibraryError(409, "stale")`. Other unexpected exceptions remain `internal`.
+`OperationLedger` is supplied for hosts/tests without an existing
 ledger; do not install a second independent ledger beside the controller's.
 Settings, play and library lanes share the 32-client LRU and retain independent
 counters. No automatic replay, deduplication-result cache or new busy response.
@@ -120,48 +126,73 @@ is separate and may loop a 0/1-stop pingpong recipe with the agreed hard seam.
 No input sorting, rounding, clamping, trimming or partial imports occur.
 
 Use `encode_status(status)` for **every** final status serialization and for
-the status inside a create response. It bounds exactly the default escaped UTF-8
-JSON serialization at 131072 bytes. The entire projected successful status,
+the status inside a create response (serialize the enclosing `{id, status}`
+object with the same JSON options; the 131072-byte bound is on StatusV2).
+It bounds exactly the default escaped UTF-8 JSON serialization at 131072 bytes.
+The entire projected successful status,
 including both playback/favourite aliases, is checked before a library write and
 again after rebasing. Library-only or snapshot-only size checks are insufficient.
 Do not append response fields or change whitespace/escaping after preflight.
+The successful response is the last validated projection, captured under the
+commit lock before applying effects. It is not reprojected after publication;
+clock/phase serialization growth cannot turn a committed change into a 400.
 
 ## Storage, concurrency and recovery
 
 Call `load()` only at startup and install its `(settings, last_end)` result with
 running false, no timer, sent snapshot, retry or pending look. Missing/corrupt
 state yields safe defaults. Invalid files remain untouched with a fixed
-diagnostic. Only bounded UTF-8 regular files are accepted, without following
-symlinks. Unknown storage versions are refused as a whole. Import of unversioned
+diagnostic. The trusted configured state-directory path is resolved once at
+store construction, supporting systemd DynamicUser/StateDirectory symlinks.
+Only bounded UTF-8 regular snapshot files are accepted. Snapshot, temporary and
+backup files retain `O_NOFOLLOW`. Unknown storage versions are refused as a whole.
+Import of unversioned
 v1 data canonicalizes warm to default, derives scene defaults, initializes empty
 library layers and six favourites, and performs no startup write. The first
 explicit save preserves original v1 bytes in private, create-only
 `settings-v1.json`; temporary write/fsync and create-only link prevent a partial
 backup. An existing backup is never replaced. This filename agrees with the
 parallel engine build's migration backup.
+After the backup's file and directory fsync succeed, the pending legacy bytes
+are released; later writes on that store neither resync nor recreate the backup.
 
 Every snapshot has exactly storage_version, library_revision, settings, last_end,
 scenes, builtin_overrides, hidden_builtins, favourites and chosen. Runtime pending
 is not stored. The sole writer creates a private same-directory temporary file,
 flushes, fsyncs the file, atomically replaces settings.json, then fsyncs the
-directory. It cleans up only its own temporary file. Settings and selection
-repair persist together, with no dangling IDs. Successful library calls survive
+directory. It cleans up only its own temporary file. Startup also sweeps regular
+files owned by the service user matching exactly `.settings-<32 hex digits>`
+and `.settings-backup-<32 hex digits>`; symlinks, directories, foreign-owned
+files and other names are retained. Run startup load before starting any writer.
+Cleanup failure emits a fixed diagnostic and does not invalidate saved state.
+Settings and selection repair persist together, with no dangling IDs. Successful library calls survive
 restart; failures never queue their rejected candidate for background retry.
 
-Replace the old background `_save` path with `save_background()`; retaining a
-second writer would violate ordering. It captures committed library/current
+Replace the old background `_save` path with `save_background(blocking=False)`;
+retaining a second writer would violate ordering. It captures committed library/current
 runtime only **after** acquiring the shared writer. It returns `(success,
 saved_runtime)`. Clear dirty under the state lock only if success is true and
 the current persisted settings/last_end still equal that returned capture.
 Otherwise keep dirty. Background save failures never roll back accepted
-settings/play. Keep today's pending-look priority and bounded shutdown; do not
-call a synchronous library request from the MQTT/timer safety worker.
+settings/play. A busy writer immediately returns `(False, None)`: keep dirty
+and try again next tick, without capturing runtime or changing repair state.
+Use `repair(blocking=False)` on that worker too; busy returns False and retains
+the repair flag. The default blocking modes are for callers outside the
+MQTT/timer worker that may wait for writer ownership. Try-lock avoids waiting
+behind library I/O; a successful acquisition still performs synchronous disk
+I/O, as the existing background save does. Keep today's pending-look priority and
+bounded shutdown; do not call a synchronous library request from the MQTT/timer
+safety worker.
 
 During a library save, status keeps the prior library with pending true. Other
 lanes, MQTT cancellation and timers may use the controller lock normally. If
 new settings/end changes affect the staged snapshot, the module recomputes
 selection repair/effects and durably rewrites the rebased snapshot before
-success. A queued library request stages against the latest committed revision;
+success. There are at most three candidate writes per request. If settings
+continue changing, refuse with `persistence_failed` and attempt one committed
+repair; never automatically retry that mutation. Changes only to sent/running
+still recompute effects, even when the persistent snapshot needs no rewrite.
+A queued library request stages against the latest committed revision;
 an obsolete expect is refused. No library candidate affects default-look capture.
 
 A failure after replace can leave the complete candidate on disk. The module
@@ -169,12 +200,17 @@ discards it in memory and attempts a fresh durable snapshot of committed library
 plus current independent settings/end state, under the same writer. Failure
 returns 500 persistence_failed regardless of repair outcome. If repair also
 fails, `repair_pending` stays true and further library commits return the same
-refusal. The controller's background worker should call `repair()` until it
-succeeds, without blocking safety processing or retrying the rejected mutation.
+refusal. The controller's background worker must use `repair(blocking=False)`
+until it succeeds, without waiting behind library I/O or retrying the rejected
+mutation.
 A successful fresh `save_background()` also repairs the committed image. Do not
 retry library requests automatically. If the process crashes before repair is
 durable, restart may find either complete snapshot; a failed directory fsync
 does not prove the old disk image survived.
+An invalidated candidate whose repair fails also returns `persistence_failed`,
+since the rejected candidate may still be on disk. Unexpected callback failures
+after a write schedule committed-state repair and return `internal`; the outcome
+remains unknown if the host has already changed memory.
 
 ## Default-look intents and rollout
 
