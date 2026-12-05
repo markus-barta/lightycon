@@ -7,6 +7,7 @@ export PYTHONDONTWRITEBYTECODE=1
 python3 -m unittest discover -s tests -p 'test_farbspiel.py'
 python3 -m unittest discover -s tests -p 'test_lights_fake.py'
 python3 -m unittest discover -s tests -p 'test_adapter_interface.py'
+python3 -m unittest discover -s tests -p 'test_library.py'
 
 python3 - <<'PY' | node --check
 from pathlib import Path
