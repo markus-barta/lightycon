@@ -1,7 +1,9 @@
 """Guarded WLED JSON adapter; importing/constructing it performs no I/O.
 
 Inject a reviewed controller request callable, a monotonic clock and explicit
-segment IDs. No discovery, credentials, config reads or persistent writes exist.
+segment IDs. No discovery, credentials, config reads or persistent device writes.
+Private recovery storage is explicitly prepared/injected before construction;
+its cached startup snapshot is read without I/O and commits precede dispatch.
 The callable must disable redirects/debug logging and honor deadline/is_current
 at the actual socket handoff. Share one WledTransport per physical controller.
 
@@ -110,6 +112,14 @@ class WledNotSent(Exception):
     """Binding proof that no request bytes were transmitted (e.g. connect failure)."""
 
 
+class WledPending(Exception):
+    """Caller deadline expired; the reviewed binding still owns this request."""
+
+    def __init__(self, attempt):
+        super().__init__("pending")
+        self.attempt = attempt
+
+
 ROOT_STATE_KEYS = frozenset({"on", "bri", "tt", "seg"})
 SEGMENT_STATE_KEYS = frozenset({"id", "on", "bri", "fx", "col", "frz", "i"})
 
@@ -129,6 +139,7 @@ class DispatchStatus:
     route: str = "direct"
     writes: tuple[int, ...] = ()
     binding: str = ""
+    reclassified: tuple[tuple[int, str], ...] = ()
 
 
 class WledCallError(AdapterError):
@@ -152,10 +163,16 @@ def document_memory(value):
     return len(value.encode("utf-8")) + 1 if isinstance(value, str) else 0
 
 
-def document_capacity(info):
+def document_capacity(info, firmware="0.15.3"):
+    # Reviewed 0.15.3 const.h: every ESP32 build except S2 uses 32767.
     # serializeInfo reports lowercase esp32/esp8266 or ESP.getChipModel().
     arch = info.get("arch")
+    if info.get("ver") != firmware:
+        return 0
     return {"esp32": 32767, "ESP32": 32767, "ESP32-S2": 24576,
+            "ESP32-S3": 32767, "ESP32-C2": 32767, "ESP32-C3": 32767,
+            "ESP32-C5": 32767, "ESP32-C6": 32767, "ESP32-C61": 32767,
+            "ESP32-H2": 32767, "ESP32-P4": 32767,
             "esp8266": 10240, "ESP8266": 10240}.get(arch, 0) if isinstance(arch, str) else 0
 
 
@@ -237,15 +254,22 @@ class WledTransport:
     """
 
     def __init__(self, request, *, clock=None, wait=None, max_write_bytes=131072,
-                 writes_settled=None, binding_id="configured"):
+                 writes_settled=None, binding_id="configured", response_timeout=.25,
+                 build_firmware="0.15.3"):
         _need(callable(request) and _integer(max_write_bytes, 256, 131072))
         _need(writes_settled is None or callable(writes_settled))
         _need(isinstance(binding_id, str) and re.fullmatch(r"[a-z0-9-]{1,64}", binding_id))
+        _need(_number(response_timeout, .01, 2))
+        _need(isinstance(build_firmware, str) and re.fullmatch(r"[a-zA-Z0-9.-]{1,48}", build_firmware))
         self.binding_id = binding_id
         self._request = request
         self.clock = clock or (lambda: Moment(time.time(), time.monotonic()))
         self._wait = wait or time.sleep
-        self.max_write_bytes = max_write_bytes
+        self.max_write_bytes = min(max_write_bytes, 16383)
+        self.response_timeout = response_timeout
+        # An explicit reviewed build pin; alternate firmware must establish
+        # compatibility with the same parser-capacity table independently.
+        self.build_firmware = build_firmware
         # Must prove device-side completion, including requests whose socket
         # timed out. A released local permit or a newer GET is not that proof.
         self._writes_settled = writes_settled
@@ -254,24 +278,99 @@ class WledTransport:
         self._sequence = 0
         self._next_http = self._next_bulk = self._retry_at = 0
         self._failures = 0
+        self._recovery_lock = threading.RLock()
+        self._draining = None
+        self._recoveries = {}
+
+    @property
+    def relaxation_profile(self):
+        from .wled_io import WledHttpBinding
+        return self._request.recovery_profile if isinstance(self._request, WledHttpBinding) else None
+
+    @staticmethod
+    def _write_outcome(result):
+        if (isinstance(result, dict) and result.keys() == {"error"}
+                and type(result["error"]) is int and result["error"] in (3, 9)):
+            return "definitely-rejected"
+        if isinstance(result, dict) and result == {"success": True} and type(result["success"]) is bool:
+            return "accepted"
+        return "uncertain"
+
+    def _track_attempt(self, sequence, attempt, on_late=None):
+        with self._recovery_lock:
+            self._recoveries[sequence] = attempt
+            self._draining = attempt
+        def completed(done):
+            try:
+                outcome = self._write_outcome(_decode(done.result()))
+            except Exception:
+                outcome = "uncertain"
+            with self._recovery_lock:
+                if self._draining is done:
+                    self._draining = None
+            if on_late is not None:
+                on_late(sequence, outcome)
+        attempt.add_done_callback(completed)
+
+    def restore_uncertain(self, writes):
+        # A previous process's monotonic clock is never reused. Re-run the
+        # entire delay after startup; SO_LINGER was set before its first send.
+        if self.relaxation_profile:
+            with self._recovery_lock:
+                for sequence in writes:
+                    self._recoveries[sequence] = self.clock().mono + 3 + 30 + 3
+
+    def relaxation_ready(self, writes):
+        if not self.relaxation_profile:
+            return False
+        with self._recovery_lock:
+            now = self.clock().mono
+            for sequence in writes:
+                attempt = self._recoveries.get(sequence)
+                if type(attempt) in (int, float):
+                    if now < attempt:
+                        return False
+                elif (attempt is None or not attempt.closure_verified or attempt.closed_at is None
+                      or now < max(attempt.drain_until, attempt.closed_at) + 3):
+                    return False
+            return bool(writes)
 
     def settled(self, writes):
         return self._writes_settled is not None and self._writes_settled(tuple(writes)) is True
 
+    def capacity(self, info):
+        return document_capacity(info, self.build_firmware)
+
     @contextmanager
-    def operation(self):
+    def operation(self, *, deadline=None, is_current=lambda: True):
         # Separate permit spans bounded I/O; no cache/snapshot lock does.
-        if not self._lock.acquire(blocking=False):
+        if self._owner == threading.get_ident():
             raise WledCallError("deadline-exceeded", skipped=True)
+        while not self._lock.acquire(blocking=False):
+            _need(is_current(), "stale")
+            if deadline is None or self.clock().mono + self.response_timeout >= deadline:
+                raise WledCallError("deadline-exceeded", skipped=True)
+            if self._lock.acquire(timeout=min(.05, deadline-self.clock().mono-self.response_timeout)):
+                break
         self._owner = threading.get_ident()
         try:
+            _need(is_current(), "stale")
+            with self._recovery_lock:
+                draining = self._draining
+            if draining is not None:
+                if self.clock().mono >= draining.drain_until:
+                    draining.abort()
+                with self._recovery_lock:
+                    if self._draining is not None:
+                        raise WledCallError("deadline-exceeded", skipped=True)
             yield
         finally:
             self._owner = None
             self._lock.release()
 
     def call(self, method, path, body=None, *, deadline, is_current,
-             segment_ids=(), owned_freezes=(), before_send=None, capacity=None):
+             segment_ids=(), owned_freezes=(), before_send=None, capacity=None,
+             before_write=None, on_late=None):
         read = method == "GET" and body is None and (
             path in ("/json/info", "/json/state", "/json/si", "/json/eff")
             or re.fullmatch(r"/ledmap(?:[1-9][0-9]{0,2})?\.json", path))
@@ -292,30 +391,51 @@ class WledTransport:
         if now < self._retry_at:
             raise WledCallError("deadline-exceeded", skipped=True)
         due = max(now, self._next_http, self._next_bulk if bulk else 0)
-        if due >= deadline:
+        if due + self.response_timeout > deadline:
             raise WledCallError("deadline-exceeded", skipped=True)
         if due > now:
             self._wait(due-now)
-        if self.clock().mono >= deadline:
+        if self.clock().mono + self.response_timeout > deadline:
             raise WledCallError("deadline-exceeded", skipped=True)
         _need(is_current(), "stale")
         if before_send is not None:
             before_send()
         validate()
         _need(is_current(), "stale")
-        if self.clock().mono >= deadline:
+        if self.clock().mono + self.response_timeout > deadline:
             raise WledCallError("deadline-exceeded", skipped=True)
-        now = self.clock().mono
-        self._next_http = now + .5
-        if bulk:
-            self._next_bulk = now + 1
         sequence = None
         if write:
             self._sequence += 1
             sequence = self._sequence
+            if before_write is not None:
+                before_write(sequence, payload)
+                # Durable marking can wait on storage. Recheck current route,
+                # ownership/freshness and the frozen payload at final handoff.
+                if before_send is not None:
+                    before_send()
+                validate()
+            _need(is_current(), "stale")
+            if self.clock().mono + self.response_timeout > deadline:
+                raise WledCallError("deadline-exceeded", skipped=True)
+        # Storage/guards may have consumed time since slot reservation. Charge
+        # spacing from actual handoff, so the next request cannot burst.
+        now = self.clock().mono
+        self._next_http = now + .5
+        if bulk:
+            self._next_bulk = now + 1
         try:
             value = self._request(method, path, payload, deadline=deadline, is_current=is_current)
             result = _decode(value)
+        except WledPending as error:
+            if write:
+                self._track_attempt(sequence, error.attempt, on_late)
+            else:
+                # Reads also occupy the single lane during drain. Their late
+                # result never renews observation time or publishes a cache.
+                self._track_attempt(None, error.attempt)
+            raise WledCallError("ambiguous-command" if write else "device-unreachable",
+                                outcome="uncertain" if write else "not-sent", write=sequence) from None
         except WledNotSent:
             raise WledCallError("device-unreachable") from None
         except WledMissingMap:
@@ -329,19 +449,27 @@ class WledTransport:
             if not _number(delay, 0, 60):
                 delay = (1, 2, 4, 8, 16, 30)[min(self._failures-1, 5)]
             self._retry_at = self.clock().mono + delay
+            if write and self.relaxation_profile:
+                self._track_attempt(sequence, self._request.last_attempt, on_late)
             # A generic HTTP/intermediary refusal is no application proof.
             raise WledCallError("ambiguous-command" if write else "device-unreachable",
                                 outcome="uncertain" if write else "not-sent", write=sequence) from None
         except Exception:
+            attempt = getattr(self._request, "last_attempt", None) if self.relaxation_profile else None
+            if write and attempt is not None:
+                self._track_attempt(sequence, attempt, on_late)
             raise WledCallError("ambiguous-command" if write else "device-unreachable",
                                 outcome="uncertain" if write else "not-sent", write=sequence) from None
         self._failures = 0
         if write:
             # v0.15.3 wled_server.cpp rejects before deserializeState for these
             # two application errors. HTTP status alone is never sufficient.
-            if isinstance(result, dict) and result.keys() == {"error"} and type(result["error"]) is int and result["error"] in (3, 9):
+            outcome = self._write_outcome(result)
+            if outcome == "definitely-rejected":
                 raise WledCallError("device-unreachable", outcome="definitely-rejected", write=sequence)
-            if not (isinstance(result, dict) and result == {"success": True} and type(result["success"]) is bool):
+            if outcome == "uncertain":
+                if self.relaxation_profile:
+                    self._track_attempt(sequence, self._request.last_attempt, on_late)
                 raise WledCallError("ambiguous-command", outcome="uncertain", write=sequence)
             # Preserve acceptance even after cancellation/timeout. The adapter
             # records ownership, then fences publication separately.
@@ -547,7 +675,7 @@ class WledAdapter:
     """Direct-only adapter. HA mode is owned by the separate HA adapter."""
 
     def __init__(self, config: AdapterConfig, *, transport: WledTransport,
-                 segment_ids=(0,), evidence=None, is_current=None, quarantine=None):
+                 segment_ids=(0,), evidence=None, is_current=None, quarantine=None, journal=None):
         _need(config.adapter == "wled" and config.mode == "direct", "unsupported")
         _need(isinstance(transport, WledTransport) and isinstance(segment_ids, tuple)
               and 1 <= len(segment_ids) <= 256
@@ -555,7 +683,11 @@ class WledAdapter:
               and len(set(segment_ids)) == len(segment_ids))
         self.config, self.transport, self.clock = config, transport, transport.clock
         self.segment_ids, self.evidence = tuple(sorted(segment_ids)), deepcopy(evidence)
-        self._binding = revision(dict(light=config.light, segments=self.segment_ids, controller=transport.binding_id))
+        binding = dict(light=config.light, segments=self.segment_ids, controller=transport.binding_id)
+        if transport.relaxation_profile:
+            binding["http_peer"] = revision(dict(profile=transport.relaxation_profile,
+                address=str(transport._request.address), port=transport._request.port))
+        self._binding = revision(binding)
         self._current = is_current or (lambda: True)
         self._snapshot_lock = threading.RLock()
         self._generation = 0
@@ -578,6 +710,23 @@ class WledAdapter:
         self._last_end = None
         self._last_accepted = None
         self._poll_required = False
+        self._journal = journal
+        self._journal_lock = threading.RLock()
+        self._journal_pending = None
+        self._journal_commands = []
+        self._late_results = {}
+        self._monitors = []
+        self._relaxation_disabled = False
+        self._storage_failed = False
+        self._last_clearance = None
+        self._intent = None
+        _need(not self.transport.relaxation_profile or journal is not None, "unsupported")
+        if journal is not None:
+            _need(quarantine is None and callable(journal.load) and callable(journal.save))
+            saved = journal.load()
+            if saved is not None:
+                self._restore_recovery(saved)
+                quarantine = self._journal_pending
         if quarantine is not None:
             # The controller restores this private journal before admitting
             # output after restart. Construction never reads private storage.
@@ -586,11 +735,189 @@ class WledAdapter:
                   and quarantine.binding == self._binding
                   and _integer(quarantine.epoch, 1, 2**63-1) and quarantine.cancelled
                   and "uncertain" in quarantine.components and bool(quarantine.writes)
+                  and 1 <= len(quarantine.components) == len(quarantine.writes) <= 2
+                  and all(c in ("accepted", "definitely-rejected", "uncertain") for c in quarantine.components)
+                  and len(set(quarantine.writes)) == len(quarantine.writes)
                   and all(_integer(i, 1, 2**63-1) for i in quarantine.writes))
             self._quarantine = self._dispatch_status = quarantine
             self._epoch = quarantine.epoch
             self.transport._sequence = max(self.transport._sequence, *quarantine.writes)
             self._obs = replace(self._obs, ambiguous=True)
+            self._journal_pending = quarantine
+            self.transport.restore_uncertain(quarantine.writes)
+
+    @staticmethod
+    def _valid_controls(value):
+        if not isinstance(value, dict) or not value.keys() <= {"on", "bri", "seg"}:
+            return False
+        if "on" in value and type(value["on"]) is not bool:
+            return False
+        if "bri" in value and not _integer(value["bri"], 1, 255):
+            return False
+        segments = value.get("seg", [])
+        if not isinstance(segments, list) or len(segments) > 256:
+            return False
+        seen = set()
+        for seg in segments:
+            if (not isinstance(seg, dict) or not seg.keys() <= {"id", "on", "bri", "fx", "frz", "col"}
+                    or not _integer(seg.get("id"), 0, 255) or seg["id"] in seen):
+                return False
+            seen.add(seg["id"])
+            if any(k in seg and type(seg[k]) is not bool for k in ("on", "frz")):
+                return False
+            if any(k in seg and not _integer(seg[k], 0, high) for k, high in (("bri", 255), ("fx", 65535))):
+                return False
+            if "col" in seg and (not isinstance(seg["col"], list) or not 1 <= len(seg["col"]) <= 3
+                    or any(not isinstance(c, list) or not 3 <= len(c) <= 4
+                           or any(not _integer(v, 0, 255) for v in c) for c in seg["col"])):
+                return False
+        return True
+
+    def _restore_recovery(self, saved):
+        try:
+            _need(isinstance(saved, dict) and saved.keys() == {
+                "version", "binding", "epoch", "sequence", "pending", "commands", "late", "monitor",
+                "disabled", "last_clearance", "intent"})
+            _need(saved["version"] == 1 and saved["binding"] == self._binding
+                  and _integer(saved["epoch"], 0, 2**63-1) and _integer(saved["sequence"], 0, 2**63-1)
+                  and type(saved["disabled"]) is bool)
+            pending = saved["pending"]
+            if pending is not None:
+                _need(isinstance(pending, dict) and pending.keys() == asdict(DispatchStatus()).keys())
+                pending = DispatchStatus(**dict(pending, components=tuple(pending["components"]),
+                    segments=tuple(pending["segments"]), writes=tuple(pending["writes"]),
+                    reclassified=tuple(tuple(v) for v in pending["reclassified"])))
+                _need(pending.epoch == saved["epoch"] and bool(pending.writes)
+                      and max(pending.writes) <= saved["sequence"])
+            _need(isinstance(saved["commands"], list) and len(saved["commands"]) <= 2)
+            for command in saved["commands"]:
+                self._validate_command_record(command)
+            _need((pending is None and not saved["commands"])
+                  or pending is not None and tuple(c["write"] for c in saved["commands"]) == pending.writes)
+            _need(isinstance(saved["late"], dict) and len(saved["late"]) <= 2)
+            for write, outcome in saved["late"].items():
+                _need(write.isdecimal() and outcome in ("accepted", "definitely-rejected", "uncertain"))
+            _need(isinstance(saved["monitor"], list) and len(saved["monitor"]) <= 32)
+            monitors = []
+            for monitor in saved["monitor"]:
+                _need(isinstance(monitor, dict) and monitor.keys() == {"epoch", "commands", "until_wall"}
+                      and _integer(monitor["epoch"], 1, saved["epoch"])
+                      and _number(monitor["until_wall"], 0, 1e12)
+                      and isinstance(monitor["commands"], list) and len(monitor["commands"]) <= 2)
+                for command in monitor["commands"]:
+                    self._validate_command_record(command)
+                # Restart extends diagnostic coverage rather than trusting an
+                # earlier process's monotonic clock or a changed wall clock.
+                monitors.append(dict(deepcopy(monitor), until_mono=self.clock().mono + 600))
+            clearance = saved["last_clearance"]
+            _need(clearance is None or isinstance(clearance, dict) and clearance.keys() == {"epoch", "method"}
+                  and _integer(clearance["epoch"], 1, saved["epoch"])
+                  and clearance["method"] in ("proof", "cleared by relaxation"))
+            _need(saved["intent"] is None or self._valid_controls(saved["intent"]))
+            self._epoch = saved["epoch"]
+            self.transport._sequence = max(self.transport._sequence, saved["sequence"])
+            self._journal_pending, self._journal_commands = pending, deepcopy(saved["commands"])
+            self._late_results = {int(k): v for k, v in saved["late"].items()}
+            self._monitors, self._relaxation_disabled = monitors, saved["disabled"]
+            self._last_clearance, self._intent = deepcopy(clearance), deepcopy(saved["intent"])
+        except Exception:
+            # Untrusted recovery state never becomes a clean startup.
+            raise AdapterError("ambiguous-command") from None
+
+    def _validate_command_record(self, command):
+        _need(isinstance(command, dict) and command.keys() == {"write", "controls", "pixels"}
+              and _integer(command["write"], 1, 2**63-1) and self._valid_controls(command["controls"])
+              and type(command["pixels"]) is bool
+              and all(s["id"] in self.segment_ids for s in command["controls"].get("seg", [])))
+
+    def _save_recovery(self, deadline=None):
+        if self._journal is None:
+            return
+        deadline = self.clock().mono + 3 if deadline is None else deadline
+        # Serialize disk commits separately. Passive readers/cancellation never
+        # wait for fsync while holding the controller snapshot lock.
+        acquired = self._journal_lock.acquire(timeout=max(0, deadline-self.clock().mono))
+        try:
+            _need(acquired, "ambiguous-command")
+            with self._snapshot_lock:
+                saved = dict(version=1, binding=self._binding, epoch=self._epoch, sequence=self.transport._sequence,
+                    pending=asdict(self._journal_pending) if self._journal_pending else None,
+                    commands=deepcopy(self._journal_commands), late={str(k): v for k, v in self._late_results.items()},
+                    monitor=[{k: deepcopy(v) for k, v in m.items() if k != "until_mono"} for m in self._monitors],
+                    disabled=self._relaxation_disabled, last_clearance=deepcopy(self._last_clearance),
+                    intent=deepcopy(self._intent))
+            self._journal.save(saved, deadline=deadline, mono=lambda: self.clock().mono)
+        except Exception:
+            with self._snapshot_lock:
+                self._storage_failed = True
+                self.cancel()
+                self._obs = replace(self._obs, ambiguous=True)
+            raise AdapterError("ambiguous-command") from None
+        finally:
+            if acquired:
+                self._journal_lock.release()
+
+    def recovery_status(self):
+        """Bounded private diagnostic model, with no raw device data."""
+        with self._snapshot_lock:
+            return dict(epoch=self._epoch, clearance=deepcopy(self._last_clearance),
+                        relaxation_disabled=self._relaxation_disabled, storage_failed=self._storage_failed,
+                        suspected_late_write=self._relaxation_disabled)
+
+    @staticmethod
+    def _command_controls(body):
+        return {k: deepcopy(v) for k, v in body.items() if k in ("on", "bri")} | dict(seg=[
+            {k: deepcopy(v) for k, v in seg.items() if k not in ("i",)} for seg in body["seg"]])
+
+    @staticmethod
+    def _matches(controls, state):
+        by_id = {s["id"]: s for s in state["seg"]}
+        def matches(seg, key, value):
+            observed = by_id.get(seg["id"], {}).get(key)
+            # WLED reports all three colour slots; we write only the first.
+            return (isinstance(observed, list) and observed[:len(value)] == value
+                    if key == "col" else observed == value)
+        return (all(state.get(k) == v for k, v in controls.items() if k != "seg")
+                and all(all(matches(s, k, v) for k, v in s.items())
+                        for s in controls.get("seg", [])))
+
+    def _detect_late_write(self, state):
+        self._monitors = [m for m in self._monitors if self.clock().mono <= m["until_mono"]]
+        if self._quarantine or self._intent is None:
+            return
+        for monitor in self._monitors:
+            for command in monitor["commands"]:
+                controls = command["controls"]
+                # i is unobservable. id-only signatures cannot diagnose pixel
+                # replay, nor can a match also consistent with current intent.
+                meaningful = bool(controls.keys() - {"seg"}) or any(set(s)-{"id"} for s in controls["seg"])
+                if meaningful and self._matches(controls, state) and not self._matches(controls, self._intent):
+                    self._epoch += 1
+                    self.cancel()
+                    self._relaxation_disabled = True
+                    self._obs = replace(self._obs, ambiguous=True)
+                    self._last_end = "unknown"
+                    self._quarantine = self._journal_pending = DispatchStatus("uncertain", ("uncertain",), True,
+                        self._epoch, self.segment_ids, writes=(command["write"],), binding=self._binding)
+                    self._journal_commands = [deepcopy(command)]
+                    self._dispatch_status = self._quarantine
+                    return True
+        return False
+
+    def _late_reply(self, sequence, outcome):
+        with self._snapshot_lock:
+            self._late_results[sequence] = outcome
+            pending = self._quarantine
+            if pending is not None and sequence in pending.writes:
+                components = tuple(self._late_results.get(w, c) if c == "uncertain" else c
+                                   for w, c in zip(pending.writes, pending.components))
+                overall = ("uncertain" if "uncertain" in components else "accepted" if all(c == "accepted" for c in components)
+                           else "known-partial" if "accepted" in components else "definitely-rejected")
+                self._dispatch_status = replace(pending, outcome=overall, components=components,
+                    reclassified=tuple(sorted(self._late_results.items())))
+        # The durable pre-send record already preserves uncertainty. Late
+        # classification is retained at the next journal commit; a callback
+        # never extends the original caller's deadline to wait for disk I/O.
 
     def observe(self):
         with self._snapshot_lock:
@@ -730,12 +1057,15 @@ class WledAdapter:
             self._owned_freezes.clear()
             self._expected = None
             self._last_end = "foreign"
+        persist = isolated and not syncing and not layout_changed and self._detect_late_write(state)
         self._info, self._state = info, state
         self._info_at = self._state_at = observed.mono
         self._state_observed = observed
         self._poll_required = False
         self._obs = replace(self._obs, direct_health=observed.mono, checked_at=observed.wall,
-                            external_sync=bool(syncing), guard_known=True, supported=isolated)
+                            external_sync=bool(syncing), guard_known=True,
+                            supported=bool(isolated and self.transport.capacity(info)))
+        return persist
 
     def _snapshot(self, deadline, fence, *, force=False):
         # One combined health/current observation every 10 s; frames share it.
@@ -746,7 +1076,9 @@ class WledAdapter:
         observed = self.clock()
         with self._snapshot_lock:
             _need(fence(), "stale")
-            self._commit_snapshot(info, state, observed)
+            persist = self._commit_snapshot(info, state, observed)
+        if persist:
+            self._save_recovery(deadline)
         return info, state
 
     def _read_failed(self, surface):
@@ -766,6 +1098,7 @@ class WledAdapter:
         deadline = self.clock().mono + 3
         with self._snapshot_lock:
             epoch = self._quarantine.epoch if self._quarantine else None
+            health_due = force or self._poll_required or not fresh(self._state_at, self.clock().mono, 9.999999)
         if epoch is not None and surface in ("health", "current"):
             self.reconcile(epoch=epoch, deadline=deadline)
             return
@@ -810,6 +1143,9 @@ class WledAdapter:
                 self.cancel()
         except AdapterError as error:
             if isinstance(error, WledCallError) and error.skipped or error.word == "stale":
+                if surface in ("health", "current") and health_due:
+                    with self._snapshot_lock:
+                        self._poll_required = True
                 return  # skipped observations change no cache/failure marker
             with self._snapshot_lock:
                 if error.word == "size-limit" and surface in ("effect-list", "current", "health"):
@@ -825,7 +1161,7 @@ class WledAdapter:
     def reconcile(self, *, epoch=None, deadline=None):
         """Scheduled while offline/stopped, independently of playback generation.
 
-        The binding must prove old writes terminal BEFORE the observation.
+        Proof-based recovery and A7's named availability relaxation are distinct.
         /json/si then a validated map/segment identity covers the WLED evidence
         row. Pixel values are unobservable; clearing never creates a receipt.
         """
@@ -839,7 +1175,10 @@ class WledAdapter:
                 return self._quarantine is not None and self._quarantine.epoch == pending.epoch
         try:
             with self.transport.operation():
-                if not self.transport.settled(pending.writes):
+                proof = self.transport.settled(pending.writes)
+                relaxation = (not self._storage_failed and not self._relaxation_disabled
+                              and self._journal is not None and self.transport.relaxation_ready(pending.writes))
+                if self._storage_failed or not (proof or relaxation):
                     return False
                 info, state = self._read_snapshot(deadline, current)
                 raw = self._active_map(state.get("ledmap", 0), deadline, current)
@@ -850,17 +1189,50 @@ class WledAdapter:
                              and latest_state.get("ledmap", 0) == state.get("ledmap", 0)
                              and latest_info.get("ver") == info.get("ver"))
                 observed = self.clock()
-                if not self.transport.settled(pending.writes):
+                if proof and not self.transport.settled(pending.writes):
+                    return False
+                if relaxation and (latest_info.get("ver") != "0.15.3"
+                        or not self.transport.relaxation_ready(pending.writes)):
                     return False
                 with self._snapshot_lock:
                     if not current():
                         return False
+                    if self._storage_failed or relaxation and self._relaxation_disabled:
+                        return False
+                    # Preserve current external-sync and explicit membership
+                    # guards. Clearance never makes an unsafe route writable.
+                    if (latest_info["live"] or latest_state["pl"] != -1
+                            or latest_state.get("udpn", {}).get("send") is not False
+                            or not self.transport.capacity(latest_info)):
+                        self._commit_snapshot(latest_info, latest_state, observed)
+                        return False
                     self._owned_freezes.clear()
                     self._expected = None
                     self._commit_snapshot(latest_info, latest_state, observed)
+                    self._intent = self._controls(latest_state)
+                    if relaxation and not proof:
+                        self._monitors = [m for m in self._monitors if observed.mono <= m["until_mono"]]
+                        if len(self._monitors) >= 32:
+                            return False
+                        self._monitors.append(dict(epoch=pending.epoch, commands=deepcopy(self._journal_commands),
+                            until_wall=observed.wall + 600, until_mono=observed.mono + 600))
+                    self._last_clearance = dict(epoch=pending.epoch,
+                        method="proof" if proof else "cleared by relaxation")
+                    self._journal_pending = None
+                    self._journal_commands = []
+                    self._late_results = {}
+                # Durable retirement precedes the public atomic clearance.
+                self._save_recovery(deadline)
+                with self._snapshot_lock:
+                    if not current() or self._storage_failed:
+                        return False
                     self._obs = replace(self._obs, ambiguous=False)
                     self._quarantine = None
                     self._frame = None
+                    self._last_end = "unknown"
+                    with self.transport._recovery_lock:
+                        for write in pending.writes:
+                            self.transport._recoveries.pop(write, None)
                     if self._effects:
                         self._refresh_current(latest_state)
                 return True
@@ -920,6 +1292,7 @@ class WledAdapter:
         return dict(type="wled", led_count=count, matrix=matrix, segments=segments)
 
     def _refresh_layout(self, info, state, deadline, fence):
+        _layout_need(self.transport.capacity(info) > 0, "not-supported")
         map_id = state.get("ledmap", 0)
         _layout_need(_integer(map_id, 0, 999))
         raw = self._active_map(map_id, deadline, fence)
@@ -939,7 +1312,7 @@ class WledAdapter:
         dummy = {pid: "FFFFFF" for pid in plan}
         payload = self._pixel_body(dummy, plan)
         _layout_need(len(canonical_bytes(payload)) <= self.transport.max_write_bytes
-                     and 16 + document_memory(payload) <= document_capacity(info), "size-limit")
+                     and 16 + document_memory(payload) <= self.transport.capacity(info), "size-limit")
         with self._snapshot_lock:
             _need(fence(), "stale")
             if self._layout and self._layout.read(self.clock()).revision != candidate.read(self.clock()).revision:
@@ -1000,20 +1373,33 @@ class WledAdapter:
             self._frame = frame
             return answer
 
-    def _pixel_body(self, colours, plan=None):
+    def _pixel_body(self, colours, plan=None, *, initial=True):
         plan = self._plan if plan is None else plan
         segments = []
         for sid in self.segment_ids:
             pairs = sorted((index, colours[pid]) for pid, indices in plan.items()
                            if pid.startswith(f"seg:{sid}:") for index in indices)
-            segments.append(dict(id=sid, on=True, bri=255, i=[v for pair in pairs for v in pair]))
-        return dict(on=True, bri=255, tt=0, seg=segments)
+            segments.append(dict(id=sid, i=[v for pair in pairs for v in pair],
+                                 **(dict(on=True, bri=255) if initial else {})))
+        return dict(seg=segments, **(dict(on=True, bri=255, tt=0) if initial else {}))
 
     def _record_accepted(self, body, sequence):
         # Acceptance and freeze ownership survive a stale playback fence.
-        self._expected = {k: v for k, v in body.items() if k in ("on", "bri")}
-        self._expected["seg"] = [dict({k: v for k, v in s.items() if k != "i"},
-                                      **({"frz": True} if "i" in s else {})) for s in body["seg"]]
+        # /json/state returns only success, no realtime-owner or pixel state.
+        # Keep independently observed fields that this write preserves (fx in
+        # particular); an i write itself overwrites frz and cannot witness it.
+        expected = deepcopy(self._expected) if self._expected else self._controls(self._state)
+        expected.update({k: v for k, v in body.items() if k in ("on", "bri")})
+        by_id = {s["id"]: s for s in expected["seg"]}
+        for s in body["seg"]:
+            previous_colours = by_id[s["id"]].get("col", [])
+            by_id[s["id"]].update({k: v for k, v in s.items() if k != "i"})
+            if "col" in s:
+                by_id[s["id"]]["col"] = deepcopy(s["col"] + previous_colours[len(s["col"]):])
+            if "i" in s:
+                by_id[s["id"]]["frz"] = True
+        self._expected = expected
+        self._intent = deepcopy(expected)
         for seg in body["seg"]:
             if "i" in seg:
                 self._owned_freezes.add(seg["id"])
@@ -1021,10 +1407,31 @@ class WledAdapter:
                 self._owned_freezes.discard(seg["id"])
         self._last_accepted = sequence
 
+    def _controls(self, state):
+        return dict(on=state["on"], bri=state["bri"], seg=[
+            {k: deepcopy(s[k]) for k in ("id", "on", "bri", "fx", "frz", "col")}
+            for s in state["seg"] if s["id"] in self.segment_ids])
+
     def _dispatch(self, body, fence, deadline, *, layout_revision=None, effect_id=None):
         components, writes = [], []
         reading = False
         required_components = 1
+        marked = False
+        def mark(sequence, payload):
+            nonlocal marked
+            with self._snapshot_lock:
+                _need(fence(), "stale")
+                _need(not self._storage_failed, "ambiguous-command")
+                if not marked:
+                    self._epoch += 1
+                    self._journal_commands = []
+                    self._late_results = {}
+                    marked = True
+                self._journal_pending = DispatchStatus("uncertain", tuple(components + ["uncertain"]), True,
+                    self._epoch, self.segment_ids, writes=tuple(writes + [sequence]), binding=self._binding)
+                self._journal_commands.append(dict(write=sequence, controls=self._command_controls(payload),
+                    pixels=any("i" in s for s in payload["seg"])))
+            self._save_recovery(deadline)
         def preflight():
             with self._snapshot_lock:
                 self._allow()
@@ -1049,7 +1456,7 @@ class WledAdapter:
             try:
                 sequence = self.transport.call("POST", "/json/state", payload, deadline=deadline,
                     is_current=fence, segment_ids=self.segment_ids, owned_freezes=tuple(self._owned_freezes),
-                    before_send=preflight, capacity=capacity)
+                    before_send=preflight, capacity=capacity, before_write=mark, on_late=self._late_reply)
             except WledCallError as error:
                 components.append(error.outcome)
                 if error.write is not None:
@@ -1065,7 +1472,7 @@ class WledAdapter:
             return sequence
 
         try:
-            with self.transport.operation():
+            with self.transport.operation(deadline=deadline if layout_revision is None else None, is_current=fence):
                 reading = True
                 info, state = self._snapshot(deadline, fence, force=layout_revision is None)
                 reading = False
@@ -1089,7 +1496,7 @@ class WledAdapter:
                     matrix = layout.geometry["matrix"]
                     dims = dict(w=matrix["width"], h=matrix["height"]) if matrix else None
                     _need(info["leds"].get("matrix") == dims, "cache-stale")
-                capacity = document_capacity(info)
+                capacity = self.transport.capacity(info)
                 _need(capacity > 0, "unsupported")
                 validate_state(body, self.segment_ids, self._owned_freezes)
                 _need(16 + document_memory(body) <= capacity
@@ -1108,6 +1515,10 @@ class WledAdapter:
                 with self._snapshot_lock:
                     self._dispatch_status = DispatchStatus("accepted", tuple(components), False,
                         segments=self.segment_ids, writes=tuple(writes), binding=self._binding)
+                    self._journal_pending = None
+                    self._journal_commands = []
+                    self._late_results = {}
+                self._save_recovery(deadline)
                 return sequence
         except AdapterError as error:
             if not components:
@@ -1121,20 +1532,32 @@ class WledAdapter:
                 outcome = components[-1]
             with self._snapshot_lock:
                 if uncertain:
-                    self._epoch += 1
                     self.cancel()
                     self._obs = replace(self._obs, ambiguous=True)
                     self._quarantine = DispatchStatus(outcome, tuple(components), True, self._epoch,
                         self.segment_ids, writes=tuple(writes), binding=self._binding)
                     self._dispatch_status = self._quarantine
+                    self._journal_pending = self._quarantine
                 else:
                     cancelled = outcome in ("accepted", "known-partial") or not fence()
-                    if cancelled:
+                    if cancelled and fence():
                         self.cancel()
                     self._dispatch_status = DispatchStatus(outcome, tuple(components), cancelled,
                         segments=self.segment_ids, writes=tuple(writes), binding=self._binding)
                     if reading and error.word == "device-unreachable" and not getattr(error, "skipped", False):
                         self._read_failed("health")
+                    if marked and not self._storage_failed:
+                        self._journal_pending = None
+                        self._journal_commands = []
+                        self._late_results = {}
+            if uncertain or marked and not self._storage_failed:
+                if self.clock().mono < deadline:
+                    self._save_recovery(deadline)
+            if uncertain:
+                with self._snapshot_lock:
+                    late_results = tuple(self._late_results.items())
+                for sequence, late_outcome in late_results:
+                    self._late_reply(sequence, late_outcome)
             raise
 
     def apply_colours(self, frame: ColourFrame):
@@ -1156,8 +1579,12 @@ class WledAdapter:
         with self._snapshot_lock:
             _need(self._layout is not None and self._layout.read(self.clock()).revision == layout.revision, "cache-stale")
             plan = deepcopy(self._plan)
-        body = self._pixel_body(colours, plan)
-        body["bri"] = round(frame.settings.brightness*255/100)
+        with self._snapshot_lock:
+            initial = self._frame is None or not self._frame["samples"]
+            brightness_changed = not initial and self._frame["sent"]["brightness"] != frame.settings.brightness
+        body = self._pixel_body(colours, plan, initial=initial)
+        if initial or brightness_changed:
+            body["bri"] = round(frame.settings.brightness*255/100)
         write = self._dispatch(body, fence, deadline, layout_revision=layout.revision)
         return self._complete(frame.samples, frame.settings, fence, write=write, deadline=deadline)
 

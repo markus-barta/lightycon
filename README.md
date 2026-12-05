@@ -192,40 +192,92 @@ The socket-free fake proves protocol behavior, not hardware commissioning.
 `dispatch_status()` reports not-sent, accepted, definitely-rejected,
 known-partial or uncertain components separately from cancellation. An uncertain
 write quarantines its bound outputs. Schedule health/current refreshes even
-while stopped or offline: they invoke epoch-scoped reconciliation. The injected
-controller must journal `quarantine_status()` and reinject it as `quarantine`
-when rebuilding an adapter; a restart cannot clear uncertainty. Private
-configuration supplies a stable transport `binding_id` (changed on retargeting);
-recovery state from another light or binding is refused. The injected
-`writes_settled(write_ids)` proof must establish that every potentially effective
-old write has finished at the device before recovery reads begin. Socket timeout,
-permit release and a later GET alone cannot establish that ordering. Without
-that proof, quarantine remains. Qualifying reads cover power/brightness,
-segment control/effect/freeze, realtime ownership and validated segment/map
-identity. Individual pixel colours cannot be read back; recovery never creates
-a frame receipt or resumes playback. Off can reconcile first; it cannot race
-an outstanding uncertain write. Unknown static freezes are foreign looks, so
-off and fresh spatial output are allowed; colour/effect looks requiring an
-unowned freeze release return `unsupported`.
+while stopped or offline: they invoke epoch-scoped reconciliation. Production
+direct HTTP uses `WledHttpBinding` with a `RecoveryJournal` injected into the
+adapter. The private journal directory must already be owned by the service
+user with mode 0700, use a resolved absolute path, and contain no symlink.
+First commissioning explicitly uses `create=True`; subsequent starts must use
+the existing journal. A missing, corrupt, mismatched or untrusted journal
+refuses construction. The lock prevents concurrent journal owners. Each
+dispatch is marked with file-fsync/replace/directory-fsync **before** transmission;
+unretired dispatches quarantine on startup, including crashes before timeout
+classification. Persistence failures fence output. Disk work holds no snapshot
+lock, is serialized and deadline bounded, and cannot authorize a late send.
+Private configuration supplies a stable transport `binding_id`, changed on
+retargeting; concrete HTTP also pins a digest of the numeric peer and port.
+Another light's, peer's or binding's recovery state is refused. Legacy
+socket-free injected callables and `quarantine` reinjection remain test seams;
+they do not enable automatic relaxation or supply production crash safety.
 
-Steady spatial output uses one POST per frame with brightness included. At the
-one-second floor this costs 1 request/s, shared state/info health costs 0.1/s,
+Direct HTTP uses numeric configured addresses (loopback by default), with no
+proxy, retries, redirects, file wrappers or reused connection. An unresolved
+request keeps its socket and the controller lane until a complete late reply
+or D=30 seconds after the caller deadline. `SO_LINGER(1,0)` is set and read back
+before connecting; abort calls `shutdown(SHUT_RD)` under the request mutex,
+then waits outside it for at most one second for the request thread to close.
+The descriptor stays valid until that close, so even a read entered after
+shutdown wakes with EOF. Zero linger stays enabled for the reset without a
+preceding FIN. Only a worker that has not finished within the bound requires
+an abort-side fallback close, recorded as `abort_fallback_close`. A request
+thread abort closes directly without waiting on itself. Closure evidence is
+computed after the actual close and verifies descriptor -1 and zero linger.
+A late reply reclassifies
+acceptance separately from cancellation, never publishes the cancelled frame,
+and alone does not clear quarantine. An injected reviewed
+`writes_settled(write_ids)` may still provide a device-side ordering proof.
+Otherwise contract A7 enables the **availability relaxation**, which is not an
+ordering proof: after verified closure, wait S=3 seconds, conservatively also
+retain the original D window after an early late reply, then begin the complete
+evidence observation. Startup reruns a fresh 3+30+3-second allowance, never
+reuses persisted monotonic timestamps, and never treats uptime as a barrier.
+
+| Uncertain command | Required observation and identity | Unobservable / clearance |
+| --- | --- | --- |
+| Runtime power/brightness, colour/effect/freeze, individual pixels | Validated `/json/si`, active map read (or confirmed absent), and confirming `/json/si`: master and affected segment power/brightness, effect/freeze/colour, realtime `live`, playlist, UDP isolation, exact segment/map identity and firmware. External ownership prevents clearance. | State reads never report individual-colour `i` values. No exact pixel receipt is inferred. Atomic matching-epoch retirement records `proof` or `cleared by relaxation`; both leave playback stopped. |
+
+For 10 minutes after relaxation, a qualifying observable match to a cleared
+uncertain command that contradicts current intent records a suspected late
+write, cancels without a look, re-quarantines and durably disables automatic
+relaxation for the output/profile until commissioning review. It does not
+attribute the change's origin. Pixel-only changes are unobservable and cannot
+trigger this detector; neither can changes overwritten before observation.
+Monitoring survives restart with a fresh conservative 10-minute interval.
+Off can reconcile first, but cannot race an outstanding uncertain write.
+Unknown static freezes are foreign looks: off and fresh spatial output are
+allowed; colour/effect looks requiring an unowned release are `unsupported`.
+
+Steady spatial output sends only segment `id` and `i`. Power and master/segment
+brightness are asserted on the initial intent; an explicitly changed brightness
+setting adds only master brightness. Health retains the independently observed
+effect identity and checks power/brightness/freeze, realtime ownership and
+membership every 10 seconds. A trustworthy divergence cancels without a look.
+The acknowledgement contains only `success`, so it does not refresh health or
+observe pixels, realtime status, or a freeze overwritten by the pixel write.
+At the one-second floor this costs 1 request/s, shared state/info health costs 0.1/s,
 and map plus identity confirmation and effect-list refresh cost 3/300/s:
 1.11 requests/s within the 2/s aggregate limit. All requests retain 0.5-second
 spacing; bulk writes retain one-second spacing. Power-up alone may need one
 extra preparation POST. Missed frames are not queued. The caller schedules
 health/current every 10 seconds and layout/list every 300 seconds; due health
-is also checked before frames, and local permit/budget refusals never renew
-freshness or poison caches. The three-second request deadline starts at adapter
-entry; the injected binding must enforce it at socket handoff and completion.
+is also checked before frames; a skipped observation stays due for the next
+eligible tick and never renews freshness or poisons caches. Frames fail fast on
+lane contention; looks wait within the original deadline, after Stop cancels
+local work. New looks fence obsolete waiters. Spacing waits, permit waits and
+the configured response allowance are included in the three-second deadline.
+The deadline starts at adapter entry until the shared interface accepts the
+controller's complete-request deadline.
 
 Spatial preflight measures ArduinoJson-6 document memory independently from
-encoded JSON bytes: ESP32 32767 bytes, ESP32-S2 24576, ESP8266 10240, selected
-from reported `arch`. It budgets 16-byte variant slots and conservatively counts
-all strings without deduplication. The independent fake models WLED's zero-copy
+encoded JSON bytes: ESP32-S2 24576, other reviewed ESP32 architectures (including
+S3/C3) 32767, ESP8266 10240, and HTTP bodies strictly below 16384 bytes. The table
+is pinned to the reviewed WLED 0.15.3 `const.h`/ArduinoJson-6 build profile;
+alternate firmware requires an explicit reviewed compatible `build_firmware`
+pin, independently of pixel mapping evidence. Unknown required capacities
+project unsupported, with no writable capabilities. It budgets 16-byte variant
+slots and conservatively counts all strings without deduplication. The independent fake models WLED's zero-copy
 parser. Oversized complete frames/layouts are refused, never truncated or split
-into a misleading complete receipt. Real chip/count limits, binding completion
-proof and firmware-specific gamma/2D mapping still need commissioning evidence.
+into a misleading complete receipt. Real chip/count limits and firmware-specific
+gamma/2D mapping still need commissioning evidence.
 
 Deployment is owned by nixcfg through an immutable pinned lightycon input.
 That module supplies deployment-specific network options, lamp topics,

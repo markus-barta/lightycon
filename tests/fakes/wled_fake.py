@@ -124,7 +124,8 @@ class WledFake:
                 self.reject("fake rejects endpoint")
             if self.fault in ("reject-buffer", "reject-json"):
                 return {"error": 3 if self.fault == "reject-buffer" else 9}
-            limit = {"esp32": 32767, "ESP32-S2": 24576, "esp8266": 10240}.get(self.info.get("arch"), 10240)
+            arch = self.info.get("arch", "")
+            limit = 24576 if arch == "ESP32-S2" else 32767 if arch.upper().startswith("ESP32") else 10240
             if self.document_usage(body) > limit:
                 self.reject("fake rejects document capacity")
             if self.fault == "timeout-before-write":
@@ -185,13 +186,17 @@ class WledFake:
                 operation = "effect" if command["fx"] else "colour"
             else:
                 operation = "colour" if command.get("on") else "off"
+            previous_colours = deepcopy(seg["col"])
             seg.update(deepcopy({k: v for k, v in command.items() if k != "i"}))
+            if "col" in command:
+                seg["col"] = deepcopy(command["col"]) + previous_colours[len(command["col"]):]
             self.events.append(Event(self.light, operation, self.clock().mono,
                                      (f"seg:{seg['id']}:0",)))
         self.state.update({k: v for k, v in body.items() if k in ("on", "bri")})
 
     def transport(self, **kwargs):
         kwargs.setdefault("writes_settled", lambda writes: not self._active and not self.pending_writes)
+        kwargs.setdefault("build_firmware", self.info["ver"])
         return WledTransport(self.request, clock=self.clock, wait=self.clock.advance, **kwargs)
 
     def adapter(self, *, listed_only=False, evidence=None, quarantine=None, **transport_options):

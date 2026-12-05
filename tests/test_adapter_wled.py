@@ -962,6 +962,206 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.assertEqual(times[1]-times[0], 1)
         self.assertEqual(len(self.writes()), 2)
 
+    def test_steady_frames_preserve_person_power_brightness_and_segment_changes(self):
+        for field in ("on", "bri", "segment-on", "segment-bri", "effect"):
+            with self.subTest(field=field):
+                self.ready(WledFake())
+                frame = self.frame(brightness=80)
+                self.adapter.apply_colours(frame)
+                if field == "on": self.fake.state["on"] = False
+                if field == "bri": self.fake.state["bri"] = 40
+                if field == "segment-on": self.fake.state["seg"][0]["on"] = False
+                if field == "segment-bri": self.fake.state["seg"][0]["bri"] = 40
+                if field == "effect": self.fake.state["seg"][0].update(frz=False, fx=3)
+                # The frame-before-poll interleaving from the independent gate.
+                for _ in range(3):
+                    self.fake.clock.advance(1)
+                    self.adapter.apply_colours(frame)
+                    self.assertEqual(set(self.writes()[-1][3]), {"seg"})
+                    self.assertEqual(set(self.writes()[-1][3]["seg"][0]), {"id", "i"})
+                if field == "on": self.assertFalse(self.fake.state["on"])
+                if field == "bri": self.assertEqual(self.fake.state["bri"], 40)
+                if field == "segment-on": self.assertFalse(self.fake.state["seg"][0]["on"])
+                if field == "segment-bri": self.assertEqual(self.fake.state["seg"][0]["bri"], 40)
+                self.fake.clock.advance(10)
+                before = len(self.writes())
+                self.adapter.refresh("health")
+                self.assertEqual(self.adapter.last_end(), "foreign")
+                self.assertIsNone(self.adapter.read_frame()["frame"])
+                self.assertEqual(len(self.writes()), before)
+
+    def test_only_explicit_brightness_change_adds_master_brightness(self):
+        self.ready()
+        self.adapter.apply_colours(self.frame(brightness=80))
+        self.adapter.apply_colours(self.frame(brightness=50))
+        body = self.writes()[-1][3]
+        self.assertEqual(set(body), {"bri", "seg"})
+        self.assertEqual(body["bri"], 128)
+        self.assertEqual(set(body["seg"][0]), {"id", "i"})
+
+    def test_primary_colour_write_preserves_independently_observed_secondary_slots(self):
+        self.fake.state["seg"][0]["col"] = [[255, 255, 255], [10, 20, 30], [40, 50, 60]]
+        self.adapter.refresh("health", force=True)
+        self.adapter.set_power(True, colour=dict(hue=0, sat=100))
+        self.assertEqual(self.fake.state["seg"][0]["col"], [[255, 0, 0], [10, 20, 30], [40, 50, 60]])
+        self.fake.clock.advance(10)
+        self.adapter.refresh("health")
+        self.assertIsNone(self.adapter.last_end())
+        self.assertTrue(self.adapter._matches({"seg": [{"id": 0, "col": [[255, 0, 0]]}]}, self.fake.state))
+
+    def test_unfreeze_seen_by_health_ends_run_without_restoration(self):
+        self.ready()
+        self.adapter.apply_colours(self.frame())
+        self.fake.state["seg"][0]["frz"] = False
+        before = len(self.writes())
+        self.fake.clock.advance(10)
+        self.adapter.refresh("health")
+        self.assertEqual(self.adapter.last_end(), "foreign")
+        self.assertEqual(len(self.writes()), before)
+        self.assertFalse(self.fake.state["seg"][0]["frz"])
+
+    def test_malformed_write_replies_unknown_errors_and_throttles_are_uncertain(self):
+        for reply in ({}, {"success": False}, {"success": 1}, {"success": True, "extra": 1},
+                      b"garbage", {"error": 42}, {"error": 3, "extra": 1}, "throttle"):
+            with self.subTest(reply=reply):
+                self.ready(WledFake())
+                request = self.adapter.transport._request
+                def malformed(method, *args, **kwargs):
+                    if method == "POST":
+                        if reply == "throttle": raise WledThrottle(2)
+                        return reply
+                    return request(method, *args, **kwargs)
+                self.adapter.transport._request = malformed
+                self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+                self.assertEqual(self.adapter.dispatch_status().outcome, "uncertain")
+                self.assertTrue(self.adapter.observe().ambiguous)
+                self.assertIsNone(self.adapter.read_frame()["frame"])
+
+    def test_all_reviewed_esp32_builds_and_unknown_capacity_projection(self):
+        for chip in ("ESP32-S3", "ESP32-C3", "ESP32-C2", "ESP32-C6"):
+            with self.subTest(chip=chip):
+                self.ready(WledFake(chip=chip))
+                self.assertEqual(document_capacity(self.fake.info), 32767)
+                self.assertTrue(self.adapter.capabilities().on_off)
+                self.adapter.apply_colours(self.frame())
+                self.adapter.set_power(False)
+        fake = WledFake(chip="unknown")
+        adapter = fake.adapter()
+        adapter.refresh("health")
+        adapter.refresh("layout")
+        self.assertNotEqual(adapter.truth().state, "ready")
+        self.assertFalse(adapter.capabilities().on_off)
+        self.assertEqual(adapter.read_layout().reason, "not-supported")
+        self.assertRefused("unsupported", lambda: adapter.set_power(False))
+        self.assertFalse(any(r[1] == "POST" for r in fake.requests))
+
+    def test_stop_waits_for_cancelled_frame_permit_within_original_budget(self):
+        self.ready()
+        frame = self.frame()
+        self.adapter.apply_colours(frame)
+        entered, release, stopped, cancelled = (threading.Event() for _ in range(4))
+        results = []
+        def wait(seconds):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            self.fake.clock.advance(seconds)
+        self.adapter.transport._wait = wait
+        def write():
+            try: self.adapter.apply_colours(frame)
+            except AdapterError as error: results.append(error.word)
+        def stop():
+            try:
+                self.adapter.set_power(False)
+                stopped.set()
+            except AdapterError as error:
+                results.append("stop:" + error.word)
+        cancel = self.adapter.cancel
+        def cancellation():
+            cancel()
+            cancelled.set()
+        self.adapter.cancel = cancellation
+        writer = threading.Thread(target=write)
+        stopper = threading.Thread(target=stop)
+        writer.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            received = self.fake.clock().mono
+            stopper.start()
+            self.assertTrue(cancelled.wait(5))
+            self.assertIsNone(self.adapter.read_frame()["frame"])
+        finally:
+            release.set()
+            writer.join(5)
+            stopper.join(5)
+        self.assertFalse(writer.is_alive() or stopper.is_alive())
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(self.fake.state["on"])
+        self.assertEqual(results, ["stale"])
+        self.assertLess(self.fake.clock().mono-received, 3)
+
+    def test_latest_look_fences_obsolete_permit_waiter(self):
+        self.ready()
+        held, release = threading.Event(), threading.Event()
+        first_cancel, second_cancel = threading.Event(), threading.Event()
+        results, cancellations = [], []
+        cancel = self.adapter.cancel
+        def cancellation():
+            cancel()
+            cancellations.append(True)
+            (first_cancel if len(cancellations) == 1 else second_cancel).set()
+        self.adapter.cancel = cancellation
+        def holder():
+            with self.adapter.transport.operation():
+                held.set()
+                self.assertTrue(release.wait(5))
+        def look(on):
+            try:
+                self.adapter.set_power(on)
+                results.append((on, "sent"))
+            except AdapterError as error:
+                results.append((on, error.word))
+        owner = threading.Thread(target=holder)
+        older, latest = threading.Thread(target=look, args=(True,)), threading.Thread(target=look, args=(False,))
+        owner.start()
+        try:
+            self.assertTrue(held.wait(5))
+            older.start()
+            self.assertTrue(first_cancel.wait(5))
+            latest.start()
+            self.assertTrue(second_cancel.wait(5))
+        finally:
+            release.set()
+            for worker in (owner, older, latest):
+                if worker.ident is not None: worker.join(5)
+        self.assertFalse(any(worker.is_alive() for worker in (owner, older, latest)))
+        self.assertCountEqual(results, [(True, "stale"), (False, "sent")])
+        self.assertFalse(self.fake.state["on"])
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_skipped_due_observation_retries_next_tick_without_renewal(self):
+        observed = self.adapter.observe()
+        self.fake.clock.advance(5)
+        with self.adapter.transport.operation():
+            self.adapter.refresh("health", force=True)
+        self.assertEqual(self.adapter.observe(), observed)
+        self.adapter.refresh("health")
+        self.assertGreater(self.adapter.observe().direct_health, observed.direct_health)
+
+    def test_set_power_original_deadline_and_response_reservation_prevent_send(self):
+        self.ready()
+        self.adapter.transport._next_http = self.fake.clock().mono + 3.01
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False))
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
+
+    def test_listed_only_stop_does_not_cancel_local_state(self):
+        adapter = self.fake.adapter(listed_only=True)
+        adapter._frame = {"sent": "sentinel"}
+        before = adapter._generation
+        self.assertRefused("listed-only", lambda: adapter.set_power(False))
+        self.assertEqual(adapter._generation, before)
+        self.assertEqual(adapter._frame, {"sent": "sentinel"})
+
     def test_600ms_latency_no_longer_makes_a_frame_ambiguous(self):
         self.ready()
         self.fake.hook = lambda *args: self.fake.clock.advance(.6)
@@ -996,6 +1196,8 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.adapter.refresh("layout")
         self.assertEqual(self.adapter.read_layout().reason, "not-supported")
         self.assertFalse(self.adapter.capabilities().spatial)
+        self.assertFalse(self.adapter.capabilities().on_off)
+        self.assertRefused("unsupported", lambda: self.adapter.set_power(False))
         self.assertEqual(self.writes(), [])
 
     def test_1150_point_ceiling_independent_of_device_buffer(self):
@@ -1157,11 +1359,22 @@ class SafetyAndBudgetTests(FakeOracle, ErrorAssertions, unittest.TestCase):
     def test_transport_paths_are_allowlisted_before_any_binding_call(self):
         fake = WledFake()
         transport = fake.transport()
-        for method, path, body in (("POST", "/json/cfg", {}), ("GET", "/json/cfg", None),
+        for method, path, body in (("POST", "/json/cfg", {}), ("POST", "/json", {}), ("GET", "/json/cfg", None),
                                    ("GET", "/json", None), ("GET", "/presets.json", None),
                                    ("POST", "/json/state", {"psave": 1})):
             word = "bad-request" if path == "/json/state" else "unsupported"
             self.assertRefused(word, lambda: transport.call(method, path, body, deadline=3, is_current=lambda: True, segment_ids=(0,)))
+        self.assertEqual(fake.requests, [])
+
+    def test_http_body_ceiling_is_independent_of_document_capacity(self):
+        fake = WledFake()
+        transport = fake.transport(max_write_bytes=131072)
+        body = dict(seg=[dict(id=0, i=[v for index in range(60000, 61100) for v in (index, "FFFFFF")])])
+        self.assertGreaterEqual(len(json.dumps(body, separators=(",", ":")).encode()), 16384)
+        with transport.operation():
+            self.assertRefused("size-limit", lambda: transport.call("POST", "/json/state", body,
+                deadline=3, is_current=lambda: True, segment_ids=(0,), capacity=131072))
+        self.assertEqual(transport.max_write_bytes, 16383)
         self.assertEqual(fake.requests, [])
 
     def test_rate_budget_includes_reads_preparation_and_frames_without_bursts(self):
