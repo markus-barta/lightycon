@@ -133,37 +133,69 @@ framing and bodyless 204 replies; other framing fails closed. `RecoveryJournal` 
 the potentially effective dispatch marker and its directory before transmission.
 Keep its path private, separate per reviewed physical output binding, and retain
 it across restarts. A corrupt journal or unretired work starts quarantined.
+An acknowledged write retires its marker in memory; the next pre-send save or
+recovery clearance replaces the disk marker. This uses one durable transaction
+per acknowledged write (file and directory fsync), at the cost of conservative
+quarantine after a crash even if that write was acknowledged.
 
 The externally scheduled `tick()` must run at least once per second, including
 while stopped or offline. A skipped poll stays due, and due health observations
 reserve lane capacity. A caller finishes within its original three-second
 budget; an unresolved write retains the lane for a further 30-second drain.
+Writes need at least the reviewed `MIN_RESPONSE_ALLOWANCE` of 1.0 seconds left
+before transmission, including time spent waiting and saving the journal;
+otherwise they refuse `deadline-exceeded` with a `not-sent` dispatch. Off can
+take a free lane even if a scheduler poll is overdue; health still expires at
+30 seconds, with the normal route refusal. Scheduler cadence remains required.
 Late validated replies update dispatch accounting without publishing a cancelled
 frame. Without a reviewed completion barrier, A7 permits recovery only after a
 verified abortive close, five seconds, and a complete command-specific evidence
 observation. Private recovery records label this **cleared by relaxation**;
 playback stays stopped. Bulk display also needs an installed-firmware provider
 that observes every reviewed panel. State/current-effect reads cannot supply
-pixel evidence. Restored work has no trusted socket-close evidence or old
-monotonic timers and stays quarantined until a reviewed barrier or commissioning
-procedure supplies evidence. Never delete its journal to bypass quarantine.
+pixel evidence. Under that reviewed zero-linger profile, exiting the old process
+closes its sockets abortively. On a new process, restored work starts the full
+window from adapter startup, then needs the same full observation before it
+clears. The private journal records process identity; same-process reconstruction
+cannot claim this closure for still-open work. Legacy journals from before this
+process marker are recovered conservatively at upgrade startup under exclusive
+binding ownership. No previous process's monotonic clock is reused. Keep the
+journal; normal restart recovery needs no manual journal removal.
 
 For ten minutes after a relaxation clearance, complete diagnostic observations
-can identify a suspected late write: an old uncertain command matches while the
-current intent demonstrably differs. This cancels local output, re-quarantines
-the binding and durably disables its automatic relaxation pending commissioning
-review. The diagnostic window is not a bound on device execution lifetime.
+can identify a suspected late write: a new observed transition matches an old
+uncertain command while the current intent demonstrably differs. Each cleared
+command can trigger once, and the observation becomes the new baseline. A running
+light ends with `last_end` foreign/none and no look. A new epoch waits
+`max(5, min(2^k * 5, 600))` seconds from the suspicion, then requires full evidence
+again. Recovery stays enabled and playback stays stopped until a new Start.
+The journal preserves k, last-suspicion time, epoch, consumed commands and bounded
+diagnostic records; k resets after 24 hours without suspicion. Restarts use a
+fresh monotonic origin, conservatively restarting the window. An uncertain wall
+clock counts restart as the last suspicion. The optional `recovery_sink` receives
+only a fixed code, local light id, k and epoch (32 journal entries retained).
+The diagnostic window is not a bound on device execution lifetime.
 
 Uniform defaults use the verified temporary static display on every emitting
 Canvas square, including the control square. This needs authenticated reviewed
 membership and fresh layout evidence, but can bypass orientation confirmation.
-Otherwise the default refuses `unsupported` after stopping local work. During
+Unverified membership/display support refuses `unsupported`; an expired otherwise
+verified layout refuses `cache-stale`, after stopping local work. During
 playback, observed power, brightness or current-effect divergence cancels without
 restoration. A queued frame cannot turn the panels back on after that cancellation;
 the controller supplies `intent_on=True` only for an explicitly accepted new
 Start. Frame refreshes never reassert power or brightness because an observation
 differs. These private hooks await migration to the shared adapter outcome type;
 they do not change HTTP/JSON/MQTT contracts or establish firmware commissioning.
+The controller wires `end_playback(generation, end)` to the matching owning run
+and records the supplied foreign/none end without scheduling a look; cancellation
+hooks run outside snapshot locks. Its synchronous error mapping uses dispatch
+outcomes: uncertain writes surface `ambiguous-command` on their own caller too,
+under truth precedence; a proven pre-send deadline refusal is `deadline-exceeded`.
+Installed-firmware review must verify the temporary display's current selector
+(`*Static*` versus `*Dynamic*`), T=0, version fields, parent reads, Lines connectors,
+and tolerance of client RST on every exchange. An unreviewed reserved selector
+such as `*Dynamic*` is unknown and re-polled, never alone a foreign takeover.
 
 The service and default fake implement the library and playback portions of
 [the agreed v2 contract](docs/contract-v2.md): moving/still recipes with

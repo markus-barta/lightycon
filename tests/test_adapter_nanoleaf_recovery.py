@@ -16,7 +16,7 @@ from unittest.mock import patch
 from service.adapters.base import AdapterError, PlaySettings, Sample
 from service.adapters.memory import ManualClock
 from service.adapters.nanoleaf import (
-    AbortEvidence, ControllerLane, HTTPReply, NanoleafAdapter, RecoveryJournal,
+    AbortEvidence, ControllerLane, HTTPReply, MIN_RESPONSE_ALLOWANCE, NanoleafAdapter, RecoveryJournal,
     SocketHTTPTransport, TransportFailure,
 )
 from fakes.nanoleaf_fake import CompletedRequest
@@ -202,7 +202,8 @@ class RoundFourRegressions(ErrorAssertions, unittest.TestCase):
                 clock.advance(901)
                 adapter.refresh('health')
             generation = adapter._generation
-            self.assertRefused('unsupported', lambda: adapter.set_power(True, colour={'hue': 0, 'sat': 100}))
+            self.assertRefused('cache-stale' if kind == 'expired' else 'unsupported',
+                               lambda: adapter.set_power(True, colour={'hue': 0, 'sat': 100}))
             self.assertGreater(adapter._generation, generation)
             self.assertEqual(fake.commands, [])
 
@@ -308,7 +309,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         fake.begin_request = request
         receipt = clock().mono
         command = frame(adapter, settings=PlaySettings(brightness=100)) if bulk else None
-        self.assertRefused('deadline-exceeded', lambda: adapter.apply_colours(command) if bulk else adapter.set_power(on))
+        self.assertRefused('ambiguous-command', lambda: adapter.apply_colours(command) if bulk else adapter.set_power(on))
         self.assertEqual(clock().mono, receipt + 3)
         self.assertEqual(adapter.dispatch_status().outcome, 'uncertain')
         self.assertTrue(adapter.dispatch_status().cancelled)
@@ -470,7 +471,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         adapter.reconcile()
         self.assertTrue(adapter.observe().ambiguous)
 
-    def test_suspected_late_write_requarantines_cancels_and_persists_disable(self):
+    def test_suspected_late_write_requarantines_then_recovers_with_persisted_backoff(self):
         adapter, fake, clock = self.clear_by_relaxation()
         self.assertIsNone(adapter.read_frame()['frame'])
         generation = adapter._generation
@@ -478,18 +479,18 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         clock.advance(5)
         adapter.tick()
         self.assertTrue(adapter.observe().ambiguous)
-        self.assertTrue(adapter._relax_disabled)
+        self.assertEqual(adapter._suspicions, 1)
         self.assertGreater(adapter._generation, generation)
         self.assertEqual(adapter._reconciled['violation'], 'suspected late-write violation')
-        self.assertTrue(fake.recovery_store.value['disabled'])
+        self.assertEqual(fake.recovery_store.value['suspicions'], 1)
         self.assertEqual(fake.recovery_store.value['clearance']['violation'], 'suspected late-write violation')
         restarted = NanoleafAdapter(adapter.config, transport=fake, clock=clock, wait=clock.advance,
                                     load_credential=fake.load, reviewed_panels=(11, 12),
                                     recovery_store=fake.recovery_store)
-        clock.advance(3600)
+        clock.advance(10)
         restarted.tick()
-        self.assertTrue(restarted.observe().ambiguous)
-        self.assertTrue(restarted._relax_disabled)
+        self.assertFalse(restarted.observe().ambiguous)
+        self.assertEqual(restarted._suspicions, 1)
         self.assertEqual(len(fake.commands), 1)
 
     def test_current_intent_match_is_not_a_late_write_and_monitor_is_bounded(self):
@@ -505,7 +506,7 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         clock.advance(601)
         adapter.tick()
         self.assertIsNone(adapter._monitor)
-        self.assertFalse(adapter._relax_disabled)
+        self.assertEqual(adapter._suspicions, 0)
 
     def test_diagnostic_observations_respect_poll_floor_and_health_failure_is_immediate(self):
         adapter, fake, clock = self.clear_by_relaxation()
@@ -605,24 +606,31 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             warm(adapter)
             adapter.set_power(False)
             saved = journal.load()
-            self.assertEqual(saved['work'], [])
+            self.assertEqual(saved['work'][0]['target'], {'on': False})
+            self.assertEqual(adapter._work, {})  # retirement is in memory only
             self.assertNotIn(fake.load().decode(), json.dumps(saved))
             self.assertEqual((Path(directory) / 'recovery.json').stat().st_mode & 0o777, 0o600)
 
-    def test_retirement_failure_preserves_bulk_evidence_requirements(self):
+    def test_acknowledged_bulk_uses_one_durable_transaction_and_retains_crash_marker(self):
         adapter, fake, _ = adapter_fixture()
         warm(adapter)
         save = fake.recovery_store.save
         fake.recovery_store.save = lambda value: save(value) if value['work'] else False
-        self.assertRefused('ambiguous-command', lambda: adapter.apply_colours(
-            frame(adapter, settings=PlaySettings(brightness=100))))
+        with patch.object(fake.recovery_store, 'save', wraps=fake.recovery_store.save) as persist:
+            adapter.apply_colours(frame(adapter, settings=PlaySettings(brightness=100)))
+        self.assertEqual(persist.call_count, 1)
         self.assertEqual(adapter.dispatch_status().outcome, 'accepted')
-        self.assertTrue(adapter.dispatch_status().cancelled)
-        self.assertIn('bulk', adapter._epoch.kinds)
-        self.assertEqual(next(iter(adapter._work.values()))['kind'], 'bulk')
+        self.assertFalse(adapter.dispatch_status().cancelled)
+        self.assertIsNone(adapter._epoch)
+        self.assertEqual(fake.recovery_store.value['work'][0]['kind'], 'bulk')
         fake.recovery_store.save = save
-        adapter.reconcile()
-        self.assertTrue(adapter.observe().ambiguous)  # state/current alone cannot retire pixels
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=adapter.clock,
+                                    wait=adapter.clock.advance, load_credential=fake.load,
+                                    reviewed_panels=(11, 12), recovery_store=fake.recovery_store,
+                                    process_instance='simulated-new-process')
+        restarted.tick()
+        self.assertTrue(restarted.observe().ambiguous)  # state/current cannot retire pixels
+        self.assertIn('bulk', restarted._epoch.kinds)
 
     def test_quarantine_journal_failure_does_not_reclassify_sent_work_as_not_sent(self):
         adapter, fake, _ = adapter_fixture()
@@ -647,7 +655,9 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(adapter.observe().ambiguous)
         self.assertIn('bulk', adapter._epoch.kinds)
         self.assertTrue(adapter._work)
-        self.assertTrue(adapter._relax_disabled)
+        fake.recovery_store.save = lambda _: True
+        adapter.reconcile()
+        self.assertFalse(adapter.observe().ambiguous)
 
     def test_monitor_survives_reconstruction_without_old_monotonic_time(self):
         adapter, fake, _ = self.clear_by_relaxation()
@@ -661,7 +671,10 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         clock.advance(5)
         restarted.tick()
         self.assertTrue(restarted.observe().ambiguous)
-        self.assertTrue(restarted._relax_disabled)
+        self.assertEqual(restarted._suspicions, 1)
+        clock.advance(10)
+        restarted.reconcile()
+        self.assertFalse(restarted.observe().ambiguous)
 
     def test_restore_rejects_wrong_membership_and_untrusted_command_targets(self):
         adapter, fake, clock, _, _, _ = self.pending()
@@ -674,14 +687,379 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         mismatched = NanoleafAdapter(adapter.config, transport=fake, clock=clock,
                                       reviewed_panels=(11, 12), recovery_store=fake.recovery_store)
         self.assertTrue(mismatched.observe().ambiguous)
-        self.assertTrue(mismatched._relax_disabled)
+        self.assertIsNone(mismatched._relax_after)
         for bad in ({'arbitrary': True}, {'on': 1}, {'pixels': [[11, 0, 0, 0]]}):
             fake.recovery_store.value = deepcopy(saved)
             fake.recovery_store.value['work'][0]['target'] = bad
             restarted = NanoleafAdapter(adapter.config, transport=fake, clock=clock,
                                         reviewed_panels=(11, 12), recovery_store=fake.recovery_store)
             self.assertTrue(restarted.observe().ambiguous)
-            self.assertTrue(restarted._relax_disabled)
+            self.assertIsNone(restarted._relax_after)
+
+
+class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
+    pending = RecoveryTests.pending
+    clear_by_relaxation = RecoveryTests.clear_by_relaxation
+
+    def suspect(self):
+        adapter, fake, clock = self.clear_by_relaxation()
+        fake.state['on']['value'] = False
+        clock.advance(5)
+        adapter.tick()
+        self.assertTrue(adapter.observe().ambiguous)
+        return adapter, fake, clock
+
+    def test_50ms_budget_refuses_before_sending_to_100ms_device(self):
+        adapter, fake, clock = adapter_fixture()
+        warm(adapter)
+        receipt = clock().mono
+        clock.advance(2.95)
+        begin = fake.begin_request
+        def delayed(*args, **kwargs):
+            begin(*args, **kwargs)
+            pending = PendingReply(clock)
+            ready = clock().mono + .1
+            def wait(timeout):
+                clock.advance(min(timeout, max(0, ready - clock().mono)))
+                return HTTPReply(204, controller_response=True) if clock().mono >= ready else None
+            pending.wait = wait
+            return pending
+        fake.begin_request = delayed
+        with patch.object(fake, 'begin_request', wraps=delayed) as sent:
+            self.assertRefused('deadline-exceeded', lambda: adapter.set_power(False, received_at=receipt))
+        sent.assert_not_called()
+        self.assertEqual(adapter.dispatch_status().outcome, 'not-sent')
+        self.assertFalse(adapter.observe().ambiguous)
+        self.assertEqual(fake.commands, [])
+
+    def test_response_allowance_includes_rate_wait_and_durable_marker(self):
+        for delay_at in ('rate', 'journal'):
+            adapter, fake, clock = adapter_fixture()
+            warm(adapter)
+            clock.advance(.5)
+            if delay_at == 'rate':
+                adapter._lane._http = clock().mono + 2.01
+            else:
+                save = fake.recovery_store.save
+                def slow_save(value):
+                    result = save(value)
+                    clock.advance(2.01)
+                    return result
+                fake.recovery_store.save = slow_save
+            self.assertRefused('deadline-exceeded', lambda: adapter.set_power(False))
+            self.assertEqual(adapter.dispatch_status().outcome, 'not-sent')
+            self.assertEqual(fake.commands, [])
+            self.assertFalse(adapter.observe().ambiguous)
+
+    def test_exact_reviewed_response_allowance_is_admitted(self):
+        adapter, fake, clock = adapter_fixture()
+        warm(adapter)
+        receipt = clock().mono
+        clock.advance(3 - MIN_RESPONSE_ALLOWANCE)
+        adapter.set_power(False, received_at=receipt)
+        self.assertEqual(adapter.dispatch_status().outcome, 'accepted')
+        self.assertEqual(len(fake.commands), 1)
+
+    def test_default_layout_is_revalidated_after_durable_marker(self):
+        adapter, fake, clock = adapter_fixture()
+        warm(adapter)
+        clock.advance(899.9)
+        adapter.refresh('health')
+        adapter.refresh('layout')
+        # Move only this cache's successful observation to the age boundary.
+        adapter._layout = replace(adapter._layout,
+                                  observed=replace(clock(), mono=clock().mono - 899.9))
+        save = fake.recovery_store.save
+        def delayed(value):
+            result = save(value)
+            clock.advance(.2)
+            return result
+        fake.recovery_store.save = delayed
+        self.assertRefused('cache-stale', lambda: adapter.set_power(True, colour={'hue': 0, 'sat': 100}))
+        self.assertEqual(adapter.dispatch_status().outcome, 'not-sent')
+        self.assertEqual(fake.commands, [])
+
+    def test_off_can_use_free_lane_when_scheduler_stalls_but_health_still_expires(self):
+        for age in (6, 15, 29, 30.001):
+            adapter, fake, clock = adapter_fixture()
+            warm(adapter)
+            health = adapter.observe().direct_health
+            clock.advance(age - clock().mono)
+            if age <= 30:
+                adapter.set_power(False)
+                self.assertEqual(fake.commands[-1].operation, 'off')
+            else:
+                self.assertRefused('device-unreachable', lambda: adapter.set_power(False))
+                self.assertEqual(fake.commands, [])
+            self.assertEqual(adapter.observe().direct_health, health)
+
+    def test_dynamic_selector_is_unknown_then_known_takeover_cancels(self):
+        for surface in ('current', 'effect-list'):
+            adapter, fake, _ = adapter_fixture()
+            warm(adapter)
+            adapter.apply_colours(frame(adapter))
+            generation = adapter._generation
+            before = list(fake.commands)
+            fake.current = '*Dynamic*'
+            adapter.refresh(surface)
+            self.assertEqual(adapter._generation, generation)
+            self.assertIsNotNone(adapter.read_frame()['frame'])
+            self.assertEqual(adapter.read_effects().reason, 'unknown-current')
+            adapter.refresh('current')
+            self.assertEqual(adapter._generation, generation)
+            fake.current = 'Second'
+            adapter.refresh('current')
+            self.assertGreater(adapter._generation, generation)
+            self.assertIsNone(adapter.read_frame()['frame'])
+            self.assertEqual(fake.commands, before)
+
+    def test_new_process_pending_write_waits_five_seconds_and_full_observation(self):
+        adapter, fake, clock, _, _, _ = self.pending()
+        new_clock = ManualClock(wall=clock().wall, mono=0)
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=new_clock,
+                                    wait=new_clock.advance, load_credential=fake.load,
+                                    reviewed_panels=(11, 12), recovery_store=fake.recovery_store,
+                                    process_instance='simulated-new-process')
+        writes, reads = list(fake.commands), list(fake.requests)
+        restarted.tick()
+        new_clock.advance(4.999)
+        restarted.reconcile()
+        self.assertTrue(restarted.observe().ambiguous)
+        self.assertEqual(fake.requests, reads)
+        new_clock.advance(.001)
+        fake.state.pop('hue')
+        restarted.reconcile()
+        self.assertTrue(restarted.observe().ambiguous)
+        fake.state['hue'] = {'value': 0}
+        restarted.reconcile()
+        self.assertFalse(restarted.observe().ambiguous)
+        self.assertEqual(restarted._reconciled['clearance'], 'cleared by relaxation')
+        self.assertIsNone(restarted.read_frame()['frame'])
+        self.assertEqual(fake.commands, writes)
+        fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
+        restarted.set_power(False)
+        self.assertEqual(len(fake.commands), len(writes) + 1)
+
+    def test_new_process_cannot_infer_abortive_close_from_unreviewed_transport(self):
+        adapter, fake, clock, _, _, _ = self.pending()
+        fake.recovery_capable = False
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=clock,
+                                    wait=clock.advance, load_credential=fake.load,
+                                    reviewed_panels=(11, 12), recovery_store=fake.recovery_store,
+                                    process_instance='simulated-new-process')
+        clock.advance(60)
+        restarted.tick()
+        self.assertTrue(restarted.observe().ambiguous)
+        self.assertIsNone(restarted._relax_after)
+
+    def test_lifecycle_handoff_preserves_bulk_requirements_and_binding(self):
+        adapter, fake, clock, _, _, _ = self.pending()
+        epoch = replace(adapter._epoch, kinds=frozenset({'bulk'}))
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=clock,
+                                    wait=clock.advance, load_credential=fake.load,
+                                    reviewed_panels=(11, 12), recovery_store=fake.recovery_store,
+                                    restore_quarantine=epoch, process_instance='new-process')
+        clock.advance(5)
+        restarted.tick()
+        self.assertTrue(restarted.observe().ambiguous)
+        self.assertIn('bulk', restarted._epoch.kinds)
+        self.assertRefused('bad-request', lambda: NanoleafAdapter(
+            adapter.config, transport=fake, clock=clock, reviewed_panels=(11, 12),
+            restore_quarantine=replace(epoch, binding=('another-binding',))))
+
+    def test_legacy_pending_marker_recovers_at_upgrade_without_manual_clearance(self):
+        adapter, fake, clock, _, _, _ = self.pending()
+        legacy = fake.recovery_store.value
+        legacy['version'] = 1
+        for key in ('process', 'closed_through', 'suspicions', 'last_suspicion', 'events'):
+            legacy.pop(key)
+        restarted_clock = ManualClock(wall=clock().wall, mono=0)
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=restarted_clock,
+                                    wait=restarted_clock.advance, load_credential=fake.load,
+                                    reviewed_panels=(11, 12), recovery_store=fake.recovery_store)
+        restarted.tick()
+        self.assertTrue(restarted.observe().ambiguous)
+        restarted_clock.advance(5)
+        restarted.tick()
+        self.assertFalse(restarted.observe().ambiguous)
+        self.assertEqual(fake.recovery_store.value['version'], 2)
+
+    def test_failed_older_clearance_cannot_replace_newer_epoch_window(self):
+        adapter, fake, clock, _, _, _ = self.pending()
+        clock.advance(30)
+        adapter.tick()
+        clock.advance(5)
+        old_epoch = adapter._epoch.number
+        newer = []
+        def fail_clearance(value):
+            with adapter._lock:
+                adapter._start_quarantine(dict(components=[], kinds={'power'}, cancelled=False))
+                adapter._relax_after = clock().mono + 40
+                newer.append((adapter._epoch.number, adapter._relax_after))
+            return False
+        fake.recovery_store.save = fail_clearance
+        adapter.reconcile()
+        self.assertEqual(len(newer), 1)
+        self.assertGreater(newer[0][0], old_epoch)
+        self.assertEqual((adapter._epoch.number, adapter._relax_after), newer[0])
+        self.assertTrue(adapter.observe().ambiguous)
+
+    def test_suspicion_waits_new_window_then_unchanged_state_never_repeats(self):
+        adapter, fake, clock = self.suspect()
+        self.assertEqual(adapter._suspicions, 1)
+        self.assertEqual(adapter._relax_after, adapter._last_suspicion_mono + 10)
+        self.assertEqual(adapter._monitor['baseline']['on'], False)
+        self.assertEqual(adapter._monitor['targets'], [])
+        writes, epoch = list(fake.commands), adapter._epoch.number
+        before = list(fake.requests)
+        clock.advance(adapter._relax_after - clock().mono - .001)
+        adapter.reconcile()
+        self.assertTrue(adapter.observe().ambiguous)
+        self.assertEqual(fake.requests, before)
+        clock.advance(.001)
+        adapter.reconcile()
+        self.assertFalse(adapter.observe().ambiguous)
+        for _ in range(3):
+            clock.advance(5)
+            adapter.tick()
+            self.assertFalse(adapter.observe().ambiguous)
+        self.assertEqual(adapter._suspicions, 1)
+        self.assertEqual(adapter._epoch_number, epoch)
+        self.assertEqual(fake.commands, writes)
+        self.assertIsNone(adapter.read_frame()['frame'])
+        fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
+        adapter.apply_colours(frame(adapter), intent_on=True)
+        self.assertIsNotNone(adapter.read_frame()['frame'])
+
+    def test_running_suspicion_records_foreign_none_without_look(self):
+        adapter, fake, clock = self.clear_by_relaxation()
+        playback = {'running': True, 'last_end': None}
+        ends = []
+        def ended(generation, end):
+            self.assertFalse(adapter._lock._mutex._is_owned())
+            playback.update(running=False, last_end=end)
+            ends.append(generation)
+        adapter._end_playback = ended
+        fake.begin_request = lambda m, r, **k: CompletedRequest(lambda: fake.request(m, r, **k))
+        adapter.apply_colours(frame(adapter))
+        writes = list(fake.commands)
+        fake.state['on']['value'] = False
+        clock.advance(5)
+        adapter.tick()
+        self.assertFalse(playback['running'])
+        self.assertEqual({k: playback['last_end'][k] for k in ('reason', 'look')},
+                         {'reason': 'foreign', 'look': 'none'})
+        self.assertEqual(len(ends), 1)
+        self.assertTrue(adapter.observe().ambiguous)
+        self.assertEqual(fake.commands, writes)
+
+    def test_further_transition_during_window_creates_new_epoch_and_deadline(self):
+        adapter, fake, clock = self.clear_by_relaxation()
+        adapter._monitor['targets'].append({'on': True, 'effect': 'Second'})
+        fake.state['on']['value'] = False
+        clock.advance(5)
+        adapter.tick()
+        old_epoch, old_deadline = adapter._epoch.number, adapter._relax_after
+        fake.state['on']['value'], fake.current = True, 'Second'
+        clock.advance(5)
+        adapter.tick()
+        self.assertEqual(adapter._suspicions, 2)
+        self.assertGreater(adapter._epoch.number, old_epoch)
+        self.assertEqual(adapter._relax_after, adapter._last_suspicion_mono + 20)
+        clock.advance(max(0, old_deadline - clock().mono))
+        adapter.reconcile()
+        self.assertTrue(adapter.observe().ambiguous)
+
+    def test_suspicion_epoch_counter_baseline_and_backoff_survive_restart(self):
+        adapter, fake, clock = self.suspect()
+        epoch, last = adapter._epoch.number, adapter._last_suspicion
+        restarted_clock = ManualClock(wall=clock().wall + 2, mono=0)
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=restarted_clock,
+                                    wait=restarted_clock.advance, load_credential=fake.load,
+                                    reviewed_panels=(11, 12), recovery_store=fake.recovery_store,
+                                    process_instance='simulated-new-process')
+        self.assertEqual(restarted._epoch.number, epoch)
+        self.assertEqual(restarted._suspicions, 1)
+        self.assertEqual(restarted._last_suspicion, last)
+        self.assertEqual(restarted._relax_after, 10)
+        self.assertEqual(restarted._monitor['targets'], [])
+        restarted_clock.advance(10)
+        restarted.tick()
+        self.assertFalse(restarted.observe().ambiguous)
+        restarted_clock.advance(5)
+        restarted.tick()
+        self.assertFalse(restarted.observe().ambiguous)
+        self.assertEqual(restarted._suspicions, 1)
+
+    def test_backoff_cap_and_24_hour_reset_use_fresh_monotonic_time(self):
+        adapter, fake, clock = self.suspect()
+        for k, expected in ((1, 10), (2, 20), (6, 320), (7, 600), (100, 600)):
+            adapter._suspicions = k
+            self.assertEqual(adapter._suspicion_window(), expected)
+        with patch('service.adapters.nanoleaf.RELAXATION_WINDOW', 900):
+            self.assertEqual(adapter._suspicion_window(), 900)
+        adapter._suspicions = 1
+        clock.advance(86400 - (clock().mono - adapter._last_suspicion_mono) - .001)
+        adapter._reset_suspicions()
+        self.assertEqual(adapter._suspicions, 1)
+        clock.advance(.001)
+        adapter.tick()
+        self.assertEqual(adapter._suspicions, 0)
+        self.assertEqual(fake.recovery_store.value['suspicions'], 0)
+
+    def test_backwards_wall_clock_at_restart_counts_as_fresh_suspicion(self):
+        adapter, fake, clock = self.suspect()
+        new_clock = ManualClock(wall=adapter._last_suspicion - 100, mono=0)
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=new_clock,
+                                    wait=new_clock.advance, reviewed_panels=(11, 12),
+                                    recovery_store=fake.recovery_store, process_instance='new-process')
+        self.assertEqual(restarted._suspicions, 1)
+        self.assertEqual(restarted._last_suspicion_mono, 0)
+        self.assertEqual(restarted._relax_after, 10)
+
+    def test_forward_wall_jump_at_restart_does_not_reset_backoff(self):
+        adapter, fake, _ = self.suspect()
+        new_clock = ManualClock(wall=adapter._last_suspicion + 172800, mono=0)
+        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=new_clock,
+                                    wait=new_clock.advance, reviewed_panels=(11, 12),
+                                    recovery_store=fake.recovery_store, process_instance='new-process')
+        self.assertEqual(restarted._suspicions, 1)
+        self.assertEqual(restarted._last_suspicion_mono, 0)
+        new_clock.advance(86399.999)
+        restarted._reset_suspicions()
+        self.assertEqual(restarted._suspicions, 1)
+        new_clock.advance(.001)
+        restarted._reset_suspicions()
+        self.assertEqual(restarted._suspicions, 0)
+
+    def test_suspicion_journal_and_log_are_bounded_and_value_free(self):
+        adapter, fake, clock = self.clear_by_relaxation()
+        entries = []
+        adapter._recovery_sink = entries.append
+        adapter._recovery_events = [dict(code='nanoleaf-suspected-late-write', light='panels', k=1, epoch=1)
+                                    for _ in range(32)]
+        fake.state['on']['value'] = False
+        clock.advance(5)
+        adapter.tick()
+        self.assertEqual(entries, [dict(code='nanoleaf-suspected-late-write', light='panels',
+                                       k=1, epoch=adapter._epoch.number)])
+        saved = fake.recovery_store.value
+        self.assertEqual(len(saved['events']), 32)
+        self.assertEqual(saved['events'][-1], entries[-1])
+        self.assertNotIn(fake.load().decode(), json.dumps(saved))
+
+    def test_monitor_includes_exact_600_second_boundary(self):
+        adapter, fake, clock = self.clear_by_relaxation()
+        clock.advance(adapter._monitor['until'] - clock().mono)
+        before = len(fake.requests)
+        adapter._diagnose()
+        self.assertIsNotNone(adapter._monitor)
+        self.assertGreater(len(fake.requests), before)
+        before = list(fake.requests)
+        clock.advance(.001)
+        adapter._diagnose()
+        self.assertIsNone(adapter._monitor)
+        self.assertEqual(fake.requests, before)
 
 
 class SocketTransportTests(unittest.TestCase):

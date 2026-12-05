@@ -13,7 +13,8 @@ transport callback must honor is_current. tick() is externally scheduled even
 while stopped/offline. The optional direct transport owns bounded request
 threads; the adapter never starts another route or retries an uncertain write.
 The controller retains quarantine_status() across lifecycle/route changes and
-passes it as restore_quarantine on reconstruction; a restart is never evidence.
+passes it as restore_quarantine on reconstruction. A different process supplies
+abortive-close timing only under the reviewed zero-linger transport profile.
 Writes also require an injected durable recovery journal and a recoverable
 transport. See reconcile() for ordering/relaxation and bulk-evidence providers.
 """
@@ -41,6 +42,11 @@ from .base import (
     PairingReply, PlaySettings, RouteObservation, Sample, Support, capabilities,
     connection_truth, require_fits, revision, valid_text,
 )
+
+# Reviewed Nanoleaf admission allowance, inside the caller's original budget.
+MIN_RESPONSE_ALLOWANCE = 1.0
+RELAXATION_WINDOW = 5.0
+_PROCESS_INSTANCE = uuid.uuid4().hex
 
 
 @dataclass(frozen=True)
@@ -485,14 +491,14 @@ class ControllerLane:
         self._observation_due = lambda: any(adapter._health_due() for adapter in tuple(self._observers))
 
     def call(self, operation, *, deadline, is_current, bulk=False, observation=False,
-             write=False):
+             write=False, urgent=False):
         if observation:
             self._observation_waiting.set()
         # Observations skip rather than queue. Controls wait outside snapshots,
         # bounded by the original deadline, checking obsolete generations each
         # time. A reentrant call cannot wait for itself.
         while True:
-            reserved = write and (self._observation_waiting.is_set() or self._observation_due())
+            reserved = write and not urgent and (self._observation_waiting.is_set() or self._observation_due())
             if not reserved and self._lock.acquire(blocking=False):
                 break
             if (not write or self._owner == threading.get_ident() or self._retained is not None
@@ -503,12 +509,14 @@ class ControllerLane:
         try:
             now = self.clock().mono
             ready = max(now, self._http, self._blocked, self._bulk if bulk else now)
-            if ready >= deadline or not is_current():
+            if (ready >= deadline or write and deadline - ready < MIN_RESPONSE_ALLOWANCE
+                    or not is_current()):
                 raise _LocalSkip("deadline-exceeded")
             if ready > now:
                 self.wait(ready - now)
             now = self.clock().mono
-            if now < ready or now >= deadline or not is_current():
+            if (now < ready or now >= deadline or write and deadline - now < MIN_RESPONSE_ALLOWANCE
+                    or not is_current()):
                 raise AdapterError("deadline-exceeded")
             self._http = now + .5
             if bulk:
@@ -720,10 +728,13 @@ class NanoleafAdapter:
                  passive_allowed=True, orientation_confirmed=False,
                  cancel_pending=lambda generation, epoch: None,
                  bulk_reconciler=None, warning_sink=lambda code: None,
-                 restore_quarantine=None, recovery_store=None):
+                 restore_quarantine=None, recovery_store=None, process_instance=None,
+                 end_playback=lambda generation, end: None,
+                 recovery_sink=lambda entry: None):
         if (config.adapter != "nanoleaf" or config.mode != "direct"
                 or type(verified_canvas) is not bool or type(passive_allowed) is not bool
                 or type(orientation_confirmed) is not bool
+                or process_instance is not None and not valid_text(process_instance, byte_limit=96)
                 or restore_quarantine is not None and not isinstance(restore_quarantine, QuarantineEpoch)
                 or len(reviewed_panels) > 256 or len(set(reviewed_panels)) != len(reviewed_panels)
                 or any(not _integer(pid, 0, 65535) for pid in reviewed_panels)):
@@ -747,6 +758,9 @@ class NanoleafAdapter:
         self._orientation_confirmed = orientation_confirmed
         self._cancel_pending, self._bulk_reconciler = cancel_pending, bulk_reconciler
         self._warning_sink = warning_sink
+        self._end_playback, self._recovery_sink = end_playback, recovery_sink
+        self._process_instance = process_instance or f'{_PROCESS_INSTANCE}:{os.getpid()}'
+        self._started = self.clock()
         self._dispatch_report = DispatchReport()
         self._ordinal = self._epoch_number = 0
         self._epoch = self._reconciled = None
@@ -757,7 +771,9 @@ class NanoleafAdapter:
         self._draining = None
         self._relax_after = None
         self._close_through = 0
-        self._relax_disabled = False
+        self._suspicions = 0
+        self._last_suspicion = self._last_suspicion_mono = None
+        self._recovery_events = []
         self._monitor = None
         self._last_recovery = None
         self._intent = {}
@@ -768,6 +784,7 @@ class NanoleafAdapter:
         # Multiple logical clients may share a lane; keep all reservations.
         if restore_quarantine is not None:
             if (restore_quarantine.outputs != self._reviewed
+                    or restore_quarantine.binding != self._binding()
                     or not _integer(restore_quarantine.number, 1, 2**63 - 1)
                     or not _integer(restore_quarantine.through, 1, 2**63 - 1)
                     or not restore_quarantine.kinds
@@ -794,16 +811,40 @@ class NanoleafAdapter:
             value = self._recovery_store.load()
             if value is None:
                 return
-            if (not isinstance(value, dict) or value.get('version') != 1
+            if (not isinstance(value, dict) or not _integer(value.get('version'), 1, 2)
                     or value.get('binding') != self._recovery_binding()
                     or not _integer(value.get('ordinal'), 0, 2**63 - 1)
                     or not _integer(value.get('epoch_number'), 0, 2**63 - 1)
-                    or type(value.get('disabled')) is not bool
                     or not isinstance(value.get('work'), list) or len(value['work']) > 256):
                 raise ValueError()
             self._ordinal = max(self._ordinal, value['ordinal'])
             self._epoch_number = max(self._epoch_number, value['epoch_number'])
-            self._relax_disabled = value['disabled']
+            if value['version'] == 2:
+                if (not valid_text(value.get('process'), byte_limit=96)
+                        or not _integer(value.get('suspicions'), 0, 2**63 - 1)
+                        or not _integer(value.get('closed_through'), 0, self._ordinal)):
+                    raise ValueError()
+                self._suspicions = value['suspicions']
+                self._close_through = value['closed_through']
+                self._last_suspicion = value.get('last_suspicion')
+                if self._last_suspicion is not None:
+                    if not _number(self._last_suspicion, 0, float('inf')):
+                        raise ValueError()
+                    # The wall stamp records the incident, but is no verified
+                    # cross-process elapsed-time proof. Conservatively count
+                    # restart as the last suspicion on a fresh monotonic clock.
+                    self._last_suspicion_mono = self._started.mono
+                elif self._suspicions:
+                    raise ValueError()
+                events = value.get('events')
+                if (not isinstance(events, list) or len(events) > 32
+                        or any(not isinstance(e, dict) or set(e) != {'code', 'light', 'k', 'epoch'}
+                               or e['code'] != 'nanoleaf-suspected-late-write'
+                               or e['light'] != self.config.light
+                               or not _integer(e['k'], 1, 2**63 - 1)
+                               or not _integer(e['epoch'], 1, self._epoch_number) for e in events)):
+                    raise ValueError()
+                self._recovery_events = events
             clearance = value.get('clearance')
             if clearance is not None:
                 if (not isinstance(clearance, dict)
@@ -813,6 +854,11 @@ class NanoleafAdapter:
                         or not self._valid_target(clearance.get('observed'))):
                     raise ValueError()
                 self._last_recovery = clearance
+                if value['version'] == 1 and clearance.get('violation') is not None:
+                    # Legacy journals predate process identity/backoff. Their
+                    # first load in this implementation starts a fresh window.
+                    self._suspicions = 1
+                    self._last_suspicion, self._last_suspicion_mono = self._started.wall, self._started.mono
             for record in value['work']:
                 if (not isinstance(record, dict) or not _integer(record.get('ordinal'), 1, self._ordinal)
                         or record.get('kind') not in ('power', 'effect', 'bulk')
@@ -823,15 +869,23 @@ class NanoleafAdapter:
             monitor = value.get('monitor')
             if monitor is not None:
                 if (not isinstance(monitor, dict) or not isinstance(monitor.get('targets'), list)
-                        or not 1 <= len(monitor['targets']) <= 256
+                        or not 0 <= len(monitor['targets']) <= 256
                         or any(not self._valid_target(t) for t in monitor['targets'])
                         or not self._valid_target(monitor.get('intent'))):
                     raise ValueError()
-                self._monitor = dict(targets=monitor['targets'], until=self.clock().mono + 600)
+                baseline = monitor.get('baseline', monitor['intent'])
+                if not self._valid_target(baseline):
+                    raise ValueError()
+                self._monitor = dict(targets=monitor['targets'], baseline=baseline,
+                                     until=self.clock().mono + 600)
+                if value['version'] == 1 and self._suspicions:
+                    self._monitor['targets'] = []  # the legacy incident already consumed its command
                 self._intent = monitor['intent']
             if self._work or value.get('epoch') is not None:
                 saved = value.get('epoch')
                 kinds = frozenset(record['kind'] for record in self._work.values())
+                if self._epoch is not None:
+                    kinds |= self._epoch.kinds
                 if saved is not None:
                     if (not isinstance(saved, dict) or not _integer(saved.get('number'), 1, self._epoch_number)
                             or not _integer(saved.get('through'), 1, self._ordinal)
@@ -839,15 +893,27 @@ class NanoleafAdapter:
                             or not set(saved['kinds']) <= {'power', 'effect', 'bulk'}):
                         raise ValueError()
                     kinds |= frozenset(saved['kinds'])
-                self._epoch_number += 1
+                if saved is None or self._epoch is not None and self._epoch.number > saved['number']:
+                    self._epoch_number += 1
+                else:
+                    self._epoch_number = max(self._epoch_number, saved['number'])
                 self._epoch = QuarantineEpoch(self._epoch_number, self._ordinal, kinds,
                                               self._reviewed, self._binding())
                 self._obs = replace(self._obs, ambiguous=True)
-                # The previous process's monotonic clock and sockets are not
-                # evidence. Only a reviewed completion barrier can recover it.
-                self._relax_after = None
+                # The reviewed profile sets zero linger before connect: process
+                # exit closes its sockets abortively. Reconstruction in the SAME
+                # process cannot assume this for work without closure evidence.
+                # This implementation only creates v2 markers. An exclusively
+                # owned legacy v1 binding belongs to the pre-upgrade process.
+                different_process = value['version'] == 1 or value['process'] != self._process_instance
+                verified_closed = value.get('closed_through', 0) >= self._ordinal
+                if (getattr(self._transport, 'recovery_capable', False) is True
+                        and (different_process and value['ordinal'] >= self._ordinal or verified_closed)):
+                    self._close_through = self._ordinal
+                    self._relax_after = self._started.mono + self._suspicion_window()
         except Exception:
-            self._relax_disabled = True
+            self._relax_after = None
+            self._close_through = 0
             self._epoch_number += 1
             self._ordinal = max(1, self._ordinal)
             self._epoch = QuarantineEpoch(self._epoch_number, self._ordinal,
@@ -862,21 +928,23 @@ class NanoleafAdapter:
             with self._persistence_lock:
                 with self._lock:
                     epoch = self._epoch
-                    value = dict(version=1, binding=self._recovery_binding(), ordinal=self._ordinal,
-                                 epoch_number=self._epoch_number, disabled=self._relax_disabled,
+                    value = dict(version=2, binding=self._recovery_binding(), ordinal=self._ordinal,
+                                 epoch_number=self._epoch_number, process=self._process_instance,
+                                 closed_through=self._close_through, suspicions=self._suspicions,
+                                 last_suspicion=self._last_suspicion, events=deepcopy(self._recovery_events),
                                  clearance=deepcopy(self._last_recovery),
                                  epoch=None if epoch is None else dict(number=epoch.number,
                                        through=epoch.through, kinds=sorted(epoch.kinds)),
                                  work=deepcopy(list(self._work.values())),
                                  monitor=None if self._monitor is None else
-                                 dict(targets=deepcopy(self._monitor['targets']), intent=deepcopy(self._intent)))
+                                 dict(targets=deepcopy(self._monitor['targets']), intent=deepcopy(self._intent),
+                                      baseline=deepcopy(self._monitor['baseline'])))
                 if self._recovery_store.save(value) is not True:
                     raise ValueError()
         except Exception:
             # A failed durable marker blocks further output, including after a
             # failed retirement. Never hide a potentially effective dispatch.
             with self._lock:
-                self._relax_disabled = True
                 if self._epoch is None:
                     self._epoch_number += 1
                     self._ordinal = max(1, self._ordinal)
@@ -886,6 +954,14 @@ class NanoleafAdapter:
                 self._obs = replace(self._obs, ambiguous=True)
                 self.invalidate()
             raise AdapterError('ambiguous-command') from None
+
+    def _suspicion_window(self):
+        return max(RELAXATION_WINDOW, min(2 ** min(self._suspicions, 8) * RELAXATION_WINDOW, 600))
+
+    def _reset_suspicions(self):
+        if (self._last_suspicion_mono is not None
+                and self.clock().mono - self._last_suspicion_mono >= 86400):
+            self._suspicions = 0
 
     def _recoverable(self):
         return (self._recovery_store is not None
@@ -1077,6 +1153,21 @@ class NanoleafAdapter:
                     ordinal = operation['components'][component][0]
                     operation['components'][component] = (ordinal, 'not-sent')
                     raise
+                # Durable I/O consumes the caller's budget too. Never begin a
+                # request with less than the reviewed response allowance.
+                try:
+                    with self._lock:
+                        timeout = deadline - self.clock().mono
+                        if timeout < MIN_RESPONSE_ALLOWANCE:
+                            raise _LocalSkip('deadline-exceeded')
+                        self._accept(current, deadline)
+                        self._allow()
+                        validate()
+                except AdapterError:
+                    ordinal = operation['components'][component][0]
+                    operation['components'][component] = (ordinal, 'not-sent')
+                    self._retire(ordinal)
+                    raise
             started()
             # The permit spans outcome classification as well as bounded I/O.
             # No next writer can slip between an uncertain reply and quarantine.
@@ -1085,7 +1176,8 @@ class NanoleafAdapter:
                                   pairing=pairing, mutation=mutation,
                                   operation=operation, component=component)
         return self._lane.call(send, deadline=deadline, is_current=current, bulk=bulk,
-                               observation=method == "GET", write=mutation)
+                               observation=method == "GET", write=mutation,
+                               urgent=mutation and resource == '/state' and body.get('on', {}).get('value') is False)
 
     def _exchange(self, method, resource, *, credential, body, timeout, current,
                   deadline, pairing, mutation, operation, component):
@@ -1103,7 +1195,7 @@ class NanoleafAdapter:
                     self._draining = drain
                     self._lane.retain(drain)
                     self._quarantine(operation)
-                    raise _DrainDeadline('deadline-exceeded')
+                    raise _DrainDeadline(self.truth().connection['blocked'] or 'ambiguous-command')
             else:
                 reply = self._transport.request(method, resource, timeout=timeout, **options)
         except _DrainDeadline:
@@ -1202,15 +1294,11 @@ class NanoleafAdapter:
         return 'uncertain'
 
     def _retire(self, ordinal):
-        record = self._work.pop(ordinal, None)
-        try:
-            self._persist()
-        except AdapterError:
-            with self._lock:
-                if record is not None:
-                    self._work[ordinal] = record
-                    self._epoch = replace(self._epoch, kinds=self._epoch.kinds | {record['kind']})
-            raise
+        # One durable replacement before each write. Leave the last disk marker
+        # dirty until the next pre-send save or recovery clearance. A crash may
+        # conservatively quarantine an acknowledged write, never lose one.
+        with self._lock:
+            self._work.pop(ordinal, None)
 
     @staticmethod
     def _target(resource, body, bulk):
@@ -1226,7 +1314,8 @@ class NanoleafAdapter:
         try:
             evidence = pending.abort()
             if isinstance(evidence, AbortEvidence) and evidence.verified:
-                self._relax_after = max(self._relax_after or float('-inf'), self.clock().mono + 5, after + 5)
+                self._relax_after = max(self._relax_after or float('-inf'),
+                                        self.clock().mono + RELAXATION_WINDOW, after + RELAXATION_WINDOW)
                 self._close_through = max(self._close_through, through)
         except Exception:
             pass  # unverified closure can never enable relaxation
@@ -1263,29 +1352,32 @@ class NanoleafAdapter:
 
     def _quarantine(self, operation):
         with self._lock:
-            if self._close_through < self._ordinal:
-                self._relax_after = None
-            self._epoch_number += 1
-            kinds = operation["kinds"] | (self._epoch.kinds if self._epoch else set())
-            self._epoch = QuarantineEpoch(self._epoch_number, self._ordinal, frozenset(kinds),
-                                          self._reviewed, self._binding())
-            self._obs = replace(self._obs, ambiguous=True)
-            operation["epoch"] = self._epoch.number
-            operation["cancelled"] = True
-            self.invalidate()
+            self._start_quarantine(operation)
         try:
             self._persist()
         except AdapterError:
             pass  # never turn sent uncertainty into a proven pre-send refusal
+
+    def _start_quarantine(self, operation):
+        """Snapshot-lock-only transition; the caller persists outside the lock."""
+        if self._close_through < self._ordinal:
+            self._relax_after = None
+        self._epoch_number += 1
+        kinds = operation['kinds'] | (self._epoch.kinds if self._epoch else set())
+        self._epoch = QuarantineEpoch(self._epoch_number, self._ordinal, frozenset(kinds),
+                                      self._reviewed, self._binding())
+        self._obs = replace(self._obs, ambiguous=True)
+        operation['epoch'], operation['cancelled'] = self._epoch.number, True
+        self.invalidate()
 
     def reconcile(self):
         """Scheduler-only recovery, independent of the cancelled playback fence.
 
         A reviewed completion barrier OR A7's named relaxation admits a complete
         evidence observation. The latter requires verified abortive closure and
-        S=5s, and is recorded separately from an ordering proof. Restored work
-        has no trusted socket-close evidence or monotonic timers, so it remains
-        quarantined until a reviewed barrier/recommissioning supplies evidence.
+        S=5s (or A9's backed-off window), separately from an ordering proof.
+        A new process's start supplies conservative zero-linger close timing;
+        in-process reconstruction still requires verified closure or a barrier.
         """
         with self._lock:
             epoch, credential = self._epoch, self._credential
@@ -1309,7 +1401,7 @@ class NanoleafAdapter:
                 ordered = self._lane.call(
                     lambda timeout: barrier(epoch.through, timeout=timeout, is_current=current),
                     deadline=deadline, is_current=current, observation=True)
-            relaxed = (ordered is not True and not self._relax_disabled
+            relaxed = (ordered is not True
                        and self._close_through >= epoch.through
                        and self._relax_after is not None and self.clock().mono >= self._relax_after)
             if ordered is not True and not relaxed:
@@ -1348,17 +1440,23 @@ class NanoleafAdapter:
                 self._obs = replace(self._obs, direct_paired=True,
                                     direct_health=now.mono, checked_at=_rounded(now.wall))
                 self._attempted.update(health=now.mono, current=now.mono)
+                observed = self._observation_target(normalized, effect, samples)
                 if relaxed:
-                    self._monitor = dict(targets=[deepcopy(row['target']) for row in self._work.values()],
-                                         until=now.mono + 600)
-                    self._intent = self._observation_target(normalized, effect, samples)
+                    targets = ([deepcopy(row['target']) for row in self._work.values()]
+                               + (deepcopy(self._monitor['targets']) if self._monitor else []))
+                    # Preserve consumed commands and the triggering baseline
+                    # across re-clearance; unchanged observations cannot recur.
+                    self._monitor = dict(targets=targets[:256], baseline=observed, until=now.mono + 600)
+                    self._intent = observed
                 self._last_recovery = dict(epoch=epoch.number,
                                           method='cleared by relaxation' if relaxed else 'proof-based',
                                           observed=self._observation_target(normalized, effect, samples))
                 self._epoch = None
                 clearing_work = self._work
                 self._work = {}
-                self._relax_after = None
+                # Retain close/window evidence for a failed durable clearance.
+                # A newer suspicion owns its own timer; an older callback must
+                # never restore its timer over that newer epoch.
                 self._obs = replace(self._obs, ambiguous=False)
                 # No frame receipt, replay, fallback or automatic resume.
             # Retire the durable marker AFTER the atomic in-memory clear. A
@@ -1390,7 +1488,7 @@ class NanoleafAdapter:
 
     def _diagnose(self):
         monitor = self._monitor
-        if monitor is None or self._epoch is not None or self._credential is None:
+        if monitor is None or self._draining is not None or self._credential is None:
             return
         if self.clock().mono > monitor['until']:
             self._monitor = None
@@ -1400,12 +1498,12 @@ class NanoleafAdapter:
         if self.clock().mono - last < 5:
             return
         with self._lock:
-            binding, intent = self._binding(), deepcopy(self._intent)
+            binding, intent, observed_epoch = self._binding(), deepcopy(self._intent), self._epoch
         # A diagnostic observation outlives its own safety cancellation, but
         # cannot span a new intent, binding, epoch, or ownership restriction.
         def current():
             with self._lock:
-                return (self._monitor is monitor and self._epoch is None and self._binding() == binding
+                return (self._monitor is monitor and self._epoch is observed_epoch and self._binding() == binding
                         and self._intent == intent and self._lease() is True
                         and not self._obs.closing and not self._obs.external_sync and self._obs.guard_known)
         deadline = self.clock().mono + 3
@@ -1441,20 +1539,39 @@ class NanoleafAdapter:
                 self._accept(current, deadline)
                 if monitor is not self._monitor:
                     return
-                violation = (any(self._matches(target, observed) for target in monitor['targets'])
-                             and any(key in observed and value != observed[key]
-                                     for key, value in self._intent.items()))
+                matched = [target for target in monitor['targets']
+                           if self._matches(target, observed) and not self._matches(target, monitor['baseline'])]
+                violation = (bool(matched) and any(key in observed and value != observed[key]
+                                                   for key, value in self._intent.items()))
+                monitor['baseline'] = deepcopy(observed)
                 if violation:
-                    self._relax_disabled = True
+                    self._reset_suspicions()
+                    self._suspicions = min(self._suspicions + 1, 2**63 - 1)
+                    self._last_suspicion, self._last_suspicion_mono = self.clock().wall, self.clock().mono
+                    monitor['targets'] = [t for t in monitor['targets'] if t not in matched]
+                    self._intent = deepcopy(observed)
                     self._reconciled = dict(self._reconciled or {}, violation='suspected late-write violation')
                     if self._last_recovery is not None:
                         self._last_recovery = dict(self._last_recovery, violation='suspected late-write violation')
+                    self._foreign_end()
+                    kinds = {'bulk'} if any('pixels' in t for t in matched) else {'power', 'effect'}
+                    self._start_quarantine(dict(components=[], kinds=kinds, cancelled=False))
+                    # The suspicion starts a NEW window, never the old close.
+                    self._relax_after = self.clock().mono + self._suspicion_window()
+                    event = dict(code='nanoleaf-suspected-late-write', light=self.config.light,
+                                 k=self._suspicions, epoch=self._epoch.number)
+                    self._recovery_events = (self._recovery_events + [event])[-32:]
                 else:
                     if self._effects:
                         self._effects = self._current(self._effects, effect, self.clock())
             if violation:
-                kinds = {'bulk'} if any('pixels' in t for t in monitor['targets']) else {'power', 'effect'}
-                self._quarantine(dict(components=[], kinds=kinds, cancelled=False))
+                try:
+                    self._recovery_sink(deepcopy(event))
+                except Exception:
+                    pass
+            # Persist incident consumption and the transition baseline, so
+            # reconstruction cannot mistake an unchanged state for a new one.
+            self._persist()
         except AdapterError as error:
             with self._lock:
                 if current() and error.word != 'deadline-exceeded':
@@ -1468,19 +1585,34 @@ class NanoleafAdapter:
         except Exception:
             pass  # no partial evidence, unsafe callback or raw data qualifies
 
+    def _foreign_end(self):
+        if self._run_brightness is not None:
+            generation = self._generation
+            end = dict(at=_rounded(self.clock().wall), reason='foreign', look='none')
+            def finish():
+                try:
+                    self._end_playback(generation, end)
+                except Exception:
+                    pass
+            self._lock.defer(finish)
+        self._ownership_lost = True
+        self.invalidate()
+
     def _commit_health(self, state, now):
         if self._run_brightness is not None and (state[0] is not True or state[1] != self._run_brightness):
-            self._ownership_lost = True
-            self.invalidate()
+            self._foreign_end()
         self._state, self._state_observed = state[:2], now
         self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
                             checked_at=_rounded(now.wall), supported=True)
 
     def _commit_effect_ownership(self, effect):
         if (self._run_brightness is not None and self._run_effect is not None
-                and valid_text(effect, byte_limit=96) and effect != self._run_effect):
-            self._ownership_lost = True
-            self.invalidate()
+                and valid_text(effect, byte_limit=96) and effect != self._run_effect
+                and (not effect.startswith('*') or effect == '*Solid*')):
+            # Reserved temporary-display markers, including *Dynamic*, have no
+            # reviewed firmware ownership meaning. Keep them unknown and poll
+            # again; a known native effect or solid takeover is still foreign.
+            self._foreign_end()
 
     def refresh(self, surface):
         """Scheduler poll; local refusal/throttle preserves the committed cache.
@@ -1602,14 +1734,17 @@ class NanoleafAdapter:
         explicit refresh is reserved for invalidation and deterministic fixtures.
         """
         self._drain()
+        with self._lock:
+            previous = self._suspicions
+            self._reset_suspicions()
+        if previous != self._suspicions:
+            self._persist()
+        self._diagnose()
         now = self.clock().mono
         if self._epoch is not None:
             if now - self._attempted.get("reconcile", float("-inf")) >= 5:
                 self._attempted["reconcile"] = now
                 self.refresh("health")  # also loads preserved private authority after restart
-            return
-        self._diagnose()
-        if self._epoch is not None:
             return
         # With scheduler entry <=1s apart and bounded 3s I/O, leave four
         # seconds of margin inside the 10s/300s observation intervals.
@@ -1735,8 +1870,6 @@ class NanoleafAdapter:
                 if resource == '/effects' and result is not None:
                     self._run_effect = '*Static*' if bulk else body['select']
             self._frame = deepcopy(result)
-        if self._monitor is not None:
-            self._persist()
         return deepcopy(result)
 
     def _power_commands(self, brightness):
@@ -1823,8 +1956,8 @@ class NanoleafAdapter:
         if (type(on) is not bool or not _integer(brightness, 1, 254)
                 or not _number(transition, 0, 3600) or colour is not None and not _colour(colour)):
             raise AdapterError("bad-request")
-        if on and colour is not None and not self._uniform_ready(self.clock()):
-            raise AdapterError("unsupported")
+        if on and colour is not None:
+            self._require_uniform()
         body = dict(on=dict(value=on))
         if on:
             body["brightness"] = dict(value=max(1, round(brightness / 254 * 100)), duration=round(transition))
@@ -1842,8 +1975,8 @@ class NanoleafAdapter:
                                       loop=False, palette=[], colorType='HSB'))
             commands = (('/effects', display, True),) + commands
         def validate():
-            if on and colour is not None and not self._uniform_ready(self.clock()):
-                raise AdapterError('unsupported')
+            if on and colour is not None:
+                self._require_uniform()
         self._dispatch(commands, None, deadline=deadline, validate=validate,
                        operation=operation, power_state=state)
 
@@ -1852,6 +1985,12 @@ class NanoleafAdapter:
         # temporary display path, but no coordinate rotation or layout path.
         return (self._spatial_safe and self._layout is not None and self._layout_reason is None
                 and self._layout.read(now).status == 'ready')
+
+    def _require_uniform(self):
+        if not self._spatial_safe or self._layout_reason is not None:
+            raise AdapterError('unsupported')
+        if self._layout is None or self._layout.read(self.clock()).status != 'ready':
+            raise AdapterError('cache-stale')
 
     @_snapshot
     def pairing_status(self):
