@@ -7,7 +7,7 @@ from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
-from service.adapters.base import AdapterConfig, AdapterError, Layout, canonical_bytes
+from service.adapters.base import DispatchContext, AdapterConfig, AdapterError, Layout, canonical_bytes
 from service.adapters.memory import ManualClock, MemoryAdapter
 from service.house import (
     DispatchDecision, GuardObservation, House, LibraryView, MAX_REVISION, Playback, request, stage_targets,
@@ -167,7 +167,7 @@ class HouseTests(ErrorCase):
     def refresh(self):
         for entry in self.registry:
             for surface in ("health", "layout", "effect-list", "current"):
-                entry.adapter.refresh(surface)
+                entry.adapter.refresh(surface, context=DispatchContext(entry.adapter.clock().mono + 2, lambda: True))
         # A synthetic background observation, never refreshed by a passive read.
         self.guards = {entry.config.adapter.light: GuardObservation(self.clock(), "direct")
                        for entry in self.registry}
@@ -359,13 +359,13 @@ class HouseTests(ErrorCase):
         self.maps["panels"] = dict(source="effect", effect=effect)
         self.clock.advance(31)
         for entry in self.registry:
-            entry.adapter.refresh("health")
+            entry.adapter.refresh("health", context=DispatchContext(entry.adapter.clock().mono + 2, lambda: True))
         self.assertEqual(self.registry.get("panels").adapter.read_effects().status, "stale")
         reply = self.start(exclude=["pendant", "strip"])
         self.assertEqual(reply.body["results"][2]["outcome"], "accepted")
         self.clock.advance(870)
         for entry in self.registry:
-            entry.adapter.refresh("health")
+            entry.adapter.refresh("health", context=DispatchContext(entry.adapter.clock().mono + 2, lambda: True))
         reply = self.start(exclude=["pendant", "strip"])
         self.assertEqual(reply.body["results"][2]["reason"], "cache-stale")
 
@@ -381,7 +381,7 @@ class HouseTests(ErrorCase):
         self.start()
         self.clock.advance(901)
         for entry in self.registry:
-            entry.adapter.refresh("health")
+            entry.adapter.refresh("health", context=DispatchContext(entry.adapter.clock().mono + 2, lambda: True))
         reply = self.start(exclude=["pendant"])
         self.assertEqual(reply.status, 409)
         self.assertEqual([r["reason"] for r in reply.body["results"]],
@@ -638,8 +638,8 @@ class HouseTests(ErrorCase):
         registry = LightRegistry((config("pendant", 1, adapter="pendant"), config("area", 2, adapter="hue")),
                                  lambda cfg: MemoryAdapter(cfg, clock=self.clock))
         for entry in registry:
-            entry.adapter.refresh("health")
-            entry.adapter.refresh("layout")
+            entry.adapter.refresh("health", context=DispatchContext(entry.adapter.clock().mono + 2, lambda: True))
+            entry.adapter.refresh("layout", context=DispatchContext(entry.adapter.clock().mono + 2, lambda: True))
         playback = {light: Playback(settings(light)) for light in ("pendant", "area")}
         library = replace(self.library, targets={"rainbow": {"pendant": {"source": "self"}, "area": {"source": "self"}}},
                           participation={"pendant": False, "area": True})
@@ -695,8 +695,8 @@ class HouseTests(ErrorCase):
         registry = LightRegistry((config("pendant", 1, adapter="pendant"), config("area", 2, adapter="hue")),
                                  lambda cfg: MemoryAdapter(cfg, clock=self.clock))
         for entry in registry:
-            entry.adapter.refresh("health")
-            entry.adapter.refresh("layout")
+            entry.adapter.refresh("health", context=DispatchContext(entry.adapter.clock().mono + 2, lambda: True))
+            entry.adapter.refresh("layout", context=DispatchContext(entry.adapter.clock().mono + 2, lambda: True))
         device = device_layout()
         overlay = stage_layout_write(dict(contract_version=3, light="area", base_revision=device.revision,
                                          points=[dict(point="channel:0", x=.3, y=.8)]),
@@ -1265,6 +1265,31 @@ class HouseTests(ErrorCase):
         self.assertEqual(self.house.status()["members"], [dict(light="area", state="running", reason=None)])
         self.assertIs(self.house.dispatch_ready(intents[0]), DispatchDecision.READY)
 
+    def test_opt_out_budget_expires_inside_look_preflight_and_retries_then_look(self):
+        # Q08: expiry inside the reader must defer, preserving ownership.
+        self.hue_house()
+        self.start()
+        self.house.take_intents()
+        before = deepcopy(self.playbacks["area"])
+        self.library.participation["area"] = False
+        def expired_reader(light, *, at):
+            observation = self.guards[light]
+            self.clock.advance(2)
+            return observation
+        self.house.read_guard = expired_reader
+        self.assertFalse(self.house.replan("area", deadline=self.clock.mono + 2))
+        self.assertEqual(self.playbacks["area"], before)
+        self.assertTrue(self.house._owned("area"))
+        self.assertEqual(self.house.take_intents(), [])
+        self.playbacks["area"].settings["end"] = "off"
+        self.guards["area"] = GuardObservation(self.clock(), "direct")
+        self.house.read_guard = lambda light, **kwargs: self.guards[light]
+        self.assertFalse(self.house.replan("area"))
+        intent, = self.house.take_intents()
+        self.assertEqual((intent.operation, intent.look), ("look", "off"))
+        self.assertEqual(intent.generation, before.generation + 1)
+        self.assertEqual(self.house.status()["members"], [dict(light="area", state="detached", reason="opt-out")])
+
     def test_dispatch_triggered_replan_defers_while_member_stays_owned(self):
         # P17: dispatch preflight succeeds, then the shared budget expires in replan.
         layouts = self.hue_house()
@@ -1755,7 +1780,7 @@ class BoundsTests(ErrorCase):
                               {"scene-000000000000000000": targets}, {light: True for light in playback})
         house = House(registry, playback, lambda: library, clock=clock)
         for entry in registry:
-            entry.adapter.refresh("health")
+            entry.adapter.refresh("health", context=DispatchContext(entry.adapter.clock().mono + 2, lambda: True))
         reply = house.start(dict(contract_version=3, program="scene-000000000000000000"), deadline=3)
         self.assertEqual(len(reply.body["results"]), 31)
         self.assertEqual(len(house.status()["members"]), 1)
