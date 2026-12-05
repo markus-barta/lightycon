@@ -2447,7 +2447,7 @@ class RealLoopbackTests(SkyFixture, unittest.TestCase):
         self.addCleanup(listener.close)
         fixture = Path(__file__).parent / "fixtures" / "lametric-sky-test-only"
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(fixture / "cert.pem", fixture / "key.pem")
+        context.load_cert_chain(fixture / "cert.pem", fixture / "server-key.pem")
         completed = threading.Event()
         failures = []
         def serve():
@@ -2485,7 +2485,7 @@ class RealLoopbackTests(SkyFixture, unittest.TestCase):
         self.addCleanup(listener.close)
         fixture = Path(__file__).parent / "fixtures" / "lametric-sky-test-only"
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(fixture / "cert.pem", fixture / "key.pem")
+        context.load_cert_chain(fixture / "cert.pem", fixture / "server-key.pem")
         context.minimum_version = context.maximum_version = version
         if not expect_request:
             # A refused client may reset before TLS 1.3 session tickets flush.

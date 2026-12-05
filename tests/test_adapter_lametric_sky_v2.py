@@ -26,6 +26,57 @@ class InterfaceV2Tests(SkyFixture, unittest.TestCase):
         self.fake.fault = None
         return adapter, adapter.snapshot().quarantine
 
+    def uncertain_write_with_observation(self, *, known, external, word):
+        adapter = self.ready()
+        self.fake.fault, self.fake.fault_operation = "malformed", "write-display"
+        run = self.fake.run
+        def observe_during_write(exchange, method, path, *args):
+            reply = run(exchange, method, path, *args)
+            if method == "PUT":
+                # The device applied the write, but its acknowledgement is
+                # malformed. Publish guard/ownership evidence before settlement.
+                with adapter._lock:
+                    adapter._obs = replace(adapter._obs, guard_known=known)
+                adapter._check_ownership(dict(adapter._stream,
+                    status="receiving" if external else "stopped"), None)
+            return reply
+        self.fake.run = observe_during_write
+        before = list(self.fake.commands)
+        result = adapter.set_power(False, context=self.context())
+        snapshot = adapter.snapshot()
+        self.assertEqual(adapter.truth().connection["blocked"], word)
+        self.assertEqual((result.outcome, result.error, result.cancelled, result.components, result.frame),
+                         ("uncertain", word, True, ("uncertain",), None))
+        self.assertGreater(result.quarantine_epoch, 0)
+        self.assertEqual(result.quarantine_epoch, snapshot.quarantine.epoch)
+        self.assertTrue(snapshot.observation.ambiguous)
+        self.assertEqual((snapshot.observation.guard_known, snapshot.observation.external_sync),
+                         (known, external))
+        self.assertEqual(tuple(record.outcome for record in snapshot.dispatches), ("uncertain",))
+        self.assertEqual(snapshot.quarantine.dispatches, (snapshot.dispatches[-1].ordinal,))
+        self.assertIsNone(adapter.read_frame()["frame"])
+        self.assertEqual([command.operation for command in self.fake.commands[len(before):]], ["write-display"])
+        self.assertEqual(self.fake.display["brightness"], 1)
+        self.assertFalse(self.fake.packets)
+        before = list(self.fake.commands)
+        refused = adapter.set_power(False, context=self.context())
+        self.assertEqual((refused.outcome, refused.error, refused.components), ("not-sent", word, ()))
+        self.assertEqual(refused.quarantine_epoch, result.quarantine_epoch)
+        self.assertEqual(adapter.snapshot().quarantine, snapshot.quarantine)
+        self.assertEqual(self.fake.commands, before)
+
+    def test_uncertain_write_preserves_observed_external_stream(self):
+        self.uncertain_write_with_observation(known=True, external=True, word="syncing")
+
+    def test_uncertain_write_preserves_unknown_guard(self):
+        self.uncertain_write_with_observation(known=False, external=False, word="sync-unknown")
+
+    def test_uncertain_write_external_stream_precedes_unknown_guard(self):
+        self.uncertain_write_with_observation(known=False, external=True, word="syncing")
+
+    def test_uncertain_write_without_higher_precedence_truth_stays_ambiguous(self):
+        self.uncertain_write_with_observation(known=True, external=False, word="ambiguous-command")
+
     def test_protocol_and_missing_expired_or_nonboolean_contexts_are_inert(self):
         adapter = self.ready()
         self.assertIsInstance(adapter, Adapter)

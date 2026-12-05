@@ -1172,7 +1172,9 @@ class LaMetricSkyAdapter(Adapter):
         if error == "deadline-exceeded":
             cancelled |= bool(components)
         if "uncertain" in components:
-            outcome, error, cancelled = "uncertain", "ambiguous-command", True
+            word = self.truth().connection["blocked"]
+            outcome, cancelled = "uncertain", True
+            error = word if word in ("syncing", "sync-unknown") else "ambiguous-command"
         elif error:
             if (operation["complete"] and components and all(item == "accepted" for item in components)
                     and error in ("deadline-exceeded", "internal")):
