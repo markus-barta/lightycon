@@ -159,12 +159,14 @@ acceptance does not fabricate a state event. Private entities never enter public
 layout/frame/effect/status shapes.
 
 Both HA routes use `base.HAClient` and `HomeAssistantClient`; Sky subclasses the
-shared adapter for effect-cache mapping and direct-mode refusal. There is no
-Sky-specific transport, authority flag, admission lane or second HA protocol.
-`request(..., deadline=..., is_current=...)` returns minimized JSON, including
-sorted service-field arrays after flattening HA's collapsed field sections.
-`DispatchResult` separately reports `not-sent`, `accepted`, `definitely-rejected`,
-`known-partial` or `uncertain` work, cancellation and the quarantine epoch.
+shared adapter for effect-cache mapping; direct-mode refusal lives in the shared
+HA parent. There is no Sky-specific transport, authority flag, admission lane or
+second HA protocol.
+`request(..., deadline=..., is_current=...)` returns a `DispatchResult` for writes;
+reads return minimized JSON, including sorted service-field arrays after
+flattening HA's collapsed field sections. The write result reports `not-sent`,
+`accepted`, `definitely-rejected`, `known-partial` or `uncertain` work,
+cancellation and the quarantine epoch.
 Contention before a handoff uses deadline-exceeded; a scheduler collision skips
 its observation.
 
@@ -276,8 +278,11 @@ covers all five adapters in direct and HA modes. Additionally each worker must
 ship its ownership-table fixtures above, fake fault/cancellation/deadline races,
 exact transformed layouts/effect IDs/scopes, complete frame bounds before
 dispatch, capture redaction, zero listed-only mutations, generation/partial-batch
-rejection and shared rate-budget tests. No fake establishes firmware or real
-DTLS acceptance. Do not weaken existing guards or claim full v3 HTTP support.
+rejection and shared rate-budget tests. Two properties currently tested only by
+the memory conformance fixtures are required per-adapter tests: Stop during
+quarantine returns `not-sent / ambiguous-command / cancelled=true` without a
+write; pairing and refresh never clear quarantine. No fake establishes firmware
+or real DTLS acceptance. Do not weaken existing guards or claim full v3 HTTP support.
 
 Local gates:
 

@@ -174,6 +174,14 @@ class QuarantineState:
 
 @dataclass(frozen=True)
 class ReconciliationSnapshot:
+    """Strict observation proof or an adapter-reported A7 relaxation clearance.
+
+    Controllers consume the result of reconcile() and its atomic snapshot():
+    a cleared matching epoch plus cleared_by_relaxation identifies the A7 path.
+    That path lacks an ordering proof, so qualifies() is false by design; do
+    not use it to veto the adapter's clearance or recreate quarantine. A9 can
+    introduce a newer epoch, which an older clearance must never override.
+    """
     epoch: int
     observed: Moment
     through: int  # ordered through this dispatch ordinal
@@ -182,9 +190,10 @@ class ReconciliationSnapshot:
     control_complete: bool
     ownership_complete: bool
     device_derived: bool  # an HA self-echo alone is False
-    cleared_by_relaxation: bool = False  # reserved; R2 remains disabled
+    cleared_by_relaxation: bool = False  # A7/R2 clearance; false for strict proof
 
     def qualifies(self, quarantine: QuarantineState) -> bool:
+        """Strict proof predicate; A7 relaxation does not establish ordering."""
         return bool(quarantine.dispatches and type(self.epoch) is int and self.epoch == quarantine.epoch
                     and type(self.through) is int and self.through >= max(quarantine.dispatches)
                     and all(flag is True for flag in (self.ordered, self.control_complete,
@@ -208,7 +217,7 @@ class DispatchRecord:
     outcome: DispatchOutcome
     draining: bool = False
     late_reply: bool = False
-    cleared_by_relaxation: bool = False  # R2 is OFF
+    cleared_by_relaxation: bool = False  # A7/R2 accounting; never a sent receipt
 
 
 def fresh(observed: float | None, now: float, window: float) -> bool:
@@ -573,7 +582,12 @@ class Adapter(Protocol):
     def observe(self) -> RouteObservation: ...
     @abstractmethod
     def snapshot(self) -> AdapterSnapshot:
-        """Atomic detached observation, generation, epoch and reconciliation; no I/O."""
+        """Atomic detached observation, generation, epoch and reconciliation.
+
+        No I/O. Consume adapter-owned clearance here after reconcile(), including
+        A7 cleared_by_relaxation; its strict qualifies() predicate stays false.
+        Never override a newer quarantine with an older reconciliation record.
+        """
         ...
     @abstractmethod
     def configure_connection(self, *, mode: Mode, fallback: bool) -> DispatchResult:
@@ -610,9 +624,12 @@ class Adapter(Protocol):
     @abstractmethod
     def reconcile(self, *, epoch: int, context: DispatchContext | None = None) -> DispatchResult:
         """Scheduler-only, even offline/stopped. Atomically clear matching epoch
-        on first qualifying command-matrix observation; retain observed state,
-        leave playback stopped and do not publish a sent receipt. Old callbacks
-        cannot clear new epochs. Ordinary failed reads never create uncertainty.
+        on the first strict command-matrix proof or reviewed A7/R2 relaxation
+        observation, with A9 backoff after suspected late writes. The adapter
+        owns that decision; consume its result and snapshot(), rather than
+        requiring qualifies() for a cleared_by_relaxation record. Retain actual
+        observed state, leave playback stopped and publish no sent receipt.
+        Old callbacks cannot clear new epochs. Failed reads create no uncertainty.
         """
         ...
     @abstractmethod

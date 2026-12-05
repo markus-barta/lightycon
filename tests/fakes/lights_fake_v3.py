@@ -582,13 +582,9 @@ class Runtime:
                     pass
             reply = self.api.handle(request)
             if request.get("method") == "POST":
+                # The engine may advance now, but the reply remains the API's
+                # commit-time snapshot. A subsequent GET sees this dispatch.
                 self.drain_intents()
-                code, body = reply
-                if 200 <= code < 300 and "lights" in body and self.api.lock.acquire(blocking=False):
-                    try:
-                        reply = code, public_times(self.api.status())
-                    finally:
-                        self.api.lock.release()
             return reply
         headers = self.api._boundary(request)
         if not headers:

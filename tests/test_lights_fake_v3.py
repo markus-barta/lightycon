@@ -163,7 +163,11 @@ class FakeControlsTests(unittest.TestCase):
         code, reply = self.post("/api/lights/participation", light="panels", enabled=True)
         self.assertEqual(code, 200)
         panels = next(l for l in reply["lights"] if l["id"] == "panels")
-        self.assertEqual(panels["playback"]["now"]["sent"]["effect"]["id"], effect)
+        self.assertTrue(panels["house_enabled"])
+        self.assertTrue(panels["playback"]["running"])
+        self.assertIsNone(panels["playback"]["now"]["sent"])
+        current = next(l for l in self.runtime.handle(request())[1]["lights"] if l["id"] == "panels")
+        self.assertEqual(current["playback"]["now"]["sent"]["effect"]["id"], effect)
         self.assertTrue(any(e["light"] == "panels" and e["operation"] == "effect" for e in self.runtime.capture()["events"]))
         self.assertEqual(self.runtime.api.house.intents, [])
 
@@ -192,7 +196,13 @@ class FakeControlsTests(unittest.TestCase):
         code, reply = self.post("/api/scenes/target", id="rainbow", light="panels", target={"source": "effect", "effect": effect})
         self.assertEqual(code, 200)
         panels = next(l for l in reply["lights"] if l["id"] == "panels")
-        self.assertEqual(panels["playback"]["now"]["sent"]["effect"]["id"], effect)
+        self.assertIsNone(panels["playback"]["now"]["sent"])
+        committed = encode_response(reply)
+        status = self.runtime.handle(request())[1]
+        current = next(l for l in status["lights"] if l["id"] == "panels")
+        self.assertEqual(current["playback"]["now"]["sent"]["effect"]["id"], effect)
+        self.assertEqual(status["library_revision"], reply["library_revision"])
+        self.assertEqual(encode_response(reply), committed)
         self.assertTrue(any(e["light"] == "panels" and e["operation"] == "effect" for e in self.runtime.capture()["events"]))
 
     def test_quarantine_tick_clears_by_synthetic_proof_without_relaxation_or_resume(self):
