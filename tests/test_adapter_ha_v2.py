@@ -563,7 +563,7 @@ class HarnessTests(unittest.TestCase):
                 Hung("test_hung").test_hung()
         self.assertEqual(run.call_args.kwargs["timeout"], 15)
 
-    def test_secret_scanner_exception_is_exactly_the_public_ha_fixture(self):
+    def test_secret_scanner_exceptions_are_exact_public_tls_fixtures(self):
         path = Path(__file__).resolve().parents[1] / ".github/secret_scanning.yml"
         paths = [line.strip() for line in path.read_text().splitlines() if line.strip().startswith("-")]
         self.assertIn('- "tests/fixtures/ha-test-only/server-key.pem"', paths)

@@ -293,6 +293,70 @@ Contract changes still go through the agreed review and rollout gates. Producer
 v2 requires two consecutive dual-reader releases and the contract review group’s
 readiness signal; local integration does not authorize rollout.
 
+The staged direct SKY adapter uses HTTPS with a private certificate pin and
+owner-provisioned key, plus LMSP pixel frames at at most 10 fps. Its `on_off`
+capability means verified **minimum brightness**, not screen power-off: stop our
+stream, set manual minimum, then read back. Start restores the saved brightness
+mode and value only if observations still show our minimum; an owner change
+cancels restoration. Physical pixel order and approximate-off behavior require
+commissioning evidence before activation. Native effects remain unsupported.
+Observations share the off/restore/start operation guard and remain due when
+skipped. A foreign change ends only active owned output; a brightness or mode
+change stops our stream without restoring the display or quarantining a known
+result. Auto-mode readback verifies the recorded mode rather than an exact
+brightness value, which firmware may adjust for ambient light. Commissioning
+must verify this readback behavior and the manual minimum on installed firmware.
+
+Playback lifetime is separate from the owned stream session: Start (including
+preparation before the first frame) begins a run; Stop/default/off ends it. A
+default-look stream does not begin a new run, so a later owner change preserves
+the recorded user end. Controller notifications (`cancel`, `end_foreign`,
+warnings and recovery logs) run in order after the operation guard is released;
+they may synchronously call controls on the same thread. The `is_current`
+predicate remains a synchronous, nonblocking check of controller intent.
+Notifications raised outside an operation may arrive on an internal request
+thread that still holds the HTTP permit, or during recovery. Control re-entry
+in those paths fails fast through the current safety guards.
+
+Stop invalidates the local generation and drops the frame before any wait. It
+interrupts an active scheduler read (at most 0.75 s waiting for abort completion)
+and reserves the next operation ahead of polls and ordinary waiting writers.
+Recovery observations are interruptible too; readbacks inside our own sequences
+finish without a Stop abort. Superseded sequences cannot send their next step,
+and the Stop's look then runs. Cancelled or failed readbacks retain the display
+cache; only a malformed or mismatching observation disables approximate off.
+Abort and operation acquisition share a 2.75 s wait allowance; a cancelled read
+stays due and cannot begin a second GET ahead of Stop. Physical requests still
+obey the shared one-per-second budget, Retry-After/backoff, freshness, ownership
+and quarantine guards. Each physical HTTP component retains its three-second
+cap; a multi-step off/default look runs in the background and has no three-second
+total completion promise. Stop cannot preempt an uncertain write's drain or
+claim success for an unreachable device.
+
+SKY recovery stores stream intent/session before transmission in a private 0600
+atomic journal under a 0700 directory. After restart or uncertainty, it waits
+for closure and the settlement window, observes the device, stops only a stream
+recorded as ours, then waits and observes again. An unknown receiving stream is
+foreign and is never stopped. Recovery never resumes playback. The certificate
+pin is stored separately from recovery metadata; malformed recovery bytes cause
+one guarded recovery cycle before reconstruction, while unsafe file metadata
+remain refused. Transient storage failures are retried during recovery.
+
+Private SKY re-pairing after a legitimate certificate change: stop the service,
+verify the configured device's identity privately, construct the adapter once
+with `reset_pin=True`, run the authenticated health validation, then remove the
+flag before subsequent starts. This resets only certificate trust and preserves
+stream ownership and uncertain-write recovery. A durable one-shot latch prevents
+a retained `True` flag from resetting the replacement pin on each restart;
+constructing with `False` rearms a later deliberate private reset. TCP connect
+uses the remaining request budget, without the uncertain-write drain allowance.
+HTTP request writes are nonblocking under the abort mutex and recheck the
+permit before every partial-write retry; readiness waits leave abort unblocked.
+Once requested, abort keeps TCP reset closure even if a pending read returns EOF.
+No public pairing endpoint or reader control resets trust. The staged adapter
+is not wired into the v2 service;
+its controller interface migration remains a separate integration gate.
+
 The standalone v3 WLED adapter accepts only explicit controller membership and
 the closed runtime `/json/state` write surface. Its 1D pixel codec is pinned to
 WLED 0.15.3; other firmware and 2D transforms require reviewed `WireEvidence`.
