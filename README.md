@@ -149,11 +149,13 @@ replaced disk image before accepting further library commits.
 The German page includes an own-scene editor, built-in edit/reset/hide/restore,
 and favourites with a separate choice button. After a confirmed write from this
 page, unchanged editor data advance to that revision without losing unsaved
-edits; the saved scene itself refreshes from the reply. Changes from elsewhere
-keep the drafts locked until explicitly reconciled. Colour-temperature inputs
-show Kelvin and round-trip the stored integer CT values through the exact
-reciprocal conversion. An uncertain reply disables further library writes until
-the user checks and explicitly adopts the refreshed state; the page never repeats a write
+edits; the saved scene itself refreshes from the reply. Hiding or restoring a
+scene also preserves its unsaved edits. Changes from elsewhere keep the drafts
+locked until explicitly reconciled and replace the saved notice with a lock
+message. Colour-temperature inputs show whole Kelvin and round-trip every
+supported integer CT value by rounding the reciprocal in both directions.
+An uncertain reply disables further library writes until the user checks and
+explicitly adopts the refreshed state; the page never repeats a write
 automatically. Creating/editing/choosing does not start playback or turn lamps on.
 “Licht an” sends `POST /api/stop` with v2 `look:default` and applies the chosen
 favourite at brightness 200 over two seconds. The initial Warm choice is 370

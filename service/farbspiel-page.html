@@ -700,7 +700,7 @@
           foreign: "durch einen anderen Lichtbefehl beendet",
           shutdown: "beim Beenden des Dienstes gestoppt",
         };
-        const LOOK = { default: "Lieblingsfarben", off: "Aus" };
+        const LOOK = { default: "Lieblingsfarbe", off: "Aus" };
         const ROUND_MIN = 2;
         const ROUND_MAX = 3600;
 
@@ -947,7 +947,7 @@
           { value: 0, text: "ohne Ende" },
         ]);
         options($("endl"), "end", [
-          { value: "default", text: "Lieblingsfarben" },
+          { value: "default", text: "Lieblingsfarbe" },
           { value: "off", text: "Aus" },
         ]);
         options($("plays"), "plays", [{value:"loop",text:"Im Kreis"},{value:"pingpong",text:"Hin und zurück"}]);
@@ -1219,8 +1219,8 @@
             const opt = element("option", text); opt.value = id; type.append(opt);
           }
           type.value = Object.hasOwn(value, "ct") ? "ct" : "hs"; typeWrap.append(type); box.append(typeWrap);
-          // Keep the reciprocal unrounded so every stored CT round-trips.
-          const ct = numberInput("Farbtemperatur (Kelvin)", 1000000 / (value.ct ?? 370), 2000, 1000000 / 153, "any");
+          // Whole Kelvin still round-trip every supported integer CT.
+          const ct = numberInput("Farbtemperatur (Kelvin)", Math.round(1000000 / (value.ct ?? 370)), 2000, 6536);
           const hue = numberInput("Farbton (°)", value.hue ?? 30, 0, 720, "0.0001");
           const sat = numberInput("Sättigung (%)", value.sat ?? 70, 0, 100, "0.0001");
           box.append(ct.wrap, hue.wrap, sat.wrap);
@@ -1297,6 +1297,7 @@
             button.setAttribute("aria-pressed", String(chosen));
           }
           const staleDraft = editorRevision !== status.library_revision || favouriteRevision !== status.library_revision;
+          if (staleDraft && libraryNotice === "Gespeichert.") libraryNotice = "";
           $("scene-save").disabled = locked || editorRevision !== status.library_revision || (editorId !== "new" && !entry);
           $("favourites-form").querySelector("button[type=submit]").disabled = locked || favouriteRevision !== status.library_revision;
           say("library-message", libraryNotice || (status.library_pending ? "Wird gespeichert …" : staleDraft ? "Der Stand wurde geändert. Entwürfe prüfen oder Stand übernehmen." : ""));
@@ -1323,7 +1324,9 @@
               snapshot.hidden_programs.some(p => p.id === editorId)
             ];
             if (editorRevision === before.library_revision) {
-              if (same(sceneBase(before), sceneBase(confirmed))) {
+              const visibilityOnly = ["/api/scenes/hide", "/api/scenes/restore"].includes(path) && body.id === editorId
+                && same(sceneBase(before)[0], sceneBase(confirmed)[0]);
+              if (same(sceneBase(before), sceneBase(confirmed)) || visibilityOnly) {
                 editorRevision = confirmed.library_revision;
                 if (editorId === "new" && path === "/api/scenes/create") {
                   const created = confirmed.programs.find(p => !before.programs.some(old => old.id === p.id));
