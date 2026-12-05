@@ -206,3 +206,122 @@ Local gates:
 ./scripts/test.sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_adapter_interface.py'
 ```
+
+## Ambiguity, quarantine, cancellation and locks (shared adapter rule)
+
+This section is binding for every adapter and for the controller code that dispatches to them. It refines contract v3 §6–§7 ("quarantine, cancel, then reconcile from safe observations") without changing any wire shape. Where this section and the contract differ, the contract wins.
+
+### 1. Classifying a write
+
+- Classify each write using the endpoint's validated application semantics. There are five outcomes:
+  - **not sent**;
+  - **accepted**;
+  - **definitely rejected**;
+  - **known partial result**;
+  - **uncertain**.
+- Quarantine only an **uncertain** result where a mutation may have reached the device.
+- A valid response can be bodyless (for example Nanoleaf `204 No Content`).
+- None of these establish the mutation outcome on their own:
+  - the HTTP status alone;
+  - malformed or truncated replies;
+  - generic intermediary errors.
+- Evaluate multi-request batches across every dispatched component.
+- A local refusal before any I/O is **not sent**, never uncertain. Examples: lane or permit busy, budget, listed-only, guard.
+- A connect failure before the request was transmitted is **not sent**.
+- **Warnings.** Documented non-fatal warnings preserve acknowledged acceptance. They do not prove physical delivery, nor the success of failed or unacknowledged components. A known partial result must not publish a complete successful frame.
+
+### 2. Quarantine epoch and cancellation
+
+- **On uncertainty:**
+  - Atomically quarantine the affected logical light and invalidate its controller generation.
+  - Cancel its unsent frames, retries and pending looks.
+  - Fence every dispatch and completion by generation, route/binding and ownership.
+  - Keep the accounting for already-sent uncertain work.
+- **Owned streams.** Stop transmitting an owned stream. Release only a lease still verified as ours.
+- **Never** do any of these:
+  - stop another owner;
+  - restore a previous effect;
+  - replay the uncertain command;
+  - switch transports to repeat it.
+- **Scope.** Quarantine follows the affected physical outputs across routes. It does not spread to independent areas that share credentials or rate buckets. Controller-wide outages, credential revocation or overlapping ownership restrictions that were established independently keep their proper scope.
+- **Epochs.** Each quarantine has an epoch identifying its affected outputs, route/binding and uncertain dispatches. A callback for an older epoch cannot clear a newer quarantine.
+- **Interface.** The adapter↔controller interface reports the dispatch outcome class and cancellation explicitly. An error word alone cannot distinguish these cases.
+
+### 3. Reconciliation
+
+- **Clearing.** Clear an epoch atomically on its first **qualifying reconciliation observation**. Such an observation:
+  - is ordered after all potentially effective old writes;
+  - covers the affected observable control and ownership state;
+  - has no newer uncertainty.
+- Record the observed result even when it differs from the intended command. Do not manufacture a sent-frame receipt.
+- Quarantine never outlives the first qualifying reconciliation observation. Unsupported evidence never becomes success merely to guarantee clearance.
+- **Scheduling.** Reconciliation continues asynchronously under the shared budgets and backoff while playback is stopped and the light projects offline. It does not depend on `ready` or `running`. Reconciliation callbacks use their own epoch, not the cancelled playback generation.
+- **Not reconciliation:**
+  - a restart;
+  - elapsed time;
+  - a route change;
+  - an unrelated health, layout or catalogue success.
+- **After clearing.** Clearing leaves playback stopped. Recovery never resumes automatically.
+- **Evidence matrix.** Each adapter supplies a reviewed command-to-observation matrix, with its ordering/completion proof and its unobservable fields:
+
+| Adapter | Required evidence, as applicable to the uncertain command |
+| --- | --- |
+| Hue CLIP v2 | State for all affected allowed members. For claim/release/stream operations, also the selected and overlapping entertainment configuration plus verified ownership and event continuity. CLIP state is never presented as confirmation of streamed pixels. |
+| Nanoleaf | Authenticated power, brightness, colour mode and relevant colour, and the current effect. Temporary bulk display needs installed-firmware evidence that defines completion and a meaningful observation. Whole-controller state does not establish every panel's colour. |
+| WLED | Power and brightness; the affected segment's control, effect and freeze state; the realtime-owner status; a valid segment/map identity. Normal state reads do not report the individual-colour `i` payload, so exact pixel reconciliation cannot be inferred from them. |
+| Home Assistant | Every bound entity's availability and relevant state attributes, plus any required verified Hue guard. Integration-specific evidence must distinguish device observations from optimistic, restored or cached state. |
+| LaMetric Sky via HA | The same as Home Assistant, across its reviewed binding. No direct Sky reads, stream operations or key requirements as a recovery shortcut. |
+
+- **HA echoes.** HA may update state optimistically right after a command. A newer event or REST read alone is therefore not proof of a device observation, and the absence of `assumed_state` does not prove provenance.
+  - Identify self-echoes through verified integration/context semantics and pending-command correlation. Equality or timestamps alone are insufficient.
+  - A self-echo never triggers foreign cancellation, and its arrival alone does not reconcile physical state.
+  - A proven device-derived report may qualify even when it correlates with our command.
+  - Commands stay on REST; observations use the permitted filtered subscriptions and individual reads; WebSocket `call_service` stays forbidden.
+
+### 4. Stop and off
+
+- Except for listed-only refusals, Stop immediately cancels local owned playback and queued output, even when its requested look is refused.
+- Physical default, off and release commands still require the applicable membership, authorization and ownership guards. Examples: the Hue sync guard, and external sync forbidding illumination and release writes.
+- During quarantine, a recovery off/release is permitted only through an adapter-specific procedure that establishes ordering against uncertain old writes.
+- A response acknowledgement alone does not clear quarantine.
+
+### 5. Observation failures and freshness
+
+- A local scheduling refusal is a skipped observation. It does not change successful timestamps, failure counters or a good layout's failure marker.
+- An ordinary failed read never creates command ambiguity. Actual refresh failures apply to the corresponding surface only, keeping the stale-cache treatment above.
+- These take effect immediately under the contract's ordered truth and cancellation rules:
+  - definitive route or entity unavailability;
+  - rejected authority;
+  - external takeover;
+  - required-guard failure.
+- Only successful observations renew freshness. Health expires after 30 s, and repeated local refusals cannot extend it.
+- Any transport debounce needs a separately agreed, fixed definition and must not delay those safety transitions.
+
+### 6. Locks, permits and deadlines
+
+- Hold cache and controller snapshot locks only for bounded snapshot or commit work.
+- Network I/O and rate waits happen outside those locks. Revalidate generation, route and ownership before dispatch and before commit.
+- Passive reads use committed snapshots.
+- A separate transport permit may span bounded I/O, to enforce one request in flight per controller.
+- Reserve observation capacity and bound non-preemptible writes, so that another area cannot starve guards or health. Where freshness cannot be kept within the shared budget, refuse dependent output with the specified safety word instead of adding concurrency or extending freshness.
+- **Request deadline.** Exactly three seconds from complete request receipt, including queue and lock waits and response completion. Hue authoritative preflight gets at most two seconds in total.
+  - Expiry before acceptance returns `deadline-exceeded` and fences late acceptance.
+  - Accepted intent need not wait for physical completion.
+- **Refresh schedule.** Layout/list at most every 300 s, health/current at most every 10 s, Hue guard at most every 1 s, each with its contract validity window and polling floor.
+
+### 7. Error words
+
+- Use the ordered truth precedence: listed-only, external sync and unknown guard come before ambiguity.
+- Where permitted, quarantine refuses control with exactly `503 {"error":"ambiguous-command"}`.
+- Passive GETs keep their specified projections and envelopes. Settings may save offline.
+- House actions express ambiguity per light in `HouseAction`, keeping its aggregate success/refusal rules.
+- Never introduce `busy`, never return an upstream 429 verbatim, and never use `stale` for lane contention. `stale` stays limited to operation/revision conflicts. Local budget exhaustion before acceptance uses `deadline-exceeded`.
+
+### 8. Values, warnings and logs
+
+- Reject invalid public types and ranges according to the contract.
+- Convert valid intent into verified transport capabilities, applying the defined numeric clamping and rounding once. This includes colour-temperature bounds and brightness scaling.
+- Unsupported colour functions follow the agreed conversion/refusal policy.
+- Gradient count, topology, membership and sample completeness are structural constraints. Rebuild a complete valid frame through the shared evaluator, or refuse. Never truncate samples or invent destinations.
+- Capability validation reduces predictable rejections but cannot guarantee that a device never answers 400.
+- **Logging.** Log only bounded, predefined internal warning codes, obtained through an allowlisted mapping; an unrecognised warning maps to a fixed unknown code. Never log raw warning text, resource or entity names, identifiers, URLs or values. Record reconciliation through the existing bounded normalised models, without raw response capture.
