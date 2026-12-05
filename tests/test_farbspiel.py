@@ -5,10 +5,13 @@ import hashlib
 import http.client
 import importlib.util
 import io
+import itertools
 import json
 import math
 import os
 from pathlib import Path
+from copy import deepcopy
+from datetime import date, datetime, timezone
 import queue
 import socket
 import struct
@@ -51,6 +54,132 @@ FORBIDDEN_BUNDLE_FORMS = (
     b'document.createElementNS("http://www.w3.org/1999/xhtml/extra","canvas")',
     b'other.createElementNS("http://www.w3.org/1999/xhtml","canvas")',
 )
+
+
+class LegacyPayloadTests(unittest.TestCase):
+    def test_payload_bytes_captured_before_catalogue_refactor(self):
+        # Captured from the unmodified service at 96825eb43 (567 pairs per id).
+        expected = {'rainbow': '95aa5c5bcb0d18ea14521b56ffffc7d1dcdec6f505211218e8f1d02360d9e73c', 'sunset': '00efb64e39691802e31ff802589194565e9dca1a2ad7f60e0a1f111eb75dee25', 'sea': 'd5bf3585bb4ebb1c674e3ac217db1854897309e54ac3dc1edb2e15f18e9c0632', 'party': '1d58578bb1e42b43b5a6adf30fe09ce724ab1654f9a3a7e6725c5784fb7a6741'}
+        for program, digest in expected.items():
+            with self.subTest(program=program):
+                payloads = [f.step_payloads(dict(f.DEFAULTS, program=program, round=seconds,
+                                               offset=offset, brightness=bri), phase)
+                            for seconds, offset, bri, phase in itertools.product(
+                                (8, 48, 300), (0, 90, 180), (5, 80, 100),
+                                (0, .125, 1/6, .25, .5, .75, .99))]
+                self.assertEqual(hashlib.sha256(json.dumps(payloads).encode()).hexdigest(), digest)
+
+
+class CatalogueTests(unittest.TestCase):
+    def test_exact_catalogue_order_and_contract(self):
+        programs = f.catalogue(datetime(2026, 12, 5, tzinfo=timezone.utc).timestamp())
+        self.assertEqual([p["id"] for p in programs], [
+            "krampus", "nikolaus", "advent", "christmas", "silent-night", "new-year", "winter",
+            "carnival", "valentine", "easter", "halloween", "austria", "birthday", "relax", "read",
+            "concentrate", "energize", "nightlight", "dinner", "cosy", "romance", "movie",
+            "northern-lights", "forest", "dawn", "fireplace", "sea", "sunset", "rainbow", "party", "disco"])
+        self.assertEqual([sum(p["group"] == group for p in programs)
+                          for group in ("season", "mood", "nature", "colour")], [13, 9, 6, 3])
+        self.assertTrue(f.valid_programs(programs))
+        for p in programs:
+            self.assertEqual(set(p), {"id", "name", "group", "kind", "colours", "tempo", "bri", "season"})
+            self.assertNotIn("hues", p)
+            self.assertTrue(f.valid_settings({"program": p["id"]}))
+        for pid in ("", "unknown", "RAINBOW", None, 1, [], {}):
+            self.assertFalse(f.valid_settings({"program": pid}))
+        self.assertEqual(f.PROGRAM_BY_ID["rainbow"]["colours"], [{"hue": 0, "sat": 100}, {"hue": 360, "sat": 100}])
+        self.assertIsNone(next(p for p in programs if p["id"] == "birthday")["season"])
+
+    def test_colour_forms_and_bounds(self):
+        for colour in ({"hue": 0, "sat": 0}, {"hue": 720, "sat": 100}, {"hue": .1, "sat": .5},
+                       {"ct": 153}, {"ct": 500}):
+            self.assertTrue(f.valid_colour(colour))
+        for colour in ({}, [], None, {"ct": 152}, {"ct": 501}, {"ct": 200.0}, {"ct": True},
+                       {"hue": 0}, {"hue": -1, "sat": 100}, {"hue": 721, "sat": 100},
+                       {"hue": 0, "sat": -1}, {"hue": 0, "sat": 101}, {"hue": True, "sat": 100},
+                       {"hue": float("nan"), "sat": 100}, {"hue": float("inf"), "sat": 100},
+                       {"hue": 1, "sat": 100, "ct": 200}, {"ct": 200, "extra": 1}):
+            with self.subTest(colour=colour):
+                self.assertFalse(f.valid_colour(colour))
+
+    def test_contract_rejects_each_invalid_field(self):
+        base = deepcopy(f.PROGRAM_BY_ID["rainbow"])
+        for key, values in {
+            "id": ("", "A", "a" * 25, "two words", 1),
+            "name": ("", "a" * 33, "line\nfeed", "delete\x7f", 1),
+            "group": ("unknown", None), "kind": ("unknown", None),
+            "colours": ([], [f.hs(0)], [f.hs(0)] * 3, [{"ct": 200}, {"ct": 300}], None),
+            "tempo": (None, 7, 301, 8.0, True), "bri": (4, 101, 5.0, True),
+            "season": ({}, {"from": "2026-02-30", "to": "2026-03-01"},
+                       {"from": "2026-1-01", "to": "2026-01-02"},
+                       {"from": "2026-01-02", "to": "2026-01-01"},
+                       {"from": "2026-01-01", "to": "2026-04-04"},
+                       {"from": "2026-01-01", "to": "2026-01-01", "extra": 1}),
+        }.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    self.assertFalse(f.valid_programs([dict(base, **{key: value})]))
+        for key in base:
+            changed = base.copy()
+            del changed[key]
+            self.assertFalse(f.valid_programs([changed]))
+        for value in (None, {}, [], [base] * 65, [base, base], [dict(base, extra=1)],
+                      [base, f.PROGRAM_BY_ID["relax"]]):
+            self.assertFalse(f.valid_programs(value))
+        for kind in ("swing", "steps"):
+            for length in (1, 9):
+                self.assertFalse(f.valid_programs([dict(base, kind=kind, colours=[f.hs(0)] * length)]))
+            for length in (2, 8):
+                self.assertTrue(f.valid_programs([dict(base, kind=kind, colours=[f.hs(0)] * length)]))
+        mixed = [f.hs(0), {"ct": 200}]
+        self.assertFalse(f.valid_programs([dict(base, kind="swing", colours=mixed)]))
+        self.assertTrue(f.valid_programs([dict(base, kind="steps", colours=mixed)]))
+        self.assertTrue(f.valid_programs([dict(base, kind="still", tempo=None, colours=mixed)]))
+        self.assertFalse(f.valid_programs([dict(base, kind="still")]))
+        self.assertTrue(f.valid_programs([dict(base, tempo=8, bri=5, season={"from": "2026-01-01", "to": "2026-04-03"})]))
+        self.assertTrue(f.valid_programs([dict(base, tempo=300, bri=100)]))
+
+    def test_movable_feasts_2026_to_2028(self):
+        for year, sunday, ash in ((2026, "2026-04-05", "2026-02-18"),
+                                  (2027, "2027-03-28", "2027-02-10"),
+                                  (2028, "2028-04-16", "2028-03-01")):
+            with self.subTest(year=year):
+                self.assertEqual(f.easter(year).isoformat(), sunday)
+                day = date.fromisoformat(sunday)
+                self.assertEqual((day - f.timedelta(days=46)).isoformat(), ash)
+                self.assertEqual(f.season_occurrence("easter", date(year, 1, 1)),
+                                 {"from": (day - f.timedelta(days=2)).isoformat(),
+                                  "to": (day + f.timedelta(days=1)).isoformat()})
+                ash_day = date.fromisoformat(ash)
+                self.assertEqual(f.season_occurrence("carnival", date(year, 1, 1)),
+                                 {"from": (ash_day - f.timedelta(days=7)).isoformat(),
+                                  "to": (ash_day - f.timedelta(days=1)).isoformat()})
+
+    def test_occurrences_inclusive_and_year_wrap(self):
+        for today, pid, first, last in (
+                ("2026-12-05", "winter", "2026-12-01", "2027-02-28"),
+                ("2027-01-01", "winter", "2026-12-01", "2027-02-28"),
+                ("2027-02-28", "winter", "2026-12-01", "2027-02-28"),
+                ("2027-03-01", "winter", "2027-12-01", "2028-02-28"),
+                ("2026-12-05", "new-year", "2026-12-31", "2027-01-01"),
+                ("2027-01-01", "new-year", "2026-12-31", "2027-01-01"),
+                ("2027-01-02", "new-year", "2027-12-31", "2028-01-01"),
+                ("2026-12-05", "krampus", "2026-12-05", "2026-12-05"),
+                ("2026-12-06", "krampus", "2027-12-05", "2027-12-05"),
+                ("2026-04-06", "easter", "2026-04-03", "2026-04-06"),
+                ("2026-04-07", "easter", "2027-03-26", "2027-03-29")):
+            with self.subTest(today=today, pid=pid):
+                self.assertEqual(f.season_occurrence(pid, date.fromisoformat(today)), {"from": first, "to": last})
+        for pid in ("birthday", "sea", "relax"):
+            self.assertIsNone(f.season_occurrence(pid, date(2026, 12, 5)))
+        # 23:30 UTC is already the next day in Vienna, including the summer offset.
+        for stamp, pid in (("2026-12-05T23:30:00+00:00", "krampus"),
+                           ("2026-10-25T23:30:00+00:00", "austria")):
+            program = next(p for p in f.catalogue(datetime.fromisoformat(stamp).timestamp()) if p["id"] == pid)
+            self.assertEqual(program["season"]["from"], "2027-12-05" if pid == "krampus" else "2026-10-26")
+        programs = f.catalogue(0)
+        programs[0]["colours"][0]["hue"] = 720
+        self.assertEqual(f.PROGRAMS[0]["colours"][0]["hue"], 0)
 
 
 class BundleTests(unittest.TestCase):
@@ -1169,7 +1298,7 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(self.c.status()["now"]["sent"])
         self.assertIsNone(self.c.start()["now"]["sent"])
         self.c.tick()
-        expected = {lamp: payload["color"]["hue"] for lamp, payload in
+        expected = {lamp: f.hs(payload["color"]["hue"], payload["color"]["saturation"]) for lamp, payload in
                     zip(f.TOPICS, self.payloads()[-2:])}
         expected.update(program="rainbow", round=48, brightness=80, offset=0)
         self.assertEqual(self.c.status()["now"]["sent"], expected)
@@ -1181,7 +1310,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.c.status()["now"]["sent"], expected)
         self.advance(.5)
         self.assertEqual(status["now"]["sent"], expected)
-        expected = {lamp: payload["color"]["hue"] for lamp, payload in
+        expected = {lamp: f.hs(payload["color"]["hue"], payload["color"]["saturation"]) for lamp, payload in
                     zip(f.TOPICS, self.payloads()[-2:])}
         expected.update(changes)
         self.assertNotEqual(expected["up"], expected["down"])
@@ -1236,7 +1365,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual([p["color"]["hue"] for p in self.payloads()], [30.0, 30.0])
         self.assertEqual([p["brightness"] for p in self.payloads()], [203, 203])
         self.assertEqual(self.c.status()["now"]["sent"],
-                         dict(up=30.0, down=30.0, program="rainbow", round=48, brightness=80, offset=0))
+                         dict(up=f.hs(30.0), down=f.hs(30.0), program="rainbow", round=48, brightness=80, offset=0))
         self.advance(1)
         self.assertEqual({key: self.c.status()["now"]["sent"][key] for key in changes}, changes)
 
@@ -1259,9 +1388,9 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual([p["color"]["hue"] for p in self.payloads()], [30.0, 30.0])
         self.assertEqual([p["brightness"] for p in self.payloads()], [203, 203])
         self.assertEqual(self.c.status()["now"]["sent"],
-                         dict(up=30.0, down=30.0, program="rainbow", round=48, brightness=80, offset=0))
+                         dict(up=f.hs(30.0), down=f.hs(30.0), program="rainbow", round=48, brightness=80, offset=0))
         self.advance(1)
-        self.assertEqual(self.c.status()["now"]["sent"], dict(up=0, down=190, **changes))
+        self.assertEqual(self.c.status()["now"]["sent"], dict(up=f.hs(0), down=f.hs(190), **changes))
         self.assertEqual([p["color"]["hue"] for p in self.payloads()[-2:]], [0, 190])
         self.assertEqual([p["brightness"] for p in self.payloads()[-2:]], [94, 94])
 
@@ -1405,7 +1534,7 @@ class ControllerTests(unittest.TestCase):
                                  [hues[slot % 6], hues[(slot + 3) % 6]])
                 self.assertEqual(self.client.sent[-1][0], boundary)
                 self.assertEqual(self.c.status()["now"]["sent"],
-                                 dict(up=hues[slot % 6], down=hues[(slot + 3) % 6],
+                                 dict(up=f.hs(hues[slot % 6]), down=f.hs(hues[(slot + 3) % 6]),
                                       program="party", round=8, brightness=5 + 99 % 96, offset=180))
 
 

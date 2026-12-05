@@ -242,6 +242,21 @@ class Requests:
 
 
 class Outcomes(Requests):
+    def test_farbspiel_catalogue_and_validation_match_shipped_service(self):
+        spec = importlib.util.spec_from_file_location("catalogue_reference", ROOT / "hosts/lights-host/farbspiel.py")
+        real = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(real)
+        code, result = self.json_request("farbspiel", "/api/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(result["programs"], real.catalogue(result["server_time"]))
+        self.assertTrue(real.valid_programs(result["programs"]))
+        self.assertEqual(len(result["programs"]), 31)
+        for program in result["programs"]:
+            self.assertEqual(self.farbspiel("/api/settings", {"program": program["id"]})[0], 200)
+        for invalid in ("unknown", "", True, 1):
+            self.assertEqual(self.farbspiel("/api/settings", {"program": invalid})[0], 400)
+        self.assertIsNone(self.farbspiel("/api/settings", {"program": "relax", "round": 8, "offset": 180})[1]["now"]["interval"])
+
     def test_pages_and_status_send_no_device_commands(self):
         self.control("farbspiel", clear_calls=True)
         for service, paths in (("farbspiel", ["/", "/api/status", "/scene.js"]),
