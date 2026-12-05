@@ -210,16 +210,31 @@ class WriteClassificationTests(ErrorAssertions, unittest.TestCase):
         self.assertRefused('ambiguous-command', lambda: _call(adapter, 'set_power', False))
         self.assertEqual(seen, [True])
 
-    def test_uncertain_result_keeps_fixed_word_while_truth_retains_precedence(self):
-        for fields, word in (({'external_sync': True}, 'syncing'), ({'guard_known': False}, 'sync-unknown')):
-            adapter, fake, _ = adapter_fixture()
-            warm(adapter)
-            fake.after = lambda *_: setattr(adapter, '_obs', replace(adapter._obs, **fields))
-            fake.fault = 'timeout-after-write'
-            self.assertRefused('ambiguous-command', lambda: _call(adapter, 'set_power', False))
-            self.assertEqual(adapter.truth().connection['blocked'], word)
-            self.assertTrue(adapter.observe().ambiguous)
-            self.assertEqual(adapter.dispatch_status().outcome, 'uncertain')
+    def test_uncertain_write_preserves_truth_precedence_and_quarantine(self):
+        for known, external, word in ((True, True, 'syncing'), (False, False, 'sync-unknown'),
+                                      (False, True, 'syncing'), (True, False, 'ambiguous-command')):
+            with self.subTest(known=known, external=external):
+                adapter, fake, _ = adapter_fixture()
+                warm(adapter)
+                fake.after = lambda *_: setattr(adapter, '_obs', replace(
+                    adapter._obs, external_sync=external, guard_known=known))
+                fake.fault = 'timeout-after-write'
+                result = _call(adapter, 'set_power', False)
+                snapshot = adapter.snapshot()
+                self.assertEqual(adapter.truth().connection['blocked'], word)
+                self.assertEqual((result.outcome, result.error, result.cancelled, result.components, result.frame),
+                                 ('uncertain', word, True, ('uncertain',), None))
+                self.assertGreater(result.quarantine_epoch, 0)
+                self.assertEqual(result.quarantine_epoch, snapshot.quarantine.epoch)
+                self.assertTrue(snapshot.observation.ambiguous)
+                self.assertEqual(tuple(r.outcome for r in snapshot.dispatches), ('uncertain',))
+                self.assertEqual(adapter.dispatch_status(), result)
+                self.assertIsNone(adapter.read_frame()['frame'])
+                self.assertEqual(len(fake.commands), 1)
+                before = list(fake.requests)
+                self.assertEqual(_call(adapter, 'set_power', False).error, word)
+                self.assertEqual(fake.requests, before)
+                self.assertEqual(adapter.snapshot().quarantine, snapshot.quarantine)
 
     def test_invalid_public_numbers_refuse_without_overflow_or_dispatch(self):
         adapter, fake, _ = adapter_fixture()

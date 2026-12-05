@@ -897,6 +897,46 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertFalse(adapter.observe().ambiguous)
 
+    def test_uncertain_dispatch_preserves_truth_precedence_and_quarantine(self):
+        for word, code, fault in (("syncing", 409, dict(external_sync=True)),
+                                  ("sync-unknown", 503, dict(guard_known=False))):
+            with self.subTest(word=word):
+                runtime = fake.Runtime()
+                self.addCleanup(runtime.close)
+                api = runtime.api
+                adapter = runtime.registry.get("strip").adapter
+                self.assertEqual(api.handle(request("/api/start", dict(contract_version=3, light="strip")))[0], 200)
+                play_effect = adapter.play_effect
+                results = []
+
+                def raced(*args, **kwargs):
+                    # The reference records real synthetic uncertainty first;
+                    # the double supplies ownership/guard truth at completion.
+                    result = play_effect(*args, **kwargs)
+                    adapter.fault(**fault)
+                    results.append(replace(result, error=word))
+                    return results[-1]
+
+                adapter.queue_dispatch("uncertain", components=("accepted", "uncertain", "not-sent"))
+                with patch.object(adapter, "play_effect", side_effect=raced):
+                    self.assertEqual(api.handle(request("/api/effects/play",
+                        dict(contract_version=3, light="strip", effect="wled:0"), counter=2)),
+                        (code, {"error": word}))
+                snapshot = adapter.snapshot()
+                self.assertTrue(results[0].cancelled)
+                self.assertEqual(snapshot.quarantine.epoch, results[0].quarantine_epoch)
+                self.assertEqual(results[0].components, ("accepted", "uncertain", "not-sent"))
+                self.assertTrue(snapshot.quarantine.outputs)
+                self.assertTrue(snapshot.quarantine.dispatches)
+                self.assertEqual(snapshot.dispatches[-1].outcome, "uncertain")
+                self.assertIsNone(adapter.read_frame()["frame"])
+                self.assertFalse(api.playbacks["strip"]["running"])
+                before = runtime.capture()
+                self.assertEqual(api.handle(request("/api/start",
+                    dict(contract_version=3, light="strip"), counter=3)), (code, {"error": word}))
+                self.assertEqual(adapter.snapshot().quarantine, snapshot.quarantine)
+                self.assertEqual(runtime.capture(), before)
+
     def test_settings_change_updates_house_ownership_and_user_end_reason(self):
         self.post("/api/house/start", program="rainbow")
         self.post("/api/settings", program="read")

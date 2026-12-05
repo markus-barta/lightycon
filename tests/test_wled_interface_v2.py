@@ -183,6 +183,42 @@ class WledInterfaceV2Tests(unittest.TestCase):
         self.assertTrue(self.adapter.snapshot().reconciliation.state["seg"])
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
+    def test_uncertain_write_preserves_truth_precedence_and_quarantine(self):
+        for known, external, word in ((True, True, "syncing"), (False, False, "sync-unknown"),
+                                      (False, True, "syncing"), (True, False, "ambiguous-command")):
+            with self.subTest(known=known, external=external):
+                fake = WledFake()
+                adapter = fake.adapter()
+                _call(adapter, "refresh", "health")
+                _call(adapter, "refresh", "layout")
+                layout = adapter.read_layout()
+                frame = ColourFrame(0, PlaySettings(), tuple(Sample(p["id"], dict(ct=370))
+                                    for p in layout.path["points"]), layout.revision)
+                def observe_during_write(method, path, body):
+                    if method == "POST":
+                        info = dict(deepcopy(fake.info), live=external)
+                        with adapter._snapshot_lock:
+                            adapter._commit_snapshot(info, deepcopy(fake.state), fake.clock())
+                            if not known:
+                                adapter._read_failed("health")
+                fake.hook = observe_during_write
+                fake.fault = "timeout-after-write"
+                result = _call(adapter, "apply_colours", frame)
+                snapshot = adapter.snapshot()
+                self.assertEqual(adapter.truth().connection["blocked"], word)
+                self.assertEqual((result.outcome, result.error, result.cancelled, result.components, result.frame),
+                                 ("uncertain", word, True, ("uncertain",), None))
+                self.assertGreater(result.quarantine_epoch, 0)
+                self.assertEqual(result.quarantine_epoch, snapshot.quarantine.epoch)
+                self.assertTrue(snapshot.observation.ambiguous)
+                self.assertEqual(tuple(r.outcome for r in snapshot.dispatches), ("uncertain",))
+                self.assertIsNone(adapter.read_frame()["frame"])
+                self.assertEqual(len([r for r in fake.requests if r[1] == "POST"]), 1)
+                before = list(fake.requests)
+                self.assertEqual(_call(adapter, "set_power", False).error, word)
+                self.assertEqual(fake.requests, before)
+                self.assertEqual(adapter.snapshot().quarantine, snapshot.quarantine)
+
     def test_local_publication_fault_after_ack_does_not_lose_acceptance(self):
         frame = self.frame()
         publish = self.adapter._publish
