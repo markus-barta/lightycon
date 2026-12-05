@@ -365,7 +365,7 @@ Recorded 2026-12-05 with the contract review group (reader side). They refine
 the agreed text without changing any wire shape.
 
 1. **Release gate (amends §7).** The producer switches to v2 only after two
-   consecutive hausnetz releases carry the dual-version reader. A host's automatic
+   consecutive releases of the reader application carry the dual-version reader. A host's automatic
    rollback targets the previous release, so that release must read v2 as well.
    The same rule applies to contract v3 (docs/contract-v3.md).
 2. **Hue tie arithmetic (clarifies §4, hue↔hue).** With endpoint hues `a` and `b`
