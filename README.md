@@ -90,6 +90,68 @@ the next controller-bound request. The control listener refuses browser Origins.
 The service listener additionally accepts explicit documentation-only fixture
 hosts and maps them to its selected port; it keeps the real same-origin checks.
 
+## Opt-in v3 runtime
+
+`FARBSPIEL_V3_ENABLED=1` selects the experimental v3 process. Every other value,
+including an absent flag, retains the frozen v2 process and import graph. The v3
+rollout/reader and commissioning gates in [contract v3](docs/contract-v3.md) still
+apply; this switch is not deployment approval.
+
+Set `FARBSPIEL_V3_CONFIG_FILE` to an absolute private JSON file and
+`STATE_DIRECTORY` to one existing service-owned directory with mode `0700`
+(systemd `StateDirectory=`). It must differ from `FARBSPIEL_STATE_DIRECTORY`.
+The config file is service-owned `0600` in a `0700` directory. Symlinked paths,
+hardlinked files, unsafe ownership/modes, duplicate/unknown JSON keys, inline
+credentials and conflicting physical outputs fail activation. No discovery runs.
+The [example](docs/v3-runtime.example.json) uses documentation addresses and
+placeholder paths; it is not commissioning evidence.
+
+The root has only `lights` (1..16 entries, including exactly one `pendant`). Each
+light requires `id`, `name`, `kind` (`pendant`, `hue`, `nanoleaf`, `lametric-sky`,
+`wled`), `route` (`direct` or `ha`), `devices`, reviewed `physical_outputs`, and
+boolean `listed_only`. Optional keys are boolean `house_enabled`, `endpoint`
+(`address`, `port`, optional boolean `tls`), `credential_file`, `options` and `ha`.
+Endpoints are numeric private/loopback/documentation IPv4; HA requires HTTPS
+outside loopback. `devices` uses the contract's typed public references;
+`physical_outputs` must enumerate underlying direct destinations and HA aliases.
+`options` accepts WLED `segments`, Nanoleaf `panels`, `verified_canvas` and
+`orientation_confirmed`; the verification flags require real commissioning.
+HA requires explicit `entities`, `reviewed:true`, the providing integration's
+shipped recovery `profile`, and its dedicated non-admin `user` identity. There
+is no automatic fallback or runtime route replacement between separate drivers.
+
+Authority enters through `credential_file`, never JSON material. Existing files
+must be service-owned regular `0600` files with one link, in a `0700` directory.
+Missing authority stays unpaired/needs-secret. Nanoleaf button jobs save new
+authority privately under their light's state directory using file/directory
+fsync; no token, endpoint, path or HA binding is exposed in API JSON or logs.
+Listed-only lights have inert adapters: no credential load, transport, refresh,
+pairing job or per-light state file. Missing optional Hue/direct Sky drivers and
+the absent v3 direct MQTT pendant driver remain visible as `unsupported` and
+cannot drive. Optional modules need a `build_runtime_adapter(row)` constructor
+seam before registration; the current adapter workers do not supply that seam.
+HA pendant operation also requires a genuinely reviewed providing integration;
+the shipped profiles do not establish MQTT/pendant integration recovery.
+
+State layout is `runtime.lock`, then `lights/<id>/binding.json`, `recovery.json`
+and `recovery.lock`; button-created authority is in
+`lights/<id>/credentials/authority`. Journals preserve uncertain work and A9
+backoff across restarts. A changed binding or missing/corrupt existing journal
+fails closed; do not delete recovery state to repair it. Shutdown cancels local
+output without a look, drains workers, closes adapters and flushes journals.
+Health/current polls use the adapter budgets at ten seconds (never below five);
+Nanoleaf's own `tick()` uses six seconds and refreshes static data at 296 seconds.
+Other static refreshes use 300 seconds. Recovery runs while stopped/offline and
+trusts matching-epoch adapter clearance, including A7 relaxation, without resuming.
+
+**The default v3 library is NOT durable.** `library_factory(state_dir)` is the
+integration hook for the durable-library lane. Until supplied, scene edits,
+maps, overlays, favourites and preferences disappear on restart. Status and
+other API responses say `X-Lightycon-Library-Durable: false`; the closed contract
+JSON has no extra field. V2 storage is never opened by the v3 process. The v3
+API's existing loopback peer restriction remains in force independently of the
+producer's listener/Host/network allowlists.
+
 ## Test
 
 ```sh

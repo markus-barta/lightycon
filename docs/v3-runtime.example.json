@@ -1,0 +1,82 @@
+{
+  "lights": [
+    {
+      "id": "pendant",
+      "name": "Reference pendant",
+      "kind": "pendant",
+      "route": "direct",
+      "devices": [
+        {"mac": "02:00:00:00:00:01"},
+        {"mac": "02:00:00:00:00:02"}
+      ],
+      "physical_outputs": ["reference-upper", "reference-lower"],
+      "listed_only": false,
+      "house_enabled": false
+    },
+    {
+      "id": "panels",
+      "name": "Reference panels",
+      "kind": "nanoleaf",
+      "route": "direct",
+      "devices": [{"mac": "02:00:00:00:00:03"}],
+      "physical_outputs": ["reference-panels"],
+      "listed_only": false,
+      "house_enabled": false,
+      "endpoint": {"address": "192.0.2.10", "port": 16021},
+      "credential_file": "/path/to/private/panels-authority",
+      "options": {
+        "panels": [11, 12],
+        "verified_canvas": false,
+        "orientation_confirmed": false
+      }
+    },
+    {
+      "id": "panels-listed",
+      "name": "Listed panels",
+      "kind": "nanoleaf",
+      "route": "direct",
+      "devices": [{"mac": "02:00:00:00:00:04"}],
+      "physical_outputs": ["reference-listed-panels"],
+      "listed_only": true
+    },
+    {
+      "id": "strip",
+      "name": "Reference strip",
+      "kind": "wled",
+      "route": "direct",
+      "devices": [{"mac": "02:00:00:00:00:05"}],
+      "physical_outputs": ["reference-strip"],
+      "listed_only": false,
+      "house_enabled": false,
+      "endpoint": {"address": "192.0.2.11", "port": 80},
+      "options": {"segments": [0]}
+    },
+    {
+      "id": "strip-listed",
+      "name": "Listed strip",
+      "kind": "wled",
+      "route": "direct",
+      "devices": [{"mac": "02:00:00:00:00:06"}],
+      "physical_outputs": ["reference-listed-strip"],
+      "listed_only": true
+    },
+    {
+      "id": "panels-via-ha",
+      "name": "Reference HA panels",
+      "kind": "nanoleaf",
+      "route": "ha",
+      "devices": [{"mac": "02:00:00:00:00:07"}],
+      "physical_outputs": ["reference-ha-panels"],
+      "listed_only": false,
+      "house_enabled": false,
+      "endpoint": {"address": "192.0.2.12", "port": 8123, "tls": true},
+      "credential_file": "/path/to/private/ha-authority",
+      "ha": {
+        "entities": ["light.reference_panels"],
+        "reviewed": true,
+        "profile": "nanoleaf",
+        "user": "reference_user"
+      }
+    }
+  ]
+}

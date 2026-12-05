@@ -1,0 +1,1059 @@
+"""Opt-in, private v3 composition. Importing this module performs no I/O.
+
+No discovery or implicit transport fallback. Credentials are opened only by the
+running service, never by configuration diagnostics. MemoryLibrary is explicitly
+NOT durable; the library_factory seam is the durable-library lane's boundary.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
+from decimal import Decimal, ROUND_HALF_EVEN
+import fcntl
+import importlib
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+from queue import SimpleQueue
+import re
+import stat
+import tempfile
+import threading
+import time
+
+from . import api_v3
+from .adapters.base import (AdapterConfig, AdapterError, AdapterSnapshot, Capabilities,
+    ColourFrame, ConnectionTruth, DispatchContext, DispatchResult, Effects, Layout,
+    Moment, RouteObservation, Sample, connection_truth, revision)
+from .lights import DeviceRef, KINDS, LightConfig, LightRegistry
+
+SWITCH = "FARBSPIEL_V3_ENABLED"
+CONFIG = "FARBSPIEL_V3_CONFIG_FILE"
+STATE = "STATE_DIRECTORY"
+MAX_CONFIG_BYTES = 131072
+
+
+def enabled(environ=None):
+    return (os.environ if environ is None else environ).get(SWITCH) == "1"
+
+
+def clock():
+    return Moment(time.time(), time.monotonic())
+
+
+class ConfigurationError(ValueError):
+    """Fixed value-free diagnostic; never format a private input/exception."""
+    def __init__(self):
+        super().__init__("invalid v3 configuration")
+
+
+def _need(condition):
+    if not condition:
+        raise ConfigurationError()
+
+
+def _object(pairs):
+    value = {}
+    for key, item in pairs:
+        _need(key not in value)
+        value[key] = item
+    return value
+
+
+def _json(raw):
+    def invalid(_):
+        raise ConfigurationError()
+    value = json.loads(raw, object_pairs_hook=_object, parse_constant=invalid)
+    # Also refuse escaped unpaired surrogates, including in unused strings.
+    json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return value
+
+
+def _keys(value, required, optional=()):
+    _need(isinstance(value, dict) and set(required) <= value.keys()
+          and value.keys() <= set(required) | set(optional))
+
+
+def _integer(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+def _path(value):
+    _need(isinstance(value, str) and value and "\0" not in value)
+    path = Path(value)
+    _need(path.is_absolute() and ".." not in path.parts and str(path) == value
+          and path.resolve() == path)
+    return path
+
+
+def _directory(path):
+    info = path.lstat()
+    _need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+          and stat.S_IMODE(info.st_mode) == 0o700 and path.resolve() == path)
+
+
+def _metadata(info, limit):
+    _need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+          and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+          and 0 < info.st_size <= limit)
+
+
+@dataclass(frozen=True, repr=False)
+class PrivateFile:
+    path: Path
+
+    def check(self, *, missing=False, limit=16384):
+        _directory(self.path.parent)
+        try:
+            _metadata(self.path.lstat(), limit)
+        except FileNotFoundError:
+            _need(missing)
+
+    def read(self, *, missing=False, limit=16384):
+        """Service-only read, with a second custody check on the opened inode."""
+        self.check(missing=missing, limit=limit)
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            if missing:
+                return None
+            raise
+        with os.fdopen(fd, "rb") as stream:
+            _metadata(os.fstat(stream.fileno()), limit)
+            raw = stream.read(limit + 1)
+        _need(0 < len(raw) <= limit)
+        return raw
+
+
+@dataclass(frozen=True, repr=False)
+class Endpoint:
+    address: str
+    port: int
+    tls: bool = False
+
+    @classmethod
+    def parse(cls, value, *, ha=False):
+        _keys(value, ("address", "port"), ("tls",))
+        address = ipaddress.IPv4Address(value["address"])
+        # Numeric local or documentation addresses only; no DNS, public hosts,
+        # link-local discovery, multicast, unspecified or subnet broadcasts.
+        allowed = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+                   "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+        _need(isinstance(value["address"], str) and str(address) == value["address"]
+              and any(address in ipaddress.IPv4Network(net) for net in allowed)
+              and address.packed[-1] not in (0, 255)
+              and _integer(value["port"], 1, 65535) and type(value.get("tls", False)) is bool)
+        tls = value.get("tls", False)
+        _need((ha and (tls or address.is_loopback)) or (not ha and not tls))
+        return cls(str(address), value["port"], tls)
+
+    def origin(self):
+        return f"{'https' if self.tls else 'http'}://{self.address}:{self.port}"
+
+
+@dataclass(frozen=True, repr=False)
+class RuntimeLight:
+    public: LightConfig
+    endpoint: Endpoint | None
+    credential: PrivateFile | None
+    options: dict = field(repr=False)
+    ha_binding: object = field(default=None, repr=False)
+    ha_user: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, repr=False)
+class Configuration:
+    lights: tuple[RuntimeLight, ...]
+    state_dir: Path
+
+
+def load_config(environ=None):
+    """Validate the entire private inventory before construction or state writes.
+
+    This function never reads credential material. Missing authority is a route
+    state; unsafe existing authority is a configuration refusal.
+    """
+    source = os.environ if environ is None else environ
+    try:
+        _need(enabled(source))
+        state = _path(source[STATE])
+        _directory(state)
+        # V2 and v3 storage must never share a directory.
+        _need(state != Path(source.get("FARBSPIEL_STATE_DIRECTORY", "/var/lib/farbspiel")))
+        config_file = PrivateFile(_path(source[CONFIG]))
+        value = _json(config_file.read(limit=MAX_CONFIG_BYTES))
+        _keys(value, ("lights",))
+        _need(isinstance(value["lights"], list) and 1 <= len(value["lights"]) <= 16)
+        lights, endpoints, entities = [], {}, set()
+        for row in value["lights"]:
+            _keys(row, ("id", "name", "kind", "route", "devices", "physical_outputs", "listed_only"),
+                  ("endpoint", "credential_file", "house_enabled", "options", "ha"))
+            _need(row["kind"] in KINDS and row["route"] in ("direct", "ha"))
+            adapter = AdapterConfig(row["id"], row["kind"],
+                "home-assistant" if row["route"] == "ha" else "direct",
+                listed_only=row["listed_only"], house_enabled=row.get("house_enabled", False),
+                credential_owner=row["id"])
+            _need(isinstance(row["devices"], list) and isinstance(row["physical_outputs"], list))
+            refs = []
+            for ref in row["devices"]:
+                _need(isinstance(ref, dict) and len(ref) == 1
+                      and all(isinstance(k, str) and isinstance(v, str) for k, v in ref.items()))
+                refs.append(DeviceRef(*next(iter(ref.items()))))
+            public = LightConfig(adapter, row["name"], KINDS[row["kind"]], tuple(refs),
+                                 tuple(row["physical_outputs"]))
+            public.validate()
+            endpoint = Endpoint.parse(row["endpoint"], ha=row["route"] == "ha") if "endpoint" in row else None
+            _need(adapter.listed_only or endpoint is not None or adapter.adapter == "pendant")
+            # Direct controllers cannot be split by changing their public refs.
+            if endpoint and row["route"] == "direct" and not adapter.listed_only:
+                peer = (endpoint.address, endpoint.port)
+                _need(peer not in endpoints or adapter.adapter == endpoints[peer] == "hue")
+                endpoints[peer] = adapter.adapter
+            credential = PrivateFile(_path(row["credential_file"])) if "credential_file" in row else None
+            _need(credential is None or adapter.adapter != "wled" or row["route"] == "ha")
+            if credential and not adapter.listed_only:
+                credential.check(missing=True)
+            options = row.get("options", {})
+            _keys(options, (), ("segments", "panels", "verified_canvas", "orientation_confirmed"))
+            for flag in ("verified_canvas", "orientation_confirmed"):
+                _need(type(options.get(flag, False)) is bool)
+            for key, kind, high in (("segments", "wled", 255), ("panels", "nanoleaf", 65535)):
+                if key in options:
+                    ids = options[key]
+                    _need(adapter.adapter == kind and isinstance(ids, list) and 1 <= len(ids) <= 256
+                          and all(_integer(i, 0, high) for i in ids) and len(set(ids)) == len(ids))
+            _need(not set(options) & {"verified_canvas", "orientation_confirmed"}
+                  or adapter.adapter == "nanoleaf")
+            binding = None
+            ha_user = None
+            if "ha" in row:
+                from .adapters.home_assistant import HABinding
+                from .adapters.ha_profiles import reviewed_profile
+                ha = row["ha"]
+                _keys(ha, ("entities", "reviewed", "profile", "user"))
+                _need(isinstance(ha["entities"], list) and isinstance(ha["profile"], str))
+                _need(isinstance(ha["user"], str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", ha["user"]))
+                ha_user = ha["user"]
+                profile = reviewed_profile(ha["profile"])
+                binding = HABinding(tuple(ha["entities"]), reviewed=ha["reviewed"], profile=profile)
+                _need(binding.bound and (adapter.adapter != "pendant" or len(binding.entities) == 2)
+                      and not entities.intersection(binding.entities))
+                entities.update(binding.entities)
+            _need(row["route"] != "ha" or binding is not None)
+            _need(row["route"] == "ha" or binding is None)
+            lights.append(RuntimeLight(public, endpoint, credential, deepcopy(options), binding, ha_user))
+        # Reuse the public ownership/cardinality validator without constructing
+        # a drivable adapter. No light is activated on a partial inventory.
+        LightRegistry(tuple(light.public for light in lights), lambda c: InertAdapter(c))
+        return Configuration(tuple(lights), state)
+    except Exception:
+        raise ConfigurationError() from None
+
+
+def _atomic(path, value, *, deadline=None, mono=time.monotonic, current=lambda: True):
+    """Private same-directory replacement. Failed scratch files stay private."""
+    _directory(path.parent)
+    if path.exists() or path.is_symlink():
+        PrivateFile(path).check(limit=1048576)
+    raw = value if isinstance(value, bytes) else json.dumps(
+        value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    _need(0 < len(raw) <= 1048576)
+    fd, temporary = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
+    with os.fdopen(fd, "wb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if not current() or deadline is not None and mono() >= deadline:
+        raise AdapterError("deadline-exceeded")
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+class Journal:
+    """Cached, locked recovery storage; missing existing records fail closed.
+
+    A fresh null record means no command has ever been dispatched. Each adapter
+    durably replaces it with its own pre-send ledger before any transmission.
+    """
+    def __init__(self, path, *, fresh=False, initial=None, default_context=None):
+        self.path, self._mutex, self._fd = path, threading.Lock(), None
+        self._save_gate = threading.Lock()
+        self._default_context = default_context
+        _directory(path.parent)
+        lock = path.with_suffix(".lock")
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            _need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                  and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fresh:
+                _need(not path.exists() and not path.is_symlink())
+                _atomic(path, initial)
+            self._value = _json(PrivateFile(path).read(limit=1048576))
+            self._fd = fd
+        except Exception:
+            os.close(fd)
+            raise AdapterError("ambiguous-command") from None
+
+    def load(self):
+        with self._mutex:
+            return deepcopy(self._value)
+
+    def save(self, value, *, deadline=None, mono=time.monotonic):
+        if deadline is None and self._default_context is not None:
+            deadline, mono = self._default_context()
+        acquired = (self._save_gate.acquire() if deadline is None else
+                    self._save_gate.acquire(timeout=max(0, deadline - mono())))
+        if not acquired:
+            raise AdapterError("deadline-exceeded")
+        def persist():
+            try:
+                with self._mutex:
+                    if self._fd is None:
+                        raise AdapterError("ambiguous-command")
+                _atomic(self.path, value, deadline=deadline, mono=mono)
+                with self._mutex:
+                    self._value = deepcopy(value)
+            finally:
+                self._save_gate.release()
+        if deadline is None:
+            persist()
+            return True
+        # WLED passes the original request deadline. One retained save per
+        # journal may finish late, conservatively marking work as pending;
+        # another save cannot overtake it. No snapshot lock waits on disk.
+        done, failed = threading.Event(), []
+        def bounded():
+            try:
+                persist()
+            except Exception:
+                failed.append(True)
+            finally:
+                done.set()
+        try:
+            threading.Thread(target=bounded, name="lightycon-v3-journal", daemon=True).start()
+        except Exception:
+            self._save_gate.release()
+            raise AdapterError("ambiguous-command") from None
+        if not done.wait(max(0, deadline - mono())) or failed or mono() >= deadline:
+            raise AdapterError("deadline-exceeded")
+        return True
+
+    def close(self):
+        with self._save_gate:
+            with self._mutex:
+                if self._fd is not None:
+                    os.close(self._fd)
+                    self._fd = None
+
+
+class CredentialCustody:
+    """Service-only authority loading and button-job persistence, never logging."""
+    def __init__(self, source, destination, owner, clock):
+        self.source, self.destination, self.owner, self.clock = source, destination, owner, clock
+        self._lock = threading.Lock()
+
+    def load(self):
+        try:
+            source = PrivateFile(self.destination) if self.destination.exists() else self.source or PrivateFile(self.destination)
+            material = source.read(missing=True)
+            if material is not None:
+                material = material.rstrip(b"\r\n")
+                _need(1 <= len(material) <= 16384 and all(32 < c < 127 for c in material))
+            return material
+        except Exception:
+            raise AdapterError("not-paired") from None
+
+    def __call__(self, owner, material, *, deadline, is_current):
+        try:
+            _need(owner == self.owner and isinstance(material, bytes)
+                  and 1 <= len(material) <= 16384 and all(32 < c < 127 for c in material))
+            with self._lock:
+                _atomic(self.destination, material, deadline=deadline, mono=lambda: self.clock().mono,
+                        current=is_current)
+            return is_current() is True and self.clock().mono < deadline
+        except Exception:
+            return False
+
+
+class InertAdapter:
+    """No transport, authority loader, jobs or storage, even for passive reads."""
+    verified_direct = False
+
+    def __init__(self, config, *, clock=clock, word="unsupported"):
+        self.config, self.clock, self.word, self.generation = config, clock, word, 0
+
+    def observe(self):
+        return RouteObservation(supported=False)
+
+    def snapshot(self):
+        return AdapterSnapshot(self.observe(), self.generation, None, None)
+
+    def truth(self, *, at=None):
+        truth = connection_truth(self.config, self.observe(), at or self.clock())
+        if self.config.listed_only:
+            return truth
+        return ConnectionTruth("needs-secret" if self.word == "needs-secret" else "unsupported",
+            self.config.adapter == "wled", False, dict(truth.connection, active=None,
+                                                        reason=None, blocked=self.word))
+
+    def capabilities(self, *, at=None):
+        return Capabilities(False, False, False, False, "none", None)
+
+    def read_layout(self, *, at=None):
+        return Layout("unavailable", reason="listed-only") if self.config.listed_only else Layout("unsupported", reason="not-supported")
+
+    def read_effects(self, *, at=None):
+        return Effects("unavailable", reason="listed-only") if self.config.listed_only else Effects("unsupported", reason="not-supported")
+
+    def read_frame(self):
+        if self.config.adapter == "pendant":
+            raise AdapterError("unsupported")
+        return dict(contract_version=3, light=self.config.light, frame=None)
+
+    def effect_list_valid(self, *, at):
+        return False
+
+    def pairing_status(self):
+        return False
+
+    def connection_refusal(self, *, mode, fallback):
+        return "listed-only" if self.config.listed_only else "ha-unbound" if mode == "home-assistant" or fallback else self.word
+
+    def _refuse(self, *args, **kwargs):
+        return DispatchResult("not-sent", error="listed-only" if self.config.listed_only else self.word)
+
+    configure_connection = refresh = reconcile = apply_colours = play_effect = set_power = pairing_start = publish_frame = _refuse
+
+    def cancel(self):
+        if self.config.listed_only:
+            return self._refuse()
+        self.generation += 1
+        return DispatchResult("accepted", cancelled=True)
+
+    def clear_frame(self):
+        return self._refuse() if self.config.listed_only else DispatchResult("accepted")
+
+    def close(self):
+        pass
+
+
+def factory_catalogue(producer, at):
+    """Read factory DATA; keep the existing shared curve for evaluation."""
+    result = []
+    for item in producer.catalogue(at):
+        value = deepcopy(item)
+        value.pop("targets", None)
+        # V3's intentional precision amendment, without changing frozen v2 data.
+        for colour in value["colours"]:
+            if "position" in colour:
+                colour["position"] = float(Decimal(str(colour["position"])).quantize(
+                    Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+        result.append(value)
+    return result
+
+
+class AdapterFactory:
+    """Registry of private constructors. Listed-only bypasses every constructor."""
+    def __init__(self, runtime):
+        self.runtime, self.builders = runtime, {"wled": self.wled, "nanoleaf": self.nanoleaf,
+                                               "ha": self.ha}
+        # Optional modules are admitted only when they supply the common private
+        # builder seam. No guessed constructor arguments or memory substitution.
+        for kind, module in (("hue", "hue"), ("lametric-sky", "lametric_sky")):
+            name = __package__ + ".adapters." + module
+            try:
+                imported = importlib.import_module(name)
+            except ModuleNotFoundError as error:
+                if error.name != name:
+                    raise
+                continue
+            builder = getattr(imported, "build_runtime_adapter", None)
+            if callable(builder):
+                self.builders[kind] = builder
+
+    def build(self, row):
+        config = row.public.adapter
+        if config.listed_only:
+            return InertAdapter(config, clock=self.runtime.clock)
+        builder = self.builders.get("ha" if config.mode == "home-assistant" else config.adapter)
+        if builder is None:
+            return InertAdapter(config, clock=self.runtime.clock)
+        adapter = builder(row)
+        self.runtime.adapters.append(adapter)
+        return adapter
+
+    def journal(self, row, *, initial=None):
+        root = self.runtime.config.state_dir / "lights"
+        root.mkdir(mode=0o700, exist_ok=True)
+        _directory(root)
+        directory = root / row.public.adapter.light
+        fresh = not directory.exists()
+        directory.mkdir(mode=0o700, exist_ok=True)
+        _directory(directory)
+        binding = dict(identity=asdict(row.public), endpoint=asdict(row.endpoint), options=row.options,
+                       ha=asdict(row.ha_binding) if row.ha_binding else None, ha_user=row.ha_user)
+        fingerprint = revision(binding)
+        binding_path = directory / "binding.json"
+        if fresh:
+            _atomic(binding_path, dict(binding=fingerprint))
+        else:
+            _need(_json(PrivateFile(binding_path).read()) == dict(binding=fingerprint))
+        journal = Journal(directory / "recovery.json", fresh=fresh, initial=initial,
+                          default_context=self.runtime.journal_context)
+        self.runtime.resources.append(journal.close)
+        return journal
+
+    def wled(self, row):
+        from .adapters.wled import WledAdapter, WledTransport
+        from .adapters.wled_io import WledHttpBinding
+        journal = self.journal(row)
+        binding = WledHttpBinding(row.endpoint.address, row.endpoint.port,
+                                  mono=lambda: self.runtime.clock().mono)
+        def close_binding():
+            if binding.last_attempt is not None:
+                binding.last_attempt.abort()
+        self.runtime.resources.append(close_binding)
+        transport = WledTransport(binding, clock=self.runtime.clock,
+                                  binding_id=row.public.adapter.light)
+        return WledAdapter(row.public.adapter, transport=transport,
+                           segment_ids=tuple(row.options.get("segments", [0])), journal=journal)
+
+    def nanoleaf(self, row):
+        from .adapters.nanoleaf import NanoleafAdapter, SocketHTTPTransport
+        journal = self.journal(row)
+        directory = journal.path.parent / "credentials"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        _directory(directory)
+        custody = CredentialCustody(row.credential, directory / "authority", row.public.adapter.light,
+                                    self.runtime.clock)
+        return NanoleafAdapter(row.public.adapter,
+            transport=SocketHTTPTransport(row.endpoint.address, row.endpoint.port), clock=self.runtime.clock,
+            load_credential=custody.load, store=custody, recovery_store=journal,
+            reviewed_panels=tuple(row.options.get("panels", ())),
+            verified_canvas=row.options.get("verified_canvas", False),
+            orientation_confirmed=row.options.get("orientation_confirmed", False),
+            passive_allowed=True, end_playback=lambda generation, end: self.runtime.foreign(
+                row.public.adapter.light, adapter_generation=generation))
+
+    def ha(self, row):
+        from .adapters.ha_recovery import empty_journal
+        from .adapters.home_assistant import (HABudget, HAHTTPTransport, HomeAssistantAdapter,
+                                             HomeAssistantClient)
+        from .adapters.lametric_sky_ha import LaMetricSkyHAAdapter
+        if row.credential is None:
+            return InertAdapter(row.public.adapter, clock=self.runtime.clock, word="needs-secret")
+        journal = self.journal(row, initial=empty_journal())
+        if self.runtime.ha_budget is None:
+            self.runtime.ha_budget = HABudget(clock=self.runtime.clock)
+        client = HomeAssistantClient(row.ha_binding,
+            HAHTTPTransport(token_file=row.credential.path, endpoint=row.endpoint.origin()),
+            light=row.public.adapter.light, clock=self.runtime.clock, budget=self.runtime.ha_budget,
+            controller=revision([row.endpoint.address, row.endpoint.port]),
+            controller_spacing=1 if row.public.adapter.adapter == "lametric-sky" else .5,
+            recovery_store=journal, dedicated_user=row.ha_user)
+        self.runtime.resources.append(client.close)
+        kwargs = dict(clock=self.runtime.clock, on_foreign=lambda: self.runtime.foreign(row.public.adapter.light))
+        if row.public.adapter.adapter == "lametric-sky":
+            return LaMetricSkyHAAdapter(row.public.adapter, ha=client, **kwargs)
+        return HomeAssistantAdapter(row.public.adapter, client, **kwargs)
+
+
+class Scheduler:
+    """Bounded, fair per-light jobs; no controller lock spans adapter I/O.
+
+    Adapters retain physical HTTP/bulk buckets, backoff and one-in-flight gates.
+    HA clients share one global budget. There is at most one submitted job per
+    worker, no executor backlog and no accumulated observation/frame burst.
+    """
+    def __init__(self, runtime, *, workers=4):
+        _need(_integer(workers, 1, 4))
+        self.runtime, self.workers = runtime, workers
+        self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="lightycon-v3")
+        self.pending, self.due, self.last_attempt = {}, {}, {}
+        self.cursor = 0
+        self.ids = tuple(entry.config.adapter.light for entry in runtime.registry
+                         if type(entry.adapter) is not InertAdapter)
+        self.stop_event, self.thread = threading.Event(), None
+        self.errors = 0
+
+    def _surface(self, lid, adapter, now):
+        # Nanoleaf.tick owns its six-second current/health and 296-second static
+        # polls, plus drain/journal work, all through its shared ControllerLane.
+        # Duplicating those reads here would break the polling floor.
+        managed = getattr(adapter, "runtime_manages_refresh", False)
+        if adapter.__class__.__module__ == "service.adapters.nanoleaf":
+            managed = True
+        if managed:
+            return "tick" if now >= self.due.get((lid, "tick"), 0) else None
+        quarantine = adapter.snapshot().quarantine
+        candidates = (["reconcile"] if quarantine else []) + ["health", "current", "layout", "effect-list"]
+        if callable(getattr(adapter, "refresh_guard", None)):
+            candidates.insert(0, "guard")
+        if callable(getattr(adapter, "poll_events", None)):
+            candidates.append("events")
+        for surface in candidates:
+            floor = 5 if surface in ("health", "current", "reconcile") else 0
+            if now >= self.due.get((lid, surface), 0) and now - self.last_attempt.get((lid, surface), -math.inf) >= floor:
+                return surface
+        return None
+
+    def work(self, lid):
+        adapter = self.runtime.registry.get(lid).adapter
+        now = self.runtime.clock().mono
+        surface = self._surface(lid, adapter, now)
+        try:
+            if surface:
+                context = DispatchContext(now + 3, lambda: not self.stop_event.is_set())
+                # Recovery uses the quarantine epoch, independently of cancelled
+                # playback generations and irrespective of ready/running state.
+                if surface == "reconcile":
+                    quarantine = adapter.snapshot().quarantine
+                    result = adapter.reconcile(epoch=quarantine.epoch, context=context) if quarantine else DispatchResult("accepted")
+                elif surface == "tick":
+                    adapter.tick()
+                    result = DispatchResult("accepted")
+                elif surface == "guard":
+                    result = adapter.refresh_guard(context=context)
+                elif surface == "events":
+                    # The HA worker owns the closed, filtered subscription and
+                    # its reconnect/initial-snapshot validation. No raw event is
+                    # passed to the runtime or used to invent guard freshness.
+                    adapter.client.subscribe(deadline=context.deadline)
+                    adapter.poll_events(timeout=.01)
+                    result = DispatchResult("accepted")
+                else:
+                    result = adapter.refresh(surface, context=context)
+                if not isinstance(result, DispatchResult):
+                    raise AdapterError("internal")
+                if result.error != "deadline-exceeded":
+                    self.last_attempt[(lid, surface)] = now
+                    period = 1 if surface in ("guard", "tick", "events") else 5 if surface == "reconcile" else 300 if surface in ("layout", "effect-list") else 10
+                    self.due[(lid, surface)] = now + period
+            self.runtime.inspect(lid)
+            if not self.stop_event.is_set():
+                self.runtime.paint(lid)
+        except Exception:
+            # Never include exceptions, endpoints or response bodies in logs.
+            self.errors = min(self.errors + 1, 1000000)
+            self.due[(lid, surface)] = now + 5
+        finally:
+            self.runtime.process_events()
+
+    def step(self):
+        self.runtime.process_events()
+        for lid, future in tuple(self.pending.items()):
+            if future.done():
+                future.result()
+                self.pending.pop(lid)
+        if self.stop_event.is_set() or not self.ids:
+            return
+        for _ in self.ids:
+            if len(self.pending) >= self.workers:
+                break
+            lid = self.ids[self.cursor % len(self.ids)]
+            self.cursor += 1
+            if lid not in self.pending:
+                self.pending[lid] = self.executor.submit(self.work, lid)
+
+    def _run(self):
+        while not self.stop_event.is_set():
+            self.step()
+            self.stop_event.wait(.1)
+
+    def start(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, name="lightycon-v3-scheduler", daemon=True)
+            self.thread.start()
+
+    def close(self):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join()
+        self.executor.shutdown(wait=True, cancel_futures=True)
+
+
+class Runtime:
+    def __init__(self, config, *, producer, library_factory=None, clock=clock,
+                 allowed_hosts=("127.0.0.1", "localhost"), workers=4):
+        self.config, self.producer, self.clock = config, producer, clock
+        self.resources, self.adapters, self.ha_budget, self.events = [], [], None, SimpleQueue()
+        self.closing, self.closed, self.api = False, False, None
+        self.requests, self.active_requests = threading.Condition(), 0
+        self.receipt = threading.local()
+        self.engine, self.next_frame, self.adapter_generations = {}, {}, {}
+        self.owned_generations = {}
+        self.shutdown_errors = 0
+        self.library_durable = False
+        self.library_factory = library_factory or (lambda state_dir: api_v3.MemoryLibrary(
+            factory_catalogue(producer, clock().wall)))
+        self.library = self.library_factory(config.state_dir)
+        self.library_durable = getattr(self.library, "durable", False) is True
+        # Reserve full wrappers before journals, transports or threads exist.
+        configs = tuple(row.public for row in config.lights)
+        preview = LightRegistry(configs, lambda c: InertAdapter(c, clock=clock))
+        api_v3.APIv3(preview, self.library, clock=clock, allowed_hosts=allowed_hosts)
+        self.scheduler = None
+        try:
+            # Single service owner, including different per-light journal sets.
+            lock_path = config.state_dir / "runtime.lock"
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            self.resources.append(lambda: os.close(fd))
+            info = os.fstat(fd)
+            _need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                  and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            factory = AdapterFactory(self)
+            rows = {row.public.adapter.light: row for row in config.lights}
+            self.registry = LightRegistry(configs, lambda c: factory.build(rows[c.light]))
+            self.api = api_v3.APIv3(self.registry, self.library, clock=clock, allowed_hosts=allowed_hosts)
+            self.adapter_generations = {entry.config.adapter.light: entry.adapter.snapshot().generation
+                                        for entry in self.registry}
+            self.scheduler = Scheduler(self, workers=workers)
+        except Exception:
+            self.close()
+            raise ConfigurationError() from None
+
+    def start(self):
+        self.scheduler.start()
+
+    def journal_context(self):
+        # HA/Nanoleaf's store protocol has no deadline argument. Their calls
+        # still run in the receiving controller thread; propagate that original
+        # absolute fence, rather than restarting three seconds at the disk call.
+        mono = lambda: self.clock().mono
+        return getattr(self.receipt, "deadline", mono() + 3), mono
+
+    def foreign(self, light, *, adapter_generation=None):
+        if self.api is not None and not self.closing:
+            owned = self.owned_generations.get(light)
+            if adapter_generation is not None and (not owned or owned[1] != adapter_generation):
+                return
+            self.events.put((light, owned[0] if owned else self.api.generations[light]))
+
+    def process_events(self):
+        while not self.events.empty():
+            lid, generation = self.events.get()
+            with self.api.lock:
+                if self.api.generations[lid] == generation and self.api.playbacks[lid]["running"]:
+                    self.api.house.ended(lid, generation, "foreign")
+                    self.api.clear(lid, self.clock(), "foreign", "none", detach=False)
+                    self.engine.pop(lid, None)
+                    self.owned_generations.pop(lid, None)
+
+    def inspect(self, lid):
+        adapter = self.registry.get(lid).adapter
+        snapshot = adapter.snapshot()
+        before = self.adapter_generations.get(lid, snapshot.generation)
+        self.adapter_generations[lid] = snapshot.generation
+        last_end = getattr(adapter, "last_end", lambda: None)
+        owned = self.owned_generations.get(lid)
+        if (snapshot.generation != before and owned and owned[0] == self.api.generations[lid]
+                and snapshot.generation != owned[1] and callable(last_end) and last_end() == "foreign"):
+            self.foreign(lid)
+        self.process_events()
+        with self.api.lock:
+            if self.api.playbacks[lid]["running"]:
+                truth = adapter.truth(at=self.clock())
+                if snapshot.quarantine or truth.state != "ready":
+                    self.api.fail_playback(lid, truth.connection["blocked"] or "device-unreachable")
+                    self.engine.pop(lid, None)
+        # Do NOT use ReconciliationSnapshot.qualifies(): A7 relaxation is not
+        # proof-based. The adapter's atomically cleared snapshot is authoritative.
+
+    def _samples(self, lid, intent, at):
+        adapter = self.registry.get(lid).adapter
+        settings, recipe = intent["settings"], intent["recipe"]
+        phase = self.api.phase(lid, at)
+        layout = self.api._layout(lid, at)
+        route = adapter.truth(at=at).connection["active"]
+        if route == "home-assistant":
+            row = next(r for r in self.config.lights if r.public.adapter.light == lid)
+            points = [dict(id=f"entity:{i}", position=0, y=0) for i in range(len(row.ha_binding.entities))]
+        elif layout.path:
+            points = layout.path["points"]
+        else:
+            raise AdapterError("cache-stale")
+        samples = []
+        for index, point in enumerate(points):
+            if recipe["kind"] == "still":
+                weight = index if lid == "pendant" else point.get("y", 0) if route == "direct" else 0
+                value = self.producer.interpolate(recipe["colours"][0], recipe["colours"][1], weight)
+            else:
+                offset = settings["offset"] / 360 if lid != "pendant" or index == 1 else 0
+                position = point.get("position", 0) if route == "direct" else 0
+                value = self.producer.track(recipe, phase + offset + position, settings)[0]
+            if "ct" in value:
+                value = dict(ct=round(value["ct"]))
+            else:
+                value = dict(hue=round(value["hue"], 1) % 360, sat=round(value["sat"], 4))
+            samples.append(Sample(point["id"], value))
+        return ColourFrame(phase, self.api.play_settings(lid), tuple(samples),
+                           layout.revision if route == "direct" else None)
+
+    def paint(self, lid):
+        if self.closing:
+            return
+        api, adapter = self.api, self.registry.get(lid).adapter
+        permit = api.controller_permits[adapter.config.credential_owner]
+        if not permit.acquire(blocking=False):
+            return
+        try:
+            with api.lock:
+                previous = self.engine.get(lid) or api.intents.get(lid)
+                if previous and api.playbacks[lid]["running"] and previous["generation"] == api.generations[lid]:
+                    layout_revision = api._layout(lid, self.clock()).revision
+                    settings = api.playbacks[lid]["settings"]
+                    if (layout_revision != previous["layout_revision"] or previous["settings"] != settings
+                            or previous["recipe"] != api.recipe(lid, settings["program"])):
+                        if api.house._owned(lid):
+                            api.house.replan(lid)
+                        else:
+                            adapter.cancel()
+                            api.generations[lid] += 1
+                            api._queue_scene(lid, self.clock())
+                api.collect_house_intents(light=lid)
+                # Drain only this light: another worker must not lose its intent.
+                if lid in api.intents:
+                    self.engine[lid] = deepcopy(api.intents.pop(lid))
+                    self.next_frame[lid] = 0
+                at, p = self.clock(), api.playbacks[lid]
+                if p["running"] and p["ends_at"] is not None and at.wall >= p["ends_at"]:
+                    look = p["settings"]["end"]
+                    prefs = api._playback(lid, at)
+                    api.clear(lid, at, "timer", look)
+                    self.engine.pop(lid, None)
+                    try:
+                        api.preflight(lid, stop=True, at=at)
+                        api.dispatch(lid, lambda context: adapter.set_power(look == "default", stop=True,
+                            colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"] if look == "default" else None,
+                            context=context))
+                    except AdapterError:
+                        pass  # timer ended; no old look is retried or replayed
+                    return
+                intent = self.engine.get(lid)
+                if (not p["running"] or p.get("playing") == "effect" or not intent
+                        or intent["generation"] != api.generations[lid]):
+                    self.engine.pop(lid, None)
+                    return
+                if at.mono < self.next_frame.get(lid, 0):
+                    return
+                try:
+                    api.preflight(lid, scene=p["settings"]["program"], at=at)
+                    frame = self._samples(lid, intent, at)
+                    result = api.dispatch(lid, lambda context: adapter.apply_colours(frame, context=context))
+                    if result.frame is None:
+                        raise AdapterError("internal")
+                    self.owned_generations[lid] = (api.generations[lid], adapter.snapshot().generation)
+                    if lid == "pendant":
+                        p["now"]["sent"] = dict(up=frame.samples[0].colour, down=frame.samples[1].colour,
+                            **asdict(frame.settings))
+                    else:
+                        p["now"]["sent"] = deepcopy(result.frame["sent"])
+                    still = intent["recipe"]["kind"] == "still"
+                    interval = max(1, min(4, max(1, p["settings"]["round"] / 24)))
+                    if not still and not frame.settings.transition:
+                        offset = frame.settings.offset / 360
+                        layout = api._layout(lid, at)
+                        positions = ([p["position"] for p in layout.path["points"]]
+                                     if frame.layout_revision is not None else [0])
+                        boundary_settings = dict(intent["settings"], offset=0)
+                        programs = {frame.settings.program: intent["recipe"]}
+                        interval = max(1, min(self.producer.next_boundary(boundary_settings,
+                            frame.phase + position + offset, hard=True, programs=programs) for position in positions))
+                    p["now"]["interval"] = None if still else interval
+                    self.next_frame[lid] = math.inf if still else self.clock().mono + interval
+                except AdapterError as error:
+                    if error.word == "deadline-exceeded":
+                        self.next_frame[lid] = self.clock().mono + 1
+                    else:
+                        api.fail_playback(lid, error.word)
+                        self.engine.pop(lid, None)
+        finally:
+            permit.release()
+
+    def handle(self, request):
+        with self.requests:
+            if self.closing:
+                return 503, {"error": "deadline-exceeded"}
+            self.active_requests += 1
+        previous = getattr(self.receipt, "deadline", None)
+        received = request.get("received_at", self.clock().mono)
+        self.receipt.deadline = received + 3 if type(received) in (int, float) and math.isfinite(received) else self.clock().mono
+        try:
+            self.process_events()
+            reply = api_v3.handle_request(self.api, request)
+            if request.get("method") == "POST" and 200 <= reply[0] < 300:
+                with self.api.lock:
+                    for lid, playback in self.api.playbacks.items():
+                        sent = playback["now"]["sent"]
+                        # Native effects dispatch inside APIv3; colour receipts
+                        # are tracked by paint(). Passive GETs cannot adopt an
+                        # adapter generation after a foreign cancellation.
+                        if playback["running"] and sent and sent.get("effect") is not None:
+                            self.owned_generations[lid] = (self.api.generations[lid],
+                                self.registry.get(lid).adapter.snapshot().generation)
+            return reply
+        finally:
+            if previous is None:
+                del self.receipt.deadline
+            else:
+                self.receipt.deadline = previous
+            with self.requests:
+                self.active_requests -= 1
+                self.requests.notify_all()
+
+    def close(self):
+        if self.closed:
+            return
+        with self.requests:
+            self.closing = True
+        if self.api:
+            with self.api.lock:
+                for entry in self.registry:
+                    lid = entry.config.adapter.light
+                    if not entry.config.adapter.listed_only:
+                        if self.api.playbacks[lid]["running"]:
+                            self.api.clear(lid, self.clock(), "shutdown", "none")
+                        else:
+                            entry.adapter.cancel()
+                self.engine.clear()
+        if self.scheduler:
+            self.scheduler.close()
+        with self.requests:
+            self.requests.wait_for(lambda: self.active_requests == 0)
+        for adapter in self.adapters:
+            close = getattr(adapter, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    self.shutdown_errors += 1  # previous crash marker remains authoritative
+        library_close = getattr(self.library, "close", None)
+        if callable(library_close):
+            try:
+                library_close()
+            except Exception:
+                self.shutdown_errors += 1
+        for close in reversed(self.resources):
+            try:
+                close()
+            except Exception:
+                self.shutdown_errors += 1
+        self.closed = True
+
+
+def from_environment(*, producer, environ=None, **kwargs):
+    source = os.environ if environ is None else environ
+    if not enabled(source):
+        return None
+    return Runtime(load_config(source), producer=producer, **kwargs)
+
+
+def handle_http(handler, runtime):
+    """Bound before read; retain the host producer's peer/network boundary."""
+    request = dict(method=handler.command, path=handler.path, peer=handler.client_address[0],
+                   headers=list(handler.headers.raw_items()), body=b"")
+    try:
+        boundary = runtime.api._boundary(request)
+        if not boundary:
+            handler.reply_v3({"error": "bad-request"}, 403)
+            return
+        if handler.command == "POST":
+            if boundary.get("x-farbspiel") != ["1"]:
+                handler.reply_v3({"error": "bad-request"}, 403)
+                return
+            limit = api_v3.body_limit(handler.path)
+            lengths = boundary.get("content-length", [])
+            if (boundary.get("content-type") != ["application/json"] or "transfer-encoding" in boundary
+                    or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1," + ("5" if limit == 16384 else "4") + "}", lengths[0])):
+                raise AdapterError("bad-request")
+            length = int(lengths[0])
+            if length > limit:
+                raise AdapterError("size-limit")
+            handler.connection.settimeout(3)
+            request["body"] = handler.rfile.read(length)
+            if len(request["body"]) != length:
+                raise AdapterError("bad-request")
+        request["received_at"] = runtime.clock().mono
+        code, value = runtime.handle(request)
+    except AdapterError as error:
+        code, value = error.status, error.body()
+    except OSError:
+        code, value = 400, {"error": "bad-request"}
+    except Exception:
+        code, value = 500, {"error": "internal"}
+    handler.reply_v3(value, code, deadline=request.get("received_at", runtime.clock().mono) + 3)
+
+
+def serve(producer):
+    previous_umask = os.umask(0o077)
+    try:
+        return _serve(producer)
+    finally:
+        os.umask(previous_umask)
+
+
+def _serve(producer):
+    """V3-only process branch. Never initialize/read the v2 controller store."""
+    options = producer.runtime_options()
+    producer.TOPICS, producer.ALLOWED_HOSTS, producer.NETWORKS = options["topics"], options["hosts"], options["networks"]
+    runtime = from_environment(producer=producer, allowed_hosts=options["hosts"])
+    stop = threading.Event()
+    previous = {}
+    try:
+        page, csp = producer.load_page()
+        scene, scene_etag = producer.load_scene()
+        class BoundedServer(producer.Server):
+            slots = threading.BoundedSemaphore(16)
+
+            def process_request(self, request, address):
+                if not self.slots.acquire(blocking=False):
+                    # Capacity refusal has no application acceptance or side
+                    # effect. Never spawn another thread just to reject it.
+                    try:
+                        request.settimeout(.1)
+                        request.sendall(b'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 29\r\n\r\n{"error":"deadline-exceeded"}')
+                    except OSError:
+                        pass
+                    self.shutdown_request(request)
+                    return
+                try:
+                    super().process_request(request, address)
+                except Exception:
+                    self.slots.release()
+                    raise
+
+            def process_request_thread(self, request, address):
+                try:
+                    super().process_request_thread(request, address)
+                finally:
+                    self.slots.release()
+        for sig in (producer.signal.SIGTERM, producer.signal.SIGINT):
+            previous[sig] = producer.signal.signal(sig, lambda *args: stop.set())
+        with producer.ExitStack() as stack:
+            servers = [stack.enter_context(BoundedServer((address, options["port"]), producer.Handler))
+                       for address in options["addresses"]]
+            for server in servers:
+                server.v3_runtime, server.page, server.csp = runtime, page, csp
+                server.scene, server.scene_etag = scene, scene_etag
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            runtime.start()
+            try:
+                stop.wait()
+            finally:
+                runtime.close()
+                for server in servers:
+                    server.shutdown()
+    finally:
+        runtime.close()
+        for sig, old in previous.items():
+            producer.signal.signal(sig, old)

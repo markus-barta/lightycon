@@ -1238,6 +1238,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send_error(self, code, message=None, explain=None):
+        if getattr(self.server, "v3_runtime", None) is not None:
+            self.reply_v3(dict(error="bad-request"), 400 if code == 414 else code)
+            return
         self.reply(dict(error="bad_request"), code)
 
     def reply(self, value, code=200, html=False):
@@ -1266,7 +1269,33 @@ class Handler(BaseHTTPRequestHandler):
             # Headers may already be on the wire; never splice in an error reply.
             return
 
+    def reply_v3(self, value, code=200, *, deadline=None):
+        # This import and all v3 serialization stay behind the process switch.
+        from service.api_v3 import encode_response
+        body = encode_response(value)
+        self.close_connection = True
+        try:
+            remaining = 3 if deadline is None else deadline - self.server.v3_runtime.clock().mono
+            if remaining <= 0:
+                body, code = b'{"error":"deadline-exceeded"}', 503
+                remaining = .01
+            self.connection.settimeout(remaining)
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Lightycon-Library-Durable", "true" if self.server.v3_runtime.library_durable else "false")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except OSError:
+            return
+
     def do_OPTIONS(self):
+        if getattr(self.server, "v3_runtime", None) is not None:
+            self.reply_v3(dict(error="bad-request"), 403)
+            return
         self.send_error(403)
 
     def do_GET(self):
@@ -1309,12 +1338,20 @@ class Handler(BaseHTTPRequestHandler):
     def handle_api(self):
         try:
             if not allowed_peer(self.client_address[0]) or not allowed_request(self.headers):
-                self.send_error(403)
+                if getattr(self.server, "v3_runtime", None) is not None:
+                    self.reply_v3(dict(error="bad-request"), 403)
+                else:
+                    self.send_error(403)
+                return
+            if (getattr(self.server, "v3_runtime", None) is not None
+                    and not (self.command == "GET" and self.path in ("/", "/scene.js"))):
+                from service.v3_runtime import handle_http
+                handle_http(self, self.server.v3_runtime)
                 return
             if "?" in self.path or "#" in self.path:
                 self.send_error(400)
                 return
-            controller = self.server.controller
+            controller = getattr(self.server, "controller", None)
             if self.command == "GET":
                 if self.path == "/":
                     self.reply(self.server.page, html=True)
@@ -1381,6 +1418,14 @@ class Server(ThreadingHTTPServer):
 
 def serve():
     global TOPICS, ALLOWED_HOSTS, NETWORKS
+    if os.environ.get("FARBSPIEL_V3_ENABLED") == "1":
+        # The standalone entry point puts service/ on sys.path, so add its
+        # parent only in the enabled branch. OFF keeps the v2 import graph.
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from service.v3_runtime import serve as serve_v3
+        return serve_v3(sys.modules[__name__])
     options = runtime_options()
     TOPICS, ALLOWED_HOSTS, NETWORKS = options["topics"], options["hosts"], options["networks"]
     page, csp = load_page()
