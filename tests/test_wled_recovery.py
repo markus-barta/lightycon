@@ -168,6 +168,48 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(self.adapter.dispatch_status().outcome, "definitely-rejected")
         self.assertTrue(self.adapter.observe().ambiguous)
 
+    def test_gracefully_closed_late_acceptance_keeps_D_plus_S_then_allows_recovery(self):
+        sock = SocketStub(b'HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{"success":true}')
+        receiving, release = threading.Event(), threading.Event()
+        recv = sock.recv
+        def held_recv(size):
+            receiving.set()
+            if not release.wait(5):
+                raise AssertionError("reply barrier timed out")
+            return recv(size)
+        sock.recv = held_recv
+        binding = WledHttpBinding(mono=lambda: self.fake.clock().mono)
+        def caller_deadline(attempt, deadline):
+            self.assertTrue(receiving.wait(5))
+            self.fake.clock.advance(deadline-self.fake.clock().mono)
+            raise WledPending(attempt)
+        with patch.object(self.adapter.transport, "_request", binding), patch(
+                "service.adapters.wled_io.socket.socket", return_value=sock), patch.object(
+                _HttpAttempt, "wait", caller_deadline):
+            try:
+                self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+                attempt = binding.last_attempt
+                release.set()
+                attempt._thread.join(5)
+            finally:
+                release.set()
+                if binding.last_attempt is not None:
+                    binding.last_attempt.abort()
+                    binding.last_attempt._thread.join(5)
+        self.assertFalse(attempt._thread.is_alive())
+        self.assertTrue(attempt.reply_validated)
+        self.assertFalse(attempt.closure_verified)  # FIN is never abortive-close evidence
+        self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
+        self.assertTrue(self.adapter.observe().ambiguous)
+        before = len(self.fake.requests)
+        self.fake.clock.advance(max(attempt.drain_until, attempt.closed_at)+2.999-self.fake.clock().mono)
+        self.assertFalse(self.adapter.reconcile())
+        self.assertEqual(len(self.fake.requests), before)
+        self.fake.clock.advance(.001)
+        self.assertTrue(self.adapter.reconcile())
+        self.assertEqual(self.journal.load()["monitor"], [])
+        self.assertIsNone(self.adapter.read_frame()["frame"])
+
     def test_malformed_late_reply_stays_uncertain_and_quarantined(self):
         self.uncertain()
         self.binding.last_attempt.reply({"success": False})
@@ -253,6 +295,46 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         restored.set_power(False)
         self.assertGreater(self.journal.load()["epoch"], previous)
         self.assertGreater(restored.dispatch_status().writes[-1], 1)
+
+    def test_restart_quarantine_reports_ambiguity_before_first_contact(self):
+        self.uncertain()
+        self.restart()
+        before = len(self.fake.requests)
+        for elapsed in (0, 2.999):
+            self.fake.clock.advance(elapsed)
+            truth = self.adapter.truth()
+            self.assertEqual((truth.state, truth.reachable, truth.connection["blocked"]),
+                             ("offline", False, "ambiguous-command"))
+            self.assertFalse(self.adapter.observe().guard_known)
+            self.assertIsNone(self.adapter.observe().direct_health)
+            self.assertFalse(self.adapter.reconcile())
+            self.assertRefused("ambiguous-command", lambda: self.adapter.set_power(False))
+            self.assertEqual(len(self.fake.requests), before)
+        self.fake.clock.advance(.001)
+        self.assertTrue(self.adapter.reconcile())
+        self.assertFalse(self.adapter.observe().ambiguous)
+
+    def test_in_process_rebuild_preserves_draining_attempt_and_waits_S_after_its_abort(self):
+        pending = self.uncertain()
+        transport, attempt = self.adapter.transport, self.binding.last_attempt
+        self.journal.close()
+        self.journal = RecoveryJournal(self.path)
+        self.adapter = WledAdapter(AdapterConfig("strip", "wled"), journal=self.journal, transport=transport)
+        self.assertIs(transport._recoveries[pending.writes[0]], attempt)
+        self.fake.clock.advance(attempt.drain_until-self.fake.clock().mono+10)
+        before = len(self.fake.requests)
+        self.assertFalse(self.adapter.reconcile())
+        self.assertEqual(attempt.aborts, 1)
+        closed = attempt.closed_at
+        self.assertEqual(closed, self.fake.clock().mono)
+        self.assertEqual(len(self.fake.requests), before)
+        self.fake.clock.advance(2.999)
+        self.assertFalse(self.adapter.reconcile())
+        self.assertEqual(len(self.fake.requests), before)
+        self.fake.clock.advance(.001)
+        self.assertTrue(self.adapter.reconcile())
+        self.assertTrue(all(r[0] >= closed+3 for r in self.fake.requests[before:]))
+        self.assertIsNone(self.adapter.read_frame()["frame"])
 
     def test_clean_restart_preserves_epoch_and_dispatch_sequence(self):
         self.adapter.set_power(False)
@@ -718,6 +800,24 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.suspect()
         self.assertEqual(self.adapter.recovery_status()["k"], 1)
 
+    def test_sub_24_hour_quiet_keeps_backoff_and_next_suspicion_increments_it(self):
+        self.monitor()
+        self.suspect()
+        first = self.fake.clock().mono
+        self.finish_suspicion()
+        self.fake.clock.advance(first+7200-self.fake.clock().mono)
+        self.adapter.refresh("health", force=True)
+        self.assertEqual(self.adapter.recovery_status()["k"], 1)  # a 1 h reset is too early
+        # Establish a fresh signature near the boundary; monitors last 10 min.
+        self.fake.clock.advance(first+86300-self.fake.clock().mono)
+        self.monitor()
+        self.fake.clock.advance(first+86399.999-self.fake.clock().mono)
+        self.suspect()
+        self.assertLess(self.fake.clock().mono-first, 86400)
+        self.assertEqual(self.adapter.recovery_status()["k"], 2)
+        self.assertEqual(self.adapter.recovery_status()["window"], 12)
+        self.assertEqual(self.journal.load()["backoff"]["k"], 2)
+
     def test_second_suspicion_during_running_window_supersedes_epoch_and_restarts_window(self):
         self.monitor(80)
         self.monitor(60)
@@ -940,6 +1040,143 @@ class SocketStub:
 
 
 class DirectHttpTests(ErrorAssertions, unittest.TestCase):
+    def test_binding_cfg_guard_refuses_without_constructing_any_http_attempt(self):
+        from service.adapters.wled import WledNotSent
+        binding = WledHttpBinding()
+        with patch("service.adapters.wled_io._HttpAttempt") as attempt:
+            for method in ("GET", "POST"):
+                with self.subTest(method=method):
+                    body = {"on": False, "seg": [{"id": 0, "on": False}]} if method == "POST" else None
+                    with self.assertRaises(WledNotSent):
+                        binding(method, "/json/cfg", body, deadline=time.monotonic()+3, is_current=lambda: True)
+            attempt.assert_not_called()
+
+    def test_validated_reply_disables_linger_only_after_complete_body_and_before_close(self):
+        for method, status, body in (("GET", 200, b'{}'), ("POST", 200, b'{"success":true}'),
+                                     ("POST", 400, b'{"error":9}'), ("POST", 503, b'{"error":3}')):
+            with self.subTest(method=method, status=status):
+                response = b'HTTP/1.1 %d Reply\r\nContent-Length: %d\r\n\r\n' % (status, len(body)) + body
+                sock = SocketStub(response)
+                recv, option = sock.recv, sock.setsockopt
+                sock.recv = lambda size: recv(min(size, 1))
+                def set_option(level, name, value):
+                    if struct.unpack("ii", value) == (0, 0):
+                        self.assertEqual(sock.response, b"", "read the declared body before disabling linger")
+                    option(level, name, value)
+                sock.setsockopt = set_option
+                binding = WledHttpBinding()
+                with patch("service.adapters.wled_io.socket.socket", return_value=sock):
+                    request = {"on": False, "seg": [{"id": 0, "on": False}]} if method == "POST" else None
+                    self.assertEqual(binding(method, "/json/state", request,
+                        deadline=time.monotonic()+3, is_current=lambda: True), body)
+                self.assertEqual([struct.unpack("ii", value) for _, _, value in sock.options], [(1, 0), (0, 0)])
+                self.assertEqual(sock.events[-2:], ["linger-set", "close"])
+                self.assertEqual(sock.shutdown_threads, [])
+                self.assertEqual(sock.close_threads, [binding.last_attempt._thread])
+                self.assertTrue(binding.last_attempt.reply_validated)
+                self.assertFalse(binding.last_attempt.closure_verified)
+                self.assertEqual(sock.fileno(), -1)
+
+    def test_uncertain_or_malformed_reply_keeps_abortive_close(self):
+        for body in (b'{"success":false}', b'{}', b'{"success":true,"extra":1}',
+                     b'{"success":true,"success":true}', b'{"success":NaN}', b'{'):
+            with self.subTest(body=body):
+                response = b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(body) + body
+                sock = SocketStub(response)
+                binding = WledHttpBinding()
+                with patch("service.adapters.wled_io.socket.socket", return_value=sock):
+                    try:
+                        binding("POST", "/json/state", {"on": False, "seg": [{"id": 0, "on": False}]},
+                                deadline=time.monotonic()+3, is_current=lambda: True)
+                    except (ValueError, AdapterError):
+                        pass
+                self.assertFalse(binding.last_attempt.reply_validated)
+                self.assertTrue(binding.last_attempt.closure_verified)
+                self.assertEqual([struct.unpack("ii", value) for _, _, value in sock.options], [(1, 0)])
+                self.assertEqual(sock.events[-2:], [("shutdown", socket.SHUT_RD), "close"])
+
+    def test_missing_map_reads_body_before_graceful_close_and_bad_framing_keeps_reset(self):
+        for malformed in (False, True):
+            with self.subTest(malformed=malformed):
+                sock = SocketStub(MISSING_MAP_RESPONSE[:-1] if malformed else MISSING_MAP_RESPONSE)
+                recv = sock.recv
+                sock.recv = lambda size: recv(min(size, 1))
+                binding = WledHttpBinding()
+                with patch("service.adapters.wled_io.socket.socket", return_value=sock):
+                    with self.assertRaises(ValueError if malformed else WledMissingMap):
+                        binding("GET", "/ledmap.json", deadline=time.monotonic()+3, is_current=lambda: True)
+                self.assertEqual(sock.response, b"")
+                self.assertEqual(binding.last_attempt.reply_validated, not malformed)
+                self.assertEqual(binding.last_attempt.closure_verified, malformed)
+                self.assertEqual([struct.unpack("ii", value) for _, _, value in sock.options],
+                                 [(1, 0)] if malformed else [(1, 0), (0, 0)])
+
+    def test_send_failure_keeps_abortive_close(self):
+        sock = SocketStub()
+        binding = WledHttpBinding()
+        with patch("service.adapters.wled_io.socket.socket", return_value=sock), patch.object(
+                sock, "sendall", side_effect=OSError("synthetic partial send failure")):
+            with self.assertRaises(OSError):
+                binding("POST", "/json/state", {"on": False, "seg": [{"id": 0, "on": False}]},
+                        deadline=time.monotonic()+3, is_current=lambda: True)
+        self.assertFalse(binding.last_attempt.reply_validated)
+        self.assertTrue(binding.last_attempt.closure_verified)
+        self.assertEqual([struct.unpack("ii", value) for _, _, value in sock.options], [(1, 0)])
+
+    def test_failed_linger_disable_keeps_reset_without_discarding_accepted_reply(self):
+        sock = SocketStub(b'HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{"success":true}')
+        option = sock.setsockopt
+        def fail_disable(level, name, value):
+            if struct.unpack("ii", value) == (0, 0):
+                raise OSError("synthetic linger failure")
+            option(level, name, value)
+        sock.setsockopt = fail_disable
+        binding = WledHttpBinding()
+        with patch("service.adapters.wled_io.socket.socket", return_value=sock):
+            self.assertEqual(binding("POST", "/json/state", {"seg": [{"id": 0, "on": False}]},
+                deadline=time.monotonic()+3, is_current=lambda: True), b'{"success":true}')
+        self.assertTrue(binding.last_attempt.reply_validated)
+        self.assertTrue(binding.last_attempt.closure_verified)
+        self.assertEqual(sock.events[-2:], [("shutdown", socket.SHUT_RD), "close"])
+        self.assertEqual(sock.fileno(), -1)
+
+    def test_abort_after_validation_still_closes_abortively(self):
+        body = b'{"success":true}'
+        sock = SocketStub(b'HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n' + body)
+        closing, release = threading.Event(), threading.Event()
+        close = _HttpAttempt._close
+        errors = []
+        def held_close(attempt):
+            if attempt.reply_validated:
+                closing.set()
+                if not release.wait(5):
+                    errors.append("close barrier timed out")
+            return close(attempt)
+        with patch("service.adapters.wled_io.socket.socket", return_value=sock), patch.object(
+                _HttpAttempt, "_close", held_close):
+            attempt = _HttpAttempt(WledHttpBinding(), "POST", "/json/state", {"seg": [{"id": 0, "on": False}]},
+                                   time.monotonic()+3, lambda: True)
+            aborter = threading.Thread(target=attempt.abort)
+            try:
+                self.assertTrue(closing.wait(5))
+                aborter.start()
+                self.assertTrue(sock.released.wait(5))  # abort owns the decision before close
+                release.set()
+                aborter.join(5)
+                attempt._thread.join(5)
+            finally:
+                release.set()
+                attempt.abort()
+                if aborter.ident is not None:
+                    aborter.join(5)
+                attempt._thread.join(5)
+        self.assertFalse(aborter.is_alive() or attempt._thread.is_alive())
+        self.assertEqual(errors, [])
+        with self.assertRaises(TimeoutError):
+            attempt.result()
+        self.assertTrue(attempt.closure_verified)
+        self.assertEqual([struct.unpack("ii", value) for _, _, value in sock.options], [(1, 0)])
+
     def test_gzip_missing_map_404_precedes_encoding_check_on_exact_read_paths(self):
         import gzip
         self.assertEqual(gzip.decompress(MISSING_MAP_PAGE),
@@ -1031,47 +1268,81 @@ class DirectHttpTests(ErrorAssertions, unittest.TestCase):
         except PermissionError:
             listener.close()
             self.skipTest("loopback bind unavailable in this sandbox")
-        entered, reset = threading.Event(), threading.Event()
-        errors = []
-        def serve():
-            try:
-                listener.settimeout(5)
-                connection, _ = listener.accept()
-                with connection:
-                    connection.settimeout(5)
-                    request = bytearray()
-                    while b"\r\n\r\n" not in request:
-                        request.extend(connection.recv(4096))
-                    head, body = bytes(request).split(b"\r\n\r\n", 1)
-                    size = next(int(line.split(b":", 1)[1]) for line in head.split(b"\r\n")
-                                if line.startswith(b"Content-Length:"))
-                    while len(body) < size:
-                        body += connection.recv(size-len(body))
-                    entered.set()
-                    try:
-                        connection.recv(1)
-                    except ConnectionResetError:
-                        reset.set()
-            except Exception:
-                errors.append("loopback-server")
-        server = threading.Thread(target=serve)
-        server.start()
-        binding = WledHttpBinding(port=listener.getsockname()[1])
-        attempt = _HttpAttempt(binding, "POST", "/json/state", {"on": False, "seg": [{"id": 0, "on": False}]},
-                               time.monotonic()+3, lambda: True)
         try:
-            self.assertTrue(entered.wait(5))
-            self.assertTrue(attempt.linger_verified)
-            attempt.abort()
-            self.assertTrue(reset.wait(5))
-            self.assertTrue(attempt.closure_verified)
+            for mode, method, path, body in (("normal", "GET", "/json/si", b'{}'),
+                    ("normal", "POST", "/json/state", b'{"success":true}'),
+                    ("missing-map", "GET", "/ledmap.json", None),
+                    ("uncertain", "POST", "/json/state", b'{"success":false}'),
+                    ("malformed", "POST", "/json/state", b'{'),
+                    ("abort", "POST", "/json/state", None)):
+                with self.subTest(mode=mode, method=method):
+                    entered, observed = threading.Event(), threading.Event()
+                    errors, closure = [], []
+                    def serve():
+                        try:
+                            listener.settimeout(5)
+                            connection, _ = listener.accept()
+                            with connection:
+                                connection.settimeout(5)
+                                request = bytearray()
+                                while b"\r\n\r\n" not in request:
+                                    chunk = connection.recv(4096)
+                                    if not chunk:
+                                        raise ValueError("incomplete request")
+                                    request.extend(chunk)
+                                head, request_body = bytes(request).split(b"\r\n\r\n", 1)
+                                size = next(int(line.split(b":", 1)[1]) for line in head.split(b"\r\n")
+                                            if line.startswith(b"Content-Length:"))
+                                while len(request_body) < size:
+                                    chunk = connection.recv(size-len(request_body))
+                                    if not chunk:
+                                        raise ValueError("incomplete request body")
+                                    request_body += chunk
+                                entered.set()
+                                if mode != "abort":
+                                    reply = (MISSING_MAP_RESPONSE if mode == "missing-map" else
+                                        b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+                                    headers, payload = reply.split(b"\r\n\r\n", 1)
+                                    connection.sendall(headers+b"\r\n\r\n")
+                                    connection.sendall(payload)
+                                try:
+                                    closure.append("eof" if connection.recv(1) == b"" else "unexpected-data")
+                                except ConnectionResetError:
+                                    closure.append("reset")
+                                observed.set()
+                        except Exception:
+                            errors.append("loopback-server")
+                            observed.set()
+                    server = threading.Thread(target=serve)
+                    server.start()
+                    binding = WledHttpBinding(port=listener.getsockname()[1])
+                    deadline = time.monotonic()+3
+                    request = {"on": False, "seg": [{"id": 0, "on": False}]} if method == "POST" else None
+                    attempt = _HttpAttempt(binding, method, path, request, deadline, lambda: True)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        if mode == "abort":
+                            attempt.abort()
+                            with self.assertRaises(TimeoutError):
+                                attempt.result()
+                        elif mode in ("missing-map", "malformed"):
+                            with self.assertRaises(WledMissingMap if mode == "missing-map" else ValueError):
+                                attempt.wait(deadline)
+                        else:
+                            self.assertEqual(attempt.wait(deadline), body)
+                        self.assertTrue(observed.wait(5))
+                        graceful = mode in ("normal", "missing-map")
+                        self.assertEqual(errors, [])
+                        self.assertEqual(closure, ["eof" if graceful else "reset"])
+                        self.assertTrue(attempt.linger_verified)
+                        self.assertEqual(attempt.closure_verified, not graceful)
+                    finally:
+                        attempt.abort()
+                        server.join(5)
+                        attempt._thread.join(5)
+                    self.assertFalse(server.is_alive() or attempt._thread.is_alive())
         finally:
-            attempt.abort()
             listener.close()
-            server.join(5)
-            attempt._thread.join(5)
-        self.assertFalse(server.is_alive() or attempt._thread.is_alive())
-        self.assertEqual(errors, [])
 
     def test_socket_linger_verified_at_open_abort_closes_descriptor_no_wrappers_or_reuse(self):
         for response in (None, b'HTTP/1.1 200 OK\r\n',
@@ -1319,7 +1590,8 @@ class DirectHttpTests(ErrorAssertions, unittest.TestCase):
                         self.assertEqual(binding("GET", "/json/si", deadline=3, is_current=lambda: True), b'{"success":true}')
                     self.assertEqual(factory.call_count, 1)
                     self.assertTrue(sock.closed)
-                    self.assertEqual(sock.events[-2:], [("shutdown", socket.SHUT_RD), "close"])
+                    self.assertEqual(sock.events[-2:], [("shutdown", socket.SHUT_RD), "close"] if error
+                                     else ["linger-set", "close"])
                     self.assertEqual(sock.close_threads, [binding.last_attempt._thread])
                     self.assertIn(b"Connection: close\r\n", sock.sent[0])
 

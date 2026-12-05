@@ -19,7 +19,10 @@ import threading
 import time
 
 from .base import AdapterError, MAX_RAW_BYTES, canonical_bytes
-from .wled import WledMissingMap, WledNotSent, WledPending, WledThrottle, validate_state
+from .wled import (
+    WledMissingMap, WledNotSent, WledPending, WledThrottle, WledTransport,
+    _decode, validate_state,
+)
 
 
 class RecoveryJournal:
@@ -160,6 +163,7 @@ class _HttpAttempt:
         self.closed_at = None
         self.closure_verified = False
         self.linger_verified = False
+        self.reply_validated = False
         self.abort_fallback_close = False
         self._aborted = False
         self._read_shutdown = False
@@ -189,10 +193,19 @@ class _HttpAttempt:
         with self._mutex:
             if self._socket is not None:
                 sock = self._socket
-                self._shutdown_read()
-                # SHUT_RD sends no FIN; keep SO_LINGER(1,0) for the RST close.
+                abortive = True
+                if self.reply_validated and not self._aborted:
+                    try:
+                        # The complete reply was read and validated. Change
+                        # linger only here, under the same mutex as abort.
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0))
+                        abortive = False
+                    except OSError:
+                        pass  # Keep the verified reset policy if disabling fails.
+                if abortive:
+                    self._shutdown_read()  # SHUT_RD sends no FIN before the RST.
                 sock.close()
-                self.closure_verified = self.linger_verified and sock.fileno() == -1
+                self.closure_verified = abortive and self.linger_verified and sock.fileno() == -1
                 self.closed_at = self.binding.mono()
                 self._socket = None
 
@@ -306,14 +319,14 @@ class _HttpAttempt:
             headers[key] = value.strip()
         status = int(code)
         # 0.15.3 serves its gzip HTML 404 page for an absent map. The status
-        # establishes absence; no JSON or content decoding is needed. Keep the
-        # exact read-path allowlist even when this parser is tested directly.
-        if (status == 404 and self.method == "GET"
-                and re.fullmatch(r"/ledmap(?:[1-9][0-9]{0,2})?\.json", self.path)):
-            raise WledMissingMap()
+        # establishes absence; no JSON or content decoding is needed. Still
+        # validate framing and read the complete body before a graceful close.
+        missing_map = (status == 404 and self.method == "GET"
+                       and re.fullmatch(r"/ledmap(?:[1-9][0-9]{0,2})?\.json", self.path))
         length = headers.get("content-length", "")
         if (not length.isascii() or not length.isdecimal() or int(length) > MAX_RAW_BYTES
-                or "transfer-encoding" in headers or headers.get("content-encoding", "identity") != "identity"):
+                or "transfer-encoding" in headers
+                or not missing_map and headers.get("content-encoding", "identity") != "identity"):
             raise ValueError()
         length = int(length)
         while len(body) < length:
@@ -323,16 +336,22 @@ class _HttpAttempt:
             body += chunk
         if len(body) != length:
             raise ValueError()
+        if missing_map:
+            self.reply_validated = True
+            raise WledMissingMap()
         if status == 429:
             retry = headers.get("retry-after", "")
             raise WledThrottle(float(retry) if retry.isascii() and retry.isdecimal() else None)
         if status == 503 and self.method == "GET" and body == b'{"error":3}':
+            self.reply_validated = True
             retry = headers.get("retry-after", "")
             raise WledThrottle(float(retry) if retry.isascii() and retry.isdecimal() else None)
         if status not in (200, 400, 503):
             raise ValueError()
         if status != 200 and body not in (b'{"error":3}', b'{"error":9}'):
             raise ValueError()
+        decoded = _decode(body)
+        self.reply_validated = self.method == "GET" or WledTransport._write_outcome(decoded) != "uncertain"
         return body
 
 

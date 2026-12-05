@@ -229,20 +229,27 @@ Direct HTTP uses numeric configured addresses (loopback by default), with no
 proxy, retries, redirects, file wrappers or reused connection. An unresolved
 write keeps its socket and the controller lane until a complete late reply
 or D=30 seconds after the caller deadline. `SO_LINGER(1,0)` is set and read back
-before connecting; abort calls `shutdown(SHUT_RD)` under the request mutex,
-then waits outside it for at most one second for the request thread to close.
+before connecting. After a complete, validated reply, linger is disabled under
+the request mutex immediately before close, giving the peer a clean EOF.
+Malformed replies, uncertain write replies, aborts, timeouts and connect/send
+failures retain zero linger for a reset. Abort calls `shutdown(SHUT_RD)` under
+the request mutex, then waits outside it for at most one second for the request
+thread to close.
 The descriptor stays valid until that close, so even a read entered after
 shutdown wakes with EOF. Zero linger stays enabled for the reset without a
 preceding FIN. Only a worker that has not finished within the bound requires
 an abort-side fallback close, recorded as `abort_fallback_close`. A request
 thread abort closes directly without waiting on itself. Closure evidence is
-computed after the actual close and verifies descriptor -1 and zero linger.
+computed after the actual abortive close and verifies descriptor -1 and zero
+linger; a graceful close never supplies abortive-close evidence.
 Reads abort at their caller deadline, with no 30-second write drain. A firmware
 `503 {"error":3}` read response is a skipped observation respecting Retry-After;
 it changes neither the last successful observation nor the running frame.
-Missing-map GET 404s are classified before content decoding, including the
-firmware's gzip HTML error page. A gzip 200 map remains unsupported by this
-HTTP profile and never becomes a false absence or identity-map assumption.
+Missing-map GET 404s are classified without content decoding, including the
+firmware's gzip HTML error page. Their framing is validated and their declared
+body is read completely before graceful close. A gzip 200 map remains
+unsupported by this HTTP profile and never becomes a false absence or
+identity-map assumption.
 A late reply reclassifies
 acceptance separately from cancellation, never publishes the cancelled frame,
 and alone does not clear quarantine. An injected reviewed
@@ -250,11 +257,16 @@ and alone does not clear quarantine. An injected reviewed
 Otherwise contract A7 enables the **availability relaxation**, which is not an
 ordering proof: after verified closure, wait S=3 seconds, conservatively also
 retain the original D window after an early late reply, then begin the complete
-evidence observation. Under the reviewed process-restart rule, startup counts
-as the old process's verified abortive close (its sockets already had zero
-linger). An unresolved mark then waits a fresh S=3 seconds and requires the
-complete evidence observation; restarting alone never clears it. Persisted
-monotonic timestamps and device uptime are never used as barriers.
+evidence observation. A validated late application acceptance or refusal also
+allows that evidence sequence after D and S, despite its graceful close.
+An in-process adapter rebuild preserves a shared transport's live request and
+waits S after its actual close. Under the reviewed process-restart rule, startup
+counts as the old process's verified abortive close (its sockets already had
+zero linger). An unresolved mark then waits a fresh S=3 seconds and requires the
+complete evidence observation; restarting alone never clears it. Before first
+contact, a quarantined light reports `ambiguous-command` with its guard still
+unknown. Persisted monotonic timestamps and device uptime are never used as
+barriers.
 
 | Uncertain command | Required observation and identity | Unobservable / clearance |
 | --- | --- | --- |

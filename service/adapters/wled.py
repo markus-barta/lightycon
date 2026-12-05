@@ -322,7 +322,10 @@ class WledTransport:
         if self.relaxation_profile:
             with self._recovery_lock:
                 for sequence in writes:
-                    self._recoveries[sequence] = self.clock().mono + self.relaxation_seconds
+                    # A rebuild can reuse a transport whose old request still
+                    # drains. Preserve its real close evidence and D + S.
+                    if sequence not in self._recoveries:
+                        self._recoveries[sequence] = self.clock().mono + self.relaxation_seconds
 
     def relaxation_ready(self, writes):
         if not self.relaxation_profile:
@@ -334,7 +337,10 @@ class WledTransport:
                 if type(attempt) in (int, float):
                     if now < attempt:
                         return False
-                elif (attempt is None or not attempt.closure_verified or attempt.closed_at is None
+                # A known application reply may close gracefully. Retain the
+                # same D + S barrier without calling its FIN abortive evidence.
+                elif (attempt is None or not (attempt.closure_verified or getattr(attempt, "reply_validated", False))
+                      or attempt.closed_at is None
                       or now < max(attempt.drain_until, attempt.closed_at) + self.relaxation_seconds):
                     return False
             return bool(writes)
@@ -1062,10 +1068,10 @@ class WledAdapter:
         obs = self.observe()
         truth = connection_truth(self.config, obs, at or self.clock())
         if truth.connection["blocked"] == "sync-unknown" and self._contact_failed:
-            # Failed/no WLED contact is an outage. Keep the guard false and
-            # output refused; only the diagnostic word changes. A guard lost
-            # on an otherwise observed route still projects sync-unknown.
-            truth = replace(truth, connection=dict(truth.connection, blocked="device-unreachable"))
+            # Before first contact, retain a restored command's ambiguity.
+            # Keep the unknown guard and output refusal in both cases.
+            truth = replace(truth, connection=dict(truth.connection,
+                blocked="ambiguous-command" if obs.ambiguous else "device-unreachable"))
         return truth
 
     def capabilities(self, *, at=None):
