@@ -226,7 +226,7 @@ class Capture:
 
 @dataclass(frozen=True, slots=True)
 class ForeignSummary:
-    """Bounded private notification; colour also fences dimmed/opaque commands."""
+    """Bounded private notification using v2's state and colour predicate."""
     lamp: str
     state: str | None
     colour: bool
@@ -240,20 +240,9 @@ class ForeignSummary:
 
 def _foreign_summary(lamp, suffix, payload, arrived) -> ForeignSummary:
     # Share v2's state/colour normalization, including its 4096-byte bound and
-    # opaque-command fence. Brightness commands also preserve the person's look.
+    # opaque-command fence. Brightness alone does not select a colour.
     from ..farbspiel import foreign_summary
     state, colour = foreign_summary(suffix, payload)
-    colour |= suffix not in ("", "state")
-    try:
-        if len(payload) > 4096:
-            raise ValueError()
-        text = payload.decode("utf-8").strip()
-        if text.upper() not in ("ON", "OFF", "TOGGLE"):
-            value = _json(text)
-            if isinstance(value, dict):
-                colour |= any(key.startswith("brightness") for key in value)
-    except Exception:
-        colour = True
     return ForeignSummary(lamp, state, colour, arrived)
 
 
@@ -1093,11 +1082,14 @@ class PendantAdapter:
         if (not isinstance(payloads, (list, tuple)) or len(payloads) != 2
                 or all(value is None for value in payloads)):
             return False
-        if any(value is None for value in payloads):
-            value = next(value for value in payloads if value is not None)
-            return (isinstance(value, dict) and set(value) == {"color_temp", "transition"}
+        if all(value is None or
+               (isinstance(value, dict) and set(value) == {"color_temp", "transition"}
                     and type(value["color_temp"]) is int and value["color_temp"] == 427
                     and type(value["transition"]) is int and value["transition"] == 2)
+               for value in payloads):
+            return True
+        if any(value is None for value in payloads):
+            return False
         for value in payloads:
             if not isinstance(value, dict) or not _number(value.get("transition"), 0, 3600):
                 return False
@@ -1294,17 +1286,20 @@ class PendantAdapter:
         return self._run(context, action, output=True, look=True, stop=stop is True)
 
     def correct_bare_on(self, lamp, *, context=None):
-        """Controller's v2 bare-ON correction after its debounce/summary fence.
+        """Controller's v2 ON correction after its debounce/summary fence.
 
-        Only the named lamp is touched. The controller must coalesce foreign
-        summaries exactly as v2 and cancel this intent on a newer command.
+        Accept one lamp name or a pair in one dispatch under the look floor.
+        The controller coalesces v2 summaries and fences newer commands.
         """
         def action():
             self._allow()
-            if lamp not in ("up", "down"):
+            lamps = (lamp,) if isinstance(lamp, str) else lamp
+            if (not isinstance(lamps, (tuple, list)) or not 1 <= len(lamps) <= 2
+                    or any(p not in ("up", "down") for p in lamps)
+                    or len(set(lamps)) != len(lamps)):
                 raise AdapterError("bad-request")
-            payloads = [None, None]
-            payloads[("up", "down").index(lamp)] = dict(color_temp=427, transition=2)
+            payloads = [dict(color_temp=427, transition=2) if p in lamps else None
+                        for p in ("up", "down")]
             return self._dispatch(payloads, None, context, animation=False)
         return self._run(context, action, output=True, look=True)
 

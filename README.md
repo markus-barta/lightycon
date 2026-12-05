@@ -243,14 +243,18 @@ Foreign commands end playback without a look; no compensating OFF is sent.
 Alongside zero-argument cancellation, `set_on_foreign_summary` receives a bounded
 typed notification containing only lamp, normalized state/colour flags and
 monotonic arrival time. An interrupted run opens v2's per-lamp correction window,
-debounced until 0.7 seconds after the last non-retained foreign command. Only bare
-ON without colour or brightness receives `correct_bare_on(lamp)` with the inherited
-`{color_temp: 427, transition: 2}` payload. Colour/brightness flags accumulate for
-the whole window; opaque commands and OFF receive no correction. Commands
+debounced until 0.7 seconds after the last non-retained foreign command. As in v2,
+bare ON, dimmed ON and commands without state or colour receive the inherited
+`{color_temp: 427, transition: 2}` payload unless the coalesced state is OFF.
+Colour flags accumulate for the whole window; choosing a colour or colour
+temperature, opaque commands and OFF receive no correction. Commands
 received while idle cannot open a correction window.
 New control, cancellation, connectivity loss, uncertainty and shutdown fence old
-corrections. Per-lamp corrections retain the adapter's one-second look floor and
-are never retried or replayed after refusal.
+corrections. Eligible lamps share one `correct_bare_on(lamps)` dispatch, with
+0 seconds of added inter-lamp delay: the adapter's one-second look floor applies
+to the pair, as for ordinary paired MQTT output. Publications remain serialized
+through their individual handoff receipts. Corrections are never retried or
+replayed after refusal.
 Scheduler refusals and exceptions emit only `v3-scheduler-refused` and
 `v3-scheduler-error`, at most once per minute per light/code. Actual tick results
 still control retry timing; a deadline refusal does not establish freshness.
