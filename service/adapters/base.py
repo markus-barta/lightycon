@@ -129,6 +129,8 @@ class DispatchResult:
     in order, without payloads. A refused local call is not-sent, even when it
     reports an existing quarantine epoch. accepted also covers local commits;
     a late fenced acceptance has error=deadline-exceeded and no published frame.
+    uncertain requires cancellation and a quarantine epoch; its error is
+    ambiguous-command, syncing or sync-unknown under ordered truth precedence.
     """
     outcome: DispatchOutcome
     cancelled: bool = False
@@ -148,7 +150,8 @@ class DispatchResult:
                 or self.outcome != "accepted" and self.error is None
                 or self.outcome == "accepted" and self.error not in (None, "deadline-exceeded", "internal")
                 or self.outcome == "uncertain" and (
-                    self.error != "ambiguous-command" or not self.cancelled or self.quarantine_epoch is None)
+                    self.error not in ("ambiguous-command", "syncing", "sync-unknown")
+                    or not self.cancelled or self.quarantine_epoch is None)
                 or "uncertain" in self.components and self.outcome != "uncertain"
                 or self.outcome == "not-sent" and any(c != "not-sent" for c in self.components)
                 or self.outcome == "definitely-rejected" and any(
