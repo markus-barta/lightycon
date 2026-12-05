@@ -386,10 +386,9 @@ class WireRegressions(RuntimeCase):
         self.assertEqual(json.loads(raw.split(b"\r\n\r\n")[1]), dict(accepted=True))
 
     def test_durable_header_tracks_actual_library_factory(self):
-        class Durable(v3.api_v3.MemoryLibrary):
-            durable = True
         for durable in (False, True):
-            factory = (lambda directory: Durable(v3.factory_catalogue(farbspiel, self.clock().wall))) if durable else None
+            factory = None if durable else (lambda directory: v3.api_v3.MemoryLibrary(
+                v3.factory_catalogue(farbspiel, self.clock().wall)))
             runtime = self.runtime(library_factory=factory)
             raw = memory_request(farbspiel, types.SimpleNamespace(v3_runtime=runtime), "GET", "/api/status")
             self.assertIn(b"X-Lightycon-Library-Durable: " + str(durable).lower().encode() + b"\r\n", raw)
@@ -567,6 +566,8 @@ class SeamRegressions(RuntimeCase):
         class Pendant(ObservedAdapter):
             def set_on_foreign(self, callback):
                 self.callback = callback
+            def set_on_foreign_summary(self, callback):
+                self.summary_callback = callback
             def capabilities(self, *, at=None):
                 return Capabilities(True, True, False, False, "none", None)
             def tick(self, *, context):
@@ -578,6 +579,8 @@ class SeamRegressions(RuntimeCase):
                 return DispatchResult("accepted")
             def pendant_snapshot(self):
                 return dict(mqtt="connected", lamps=dict(up="on", down="on"), sent=getattr(self, "sent", None))
+            def correct_bare_on(self, lamp, *, context):
+                return DispatchResult("not-sent", error="unsupported")
         def builder(context):
             return Pendant(context.row.public.adapter, context.clock)
         with self.optional("pendant", builder):

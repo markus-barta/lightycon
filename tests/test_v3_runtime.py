@@ -487,11 +487,13 @@ class InertTests(unittest.TestCase):
         self.assertEqual((entry["state"], entry["connection"]["active"], entry["house_enabled"]), ("listed-only", None, False))
         self.assertFalse(any(entry["capabilities"][k] for k in ("on_off", "colour", "effects", "spatial")))
 
-    def test_optional_modules_absent_are_visible_unsupported_without_io(self):
+    def test_deliberately_absent_modules_are_visible_unsupported_without_io(self):
         files = Files()
         self.addCleanup(files.close)
         files.value["lights"] = [light(listed=True), light("area", "hue", index=2), light("sky", "lametric-sky", index=3)]
-        runtime = v3.Runtime(files.config(), producer=farbspiel)
+        with patch.dict(v3.OPTIONAL_ADAPTERS, {"hue": "deliberately_absent_runtime_adapter",
+                                             "lametric-sky": "deliberately_absent_runtime_adapter"}):
+            runtime = v3.Runtime(files.config(), producer=farbspiel)
         self.addCleanup(runtime.close)
         self.assertEqual([entry["state"] for entry in runtime.api.status()["lights"]], ["listed-only", "unsupported", "unsupported"])
         self.assertFalse((files.state / "lights").exists())

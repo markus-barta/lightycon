@@ -5,7 +5,7 @@ snapshots never do I/O. See the pendant recovery profile in adapter-interface.md
 No MQTT return value is described as a physical lamp acknowledgement.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 import ipaddress
@@ -224,6 +224,39 @@ class Capture:
     points: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class ForeignSummary:
+    """Bounded private notification; colour also fences dimmed/opaque commands."""
+    lamp: str
+    state: str | None
+    colour: bool
+    arrived: float
+
+    def __post_init__(self):
+        if (self.lamp not in ("up", "down") or self.state not in (None, "ON", "OFF", "TOGGLE")
+                or type(self.colour) is not bool or not _number(self.arrived, 0, 1e20)):
+            raise AdapterError("bad-request")
+
+
+def _foreign_summary(lamp, suffix, payload, arrived) -> ForeignSummary:
+    # Share v2's state/colour normalization, including its 4096-byte bound and
+    # opaque-command fence. Brightness commands also preserve the person's look.
+    from ..farbspiel import foreign_summary
+    state, colour = foreign_summary(suffix, payload)
+    colour |= suffix not in ("", "state")
+    try:
+        if len(payload) > 4096:
+            raise ValueError()
+        text = payload.decode("utf-8").strip()
+        if text.upper() not in ("ON", "OFF", "TOGGLE"):
+            value = _json(text)
+            if isinstance(value, dict):
+                colour |= any(key.startswith("brightness") for key in value)
+    except Exception:
+        colour = True
+    return ForeignSummary(lamp, state, colour, arrived)
+
+
 class PendantAdapter:
     """One direct pair, one permit, no retries and no transport fallback.
 
@@ -231,7 +264,8 @@ class PendantAdapter:
     performs no credential access, imports Paho lazily, and starts no threads.
     """
     def __init__(self, config, binding, *, clock=None, mqtt_module=None,
-                 recovery_store=None, recovery_profile=None, on_foreign=lambda: None):
+                 recovery_store=None, recovery_profile=None, on_foreign=lambda: None,
+                 on_foreign_summary=lambda summary: None):
         if (not isinstance(config, AdapterConfig) or config.adapter != "pendant"
                 or config.mode != "direct" or config.fallback
                 or not isinstance(binding, PendantBinding)):
@@ -239,6 +273,7 @@ class PendantAdapter:
         self.config, self.clock = config, clock or _clock
         self._binding, self._mqtt_module = binding, mqtt_module
         self._store, self._profile, self._on_foreign = recovery_store, recovery_profile, on_foreign
+        self._on_foreign_summary = on_foreign_summary
         self._lock, self._journal_lock = RLock(), RLock()
         self._lane = Condition()
         self._busy = False
@@ -300,6 +335,13 @@ class PendantAdapter:
         with self._lock:
             self._on_foreign = callback
 
+    def set_on_foreign_summary(self, callback: Callable[[ForeignSummary], None]):
+        """Wire the bounded /set notification alongside zero-argument cancellation."""
+        if not callable(callback):
+            raise AdapterError("bad-request")
+        with self._lock:
+            self._on_foreign_summary = callback
+
     def _event(self, operation, points=()):
         self.events[:] = (self.events + [Capture(self.config.light, operation, self.clock().mono, points)])[-128:]
 
@@ -320,10 +362,16 @@ class PendantAdapter:
         self._owned = False
         self._owned_brightness = None
 
-    def _foreign(self):
+    def _foreign(self, summary: ForeignSummary | None = None):
         with self._lock:
             self._cancel()
             callback = self._on_foreign
+            notify = self._on_foreign_summary
+        if summary is not None:
+            try:
+                notify(summary)
+            except Exception:
+                pass  # a summary consumer cannot suppress existing cancellation
         try:
             callback()  # controller records foreign/none only if running; never sends a look
         except Exception:
@@ -735,7 +783,9 @@ class PendantAdapter:
                     return
                 root = base + "/set"
                 if (topic == root or topic.startswith(root + "/")) and not message.retain:
-                    self._foreign()  # opaque commands cancel too; no speculative warm correction (R4)
+                    arrived = self.clock().mono
+                    summary = _foreign_summary(lamp, topic[len(root):].lstrip("/"), payload, arrived)
+                    self._foreign(summary)  # opaque commands still cancel, without a guessed look
                     return
                 if topic == base and not message.retain:
                     if len(payload) > 4096:

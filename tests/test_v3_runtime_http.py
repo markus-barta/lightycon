@@ -420,7 +420,7 @@ class LoopbackTests(unittest.TestCase):
                 self.wait_for(lambda: runtime.registry.get("strip").adapter.read_layout().status == "ready")
                 code, headers, status = call("GET", "/api/status")
                 self.assertEqual((code, status["contract_version"]), (200, 3))
-                self.assertEqual(headers["X-Lightycon-Library-Durable"], "false")
+                self.assertEqual(headers["X-Lightycon-Library-Durable"], "true")
                 self.assertNotIn("light.reference", json.dumps(status))
                 self.assertNotIn(str(self.files.root), json.dumps(status))
                 self.assertEqual(call("POST", "/api/start", dict(contract_version=3, light="listed"))[::2],

@@ -1,8 +1,8 @@
 """Opt-in, private v3 composition. Importing this module performs no I/O.
 
 No discovery or implicit transport fallback. Credentials are opened only by the
-running service, never by configuration diagnostics. MemoryLibrary is explicitly
-NOT durable; the library_factory seam is the durable-library lane's boundary.
+running service, never by configuration diagnostics. Production uses storage-v3;
+tests may explicitly inject a non-durable library through library_factory.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +26,7 @@ import threading
 import time
 
 from . import api_v3
+from . import library_v3
 from .adapters.base import (AdapterConfig, AdapterError, AdapterSnapshot, Capabilities,
     ColourFrame, ConnectionTruth, DispatchContext, DispatchResult, Effects, Layout,
     Moment, RouteObservation, Sample, connection_truth, revision)
@@ -36,6 +37,7 @@ CONFIG = "FARBSPIEL_V3_CONFIG_FILE"
 STATE = "STATE_DIRECTORY"
 MAX_CONFIG_BYTES = 131072
 LOGGER = logging.getLogger(__name__)
+OPTIONAL_ADAPTERS = {"hue": "hue", "lametric-sky": "lametric_sky", "pendant": "pendant"}
 
 
 def enabled(environ=None):
@@ -251,6 +253,28 @@ def _pendant_options(options):
               and all(_integer(profile[k], 0, 5) for k in integers))
 
 
+def _hue_options(options):
+    keys = {"bridge_id", "bridge_mac", "binding", "recovery_directory"}
+    if not keys.intersection(options):
+        return
+    from .adapters.hue import HueBinding, HueElement
+    _keys(options, keys)
+    _need(isinstance(options["bridge_id"], str)
+          and re.fullmatch(r"[0-9a-f]{16}", options["bridge_id"])
+          and isinstance(options["bridge_mac"], str)
+          and re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", options["bridge_mac"]))
+    compact = options["bridge_mac"].replace(":", "")
+    _need(options["bridge_id"] == compact[:6] + "fffe" + compact[6:])
+    _directory(_path(options["recovery_directory"]))
+    binding = options["binding"]
+    _keys(binding, ("area", "elements", "channels", "strip_order"))
+    _need(all(isinstance(binding[k], list) for k in ("elements", "channels", "strip_order")))
+    for element in binding["elements"]:
+        _keys(element, ("id", "name", "kind", "path_role", "service", "light", "device"))
+    HueBinding(binding["area"], tuple(HueElement(**e) for e in binding["elements"]),
+               tuple(tuple(c) for c in binding["channels"]), tuple(binding["strip_order"]))
+
+
 def load_config(environ=None):
     """Validate the entire private inventory before construction or state writes.
 
@@ -305,7 +329,8 @@ def load_config(environ=None):
                         credential_owner=_controller_owner("hue", bridge.endpoint)))
             options = row.get("options", {})
             _keys(options, (), ("segments", "panels", "verified_canvas", "orientation_confirmed",
-                                "pendant_topics", "pendant_recovery_file", "pendant_recovery_profile"))
+                                "pendant_topics", "pendant_recovery_file", "pendant_recovery_profile",
+                                "bridge_id", "bridge_mac", "binding", "recovery_directory"))
             for flag in ("verified_canvas", "orientation_confirmed"):
                 _need(type(options.get(flag, False)) is bool)
             for key, kind, high in (("segments", "wled", 255), ("panels", "nanoleaf", 65535)):
@@ -317,12 +342,17 @@ def load_config(environ=None):
                   or adapter.adapter == "nanoleaf")
             pendant_keys = {"pendant_topics", "pendant_recovery_file", "pendant_recovery_profile"}
             _need(not set(options) & pendant_keys or adapter.adapter == "pendant")
+            hue_keys = {"bridge_id", "bridge_mac", "binding", "recovery_directory"}
+            _need(not set(options) & hue_keys or adapter.adapter == "hue")
             _pendant_options(options)
+            _hue_options(options)
+            if adapter.adapter == "hue" and options:
+                _need(public.devices[0].value == options["bridge_mac"])
             lights.append(RuntimeLight(public, selected.endpoint, selected.credential, deepcopy(options),
                                        selected.ha_binding, selected.ha_user, routes))
         # A bridge has one authority source, regardless of which area happens
         # to request custody first. Omitted sources share the configured one.
-        sources = {}
+        sources, bridges, identities, members = {}, {}, {}, set()
         for light in lights:
             if light.public.adapter.adapter == "hue":
                 for route in light.routes:
@@ -330,6 +360,16 @@ def load_config(environ=None):
                         owner = light.public.adapter.credential_owner
                         _need(owner not in sources or sources[owner] == route.credential)
                         sources[owner] = route.credential
+                if light.options:
+                    owner = light.public.adapter.credential_owner
+                    identity = (light.options["bridge_id"].lower(), light.options["bridge_mac"])
+                    specification = identity + (light.options["recovery_directory"],)
+                    _need(owner not in bridges or bridges[owner] == specification)
+                    _need(identity[0] not in identities or identities[identity[0]] == owner)
+                    outputs = {(identity[0], e["light"]) for e in light.options["binding"]["elements"]}
+                    _need(not members.intersection(outputs))
+                    members.update(outputs)
+                    bridges[owner], identities[identity[0]] = specification, owner
         # Reuse the public ownership/cardinality validator without constructing
         # a drivable adapter. No light is activated on a partial inventory.
         LightRegistry(tuple(light.public for light in lights), lambda c: InertAdapter(c))
@@ -468,26 +508,42 @@ class Journal:
 
 class CredentialCustody:
     """Service-only authority loading and button-job persistence, never logging."""
-    def __init__(self, source, destination, owner, clock):
+    def __init__(self, source, destination, owner, clock, *, format=None):
         self.source, self.destination, self.owner, self.clock = source, destination, owner, clock
+        self.format = format
         self._lock = threading.Lock()
+
+    def _material(self, material):
+        _need(isinstance(material, bytes) and 1 <= len(material) <= 16384)
+        if self.format == "hue":
+            value = _json(material)
+            _keys(value, ("application_key", "client_key"))
+            _need(isinstance(value["application_key"], str)
+                  and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value["application_key"])
+                  and isinstance(value["client_key"], str)
+                  and re.fullmatch(r"[0-9a-fA-F]{32}", value["client_key"]))
+            material = json.dumps(value, separators=(",", ":")).encode("ascii")
+        else:
+            material = material.rstrip(b"\r\n")
+        _need(1 <= len(material) <= 16384 and all(32 < c < 127 for c in material))
+        return material
 
     def load(self):
         try:
             source = PrivateFile(self.destination) if self.destination.exists() else self.source or PrivateFile(self.destination)
             material = source.read(missing=True)
             if material is not None:
-                material = material.rstrip(b"\r\n")
-                _need(1 <= len(material) <= 16384 and all(32 < c < 127 for c in material))
+                material = self._material(material)
             return material
         except Exception:
             raise AdapterError("not-paired") from None
 
     def __call__(self, owner, material, *, deadline, is_current):
         try:
-            _need(owner == self.owner and isinstance(material, bytes)
-                  and 1 <= len(material) <= 16384 and all(32 < c < 127 for c in material))
+            _need(owner == self.owner)
+            material = self._material(material)
             with self._lock:
+                PrivateFile(self.destination).check(missing=True)
                 _atomic(self.destination, material, deadline=deadline, mono=lambda: self.clock().mono,
                         current=is_current)
             return is_current() is True and self.clock().mono < deadline
@@ -653,6 +709,81 @@ class ConstructionContext:
         adapter.set_on_foreign(self.on_foreign)
 
 
+class HueJobs:
+    """One event reader per bridge; pairing retains the bridge's original job.
+
+    These are the owning module's scheduler methods, not command receipts.
+    The bridge bounds its event socket reads and pairing network/storage work.
+    """
+    def __init__(self, bridge):
+        self.bridge, self.stop = bridge, threading.Event()
+        self.thread = None
+        self.log_after = 0
+        self.guard_due, self.guard_lock = 0, threading.Lock()
+        self.lock, self.connection = threading.Lock(), None
+        transport = bridge._transport
+        self.original_connection = transport._connection
+        def connection(timeout):
+            if threading.current_thread() is self.thread and self.stop.is_set():
+                raise AdapterError("deadline-exceeded")
+            opened = self.original_connection(timeout)
+            if threading.current_thread() is self.thread:
+                with self.lock:
+                    self.connection = opened
+            return opened
+        # Retain the owning transport/parser and every write classification.
+        # Track only this dedicated reader's connection for shutdown. Its
+        # reviewed _request_abort wakes a blocked TLS read with SHUT_RD.
+        transport._connection = connection
+
+    def start(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self._run, name="lightycon-hue-events", daemon=True)
+            self.thread.start()
+
+    def guard(self, context):
+        if not self.guard_lock.acquire(blocking=False):
+            return False
+        try:
+            now = self.bridge.clock().mono
+            if now < self.guard_due:
+                return False
+            self.guard_due = now + 1
+            try:
+                self.bridge._read_areas(context.deadline, fence=context.is_current)
+            finally:
+                for adapter in self.bridge._adapters:
+                    self.bridge._notify_cancellation(adapter)
+            return True
+        finally:
+            self.guard_lock.release()
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                self.bridge.pump_events(limit=1)
+            except Exception:
+                now = time.monotonic()
+                if now >= self.log_after:
+                    LOGGER.warning("v3-scheduler-error")
+                    self.log_after = now + 60
+            self.stop.wait(.1)
+
+    def close(self):
+        self.stop.set()
+        if self.thread is not None:
+            expires = time.monotonic() + 5
+            while self.thread.is_alive() and time.monotonic() < expires:
+                with self.lock:
+                    connection = self.connection
+                if connection is not None:
+                    connection._request_abort()
+                self.thread.join(.02)
+            if self.thread.is_alive():
+                raise AdapterError("deadline-exceeded")
+        self.bridge._transport._connection = self.original_connection
+
+
 class AdapterFactory:
     """Registry of private constructors. Listed-only bypasses every constructor."""
     def __init__(self, runtime):
@@ -661,7 +792,7 @@ class AdapterFactory:
         self.route_adapters = {}
         # Optional modules are admitted only when they supply the common private
         # builder seam. No guessed constructor arguments or memory substitution.
-        for kind, module in (("hue", "hue"), ("lametric-sky", "lametric_sky"), ("pendant", "pendant")):
+        for kind, module in OPTIONAL_ADAPTERS.items():
             name = __package__ + ".adapters." + module
             try:
                 imported = importlib.import_module(name)
@@ -671,7 +802,7 @@ class AdapterFactory:
                 continue
             builder = getattr(imported, "build_runtime_adapter", None)
             if callable(builder):
-                def optional(row, builder=builder):
+                def optional(row, builder=builder, kind=kind):
                     # State is reserved lazily by the helpers. A bare adapter
                     # refusal must not create a light's recovery directory.
                     context = ConstructionContext(row, runtime.clock,
@@ -679,14 +810,60 @@ class AdapterFactory:
                         runtime.connections, runtime.resources.append,
                         lambda generation=None: runtime.foreign(row.public.adapter.light,
                                                                adapter_generation=generation), self)
-                    result = builder(context)
+                    # Owning modules expose either the construction context or
+                    # the stricter row + explicit wiring seam. Bind before the
+                    # call: a TypeError inside a builder must never retry it.
+                    signature = inspect.signature(builder)
+                    try:
+                        signature.bind(row, clock=runtime.clock, on_foreign=context.on_foreign)
+                    except TypeError:
+                        strict = False
+                    else:
+                        strict = True
+                    if kind == "hue" and row.options:
+                        controller = context.controller()
+                        custody = controller.custody
+                        if not custody.destination.exists() and custody.source is not None:
+                            material = custody.load()
+                            if material is not None:
+                                _need(custody(controller.owner, material, deadline=runtime.clock().mono + 3,
+                                              is_current=lambda: not runtime.closing))
+                        # The actual seam keys the bridge by this shared path,
+                        # endpoint, identity and recovery directory, never area.
+                        context = replace(context, row=replace(row, credential=PrivateFile(custody.destination)))
+                    result = (builder(context.row, clock=runtime.clock, on_foreign=context.on_foreign)
+                              if strict else builder(context))
                     try:
                         _need(callable(getattr(result, "set_on_foreign", None))
-                              and callable(getattr(result, "tick", None))
+                              and callable(getattr(result, "close", None))
                               and getattr(result, "clock", None) is context.clock)
-                        inspect.signature(result.tick).bind(context=DispatchContext(0, lambda: False))
+                        tick = getattr(result, "tick", None)
+                        if kind == "pendant" or tick is not None:
+                            _need(callable(tick))
+                            inspect.signature(tick).bind(context=DispatchContext(0, lambda: False))
+                        if kind == "pendant":
+                            native = (("apply_step", (None, 0), dict(programs={}, context=None)),
+                                      ("pendant_snapshot", (), {}),
+                                      ("correct_bare_on", ("up",), dict(context=None)))
+                            for name, args, kwargs in native:
+                                method = getattr(result, name, None)
+                                _need(callable(method))
+                                inspect.signature(method).bind(*args, **kwargs)
+                            notify = getattr(result, "set_on_foreign_summary", None)
+                            _need(callable(notify))
+                            inspect.signature(notify).bind(runtime.pendant_foreign_summary)
+                            notify(runtime.pendant_foreign_summary)
+                        _need(callable(getattr(result, "refresh", None)))
                         context.set_on_foreign(result)
                         self.directory(row)
+                        if kind == "hue" and row.options:
+                            # The seam owns bridge creation. Complete its
+                            # documented constructor store hook before any job
+                            # can mint authority, always with one custody owner.
+                            result.bridge._store = context.controller().custody
+                            owner = row.public.adapter.credential_owner
+                            if owner not in runtime.hue_jobs:
+                                runtime.hue_jobs[owner] = HueJobs(result.bridge)
                     except Exception:
                         close = getattr(result, "close", None)
                         if callable(close):
@@ -707,7 +884,9 @@ class AdapterFactory:
             adapter = builder(row)
         except BindingMismatch:
             # Retain all old evidence; only this light is blocked for review.
+            _need(config.light != "pendant")
             return InertAdapter(config, clock=self.runtime.clock)
+        _need(config.light != "pendant" or type(adapter) is not InertAdapter)
         self.runtime.adapters.append(adapter)
         return adapter
 
@@ -761,7 +940,7 @@ class AdapterFactory:
         return False  # An opaque owning-module ledger needs its own recovery.
 
     def _binding(self, row):
-        return dict(kind=row.public.adapter.adapter, devices=[r.public() for r in row.public.devices],
+        value = dict(kind=row.public.adapter.adapter, devices=[r.public() for r in row.public.devices],
             outputs=sorted(row.public.physical_outputs),
             routes=[dict(route=r.route, endpoint=asdict(r.endpoint) if r.endpoint else None,
                          entities=list(r.ha_binding.entities) if r.ha_binding else None,
@@ -769,6 +948,10 @@ class AdapterFactory:
             segments=row.options.get("segments", [0]) if row.public.adapter.adapter == "wled" else None,
             panels=row.options.get("panels", []) if row.public.adapter.adapter == "nanoleaf" else None,
             topics=row.options.get("pendant_topics"))
+        for key in ("bridge_id", "bridge_mac", "binding", "recovery_directory", "pendant_recovery_file"):
+            if key in row.options:
+                value[key] = row.options[key]
+        return value
 
     def _legacy_route(self, row, stored):
         for route in row.routes:
@@ -855,7 +1038,7 @@ class AdapterFactory:
                 if light.public.adapter.credential_owner == owner for r in light.routes
                 if r.route == "direct" and r.credential), None)
             return ControllerResources(owner, CredentialCustody(source, directory / "authority",
-                                                               owner, self.runtime.clock))
+                                                               owner, self.runtime.clock, format="hue"))
         return self.runtime.connections.controller("hue", route.endpoint, create)
 
     def route_adapter(self, row, route):
@@ -982,6 +1165,11 @@ class Scheduler:
             candidates.insert(0, "guard")
         if callable(getattr(adapter, "poll_events", None)):
             candidates.append("events")
+        if lid in getattr(self.runtime, "hue_lights", ()):
+            candidates.append("pairing")
+            job = self.runtime.hue_jobs[adapter.config.credential_owner]
+            if now >= job.guard_due:
+                candidates.insert(0, "hue-guard")
         eligible = []
         for surface in candidates:
             floor = 5 if surface in ("health", "current", "reconcile") else 0
@@ -1014,6 +1202,15 @@ class Scheduler:
                     result = adapter.tick() if legacy_tick else adapter.tick(context=context)
                 elif surface == "guard":
                     result = adapter.refresh_guard(context=context)
+                elif surface == "pairing":
+                    # poll_pairing owns its FIRST-202 thirty-second job. Its
+                    # bool is scheduler progress, never a dispatch receipt.
+                    adapter.bridge.poll_pairing()
+                    self.due[(lid, surface)] = now + 2
+                    result = None
+                elif surface == "hue-guard":
+                    self.runtime.hue_jobs[adapter.config.credential_owner].guard(context)
+                    result = None  # native read progress, not a command receipt
                 elif surface == "events":
                     # The HA worker owns the closed, filtered subscription and
                     # its reconnect/initial-snapshot validation. No raw event is
@@ -1033,12 +1230,13 @@ class Scheduler:
                     result = DispatchResult("accepted")
                 else:
                     result = adapter.refresh(surface, context=context)
-                if not isinstance(result, DispatchResult) and not (legacy_tick and surface == "tick" and result is None):
+                if not isinstance(result, DispatchResult) and not (result is None and (
+                        surface in ("pairing", "hue-guard") or legacy_tick and surface == "tick")):
                     raise AdapterError("internal")
                 if result is not None and result.error is not None:
                     self._note(lid, "v3-scheduler-refused", now)
                 if result is None or result.error != "deadline-exceeded":
-                    period = 1 if surface in ("guard", "tick", "events") else 5 if surface == "reconcile" else 300 if surface in ("layout", "effect-list") else 10
+                    period = 2 if surface == "pairing" else 1 if surface in ("guard", "hue-guard", "tick", "events") else 5 if surface == "reconcile" else 300 if surface in ("layout", "effect-list") else 10
                     self.due[(lid, surface)] = now + period
             self.runtime.inspect(lid)
             if not self.stop_event.is_set():
@@ -1085,14 +1283,68 @@ class Scheduler:
 
 
 class RuntimeAPI(api_v3.APIv3):
+    def _expire_timers(self):
+        at = self.clock()
+        for lid, playback in self.playbacks.items():
+            if playback["running"] and playback["ends_at"] is not None and at.wall >= playback["ends_at"]:
+                look = playback["settings"]["end"]
+                prefs = self._playback(lid, at)
+                self.clear(lid, at, "timer", look)
+                # Local intent only. Persistence callbacks never perform I/O;
+                # the engine rechecks generation and guards before this look.
+                self.intents[lid] = dict(generation=self.generations[lid], timer_look=look,
+                    colour=deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]))
+
+    def _runtime_capture(self):
+        self._expire_timers()
+        value = super()._runtime_capture()
+        # Controller times stay high resolution internally; durable v3 state
+        # uses the same four-decimal timestamp precision as public status.
+        for playback in value.values():
+            if playback["last_end"] is not None:
+                playback["last_end"]["at"] = round(playback["last_end"]["at"], 4)
+        return value
+
+    def _library_effects(self, *args, **kwargs):
+        # This also runs on transaction shadows, whose playback/intent tables
+        # are detached. A due timer wins over a library selection repair.
+        self._expire_timers()
+        return super()._library_effects(*args, **kwargs)
+
     def _playback(self, light, at):
         value = super()._playback(light, at)
         adapter = self.registry.get(light).adapter
         if light == "pendant" and callable(getattr(adapter, "pendant_snapshot", None)):
             observed = adapter.pendant_snapshot()
             value.update(lamps=deepcopy(observed["lamps"]), mqtt=observed["mqtt"])
-            value["now"]["sent"] = deepcopy(observed["sent"])
+            # A private library plan may clear the controller's receipt before
+            # its adapter-local cancellation is published. Do not resurrect
+            # that old receipt in the candidate projection.
+            value["now"]["sent"] = deepcopy(observed["sent"]) if value["now"]["sent"] is not None else None
         return value
+
+
+class LibraryPreview:
+    """Read-only startup projection, without rebinding the durable writer."""
+    maintenance_enabled = False
+    repair_pending = False
+
+    def __init__(self, library):
+        self.library = library
+
+    def __getattr__(self, name):
+        return getattr(self.library, name)
+
+    def bind(self, **kwargs):
+        pass
+
+
+@dataclass
+class PendantForeign:
+    generation: int
+    adapter_generation: int
+    due: float
+    lamps: dict = field(default_factory=dict)
 
 
 class Runtime:
@@ -1106,17 +1358,16 @@ class Runtime:
         self.receipt = threading.local()
         self.engine, self.next_frame, self.adapter_generations = {}, {}, {}
         self.owned_generations = {}
+        self.pendant_foreign = None
         self.shutdown_errors = 0
+        self.hue_jobs, self.hue_lights = {}, set()
+        self.scheduler, self.library = None, None
         self.library_durable = False
-        self.library_factory = library_factory or (lambda state_dir: api_v3.MemoryLibrary(
-            factory_catalogue(producer, clock().wall)))
-        self.library = self.library_factory(config.state_dir)
-        self.library_durable = getattr(self.library, "durable", False) is True
-        # Reserve full wrappers before journals, transports or threads exist.
         configs = tuple(row.public for row in config.lights)
-        preview = LightRegistry(configs, lambda c: InertAdapter(c, clock=clock))
-        api_v3.APIv3(preview, self.library, clock=clock, allowed_hosts=allowed_hosts)
-        self.scheduler = None
+        self.library_factory = library_factory or (lambda state_dir: library_v3.Library(
+            library_v3.SnapshotStore(state_dir), lambda at: factory_catalogue(producer, at),
+            configs=[c.adapter for c in configs], clock=lambda: clock().wall,
+            monotonic=lambda: clock().mono, log=LOGGER.warning))
         try:
             # Single service owner, including different per-light journal sets.
             lock_path = config.state_dir / "runtime.lock"
@@ -1127,13 +1378,27 @@ class Runtime:
                   and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _sweep_pending(config.state_dir)
+            self.library = self.library_factory(config.state_dir)
+            self.library_durable = (isinstance(self.library, library_v3.Library)
+                                    or getattr(self.library, "durable", False) is True)
+            # Reserve wrappers before adapter journals/transports/threads. The
+            # projection cannot start maintenance or adopt the writer's lock.
+            preview = LightRegistry(configs, lambda c: InertAdapter(c, clock=clock))
+            projection = api_v3.APIv3(preview, LibraryPreview(self.library), clock=clock,
+                                      allowed_hosts=allowed_hosts, layouts=library_v3.Layouts())
+            projection.close()
             factory = AdapterFactory(self)
             _need(all(row.public.adapter.listed_only or row.public.adapter.adapter != "pendant"
                       or row.public.adapter.mode == "home-assistant" or "pendant" in factory.builders
                       for row in config.lights))
             rows = {row.public.adapter.light: row for row in config.lights}
             self.registry = LightRegistry(configs, lambda c: factory.build(rows[c.light]))
-            self.api = RuntimeAPI(self.registry, self.library, clock=clock, allowed_hosts=allowed_hosts)
+            pendant = self.registry.get("pendant")
+            _need(pendant.config.adapter.listed_only or type(pendant.adapter) is not InertAdapter)
+            self.hue_lights = {entry.config.adapter.light for entry in self.registry
+                               if entry.config.adapter.credential_owner in self.hue_jobs}
+            self.api = RuntimeAPI(self.registry, self.library, clock=clock, allowed_hosts=allowed_hosts,
+                                  layouts=library_v3.Layouts())
             self.adapter_generations = {entry.config.adapter.light: entry.adapter.snapshot().generation
                                         for entry in self.registry}
             self.scheduler = Scheduler(self, workers=workers)
@@ -1142,6 +1407,8 @@ class Runtime:
             raise ConfigurationError() from None
 
     def start(self):
+        for job in self.hue_jobs.values():
+            job.start()
         self.scheduler.start()
 
     def journal_context(self):
@@ -1157,6 +1424,90 @@ class Runtime:
             if adapter_generation is not None and (not owned or owned[1] != adapter_generation):
                 return
             self.events.put((light, owned[0] if owned else self.api.generations[light]))
+
+    def pendant_foreign_summary(self, summary):
+        """Coalesce at most two lamps, outside the adapter's snapshot lock.
+
+        Like v2, only an interrupted run opens an ON-correction window. Idle
+        commands can extend that window but cannot create one. No OFF is queued.
+        """
+        from .adapters.pendant import ForeignSummary
+        if not isinstance(summary, ForeignSummary) or self.api is None or self.closing:
+            return
+        with self.api.lock:
+            if self.closing:
+                return
+            lid = "pendant"
+            adapter = self.registry.get(lid).adapter
+            generation = self.api.generations[lid]
+            observed = adapter.snapshot().generation
+            pending = self.pendant_foreign
+            # This /set has just cancelled one adapter generation. Any other
+            # intervening cancellation (offline, uncertainty, control) fences it.
+            if (pending is not None and (pending.generation != generation
+                    or pending.adapter_generation + 1 != observed)):
+                pending = self.pendant_foreign = None
+            if self.api.playbacks[lid]["running"]:
+                self.api.house.ended(lid, generation, "foreign")
+                self.api.clear(lid, self.clock(), "foreign", "none", detach=False)
+                self.engine.pop(lid, None)
+                self.owned_generations.pop(lid, None)
+                pending = self.pendant_foreign = PendantForeign(
+                    self.api.generations[lid], adapter.snapshot().generation, summary.arrived + .7)
+            if pending is None:
+                return
+            lamp = pending.lamps.setdefault(summary.lamp, dict(state=None, colour=False))
+            state = summary.state
+            if state == "TOGGLE":
+                state = "ON" if lamp["state"] == "OFF" else "OFF"
+            if state is not None:
+                lamp["state"] = state
+            lamp["colour"] |= summary.colour
+            pending.adapter_generation = adapter.snapshot().generation
+            pending.due = max(pending.due, summary.arrived + .7)
+
+    def _correct_pendant_foreign(self, adapter, at):
+        # Called under the API lock and the existing controller permit. The
+        # adapter retains its normal journal, look floor, deadline and recovery
+        # gates; every correction is consumed once, with no replay on failure.
+        pending = self.pendant_foreign
+        if pending is None:
+            return
+        lid = "pendant"
+        if (self.api.generations[lid] != pending.generation
+                or adapter.snapshot().generation != pending.adapter_generation
+                or self.api.playbacks[lid]["running"] or adapter.truth(at=at).state != "ready"):
+            self.pendant_foreign = None
+            return
+        if at.mono < pending.due:
+            return
+        eligible = [lamp for lamp, summary in pending.lamps.items()
+                    if summary["state"] == "ON" and not summary["colour"]]
+        if not eligible:
+            self.pendant_foreign = None
+            return
+        lamp = eligible[0]
+        pending.lamps.pop(lamp)
+        generation = pending.adapter_generation
+        def correct(context):
+            fence = DispatchContext(context.deadline, lambda: not self.closing
+                and context.is_current() and adapter.snapshot().generation == generation)
+            return adapter.correct_bare_on(lamp, context=fence)
+        try:
+            self.api.preflight(lid, at=at)
+            self.api.dispatch(lid, correct)
+        except AdapterError:
+            self.pendant_foreign = None
+            return
+        except Exception:
+            self.pendant_foreign = None
+            raise  # scheduler keeps its fixed diagnostic; no sibling look survives
+        if self.pendant_foreign is pending and pending.adapter_generation == generation:
+            if len(eligible) > 1:
+                # Per-lamp calls share the adapter's one-second look floor.
+                pending.due = max(pending.due, self.clock().mono + 1)
+            else:
+                self.pendant_foreign = None
 
     def process_events(self):
         while not self.events.empty():
@@ -1183,8 +1534,16 @@ class Runtime:
             if self.api.playbacks[lid]["running"]:
                 truth = adapter.truth(at=self.clock())
                 if snapshot.quarantine or truth.state != "ready":
-                    self.api.fail_playback(lid, truth.connection["blocked"] or "device-unreachable")
-                    self.engine.pop(lid, None)
+                    # V2 pauses a healthy owned pendant run across connectivity
+                    # loss. Its adapter fences queued work and drops receipts;
+                    # recovery paints the current phase as a new first frame.
+                    paused = (lid == "pendant" and adapter.config.mode == "direct"
+                              and not snapshot.quarantine and truth.state in ("mqtt-disconnected", "offline"))
+                    if paused:
+                        self.next_frame[lid] = 0
+                    else:
+                        self.api.fail_playback(lid, truth.connection["blocked"] or "device-unreachable")
+                        self.engine.pop(lid, None)
         # Do NOT use ReconciliationSnapshot.qualifies(): A7 relaxation is not
         # proof-based. The adapter's atomically cleared snapshot is authoritative.
 
@@ -1245,6 +1604,8 @@ class Runtime:
                     self.engine[lid] = deepcopy(api.intents.pop(lid))
                     self.next_frame[lid] = 0
                 at, p = self.clock(), api.playbacks[lid]
+                if lid == "pendant":
+                    self._correct_pendant_foreign(adapter, at)
                 if p["running"] and p["ends_at"] is not None and at.wall >= p["ends_at"]:
                     look = p["settings"]["end"]
                     prefs = api._playback(lid, at)
@@ -1259,11 +1620,25 @@ class Runtime:
                         pass  # timer ended; no old look is retried or replayed
                     return
                 intent = self.engine.get(lid)
+                if intent and "timer_look" in intent:
+                    self.engine.pop(lid, None)
+                    if intent["generation"] == api.generations[lid]:
+                        try:
+                            api.preflight(lid, stop=True, at=at)
+                            api.dispatch(lid, lambda context: adapter.set_power(intent["timer_look"] == "default",
+                                stop=True, colour=intent["colour"] if intent["timer_look"] == "default" else None,
+                                context=context))
+                        except AdapterError:
+                            pass  # no retry/replay of an expired or refused timer look
+                    return
                 if (not p["running"] or p.get("playing") == "effect" or not intent
                         or intent["generation"] != api.generations[lid]):
                     self.engine.pop(lid, None)
                     return
                 if at.mono < self.next_frame.get(lid, 0):
+                    return
+                if (lid == "pendant" and adapter.config.mode == "direct" and not adapter.snapshot().quarantine
+                        and adapter.truth(at=at).state in ("mqtt-disconnected", "offline")):
                     return
                 try:
                     api.preflight(lid, scene=p["settings"]["program"], at=at)
@@ -1275,7 +1650,11 @@ class Runtime:
                             settings, phase, programs=programs, context=context))
                     else:
                         frame = self._samples(lid, intent, at)
-                        result = api.dispatch(lid, lambda context: adapter.apply_colours(frame, context=context))
+                        options = {}
+                        if "start" in inspect.signature(adapter.apply_colours).parameters:
+                            owned = self.owned_generations.get(lid)
+                            options["start"] = not owned or owned[0] != api.generations[lid]
+                        result = api.dispatch(lid, lambda context: adapter.apply_colours(frame, context=context, **options))
                         if result.frame is None:
                             raise AdapterError("internal")
                     self.owned_generations[lid] = (api.generations[lid], adapter.snapshot().generation)
@@ -1360,8 +1739,14 @@ class Runtime:
                         else:
                             entry.adapter.cancel()
                 self.engine.clear()
+                self.pendant_foreign = None
         if self.scheduler:
             self.scheduler.close()
+        for job in self.hue_jobs.values():
+            try:
+                job.close()
+            except Exception:
+                self.shutdown_errors += 1
         with self.requests:
             self.requests.wait_for(lambda: self.active_requests == 0)
         for adapter in self.adapters:
@@ -1371,6 +1756,8 @@ class Runtime:
                     close()
                 except Exception:
                     self.shutdown_errors += 1  # previous crash marker remains authoritative
+        if self.api is not None:
+            self.api.close()
         library_close = getattr(self.library, "close", None)
         if callable(library_close):
             try:

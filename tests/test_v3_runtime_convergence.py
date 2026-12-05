@@ -1,0 +1,667 @@
+"""Merged owning-module seams over isolated stores and existing device fakes."""
+
+from copy import deepcopy
+from dataclasses import asdict
+import inspect
+import json
+import time
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from service import farbspiel, library_v3, v3_runtime as v3
+from service.adapters import hue, pendant
+from service.adapters.base import DispatchContext
+from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake
+from test_adapter_pendant import Fixture, Receipt, profile
+from test_v3_runtime import Clock, Files, light
+from test_v3_runtime_http import memory_request
+from test_v3_runtime_r6 import ModuleAdapter
+
+
+class RuntimeConvergence(unittest.TestCase):
+    def setUp(self):
+        self.files, self.clock = Files(), Clock()
+        # The real private recovery file uses the OS monotonic origin. Keep
+        # deterministic advances while preserving that production time basis.
+        self.clock.now = time.monotonic()
+        self.counter = 0
+        self.addCleanup(self.files.close)
+
+    def runtime(self, **kwargs):
+        runtime = v3.Runtime(self.files.config(), producer=farbspiel, clock=self.clock, **kwargs)
+        self.addCleanup(runtime.close)
+        return runtime
+
+    def post(self, runtime, path, **value):
+        self.counter += 1
+        raw = memory_request(farbspiel, SimpleNamespace(v3_runtime=runtime), "POST", path,
+                             dict(contract_version=3, **value), operation=self.counter)
+        head, body = raw.split(b"\r\n\r\n", 1)
+        return int(head.split()[1]), json.loads(body)
+
+    def pendant_runtime(self):
+        f = Fixture(self, clock=self.clock)
+        recovery = self.files.root / "pendant-recovery.json"
+        recovery.write_text("{}")
+        recovery.chmod(0o600)
+        self.files.value["lights"] = [light()]
+        self.files.value["lights"][0].update(credential_file=str(f.authority), options=dict(
+            pendant_topics=list(f.binding.topics), pendant_recovery_file=str(recovery),
+            pendant_recovery_profile=asdict(profile())))
+        with patch.object(pendant, "build_runtime_adapter", wraps=pendant.build_runtime_adapter) as builder:
+            runtime = self.runtime()
+            self.assertEqual(builder.call_count, 1)
+            self.assertIs(builder.call_args.kwargs["clock"], self.clock)
+            self.assertTrue(callable(builder.call_args.kwargs["on_foreign"]))
+        adapter = runtime.registry.get("pendant").adapter
+        self.assertIs(type(adapter), pendant.PendantAdapter)
+        self.assertIs(adapter.clock, self.clock)
+        class Marker:
+            @property
+            def value(inner):
+                return json.loads(recovery.read_text())
+        f.mqtt.store = Marker()
+        adapter._mqtt_module = f.mqtt
+        self.assertEqual(f.mqtt.clients, [])  # construction cannot connect
+        runtime.scheduler.work("pendant")  # actual tick(context) starts health
+        self.assertEqual(runtime.scheduler.errors, 0)
+        self.assertEqual(adapter.truth().state, "ready")
+        return runtime, adapter, f.mqtt
+
+    def test_default_library_commits_and_restores_all_configured_lights_idle(self):
+        runtime = self.runtime()
+        self.assertIs(type(runtime.library), library_v3.Library)
+        self.assertEqual(set(runtime.library.configs), {"pendant", "strip"})
+        self.assertIs(runtime.library.lock, runtime.api.lock)
+        self.assertEqual(runtime.library.capture, runtime.api._runtime_capture)
+        self.assertTrue(runtime.library_durable)
+        self.assertEqual(runtime.library.store.state_dir, str(self.files.state))
+        self.assertFalse((self.files.state / "settings.json").exists())
+        code, result = self.post(runtime, "/api/scenes/hide", id="rainbow", expect=0)
+        self.assertEqual(code, 200, result.get("error"))
+        self.assertEqual(result["library_revision"], 1)
+        self.assertEqual(self.post(runtime, "/api/settings", light="strip", brightness=31)[0], 200)
+        runtime.close()
+        self.assertFalse(runtime.api._maintenance_thread.is_alive())
+        snapshot = json.loads((self.files.state / "settings.json").read_text())
+        self.assertEqual(snapshot["storage_version"], 3)
+        self.assertEqual(snapshot["light_states"]["strip"]["settings"]["brightness"], 31)
+        runtime = self.runtime()
+        self.assertEqual(runtime.library.view()["library_revision"], 1)
+        self.assertEqual(runtime.api.playbacks["strip"]["settings"]["brightness"], 31)
+        self.assertTrue(any(p["id"] == "rainbow" for p in runtime.library.view()["hidden_programs"]))
+        self.assertTrue(all(not p["running"] and p["now"]["sent"] is None for p in runtime.api.playbacks.values()))
+        raw = memory_request(farbspiel, SimpleNamespace(v3_runtime=runtime), "GET", "/api/status")
+        self.assertIn(b"X-Lightycon-Library-Durable: true\r\n", raw)
+
+    def test_fractional_foreign_and_shutdown_end_times_remain_durable(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.clock.advance(.123456789)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        mqtt.clients[-1].message(adapter._binding.topics[0] + "/set", b"OFF")
+        runtime.process_events()
+        public = runtime.api.status()["last_end"]
+        runtime.close()
+        snapshot = json.loads((self.files.state / "settings.json").read_text())
+        self.assertEqual(snapshot["last_end"], public)
+        self.assertFalse(runtime.library.failure_streak)
+
+    def test_due_timer_is_captured_before_library_repair_without_io_and_look_is_fenced(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/settings", duration=1, end="off")[0], 200)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        before = len(mqtt.clients[-1].calls)
+        self.clock.advance(60)
+        with runtime.api.lock:
+            captured = runtime.api._runtime_capture()
+        self.assertEqual(captured["pendant"]["last_end"]["reason"], "timer")
+        self.assertFalse(captured["pendant"]["running"])
+        self.assertEqual(len(mqtt.clients[-1].calls), before)
+        self.assertTrue(runtime.library.save_background()[0])
+        self.assertEqual(self.post(runtime, "/api/scenes/hide", id="rainbow", expect=0)[0], 200)
+        self.assertEqual(runtime.api.status()["last_end"]["reason"], "timer")
+        snapshot = json.loads((self.files.state / "settings.json").read_text())
+        self.assertEqual(snapshot["last_end"]["reason"], "timer")
+        # The selection repair invalidates any queued old timer look.
+        runtime.paint("pendant")
+        self.assertEqual(len(mqtt.clients[-1].calls), before)
+
+    def test_native_pendant_library_stop_does_not_project_an_old_adapter_receipt(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        self.assertIsNotNone(adapter.pendant_snapshot()["sent"])
+        before = len(mqtt.clients[-1].calls)
+        code, result = self.post(runtime, "/api/scenes/hide", id="rainbow", expect=0)
+        self.assertEqual(code, 200)
+        self.assertFalse(result["running"])
+        self.assertIsNone(result["now"]["sent"])
+        self.assertEqual(result, runtime.api.status())
+        self.assertEqual(len(mqtt.clients[-1].calls), before)
+
+    def test_explicit_memory_library_is_non_durable_and_preview_does_not_bind_it(self):
+        library = v3.api_v3.MemoryLibrary(v3.factory_catalogue(farbspiel, self.clock().wall))
+        with patch.object(library, "bind", wraps=library.bind) as bind:
+            runtime = self.runtime(library_factory=lambda directory: library)
+        self.assertEqual(bind.call_count, 1)
+        self.assertFalse(runtime.library_durable)
+        raw = memory_request(farbspiel, SimpleNamespace(v3_runtime=runtime), "GET", "/api/status")
+        self.assertIn(b"X-Lightycon-Library-Durable: false\r\n", raw)
+
+    def test_real_pendant_native_payloads_intervals_and_still_generation(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/settings", offset=117, transition=43,
+                                   direction="reverse", plays="pingpong")[0], 200)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        intent = deepcopy(runtime.api.intents["pendant"])
+        settings = runtime.api.play_settings("pendant")
+        programs = {settings.program: intent["recipe"]}
+        expected = farbspiel.step_payloads(asdict(settings), 0, programs)
+        runtime.paint("pendant")
+        self.assertEqual([body for topic, body, _ in mqtt.clients[-1].calls], list(expected.values()))
+        self.assertEqual(runtime.next_frame["pendant"], self.clock().mono + max(1, farbspiel.step_delay(asdict(settings), 0, programs)))
+        status = runtime.api.status()
+        self.assertEqual(status["now"]["sent"], adapter.pendant_snapshot()["sent"])
+        self.assertEqual(status["lights"][0]["playback"]["now"]["sent"], status["now"]["sent"])
+        self.assertEqual(status["lamps"], adapter.pendant_snapshot()["lamps"])
+        before = len(mqtt.clients[-1].calls)
+        runtime.paint("pendant")
+        self.assertEqual(len(mqtt.clients[-1].calls), before)
+        self.clock.advance(1)
+        self.assertEqual(self.post(runtime, "/api/settings", program="relax")[0], 200)
+        runtime.paint("pendant")
+        self.assertEqual(runtime.next_frame["pendant"], float("inf"))
+        before = len(mqtt.clients[-1].calls)
+        self.clock.advance(1)
+        runtime.paint("pendant")
+        self.assertEqual(len(mqtt.clients[-1].calls), before)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        self.assertEqual(len(mqtt.clients[-1].calls), before + 2)
+
+    def test_real_pendant_pauses_disconnect_and_offline_then_repaints_without_foreign_end(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        before = len(client.calls)
+        client.lose()
+        runtime.inspect("pendant")
+        runtime.paint("pendant")
+        self.assertTrue(runtime.api.playbacks["pendant"]["running"])
+        self.assertIsNone(runtime.api.playbacks["pendant"]["last_end"])
+        self.assertEqual(len(client.calls), before)
+        self.assertIsNone(runtime.api.status()["now"]["sent"])
+        self.clock.advance(1)
+        client.connect()
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 2)
+        self.assertTrue(all(p["state"] == "ON" for _, p, _ in client.calls[-2:]))
+        client.message(adapter._binding.topics[0] + "/availability", b"offline")
+        runtime.inspect("pendant")
+        runtime.paint("pendant")
+        self.assertTrue(runtime.api.playbacks["pendant"]["running"])
+        self.assertEqual(len(client.calls), before + 2)
+        client.message(adapter._binding.topics[0] + "/availability", b"online")
+        self.clock.advance(5)
+        self.assertIsNone(adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True)).error)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 4)
+
+    def test_real_pendant_foreign_and_uncertainty_never_send_compensating_off_or_replay(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        before = len(client.calls)
+        client.message(adapter._binding.topics[0] + "/set", b"OFF")
+        runtime.process_events()
+        self.clock.advance(2)
+        runtime.paint("pendant")
+        playback = runtime.api.playbacks["pendant"]
+        self.assertEqual(playback["last_end"]["reason"], "foreign")
+        self.assertEqual(playback["last_end"]["look"], "none")
+        self.assertEqual(len(client.calls), before)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        receipt = Receipt(published=False)
+        def expire():
+            receipt.hook = lambda: None
+            self.clock.advance(3)
+        receipt.hook = expire
+        client.script = [receipt]
+        runtime.paint("pendant")
+        self.assertIsNotNone(adapter.snapshot().quarantine)
+        self.assertFalse(playback["running"])
+        before = len(client.calls)
+        self.clock.advance(100)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before)
+        self.assertIsNone(runtime.api.status()["now"]["sent"])
+
+    def test_real_pendant_bare_on_debounces_last_arrival_and_corrects_only_named_lamp(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        before = len(client.calls)
+        client.message(adapter._binding.topics[0] + "/set", b"ON")
+        playback = runtime.api.playbacks["pendant"]
+        self.assertFalse(playback["running"])
+        self.assertEqual(playback["last_end"]["reason"], "foreign")
+        self.assertEqual(playback["last_end"]["look"], "none")
+        self.clock.advance(.6)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before)
+        client.message(adapter._binding.topics[1] + "/set/state", b"OFF")
+        self.clock.advance(.69)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before)
+        self.clock.advance(.02)
+        runtime.paint("pendant")
+        self.assertEqual(client.calls[before:], [(adapter._binding.topics[0] + "/set",
+            dict(color_temp=427, transition=2), dict(qos=0, retain=False))])
+        self.assertIsNone(runtime.api.status()["now"]["sent"])
+        self.clock.advance(5)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 1)
+        self.assertIsNone(runtime.pendant_foreign)
+
+    def test_real_pendant_coloured_or_dimmed_on_is_never_corrected_even_after_bare_on(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        client = mqtt.clients[-1]
+        cases = [("", dict(state="ON", **{key: 1})) for key in farbspiel.COLOUR_KEYS]
+        cases += [("", dict(state="ON", brightness=40)),
+                  ("", dict(state="ON", brightness=0)),
+                  ("", dict(state="ON", brightness_percent=30)),
+                  ("/brightness", b"40"), ("/brightness_move", b"10"),
+                  ("/color_temp", b"350"), ("/unknown", b"ON"),
+                  ("", b"{invalid"), ("", b"x" * 100000)]
+        for suffix, value in cases:
+            with self.subTest(suffix=suffix, value=value if isinstance(value, dict) else "bounded-input"):
+                self.clock.advance(1.1)
+                if self.clock().mono - adapter._last_refresh >= 5:
+                    result = adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
+                    self.assertIsNone(result.error)
+                self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                runtime.paint("pendant")
+                before = len(client.calls)
+                client.message(adapter._binding.topics[0] + "/set" + suffix, value)
+                client.message(adapter._binding.topics[0] + "/set/state", b"ON")
+                runtime.process_events()
+                self.clock.advance(.71)
+                runtime.paint("pendant")
+                self.assertEqual(len(client.calls), before)
+                self.assertFalse(runtime.api.playbacks["pendant"]["running"])
+                self.assertIsNone(runtime.pendant_foreign)
+
+    def test_real_pendant_coalesces_two_lamps_last_state_toggle_and_existing_look_floor(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        before = len(client.calls)
+        for index in range(100):
+            client.message(adapter._binding.topics[index % 2] + "/set/state", b"OFF")
+        client.message(adapter._binding.topics[0] + "/set/state", b"TOGGLE")
+        client.message(adapter._binding.topics[1] + "/set/state", b"ON")
+        self.assertEqual(set(runtime.pendant_foreign.lamps), {"up", "down"})
+        self.assertEqual(len(runtime.pendant_foreign.lamps), 2)
+        runtime.process_events()
+        self.clock.advance(.71)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 1)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 1)
+        self.clock.advance(1)
+        runtime.paint("pendant")
+        self.assertEqual(client.calls[before:], [(topic + "/set", dict(color_temp=427, transition=2),
+            dict(qos=0, retain=False)) for topic in adapter._binding.topics])
+        self.assertIsNone(runtime.pendant_foreign)
+
+    def test_real_pendant_idle_or_retained_on_cannot_open_a_correction_window(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        client = mqtt.clients[-1]
+        client.message(adapter._binding.topics[0] + "/set", b"ON")
+        self.clock.advance(1)
+        runtime.process_events()
+        runtime.paint("pendant")
+        self.assertEqual(client.calls, [])
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        before = len(client.calls)
+        client.message(adapter._binding.topics[0] + "/set", b"ON", retain=True)
+        self.clock.advance(.71)
+        runtime.process_events()
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before)
+        self.assertTrue(runtime.api.playbacks["pendant"]["running"])
+        self.assertIsNone(runtime.pendant_foreign)
+
+    def test_real_pendant_colour_summary_is_per_lamp_and_shutdown_discards_pending_on(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        before = len(client.calls)
+        client.message(adapter._binding.topics[0] + "/set", b"ON")
+        client.message(adapter._binding.topics[1] + "/set", dict(state="ON", color_temp=350))
+        client.message(adapter._binding.topics[1] + "/set", b"ON")
+        runtime.process_events()
+        self.clock.advance(.71)
+        runtime.paint("pendant")
+        self.assertEqual(client.calls[before:], [(adapter._binding.topics[0] + "/set",
+            dict(color_temp=427, transition=2), dict(qos=0, retain=False))])
+        self.clock.advance(1.1)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client.message(adapter._binding.topics[1] + "/set", b"ON")
+        self.assertIsNotNone(runtime.pendant_foreign)
+        before = len(client.calls)
+        runtime.close()
+        self.clock.advance(5)
+        runtime.paint("pendant")
+        self.assertIsNone(runtime.pendant_foreign)
+        self.assertEqual(len(client.calls), before)
+
+    def test_real_pendant_new_start_cancel_and_disconnect_fence_pending_correction(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        client = mqtt.clients[-1]
+        for action in ("start", "cancel", "disconnect"):
+            with self.subTest(action=action):
+                self.clock.advance(1.1)
+                self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                runtime.paint("pendant")
+                client.message(adapter._binding.topics[0] + "/set", b"ON")
+                runtime.process_events()
+                if action == "start":
+                    self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                    runtime.paint("pendant")
+                elif action == "cancel":
+                    adapter.cancel()
+                else:
+                    client.lose()
+                    client.connect()
+                before = len(client.calls)
+                self.clock.advance(.71)
+                runtime.paint("pendant")
+                self.assertEqual(len(client.calls), before)
+                self.assertIsNone(runtime.pendant_foreign)
+
+    def test_real_pendant_coloured_command_racing_correction_admission_fences_dispatch(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        client.message(adapter._binding.topics[0] + "/set", b"ON")
+        runtime.process_events()
+        before = len(client.calls)
+        self.clock.advance(.71)
+        original = adapter.correct_bare_on
+        def race(lamp, *, context):
+            client.message(adapter._binding.topics[0] + "/set", dict(state="ON", brightness=40))
+            return original(lamp, context=context)
+        with patch.object(adapter, "correct_bare_on", side_effect=race):
+            runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before)
+        self.assertIsNone(runtime.pendant_foreign)
+
+    def test_real_pendant_uncertain_correction_and_shutdown_never_replay(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        client.message(adapter._binding.topics[0] + "/set", b"ON")
+        runtime.process_events()
+        self.clock.advance(.71)
+        receipt = Receipt(published=False)
+        def expire():
+            receipt.hook = lambda: None
+            self.clock.advance(3)
+        receipt.hook = expire
+        client.script = [receipt]
+        before = len(client.calls)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 1)
+        self.assertEqual(client.calls[-1][1], dict(color_temp=427, transition=2))
+        self.assertIsNotNone(adapter.snapshot().quarantine)
+        self.assertIsNone(runtime.pendant_foreign)
+        self.clock.advance(100)
+        runtime.paint("pendant")
+        runtime.close()
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 1)
+        self.assertEqual(runtime.api.playbacks["pendant"]["last_end"]["reason"], "foreign")
+
+    def test_real_pendant_unexpected_correction_failure_discards_both_lamps(self):
+        runtime, adapter, mqtt = self.pendant_runtime()
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        client = mqtt.clients[-1]
+        for topic in adapter._binding.topics:
+            client.message(topic + "/set", b"ON")
+        runtime.process_events()
+        before = len(client.calls)
+        self.clock.advance(.71)
+        with patch.object(adapter, "correct_bare_on", side_effect=RuntimeError("fixture")):
+            with self.assertRaises(RuntimeError):
+                runtime.paint("pendant")
+        self.assertIsNone(runtime.pendant_foreign)
+        self.clock.advance(5)
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before)
+
+    def test_required_pendant_missing_duplicate_and_bad_seam_refuse_activation(self):
+        for rows in ([light("strip", "wled")], [light(listed=True), light(listed=True)]):
+            self.files.value["lights"] = rows
+            with self.assertRaises(v3.ConfigurationError):
+                self.files.config()
+            self.assertEqual(list(self.files.state.iterdir()), [])
+        self.files.value["lights"] = [light()]
+        with patch.dict(v3.OPTIONAL_ADAPTERS, {"pendant": "deliberately_absent_runtime_adapter"}):
+            with self.assertRaises(v3.ConfigurationError):
+                self.runtime()
+        self.assertFalse((self.files.state / "lights").exists())
+
+    def test_generic_strict_sky_seam_needs_no_runtime_constructor_change(self):
+        self.files.value["lights"] = [light(listed=True), light("sky", "lametric-sky", index=2)]
+        calls = []
+        def build(row, *, clock, on_foreign):
+            calls.append(row)
+            adapter = ModuleAdapter(row.public.adapter, clock)
+            adapter.set_on_foreign(on_foreign)
+            return adapter
+        original = v3.importlib.import_module
+        def module(name):
+            return SimpleNamespace(build_runtime_adapter=build) if name == "service.adapters.lametric_sky" else original(name)
+        with patch.object(v3.importlib, "import_module", module):
+            runtime = self.runtime()
+        self.assertEqual(len(calls), 1)
+        runtime.scheduler.work("sky")
+        self.assertEqual(runtime.registry.get("sky").adapter.context.deadline, self.clock().mono + 3)
+        self.assertEqual(runtime.scheduler.errors, 0)
+
+    def hue_runtime(self, *, authority=True):
+        model = HueBridgeFake(self.clock)
+        second = model.add_disjoint_area()
+        recovery = self.files.root / "hue-recovery"
+        recovery.mkdir(mode=0o700, exist_ok=True)
+        source = self.files.root / "hue-authority"
+        if authority:
+            source.write_text(json.dumps(dict(application_key="synthetic-fixture", client_key="00" * 16)))
+            source.chmod(0o600)
+        first, other = light("area", "hue", index=2), light("area-two", "hue", index=3)
+        for row, binding in ((first, model.binding), (other, second)):
+            row.update(endpoint=deepcopy(first["endpoint"]), options=dict(bridge_id=HueTLSFake.bridge_id,
+                bridge_mac=HueTLSFake.bridge_mac, binding=asdict(binding), recovery_directory=str(recovery)))
+            row["devices"] = [dict(mac=HueTLSFake.bridge_mac)]
+        other["credential_file"] = str(source)  # intentionally omitted on first area
+        listed = light(listed=True)
+        listed["devices"][0] = dict(mac="02:00:00:00:10:01")
+        self.files.value["lights"] = [listed, first, other]
+        def request(transport, method, path, body=None, *, timeout=2, application_key=None, **kwargs):
+            if method != "POST" and application_key is None and transport._key() is None:
+                raise hue.AdapterError("not-paired")
+            return model.request(method, path, body, timeout=timeout, application_key=application_key)
+        with patch.object(hue.HueHTTPS, "request", request):
+            runtime = self.runtime()
+        for entry in runtime.registry:
+            if entry.config.adapter.adapter == "hue":
+                entry.adapter.bridge._wait = self.clock.advance
+        return runtime, model, source, request
+
+    def test_actual_hue_seam_shares_bridge_custody_and_survives_area_removal(self):
+        runtime, model, source, request = self.hue_runtime()
+        first, second = (runtime.registry.get(lid).adapter for lid in ("area", "area-two"))
+        self.assertIs(type(first), hue.HueAdapter)
+        self.assertIs(first.bridge, second.bridge)
+        self.assertIs(first.clock, self.clock)
+        self.assertEqual(model.calls, [])
+        owner = first.config.credential_owner
+        custody = first.bridge._store
+        self.assertEqual(custody.owner, owner)
+        self.assertEqual(custody.destination.parent.parent, self.files.state / "controllers")
+        self.assertEqual(len(runtime.hue_jobs), 1)
+        self.assertEqual(first.bridge._transport._key(), "synthetic-fixture")
+        with patch.object(hue.HueHTTPS, "request", request):
+            result = first.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
+            self.assertIsNone(result.error)
+            result = first.refresh("layout", context=DispatchContext(self.clock().mono + 3, lambda: True))
+            self.assertIsNone(result.error)
+        self.assertEqual(first.truth().state, "ready")
+        self.assertFalse(first.bridge.stream_supported)
+        self.assertEqual(self.post(runtime, "/api/start", light="area"), (400, dict(error="unsupported")))
+        self.assertEqual(model.commands, [])
+        runtime.close()
+        self.files.value["lights"].pop(1)
+        source.write_text("invalid replacement must never supersede custody")
+        with patch.object(hue.HueHTTPS, "request", request):
+            runtime = self.runtime()
+        survivor = runtime.registry.get("area-two").adapter
+        self.assertIs(type(survivor), hue.HueAdapter)
+        self.assertEqual(survivor.bridge._store.destination, custody.destination)
+        self.assertEqual(survivor.bridge._transport._key(), "synthetic-fixture")
+
+    def test_actual_hue_pairing_uses_one_original_job_and_shared_durable_store(self):
+        runtime, model, source, request = self.hue_runtime(authority=False)
+        first, second = (runtime.registry.get(lid).adapter for lid in ("area", "area-two"))
+        self.assertEqual(self.post(runtime, "/api/pairing/start", light="area")[0], 202)
+        job = first.bridge._job
+        deadline = self.clock().mono + 30
+        self.clock.advance(5)
+        self.assertEqual(self.post(runtime, "/api/pairing/start", light="area-two")[0], 202)
+        self.assertIs(second.bridge._job, job)
+        self.assertEqual(job.deadline, deadline)
+        model.button = True
+        with patch.object(hue.HueHTTPS, "request", request):
+            next(iter(runtime.hue_jobs.values())).guard_due = self.clock().mono + 100
+            runtime.scheduler.due.update({("area", s): self.clock().mono + 100
+                                           for s in ("health", "current", "layout", "effect-list")})
+            runtime.scheduler.work("area")
+        self.assertIsNone(first.bridge._job)
+        self.assertTrue(second.pairing_status())
+        self.assertFalse(source.exists())
+        self.assertEqual(first.bridge._store.destination.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len([c for c in model.calls if c.kind == "pair"]), 1)
+
+    def test_hue_guard_is_one_per_bridge_per_second_with_original_context(self):
+        runtime, model, _, request = self.hue_runtime()
+        first = runtime.registry.get("area").adapter
+        job = next(iter(runtime.hue_jobs.values()))
+        original = self.clock().mono + 3
+        with patch.object(hue.HueHTTPS, "request", request), \
+             patch.object(first.bridge, "_read_areas", wraps=first.bridge._read_areas) as read:
+            runtime.scheduler.work("area")
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(read.call_args.args[0], original)
+            self.assertEqual(first.bridge._guard_at, self.clock().mono)
+            self.assertFalse(job.guard(DispatchContext(original, lambda: True)))
+            self.assertEqual(read.call_count, 1)
+            self.clock.advance(1)
+            self.assertTrue(job.guard(DispatchContext(original, lambda: True)))
+            self.assertEqual(read.call_count, 2)
+        self.assertEqual(model.commands, [])
+
+    def test_hue_event_worker_is_single_and_shutdown_wakes_its_reader(self):
+        entered, release = threading.Event(), threading.Event()
+        class Connection:
+            def _request_abort(inner):
+                release.set()
+        def events(transport, *, timeout=2):
+            transport._connection(timeout)
+            entered.set()
+            if not release.wait(2):
+                raise AssertionError("event worker watchdog")
+            yield "synthetic-event", []
+        with patch.object(hue.HueHTTPS, "_connection", return_value=Connection()), \
+             patch.object(hue.HueHTTPS, "events", events):
+            runtime, model, _, request = self.hue_runtime()
+            job = next(iter(runtime.hue_jobs.values()))
+            self.addCleanup(release.set)
+            job.start()
+            self.assertTrue(entered.wait(1))
+            before = time.monotonic()
+            with patch.object(hue.HueHTTPS, "request", request):
+                runtime.close()
+            self.assertLess(time.monotonic() - before, 1)
+        self.assertTrue(release.is_set())
+        self.assertFalse(job.thread.is_alive())
+        self.assertEqual(runtime.shutdown_errors, 0)
+        self.assertEqual(model.commands, [])
+
+    def test_hue_options_and_shared_identity_conflicts_refuse_before_state(self):
+        runtime, _, _, _ = self.hue_runtime()
+        runtime.close()
+        original = deepcopy(self.files.value)
+        # Use a fresh state root so each refusal also proves no startup writes.
+        state = self.files.root / "fresh-state"
+        state.mkdir(mode=0o700)
+        self.files.state = state
+        self.files.environ[v3.STATE] = str(state)
+        for key, value in (("bridge_id", "bad"), ("bridge_mac", "02:00:00:00:00:09"),
+                           ("recovery_directory", "relative"), ("binding", {})):
+            self.files.value = deepcopy(original)
+            self.files.value["lights"][1]["options"][key] = value
+            with self.assertRaises(v3.ConfigurationError):
+                self.files.config()
+            self.assertEqual(list(state.iterdir()), [])
+        self.files.value = deepcopy(original)
+        self.files.value["lights"][2]["endpoint"]["port"] += 1
+        with self.assertRaises(v3.ConfigurationError):
+            self.files.config()
+        self.assertEqual(list(state.iterdir()), [])
+        self.files.value = deepcopy(original)
+        self.files.value["lights"][1]["devices"] = [dict(mac="02:00:00:00:00:09")]
+        with self.assertRaises(v3.ConfigurationError):
+            self.files.config()
+        self.assertEqual(list(state.iterdir()), [])
+        self.files.value = deepcopy(original)
+        self.files.value["lights"][2]["options"]["binding"] = deepcopy(
+            self.files.value["lights"][1]["options"]["binding"])
+        with self.assertRaises(v3.ConfigurationError):
+            self.files.config()
+        self.assertEqual(list(state.iterdir()), [])
+
+    def test_hue_explicit_start_flag_is_forwarded_for_a_new_generation(self):
+        runtime, model, _, request = self.hue_runtime()
+        adapter = runtime.registry.get("area").adapter
+        adapter.bridge._stream = model  # reviewed in-memory codec fixture only
+        with patch.object(hue.HueHTTPS, "request", request):
+            context = lambda: DispatchContext(self.clock().mono + 3, lambda: True)
+            self.assertIsNone(adapter.refresh("health", context=context()).error)
+            self.assertIsNone(adapter.refresh("layout", context=context()).error)
+            self.assertEqual(self.post(runtime, "/api/start", light="area")[0], 200)
+            with patch.object(adapter, "apply_colours", wraps=adapter.apply_colours) as apply:
+                # Preserve the signature used by runtime dispatch introspection.
+                apply.__signature__ = inspect.signature(hue.HueAdapter.apply_colours)
+                runtime.paint("area")
+                self.assertTrue(apply.call_args.kwargs["start"])
+        self.assertTrue(runtime.api.playbacks["area"]["running"])
+        self.assertTrue(model.frames)
+
+
+if __name__ == "__main__":
+    unittest.main()

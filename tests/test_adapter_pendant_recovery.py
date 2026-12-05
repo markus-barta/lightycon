@@ -468,6 +468,56 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertIsNone(f.call("reconcile", epoch=epoch).error)
         self.assertIsNone(f.adapter.snapshot().quarantine)
 
+    def test_observation_cannot_bridge_disconnect_or_lamp_offline(self):
+        for interruption in ("disconnect", "offline"):
+            with self.subTest(interruption=interruption):
+                f = Fixture(self).ready()
+                f.uncertain()
+                epoch = f.adapter.snapshot().quarantine.epoch
+                f.drain()
+                f.clock.advance(f.adapter._window())
+                f.call("tick")
+                self.assertIsNone(f.call("reconcile", epoch=epoch).error)
+                f.observation("up")
+                self.assertEqual(set(f.adapter._reports), {"up"})
+                if interruption == "disconnect":
+                    f.client.lose()
+                    # The unresolved command taints that client. Retire it and
+                    # establish a new session; it must not reuse observations.
+                    self.assertIsNone(f.call("tick").error)
+                    self.assertIsNone(f.call("tick").error)
+                else:
+                    f.client.message(f.binding.topics[0] + "/availability", b"offline")
+                    f.client.message(f.binding.topics[0] + "/availability", b"online")
+                self.assertIsNone(f.adapter._read_started)
+                self.assertEqual(f.adapter._reports, {})
+                self.assertEqual(f.adapter._report_times, {})
+                f.observation("down")
+                self.assertIsNone(f.call("reconcile", epoch=epoch).error)  # new /get only
+                self.assertIsNotNone(f.adapter.snapshot().quarantine)
+                f.observation("down")
+                self.assertEqual(f.call("reconcile", epoch=epoch).error, "device-unreachable")
+                f.observation("up")
+                self.assertIsNone(f.call("reconcile", epoch=epoch).error)
+                self.assertIsNone(f.adapter.snapshot().quarantine)
+
+    def test_new_quarantine_resets_old_recovery_deadline_until_new_drain_and_window(self):
+        f = self.f
+        self.clear_off_uncertainty()
+        previous = f.adapter._recover_after
+        epoch = f.adapter._epoch
+        self.assertLessEqual(previous, f.clock().mono)
+        f.uncertain()
+        self.assertGreater(f.adapter._epoch, epoch)
+        self.assertEqual(f.adapter._recover_after, float("inf"))
+        epoch = f.adapter._epoch
+        self.assertEqual(f.call("reconcile", epoch=epoch).error, "ambiguous-command")
+        f.drain()
+        self.assertEqual(f.adapter._recover_after, f.clock().mono + f.adapter._window())
+        f.clock.advance(f.adapter._window() - .001)
+        self.assertEqual(f.call("reconcile", epoch=epoch).error, "ambiguous-command")
+        self.assertIsNotNone(f.adapter.snapshot().quarantine)
+
     def test_unchanged_report_matching_already_effective_cleared_off_never_resuspects(self):
         f = self.f
         self.assertIsNone(f.call("set_power", True, colour=dict(hue=30, sat=100)).error)

@@ -11,6 +11,7 @@ from service.adapters.base import DispatchResult, PairingReply
 from service.adapters.lametric_sky_ha import LaMetricSkyHAAdapter
 from test_v3_runtime import Clock, Files, ObservedAdapter, light
 
+HUE_AUTHORITY = b'{"application_key":"synthetic-fixture","client_key":"00000000000000000000000000000000"}'
 
 class ModuleAdapter(ObservedAdapter):
     runtime_manages_refresh = True
@@ -18,14 +19,27 @@ class ModuleAdapter(ObservedAdapter):
     def set_on_foreign(self, callback):
         self.callback = callback
 
+    def set_on_foreign_summary(self, callback):
+        self.summary_callback = callback
+
     def tick(self, *, context):
         self.context = context
         return DispatchResult("accepted")
+
+    def apply_step(self, settings, phase, *, programs, context):
+        return DispatchResult("not-sent", error="unsupported")
+
+    def pendant_snapshot(self):
+        return dict(mqtt="connected", lamps=dict(up="unknown", down="unknown"), sent=None)
+
+    def correct_bare_on(self, lamp, *, context):
+        return DispatchResult("not-sent", error="unsupported")
 
 
 class RuntimeSeams(unittest.TestCase):
     def setUp(self):
         self.files, self.clock = Files(), Clock()
+        self.built = []
         self.addCleanup(self.files.close)
 
     def optional(self, module, builder):
@@ -48,22 +62,29 @@ class RuntimeSeams(unittest.TestCase):
             adapter = ModuleAdapter(context.row.public.adapter, context.clock)
             mutate(adapter)
             built.append(adapter)
+            self.built.append(adapter)
             return adapter
         with self.optional("pendant", builder):
             runtime = self.runtime()
         return runtime, built[0]
 
     def refusal(self, mutate):
-        runtime, rejected = self.pendant(mutate)
-        adapter = runtime.registry.get("pendant").adapter
-        self.assertIs(type(adapter), v3.InertAdapter)
-        self.assertEqual(adapter.truth().state, "unsupported")
-        self.assertNotIn("pendant", runtime.scheduler.ids)
+        with self.assertRaises(v3.ConfigurationError):
+            self.pendant(mutate)
         self.assertFalse((self.files.state / "lights/pendant").exists())
-        self.assertTrue(rejected.closed)
+        self.assertTrue(self.built[-1].closed)
 
     def test_refuses_missing_foreign_setter(self):
         self.refusal(lambda a: setattr(a, "set_on_foreign", None))
+
+    def test_refuses_missing_foreign_summary_setter(self):
+        self.refusal(lambda a: setattr(a, "set_on_foreign_summary", None))
+
+    def test_refuses_foreign_summary_setter_with_wrong_signature_or_failed_wiring(self):
+        self.refusal(lambda a: setattr(a, "set_on_foreign_summary", lambda: None))
+        def fail(callback):
+            raise RuntimeError("synthetic-private-diagnostic")
+        self.refusal(lambda a: setattr(a, "set_on_foreign_summary", fail))
 
     def test_refuses_foreign_setter_that_cannot_be_wired(self):
         def fail(callback):
@@ -89,6 +110,11 @@ class RuntimeSeams(unittest.TestCase):
 
     def test_refuses_a_missing_clock(self):
         self.refusal(lambda a: delattr(a, "clock"))
+
+    def test_refuses_missing_native_pendant_methods(self):
+        for method in ("apply_step", "pendant_snapshot", "correct_bare_on"):
+            with self.subTest(method=method):
+                self.refusal(lambda a: setattr(a, method, None))
 
     def test_admitted_tick_receives_absolute_context_and_wired_foreign_callback(self):
         runtime, adapter = self.pendant(lambda a: None)
@@ -168,8 +194,9 @@ class RuntimeSeams(unittest.TestCase):
         custody = first.custody()
         self.assertEqual(custody.destination.parent.parent, self.files.state / "controllers")
         self.assertNotIn("area", custody.destination.parts)
-        self.assertTrue(custody(owner, b"synthetic-private-material", deadline=3, is_current=lambda: True))
-        self.assertEqual(second.custody().load(), b"synthetic-private-material")
+        material = b'{"application_key":"synthetic-fixture","client_key":"00000000000000000000000000000000"}'
+        self.assertTrue(custody(owner, material, deadline=3, is_current=lambda: True))
+        self.assertEqual(second.custody().load(), material)
         self.assertIsNone(other.custody().load())
         self.assertEqual(custody.destination.stat().st_mode & 0o777, 0o600)
         self.assertEqual(custody.destination.parent.stat().st_mode & 0o777, 0o700)
@@ -214,7 +241,7 @@ class RuntimeSeams(unittest.TestCase):
                 self.hue_inventory()
                 runtime, contexts = self.hue_runtime()
                 custody = contexts[removed].custody()
-                self.assertTrue(custody(custody.owner, b"synthetic-private-material",
+                self.assertTrue(custody(custody.owner, HUE_AUTHORITY,
                                        deadline=3, is_current=lambda: True))
                 before = custody.destination.read_bytes()
                 runtime.close()
@@ -228,11 +255,11 @@ class RuntimeSeams(unittest.TestCase):
     def test_hue_source_is_shared_independently_of_area_order(self):
         self.hue_inventory()
         source = self.files.root / "authority"
-        source.write_bytes(b"synthetic-private-material")
+        source.write_bytes(HUE_AUTHORITY)
         source.chmod(0o600)
         self.files.value["lights"][2]["credential_file"] = str(source)
         runtime, contexts = self.hue_runtime()
-        self.assertEqual(contexts["area"].custody().load(), b"synthetic-private-material")
+        self.assertEqual(contexts["area"].custody().load(), HUE_AUTHORITY)
         self.assertIs(contexts["area"].custody(), contexts["area-two"].custody())
 
     def test_hue_conflicting_sources_refuse_before_any_state_write(self):
