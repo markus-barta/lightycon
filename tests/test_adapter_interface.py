@@ -11,7 +11,7 @@ from threading import Event
 import unittest
 
 from service.adapters.base import (
-    Adapter, AdapterConfig, AdapterError, ColourFrame, DispatchContext, DispatchResult, EffectRef,
+    Adapter, AdapterConfig, AdapterError, ColourFrame, DispatchContext, DispatchResult, EffectRef, ERROR_STATUS,
     Moment, PlaySettings, RouteObservation, Sample, connection_truth, revision,
 )
 from service.adapters.memory import (
@@ -38,6 +38,34 @@ class ErrorAssertions:
             self.assertIsInstance(result, DispatchResult)
             self.assertEqual((result.outcome, result.error, result.frame, result.pairing),
                              ("not-sent", word, None, None))
+
+
+class DispatchResultTests(unittest.TestCase):
+    def test_uncertain_allows_only_ambiguity_or_higher_truth_precedence(self):
+        for word in ("ambiguous-command", "syncing", "sync-unknown"):
+            with self.subTest(word=word):
+                result = DispatchResult("uncertain", cancelled=True, quarantine_epoch=7,
+                    error=word, components=("accepted", "uncertain", "not-sent"))
+                self.assertEqual((result.outcome, result.error, result.cancelled, result.quarantine_epoch),
+                                 ("uncertain", word, True, 7))
+                self.assertEqual(result.components, ("accepted", "uncertain", "not-sent"))
+                self.assertIsNone(result.frame)
+                self.assertIsNone(result.pairing)
+
+    def test_uncertain_rejects_every_other_error(self):
+        invalid = sorted(set(ERROR_STATUS) - {"ambiguous-command", "syncing", "sync-unknown"})
+        for word in [*invalid, None, "unknown-error"]:
+            with self.subTest(word=word), self.assertRaises(ValueError):
+                DispatchResult("uncertain", cancelled=True, quarantine_epoch=7,
+                               error=word, components=("uncertain",))
+
+    def test_uncertain_always_requires_cancellation_and_a_positive_integer_epoch(self):
+        for word in ("ambiguous-command", "syncing", "sync-unknown"):
+            for cancelled, epoch in ((False, 7), (1, 7), (True, None), (True, 0),
+                                     (True, -1), (True, True), (True, 1.0)):
+                with self.subTest(word=word, cancelled=cancelled, epoch=epoch), self.assertRaises(ValueError):
+                    DispatchResult("uncertain", cancelled=cancelled, quarantine_epoch=epoch,
+                                   error=word, components=("uncertain",))
 
 
 class AdapterConformance(ErrorAssertions):

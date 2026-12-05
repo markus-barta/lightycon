@@ -1923,7 +1923,8 @@ class WledAdapter(Adapter):
                 for sequence, late_outcome in late_results:
                     self._late_reply(sequence, late_outcome)
             if uncertain:
-                word = "ambiguous-command"
+                word = self.truth().connection["blocked"]
+                word = word if word in ("syncing", "sync-unknown") else "ambiguous-command"
                 cancelled = True
             elif outcome == "accepted":
                 word = "deadline-exceeded" if word in ("stale", "deadline-exceeded") else "internal"
