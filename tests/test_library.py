@@ -583,6 +583,50 @@ class ValidationTests(unittest.TestCase):
 
 
 class PersistenceTests(FixtureTests):
+    def test_legacy_bytes_released_only_after_backup_directory_fsync(self):
+        h = self.host
+        raw = json.dumps(dict(settings={k: v for k, v in lib.DEFAULT_SETTINGS.items()
+            if k in ("program", "round", "brightness", "offset", "duration", "end")}, last_end=None)).encode()
+        self.destination.write_bytes(raw)
+        h = Host(self.directory.name)
+        real_sync = lib.os.fsync
+        def fail_backup_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                self.assertEqual(h.store.legacy_bytes, raw)
+                raise OSError()
+            return real_sync(fd)
+        with mock.patch.object(lib.os, "fsync", side_effect=fail_backup_directory):
+            self.assert_refusal(h.request("chosen", chosen="1"), 500, "persistence_failed")
+        self.assertEqual(h.store.legacy_bytes, raw)
+        self.assertEqual(self.destination.read_bytes(), raw)
+        observed = []
+        def sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and not observed:
+                self.assertEqual(h.store.legacy_bytes, raw)
+                observed.append(True)
+            return real_sync(fd)
+        with mock.patch.object(lib.os, "fsync", side_effect=sync):
+            self.assertEqual(h.request("chosen", chosen="2")[0], 200)
+        self.assertEqual(observed, [True])
+        self.assertIsNone(h.store.legacy_bytes)
+        self.assertEqual((self.destination.parent / "settings-v1.json").read_bytes(), raw)
+
+    def test_failed_startup_temp_cleanup_logs_and_still_loads(self):
+        self.host.request("chosen", chosen="2")
+        orphan = self.destination.parent / (".settings-" + "a" * 32)
+        orphan.write_bytes(b"orphan")
+        unlink = lib.os.unlink
+        def fail(name, *args, **kwargs):
+            if name == orphan.name:
+                raise OSError()
+            return unlink(name, *args, **kwargs)
+        with mock.patch.object(lib.os, "unlink", side_effect=fail):
+            h = Host(self.directory.name)
+        self.assertEqual(h.logs, ["farbspiel: temporary state cleanup failed"])
+        self.assertEqual(h.status()["chosen"], "2")
+        self.assertEqual(h.status()["library_revision"], 1)
+        self.assertTrue(orphan.exists())
+
     def test_symlinked_state_directory_load_write_repair_and_v1_import(self):
         root = Path(self.directory.name)
         target = root / "private" / "state"
@@ -1204,7 +1248,7 @@ class ConcurrencyTests(FixtureTests):
                 raise AssertionError("unbounded rebase writes")
             original(snapshot)
             with h.lock:
-                h.runtime["settings"]["brightness"] += 1
+                h.runtime["settings"]["direction"] = "reverse" if h.runtime["settings"]["direction"] == "forward" else "forward"
         with mock.patch.object(h.store, "write", side_effect=write):
             self.assert_refusal(h.request("chosen", chosen="1"), 500, "persistence_failed")
         self.assertEqual(len(calls), lib.MAX_REBASE_WRITES + 1)
@@ -1333,14 +1377,14 @@ class ConcurrencyTests(FixtureTests):
             result = original(snapshot)
             if len(calls) == 1:
                 with h.lock:
-                    h.runtime["settings"]["brightness"] = 22
+                    h.runtime["settings"]["transition"] = 22
             return result
         with mock.patch.object(h.store, "write", side_effect=write):
             self.assert_refusal(h.request("chosen", chosen="1"), 500, "persistence_failed")
         self.assertEqual(len(calls), 3)
         self.assertEqual(self.disk()["chosen"], "4")
         self.assertEqual(self.disk()["library_revision"], 1)
-        self.assertEqual(self.disk()["settings"]["brightness"], 22)
+        self.assertEqual(self.disk()["settings"]["transition"], 22)
         self.assertFalse(h.library.repair_pending)
 
     def test_invalid_rebase_with_failed_repair_returns_persistence_failed(self):

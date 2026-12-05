@@ -302,6 +302,12 @@ class SnapshotStore:
     def _directory(self):
         return os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY)
 
+    def _sync(self, fd):
+        os.fsync(fd)
+
+    def _replace(self, *args, **kwargs):
+        os.replace(*args, **kwargs)
+
     def cleanup(self):
         """Startup only: sweep this writer's regular, user-owned crash residue."""
         directory = self._directory()
@@ -352,8 +358,8 @@ class SnapshotStore:
             with os.fdopen(fd, "rb") as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError()
-                os.fsync(stream.fileno())
-            os.fsync(directory)
+                self._sync(stream.fileno())
+            self._sync(directory)
             self.legacy_bytes = None
             return
         temporary = ".settings-backup-" + secrets.token_hex(16)
@@ -363,11 +369,11 @@ class SnapshotStore:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(self.legacy_bytes)
                 stream.flush()
-                os.fsync(stream.fileno())
+                self._sync(stream.fileno())
             # Create-only publication: a crash never leaves a partial backup.
             os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory,
                     follow_symlinks=False)
-            os.fsync(directory)
+            self._sync(directory)
             self.legacy_bytes = None
         finally:
             os.unlink(temporary, dir_fd=directory)
@@ -387,10 +393,10 @@ class SnapshotStore:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
                 stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, "settings.json", src_dir_fd=directory, dst_dir_fd=directory)
+                self._sync(stream.fileno())
+            self._replace(temporary, "settings.json", src_dir_fd=directory, dst_dir_fd=directory)
             replaced = True
-            os.fsync(directory)
+            self._sync(directory)
         except Exception:
             raise SnapshotFailure(replaced) from None
         finally:
@@ -674,7 +680,11 @@ class Library:
                             with self.lock:
                                 self._expect(value)
                                 latest, rebased, status = self._prepare(path, value, state, at)
-                                if rebased != snapshot:
+                                # Independent settings presses remain dirty on
+                                # the host; they need not hold up a library ack.
+                                coupled = ("program", "transition", "plays", "direction")
+                                if (any(rebased["settings"][k] != snapshot["settings"][k] for k in coupled)
+                                        or rebased["last_end"] != snapshot["last_end"]):
                                     continue
                                 self.state = state
                                 try:
@@ -739,14 +749,17 @@ class Library:
         finally:
             self.store.writer.release()
 
-    def save_background(self, *, blocking=True):
+    def save_background(self, *, blocking=True, timeout=None):
         """Worker save: capture AFTER writer acquisition, preserve in-memory intents.
 
         Return (success, saved_runtime) so the host clears dirty only if its
         current persisted fields still match. With blocking=False, a busy writer
         returns (False, None): keep dirty and try again next tick.
         """
-        if not self.store.writer.acquire(blocking=blocking):
+        # Shutdown may wait for writer ownership within its shared drain budget.
+        acquired = (self.store.writer.acquire(timeout=max(0, timeout)) if timeout is not None
+                    else self.store.writer.acquire(blocking=blocking))
+        if not acquired:
             return False, None
         try:
             with self.lock:

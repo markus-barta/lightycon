@@ -1189,7 +1189,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(loaded.settings["round"], 99)
 
     def test_disk_full_applies_live_and_logs_only_fixed_text(self):
-        with mock.patch.object(f.tempfile, "mkstemp", side_effect=OSError("sensitive-exception")):
+        with mock.patch.object(self.c.store, "_directory", side_effect=OSError("sensitive-exception")):
             with contextlib.redirect_stderr(io.StringIO()) as logs:
                 result = self.c.configure(dict(round=99))
                 self.c.tick()
@@ -1802,10 +1802,10 @@ class ControllerTests(unittest.TestCase):
         computed = False
         observed = []
 
-        def payloads(settings, phase):
+        def payloads(settings, phase, programs=None):
             nonlocal computed
             self.assertTrue(lock.locked())
-            result = compute(settings, phase)
+            result = compute(settings, phase, programs)
             computed = True
             return result
 
@@ -2108,7 +2108,7 @@ class V2ContractTests(unittest.TestCase):
         self.assertTrue(f.valid_name("💡"*32))
         for number in (.12345,1e-5,True,float("nan"),float("inf")):
             self.assertFalse(f.valid_colour({"hue":number,"sat":100}))
-        mine=dict(base,id="mine-0123456789abcdef",group="mine")
+        mine=dict(base,id="mine-0123456789abcdef",group="mine",names={"en":"Example","de":"Example"})
         self.assertTrue(f.valid_programs([mine]))
         self.assertFalse(f.valid_programs([dict(mine,group="colour")]))
         self.assertFalse(f.valid_programs([dict(mine,id="fixture")]))
@@ -2328,8 +2328,8 @@ class V2ContractTests(unittest.TestCase):
         self.assertEqual(status["chosen"],"4")
         self.assertEqual([v["colour"] for v in status["favourites"]],[{"ct":165},{"ct":220},{"ct":270},{"ct":370},{"ct":455},f.hs(30,70)])
         self.assertLessEqual(len(json.dumps(status).encode()),131072)
-        with mock.patch.object(f,"catalogue",return_value=[{"oversize":"ä"*131072}]):
-            with self.assertRaises(ValueError):self.c.status()
+        with mock.patch.object(self.c.library,"factory",return_value=[dict(f.PROGRAMS[0], names={"en":"ä"*131072,"de":"x"}), *f.PROGRAMS[1:]]):
+            with self.assertRaises(f.lib.LibraryError):self.c.status()
         self.c.shutdown()
         self.assertEqual(self.c.status()["lights"][0]["state"],"offline")
 
@@ -2440,6 +2440,54 @@ assert.equal(colourAt(p,.125,{...p,direction:"reverse"}).hue,120);
         result=subprocess.run(["node"],input=checks,text=True,capture_output=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
 
+    def test_page_library_client_create_conflict_uncertainty_and_single_inflight(self):
+        source = (ROOT / "service/farbspiel-page.html").read_text()
+        decoder = source[source.index("        function validStatus("):source.index("        async function call(")]
+        client = source[source.index("        async function call("):source.index("        function element(")]
+        writer = source[source.index("        async function libraryWrite("):source.index("        function readScene(")]
+        checks = r'''
+const assert = require("node:assert/strict");
+const GROUP={season:1,mood:1,nature:1,colour:1,mine:1}, REASON={user:1,timer:1,foreign:1,shutdown:1};
+let seq=0,op=0,page="0123456789abcdef",settled=0,seenAt=0,seenWall=0,anchor=0,seenClock=0,fault="",missed=0,again=0;
+let libraryBusy=false,libraryUncertain=false,libraryNotice="",editorRevision=0;
+const dirty=new Map(),LIMIT_MS=1000,clientId=()=>page,render=()=>{},poll=()=>{},isLive=()=>true;
+''' + decoder + client + writer + "\nlet status=" + json.dumps(self.c.status()) + r''';
+(async()=>{
+const base=structuredClone(status), calls=[];
+let release;
+global.fetch=(path,options)=>{calls.push({path,body:JSON.parse(options.body),op:options.headers["X-Farbspiel-Op"]});return new Promise(resolve=>release=resolve);};
+const first=libraryWrite("/api/chosen",{chosen:"1"},0);
+assert.equal(libraryBusy,true);
+await libraryWrite("/api/chosen",{chosen:"2"},0);
+assert.equal(calls.length,1);
+release({ok:true,text:async()=>JSON.stringify({...base,library_revision:1})});
+assert.equal(await first,true);assert.equal(libraryBusy,false);assert.equal(editorRevision,0);
+assert.deepEqual(calls[0].body,{chosen:"1",expect:0,contract_version:2});
+const own={...base.programs[28],id:"mine-0123456789abcdef",group:"mine",names:{en:"Test",de:"Test"},season:null};
+let answer={id:own.id,status:{...base,library_revision:2,programs:[...base.programs,own]}};
+global.fetch=async()=>({ok:true,text:async()=>JSON.stringify(answer)});
+assert.equal(await libraryWrite("/api/scenes/create",{scene:{}},1),true);
+assert.equal(status.library_revision,2);
+assert.throws(()=>parseStatus(JSON.stringify(answer).replace('"sat":100','"sat":100.00000')));
+global.fetch=async()=>({ok:false,text:async()=>JSON.stringify({error:"stale"})});
+assert.equal(await libraryWrite("/api/chosen",{chosen:"2"},0),false);
+assert.equal(libraryUncertain,false);assert.match(libraryNotice,/Stand/);
+global.fetch=async()=>{calls.push("timeout");throw new Error("aborted");};
+assert.equal(await libraryWrite("/api/chosen",{chosen:"2"},2),false);
+assert.equal(libraryUncertain,true);
+const count=calls.length;await libraryWrite("/api/chosen",{chosen:"2"},2);assert.equal(calls.length,count);
+const scene={name:"Test",kind:"moving",colours:[{ct:270,position:0},{ct:370,position:.5}],tempo:48,bri:80,transition:25,plays:"loop",direction:"forward"};
+assert.equal(validSceneDraft(scene),true);
+for (const positions of [[0,0],[.5,.2],[0,1],[0,.12345]])
+ assert.equal(validSceneDraft({...scene,colours:positions.map(position=>({ct:270,position}))}),false);
+assert.equal(validSceneDraft({...scene,plays:"pingpong",colours:[{ct:270,position:0},{ct:370,position:1}]}),true);
+assert.equal(validSceneDraft({...scene,name:" \u0085"}),false);
+assert.equal(validSceneDraft({...scene,name:"💡".repeat(32)}),true);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        result = subprocess.run(["node"], input=checks, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_device_configuration_typed_refs_prefer_explicit_ieee(self):
         devices=[{"ieee":"0x0200000000000001"},{"ieee":"0x0200000000000002"}]
         options=f.runtime_options({"FARBSPIEL_DEVICE_UP":json.dumps(devices[0]),"FARBSPIEL_DEVICE_DOWN":json.dumps(devices[1])})
@@ -2501,6 +2549,195 @@ assert.equal(colourAt(p,.125,{...p,direction:"reverse"}).hue,120);
             self.assertEqual(self.c.settings["brightness"],30)
             self.assertEqual(logs.getvalue(),"farbspiel: state persistence failed\n")
             self.assertEqual(list(self.root.glob(".settings-*")),[])
+
+
+class LibraryIntegrationTests(unittest.TestCase):
+    setUp = ControllerTests.setUp
+    payloads = ControllerTests.payloads
+    advance = ControllerTests.advance
+
+    @staticmethod
+    def recipe(still=False):
+        return dict(name="Test scene", kind="still" if still else "moving",
+                    colours=[dict(ct=270), dict(ct=370)] if still else
+                            [dict(hue=30, sat=70, position=0), dict(ct=370, position=.5)],
+                    tempo=None if still else 40, bri=45, transition=0 if still else 100,
+                    plays="loop", direction="forward")
+
+    def write(self, route, **value):
+        return self.c.library_request("/api/" + route, dict(contract_version=2, **value))
+
+    def create(self):
+        code, result = self.write("scenes/create", scene=self.recipe())
+        self.assertEqual(code, 201)
+        self.assertEqual(result["status"], self.c.status())
+        return result["id"]
+
+    def test_success_projection_exactly_matches_applied_status(self):
+        pid = self.create()
+        self.c.configure(dict(contract_version=2, program=pid, transition=33, plays="pingpong"))
+        self.c.start(); self.c.tick()
+        for route, value in (("scenes/update", dict(id=pid, scene=self.recipe(True))),
+                             ("scenes/update", dict(id=pid, scene=self.recipe())),
+                             ("scenes/delete", dict(id=pid)),
+                             ("scenes/override", dict(id="rainbow", scene=self.recipe(True))),
+                             ("scenes/reset", dict(id="rainbow")),
+                             ("scenes/hide", dict(id="rainbow")),
+                             ("scenes/restore", dict(id="rainbow")),
+                             ("chosen", dict(chosen="6"))):
+            with self.subTest(route=route):
+                code, status = self.write(route, **value)
+                self.assertEqual(code, 200)
+                self.assertEqual(status, self.c.status())
+                for key, item in status["lights"][0]["playback"].items():
+                    self.assertEqual(item, status[key])
+        self.assertFalse(self.c.running)
+        self.assertIsNone(self.c.started_at)
+        self.assertIsNone(self.c.end_mono)
+        self.assertIsNone(self.c.sent)
+
+    def test_effective_own_recipe_runs_and_factory_remains_immutable(self):
+        factory = deepcopy(f.PROGRAMS)
+        pid = self.create()
+        self.c.configure(dict(contract_version=2, program=pid, duration=0, transition=0))
+        self.c.start(); self.c.tick()
+        self.assertEqual(self.c.sent["program"], pid)
+        self.assertEqual(self.c.sent["up"], dict(hue=30, sat=70))
+        phase = self.c.phase
+        self.write("scenes/update", id=pid, scene=self.recipe(True))
+        self.assertTrue(self.c.running)
+        self.assertEqual(self.c.phase, phase)
+        self.advance(1)
+        self.assertEqual(self.c.sent["up"], dict(ct=270))
+        self.write("scenes/override", id="party", scene=self.recipe(True))
+        self.c.configure(dict(program="party"))
+        self.advance(1)
+        self.assertEqual(self.c.sent["up"], dict(ct=270))
+        self.assertEqual(f.PROGRAMS, factory)
+        self.assertEqual(self.c.settings["transition"], 0)
+        loaded = f.Controller(self.client, self.root, self.clock)
+        self.assertFalse(loaded.running)
+        self.assertEqual(loaded.status()["programs"], self.c.status()["programs"])
+
+    def test_removal_clears_unselected_sent_and_selected_stops_without_look(self):
+        for route, pid in (("scenes/hide", "party"), ("scenes/delete", self.create())):
+            self.c.configure(dict(contract_version=2, program=pid))
+            self.c.start(); self.advance(1)
+            self.c.configure(dict(program="rainbow"))
+            self.assertEqual(self.c.sent["program"], pid)
+            self.assertEqual(self.write(route, id=pid)[0], 200)
+            self.assertIsNone(self.c.sent)
+            self.assertTrue(self.c.running)
+        self.c.tick()
+        self.assertEqual(self.write("scenes/hide", id="rainbow")[0], 200)
+        self.assertFalse(self.c.running)
+        self.assertIsNone(self.c.pending)
+        self.assertIsNone(self.c.foreign)
+        self.assertEqual(self.c.last_end["look"], "none")
+        for pid in [p["id"] for p in self.c.status()["programs"]]:
+            self.write("scenes/hide", id=pid)
+        self.assertEqual(self.c.status()["programs"], [])
+        with self.assertRaises(ValueError):
+            self.c.start()
+        with self.assertRaises(ValueError):
+            self.c.configure(dict(program="rainbow"))
+
+    def test_default_intent_captures_choice_for_repeat_and_reconnect(self):
+        self.c.stop("warm")
+        self.write("chosen", chosen="6")
+        self.c.tick()
+        self.assertEqual(self.payloads(), [dict(state="ON", brightness=200, color_temp=370, transition=2)] * 2)
+        self.advance(1)
+        self.assertEqual(self.payloads()[-2:], self.payloads()[:2])
+        self.c.stop(dict(contract_version=2, look="default")); self.advance(1)
+        amber = dict(state="ON", brightness=200, color=dict(hue=30, saturation=70), transition=2)
+        self.assertEqual(self.payloads()[-2:], [amber] * 2)
+        self.c.configure(dict(duration=15))
+        self.c.start(); self.c.connection(False)
+        self.clock.advance(900); self.c.status()
+        self.write("chosen", chosen="1")
+        self.c.connection(True); self.c.tick()
+        self.assertEqual(self.payloads()[-2:], [amber] * 2)
+
+    def test_failed_library_has_no_selection_lamp_or_revision_effect_and_consumes_op(self):
+        pid = self.create()
+        self.c.configure(dict(contract_version=2, program=pid)); self.c.start(); self.c.tick()
+        before = self.c.status()
+        operation = ("a" * 16, 1)
+        with mock.patch.object(self.c.store, "write", side_effect=f.lib.SnapshotFailure()), contextlib.redirect_stderr(io.StringIO()):
+            result = self.c.library_request("/api/scenes/delete", dict(contract_version=2, id=pid), operation)
+        self.assertEqual(result, (500, dict(error="persistence_failed")))
+        self.assertEqual(self.c.status(), before)
+        self.assertEqual(self.c.library_request("/api/chosen", dict(contract_version=2, chosen="1"), operation),
+                         (409, dict(error="stale")))
+
+    def test_slow_library_write_with_brightness_press_every_50ms_commits_once(self):
+        entered, release = threading.Event(), threading.Event()
+        writes, result = [], []
+        original = self.c.store.write
+        def slow(snapshot):
+            writes.append(deepcopy(snapshot))
+            original(snapshot)
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("write barrier not released")
+        with mock.patch.object(self.c.store, "write", side_effect=slow):
+            thread = threading.Thread(target=lambda: result.append(self.write("chosen", chosen="1")))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                for brightness in range(10, 30):
+                    self.clock.advance(.05)
+                    self.c.configure(dict(brightness=brightness))
+                    self.assertTrue(self.c.status()["library_pending"])
+                    self.c.tick()  # Background writer must use try-lock.
+                self.assertEqual(self.c.status()["chosen"], "4")
+            finally:
+                release.set(); thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(result[0][0], 200)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(self.c.settings["brightness"], 29)
+        self.assertTrue(self.c.dirty)
+        self.c.tick()
+        self.assertFalse(self.c.dirty)
+        saved = json.loads((self.root / "settings.json").read_bytes())
+        self.assertEqual(saved["settings"]["brightness"], 29)
+        self.assertEqual(saved["chosen"], "1")
+
+    def test_due_timer_precedes_selection_repair_while_library_write_is_pending(self):
+        pid = self.create()
+        self.c.configure(dict(contract_version=2, program=pid, duration=1))
+        self.c.start()
+        write = self.c.store.write
+        calls = []
+        def save(snapshot):
+            calls.append(snapshot)
+            write(snapshot)
+            if len(calls) == 1:
+                self.clock.advance(60)
+        with mock.patch.object(self.c.store, "write", side_effect=save):
+            code, status = self.write("scenes/delete", id=pid)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(status["last_end"]["reason"], "timer")
+        self.assertFalse(status["running"])
+        self.assertIsNone(self.c.pending)
+        self.assertEqual(status, self.c.status())
+
+    def test_final_save_has_bounded_writer_wait_and_retries_current_shutdown_state(self):
+        self.c.start(); self.c.shutdown()
+        self.c.store.writer.acquire()
+        try:
+            self.c._save(timeout=.01)
+            self.assertTrue(self.c.dirty)
+            self.assertFalse((self.root / "settings.json").exists())
+        finally:
+            self.c.store.writer.release()
+        self.c._save(timeout=1)
+        self.assertFalse(self.c.dirty)
+        saved = json.loads((self.root / "settings.json").read_bytes())
+        self.assertEqual(saved["last_end"]["reason"], "shutdown")
 
 
 class RuntimeOptionsTests(unittest.TestCase):
@@ -2739,6 +2976,38 @@ class HTTPTests(unittest.TestCase):
                         (operation if isinstance(operation, list) else [operation])]
         return self.request("POST", path, body, headers)
 
+    def test_library_http_exact_routes_limits_parser_and_durable_create_envelope(self):
+        value = dict(contract_version=2, scene=LibraryIntegrationTests.recipe())
+        raw = json.dumps(value).encode()
+        code, headers, body = self.request("POST", "/api/scenes/create", raw + b" " * (4096-len(raw)))
+        self.assertEqual(code, 201)
+        result = json.loads(body)
+        self.assertEqual(set(result), {"id", "status"})
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(body, json.dumps(result, allow_nan=False, ensure_ascii=True).encode())
+        saved = f.Controller(self.client, self.root, self.clock).status()
+        self.assertEqual(saved["programs"], result["status"]["programs"])
+        self.assertEqual(saved["library_revision"], 1)
+        for path in f.lib.ROUTES:
+            self.assertEqual(self.request("GET", path)[0], 404)
+        for raw in (b'{"contract_version":2,"chosen":"1","chosen":"2"}', b'[]', b'null',
+                    b'{"contract_version":2,"chosen":NaN}', b'\xff', b'{"contract_version":2,"chosen":"1"}' + b" "*4096):
+            code, _, body = self.request("POST", "/api/chosen", raw)
+            self.assertEqual((code, json.loads(body)), (400, dict(error="bad_request")))
+        self.assertEqual(self.controller.status()["library_revision"], 1)
+        for path in ("/api/chosen/", "/api/Chosen", "/api/scenes/create/", "/api/scenes%2fcreate"):
+            self.assertEqual(self.request("POST", path, b'{}')[0], 404)
+        for path in ("/api/chosen?", "/api/chosen#fragment"):
+            self.assertEqual(self.request("POST", path, b'{}')[0], 400)
+        operation = "b"*16 + ".1"
+        malformed = b'{"contract_version":2,"chosen":"1","chosen":"2"}'
+        base = [("Host","localhost:8766"),("X-Farbspiel","1"),("Content-Type","application/json"),("X-Farbspiel-Op",operation)]
+        self.assertEqual(self.request("POST", "/api/chosen", malformed, headers=base+[("Content-Length",str(len(malformed)))])[0],400)
+        self.assertEqual(self.post("/api/chosen", dict(contract_version=2, chosen="2", expect=1), operation)[0],200)
+        self.assertEqual(self.post("/api/scenes/reset", dict(contract_version=2, id="rainbow"), operation)[0],409)
+        self.assertEqual(self.post("/api/settings", dict(brightness=10), operation)[0],200)
+
     def test_v2_writes_routing_versions_and_consumed_semantic_refusals(self):
         self.controller.connection(True)
         code,_,body=self.post("/api/settings",dict(contract_version=2,program="party",round=2,brightness=1,offset=359,duration=1))
@@ -2762,9 +3031,9 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.controller.last_end["look"],"default")
         before=self.controller.settings.copy()
         for route in ("create","update","delete","override","reset","hide","restore"):
-            self.assertEqual(self.post("/api/scenes/"+route,{"contract_version":2})[0],404)
+            self.assertEqual(self.post("/api/scenes/"+route,{"contract_version":2})[0],400)
         for route in ("favourites","chosen"):
-            self.assertEqual(self.post("/api/"+route,{"contract_version":2})[0],404)
+            self.assertEqual(self.post("/api/"+route,{"contract_version":2})[0],400)
         self.assertEqual(self.controller.settings,before)
 
     def test_delayed_start_after_newer_stop_is_stale_and_publishes_nothing(self):

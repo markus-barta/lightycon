@@ -5,11 +5,18 @@
     "base": "175c5b6",
     "v2": "3dec335 + uncommitted r3 corrections; patch SHA256 in builder report",
     "v2_source_sha256": {
+      "service/farbspiel.py": "ca7b8a5091245ce4486bf10b082b59e085eb66839133e8e4d5b19fa63b79cbee",
+      "service/farbspiel-page.html": "5d1793c6391ba2dc111e0ea11022fbb02749dad2b77343aff195b132735e31ac",
+      "scripts/capture-v2-goldens.py": "663510ae9d4747aff4f3e9f6497f77610f1f9b87026eff2352ea63b8b7e458d1",
+      "service/library.py": "1468af71aada686365b0fbd4f5cec659f5a234b512ba980931da80675583cab3"
+    },
+    "command": "python3 -B scripts/capture-v2-goldens.py",
+    "capture_v2_source_sha256": {
       "service/farbspiel.py": "af75fd3a81035a6e5f125be3136cee543b27d2d3c9df114606021d30d2e48fc5",
       "service/farbspiel-page.html": "fa771d0c97423efe4641434fddf51754e4ebbda68e0ea22f7ba798cce4123b4f",
       "scripts/capture-v2-goldens.py": "663510ae9d4747aff4f3e9f6497f77610f1f9b87026eff2352ea63b8b7e458d1"
     },
-    "command": "python3 -B scripts/capture-v2-goldens.py"
+    "integration": "Uncommitted library integration: existing animation payloads and schedules verified unchanged; no golden re-capture."
   },
   "summaries": {
     "rainbow": {

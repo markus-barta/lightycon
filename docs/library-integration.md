@@ -1,9 +1,9 @@
 # Library integration
 
 `service/library.py` implements the v2 library layer as a separate, device-free
-module. It is not connected to `farbspiel.py` in this patch. The HTTP service,
-page and fake retain their current behavior until the controller integration
-is completed and the combined v2 gate passes. No producer rollout is authorized.
+module, connected to `farbspiel.py` through the callbacks below. The HTTP service,
+German page and default fake expose the full v2 library. The frozen v1.1 fake
+remains separate. Local integration does not authorize a producer rollout.
 
 ## Controller boundary
 
@@ -136,6 +136,10 @@ Do not append response fields or change whitespace/escaping after preflight.
 The successful response is the last validated projection, captured under the
 commit lock before applying effects. It is not reprojected after publication;
 clock/phase serialization growth cannot turn a committed change into a 400.
+Projection must exactly match the status immediately after applying its effects
+at the same clock instant: stop clears running/started_at/ends_at/sent, and
+now.interval uses the candidate effective recipe. The integrated controller tests
+compare the complete returned and applied snapshots, including both aliases.
 
 ## Storage, concurrency and recovery
 
@@ -176,6 +180,9 @@ the current persisted settings/last_end still equal that returned capture.
 Otherwise keep dirty. Background save failures never roll back accepted
 settings/play. A busy writer immediately returns `(False, None)`: keep dirty
 and try again next tick, without capturing runtime or changing repair state.
+The final shutdown save may pass `timeout=remaining_drain_budget` to wait for
+writer ownership within the shared two-second drain deadline. This bounds lock
+waiting; an acquired writer still uses the existing synchronous filesystem calls.
 Use `repair(blocking=False)` on that worker too; busy returns False and retains
 the repair flag. The default blocking modes are for callers outside the
 MQTT/timer worker that may wait for writer ownership. Try-lock avoids waiting
@@ -185,11 +192,13 @@ bounded shutdown; do not call a synchronous library request from the MQTT/timer
 safety worker.
 
 During a library save, status keeps the prior library with pending true. Other
-lanes, MQTT cancellation and timers may use the controller lock normally. If
-new settings/end changes affect the staged snapshot, the module recomputes
-selection repair/effects and durably rewrites the rebased snapshot before
-success. There are at most three candidate writes per request. If settings
-continue changing, refuse with `persistence_failed` and attempt one committed
+lanes, MQTT cancellation and timers may use the controller lock normally.
+The module always recomputes effects against current runtime before publication.
+It durably rewrites only if program, transition, plays, direction or last_end
+changed in the staged snapshot. Other settings, including brightness presses,
+remain current in memory and dirty for background persistence; they do not
+exhaust the rebase cap. There are at most three candidate writes per request.
+If coupled state continues changing, refuse with `persistence_failed` and attempt one committed
 repair; never automatically retry that mutation. Changes only to sent/running
 still recompute effects, even when the persistent snapshot needs no rewrite.
 A queued library request stages against the latest committed revision;
@@ -224,11 +233,13 @@ transition 2; off remains OFF/transition 2. Choosing/editing never turns lamps
 on. Keep the existing foreign bare-ON correction at 427, without a brightness
 override; do not route foreign colour/OFF intent through this helper.
 
-The combined controller/fake must exercise the same module and storage seam,
+The combined controller/fake exercise the same module and storage seam,
 with isolated state and in-memory devices. Keep all existing environment,
-loopback, request and capture guards. This patch does not change those guards or
-claim integrated HTTP/lamp acceptance. After integration, run the complete local
-gate plus library tests, then the combined reader/fake gates. Preserve both fake
+loopback, request and capture guards. The fake adds one-shot file-fsync, replace and directory-fsync failures at that
+seam without global monkeypatching; normal committed-state repair still runs.
+Its pending-commit test proves the old library remains visible while status and
+independent settings presses proceed. Run the complete local gate, then the
+coordinator's combined reader/fake gates. Preserve both fake
 pins. Producer v2 waits for **two consecutive reader releases** carrying the
 dual reader and the contract review group's explicit readiness signal. Preserve
 the prior artifact/state backup and reader rollback floor. No push, release,
