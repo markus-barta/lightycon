@@ -139,11 +139,55 @@ light/guard state reads and REST light.turn_on/turn_off. Each write requires a
 nonempty explicit bound entity array and closed supported fields: brightness_pct,
 transition and at most one hs_color/rgb_color/color_temp_kelvin/effect. It records
 only ordinal `entity:n` call points. Subscriptions require explicit bound entities
-and locally filter every event; production uses verified subscribe_trigger,
+and locally filter every event; production uses explicit `subscribe_entities`,
 never unfiltered events or WS service calls. Missing effect support, supported
 empty intersection, disagreement and known none remain distinct. Response
 acceptance does not fabricate a state event. Private entities never enter public
 layout/frame/effect/status shapes.
+
+Both HA routes use `base.HAClient` and `HomeAssistantClient`; Sky subclasses the
+shared adapter for effect-cache mapping and direct-mode refusal. There is no
+Sky-specific transport, authority flag, admission lane or second HA protocol.
+`request(..., deadline=..., is_current=...)` returns minimized JSON, including
+sorted service-field arrays after flattening HA's collapsed field sections.
+`DispatchResult` separately reports not-sent, accepted, rejected, partial or
+uncertain work, cancellation and the quarantine epoch. Contention before a
+handoff uses deadline-exceeded; a scheduler collision skips its observation.
+
+The authorized HA fix uses `subscribe_entities` with explicit `entity_ids` and
+local membership checks, including compressed add/change/remove messages. It
+works with non-admin read permission; `subscribe_trigger` requires admin. This
+is an implementation clarification to the command name in contract §8; the
+coordinator must reconcile that table before enabling the route. Commands still
+use only the two REST light services. The HA source's
+[subscription handler](https://github.com/home-assistant/core/blob/dev/homeassistant/components/websocket_api/commands.py)
+checks the user's entity permissions on initial state and subsequent changes.
+The [REST handler](https://github.com/home-assistant/core/blob/dev/homeassistant/components/api/__init__.py)
+collects changed states with the service call's exact context. Those returned
+context IDs are correlated per bound entity in a bounded private cache; events
+received during a pending call remain queued until its reply is correlated.
+Value equality, observation time and user identity never identify an echo.
+REST refreshes also detect foreign context/control changes. An optimistic echo
+can preserve playback but cannot prove physical state or clear quarantine.
+
+HA reconciliation is disabled unless private integration review supplies
+`verify_observation(epoch, observations)`. Its detached snapshot covers every
+bound entity's availability, power, brightness, colour mode/values and effect,
+plus the verified Hue guard when applicable. The verifier must establish device
+provenance and ordering after **all potentially effective writes** in that
+epoch, returning that exact integer epoch only on proof. A successful GET,
+missing assumed_state, a matching value/context, a restart or elapsed time
+does not supply that proof. Scheduler reconciliation runs while offline with
+its own epoch fence; first qualifying evidence clears the epoch atomically,
+records observations and leaves the frame empty. No old command is repeated.
+Until an integration provides that evidence, uncertainty remains quarantined.
+
+The five-second entity polling floor applies to lights. A reviewed Hue guard
+sensor uses its separate one-second floor, within the same global/controller
+budget; authoritative dispatch still has at most two seconds to read it and
+rechecks its two-second validity after admission. Colour temperature is bounded
+per entity after nearest-even Kelvin conversion. XY lights accept HA's HS
+conversion; native RGB remains available when HS is not supported.
 
 ## Registry and conformance handoff
 

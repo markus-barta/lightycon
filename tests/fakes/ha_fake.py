@@ -51,7 +51,8 @@ class FakeHA:
             effect_list=["Reference"], effect=None)) for entity in entities}
         if guard:
             self._states[guard] = dict(entity_id=guard, state="off", attributes={})
-        fields = {key: {} for key in ("brightness_pct", "transition", "hs_color", "rgb_color", "color_temp_kelvin", "effect")}
+        fields = {key: {} for key in ("brightness_pct", "transition", "rgb_color", "color_temp_kelvin", "effect")}
+        fields["additional_fields"] = dict(collapsed=True, fields={"hs_color": {}})
         self.services = [dict(domain="light", services=dict(turn_on=dict(fields=fields),
                             turn_off=dict(fields={"transition": {}}))),
                          dict(domain="script", services=dict(turn_on=dict(fields={})))]
@@ -66,6 +67,10 @@ class FakeHA:
         self.bad_filter = False
         self._subscription = None
         self._wire = None
+        self._initial = None
+        self.echoes = True
+        self.admin = False
+        self._context_number = 0
 
     def state(self, index, **attributes):
         """Private test configuration, no control request or call capture."""
@@ -82,7 +87,8 @@ class FakeHA:
         if self.before:
             self.before(method, path, body)
         if self.offline:
-            raise AdapterError("device-unreachable")
+            from service.adapters.home_assistant import HARequestError
+            raise HARequestError("device-unreachable", "not-sent")
         if self.unauthorized:
             return HTTPReply(401)
         if self.status != 200:
@@ -129,10 +135,25 @@ class FakeHA:
             return self._error()
         fields = {key: deepcopy(value) for key, value in body.items() if key != "entity_id"}
         self.calls.append(Call(service, tuple(f"entity:{self._entities.index(e)}" for e in selected), fields))
+        changed = []
+        if self.echoes:
+            self._context_number += 1
+            context = dict(id=f"reference_{self._context_number}", parent_id=None, user_id=None)
+            for entity in selected:
+                state = self._states[entity]
+                state["state"] = "on" if service == "turn_on" else "off"
+                state["context"] = context
+                for key in ("hs_color", "rgb_color", "color_temp_kelvin", "effect"):
+                    if key in fields:
+                        state["attributes"][key] = deepcopy(fields[key])
+                if "brightness_pct" in fields:
+                    state["attributes"]["brightness"] = round(fields["brightness_pct"] * 255 / 100)
+                changed.append(deepcopy(state))
+                self.emit(entity=entity, state=deepcopy(state))
         if self.after:
             self.after(method, path, body)
-        # Never synthesize readback, even after an HTTP200.
-        return HTTPReply(200, [])
+        # HA context-linked optimistic echoes are NOT physical observations.
+        return HTTPReply(200, changed)
 
     def websocket(self, timeout):
         self.auth_attempts += 1
@@ -146,20 +167,21 @@ class FakeHA:
         if type(sid) is not int or sid < 1:
             self.violations += 1
             return dict(id=sid, type="result", success=False, error={"code": "invalid_format"})
-        if kind == "subscribe_trigger" and set(command) == {"id", "type", "trigger"}:
-            trigger = command["trigger"]
-            selected = trigger.get("entity_id") if isinstance(trigger, dict) else None
+        if kind == "subscribe_entities" and set(command) == {"id", "type", "entity_ids"}:
+            selected = command["entity_ids"]
             allowed = self._entities + ((self._guard,) if self._guard else ())
-            good = (isinstance(trigger, dict) and set(trigger) == {"platform", "entity_id"}
-                    and trigger["platform"] == "state" and isinstance(selected, list) and bool(selected)
+            good = (isinstance(selected, list) and bool(selected)
                     and all(isinstance(e, str) and e in allowed for e in selected)
                     and len(set(selected)) == len(selected))
             if good:
                 points = tuple(f"entity:{self._entities.index(e)}" if e in self._entities else "guard" for e in selected)
-                self.ws_commands.append(("subscribe_trigger", points))
+                self.ws_commands.append(("subscribe_entities", points))
                 if self.filtered_supported:
                     self._subscription = (sid, tuple(selected))
-                    result = {"trigger": dict(platform="state", entity_id=["*"])} if self.bad_filter else None
+                    self._initial = dict(id=sid, type="event", event={"a": {
+                        e: dict(s=self._states[e]["state"], a=deepcopy(self._states[e]["attributes"]),
+                                c=self._states[e].get("context", {})) for e in selected}})
+                    result = {"entity_ids": ["*"]} if self.bad_filter else None
                     return dict(id=sid, type="result", success=True, result=result)
                 return dict(id=sid, type="result", success=False, error={"code": "unauthorized"})
         elif kind == "unsubscribe_events" and set(command) == {"id", "type", "subscription"}:
@@ -177,13 +199,19 @@ class FakeHA:
         entity = entity or self._entities[index]
         if state is None:
             state = deepcopy(self._states.get(entity, dict(entity_id=entity, state="off", attributes={})))
+            self._context_number += 1
+            state["context"] = dict(id=f"foreign_{self._context_number}")
         if not self._subscription:
             return
         sid, selected = self._subscription
         if not unsafe and entity not in selected:
             return
+        # An injected contradictory identity is represented as an unbound add;
+        # real compressed messages carry identity only as the dictionary key.
+        key = state.get("entity_id", entity)
         message = dict(id=sid if subscription is None else subscription, type="event",
-                       event=dict(variables=dict(trigger=dict(entity_id=entity, to_state=state))))
+                       event={"a": {key: dict(s=state["state"], a=state["attributes"],
+                                                   c=state.get("context", {}))}})
         if self._wire:
             self._wire.push(message)
 
@@ -194,6 +222,9 @@ class _MemoryWire:
 
     def send(self, command):
         self.messages.append(self.core._ws_command(command))
+        if self.core._initial is not None:
+            self.messages.append(self.core._initial)
+            self.core._initial = None
 
     def receive(self, timeout):
         if self.closed:
@@ -301,6 +332,9 @@ class FakeHAServer:
                     while True:
                         command = wire.read()
                         wire.push(outer.core._ws_command(command))
+                        if outer.core._initial is not None:
+                            wire.push(outer.core._initial)
+                            outer.core._initial = None
                 except (OSError, EOFError, ValueError):
                     pass
                 finally:

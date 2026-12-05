@@ -64,16 +64,36 @@ class Clock(Protocol):
     def __call__(self) -> Moment: ...
 
 
+@runtime_checkable
 class HAClient(Protocol):
-    """Injected authenticated, bounded HA requests; credentials stay in the client.
+    """One privately bound HA client; request replies are minimized JSON values.
 
-    The transport/controller owns shared rate buckets and one in-flight request
-    per physical controller. Adapters restrict paths and private entity bindings.
-    Implementations report rejected authority with AdapterError('needs-secret').
-    No response, exception or private request may be logged by the client.
+    Owns transport admission, state/context cache, authority and controller
+    fences. Definitive pre-send refusals retain their words; only an uncertain
+    write raises ambiguous-command. No raw replies or private identifiers may
+    be logged. State snapshots carry private observation Moments internally.
     """
+    binding: object
+    authorized: bool
+    @property
+    def stream_healthy(self) -> bool: ...
+    def validate_call(self, method, path, body): ...
+    def request(self, method: str, path: str, body: dict | None = None, *,
+                deadline=None, is_current=lambda: True) -> JSON: ...
+    def states(self, *, deadline, is_current=lambda: True): ...
+    def subscribe(self, *, deadline=None): ...
+    def poll_events(self, *, timeout=1): ...
+    def is_echo(self, entity, state): ...
+    def reconciliation(self, epoch, *, deadline, is_current): ...
+    def close(self): ...
 
-    def request(self, method: str, path: str, body: dict | None = None) -> JSON: ...
+
+@dataclass(frozen=True)
+class DispatchResult:
+    """Explicit adapter/controller outcome, independent of HTTP error words."""
+    outcome: Literal["not-sent", "accepted", "rejected", "partial", "uncertain"]
+    cancelled: bool = False
+    quarantine_epoch: int | None = None
 
 
 def fresh(observed: float | None, now: float, window: float) -> bool:

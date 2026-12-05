@@ -11,6 +11,8 @@ from service.adapters.base import (
     PlaySettings, Sample, canonical_bytes, revision,
 )
 from service.adapters.lametric_sky_ha import LaMetricSkyHAAdapter
+from service.adapters.home_assistant import HABinding, HomeAssistantClient, HTTPReply
+from fakes.ha_fake import ImmediateBudget
 from service.adapters.memory import FakeHACore, ManualClock
 from test_adapter_interface import AdapterConformance, ErrorAssertions
 
@@ -34,7 +36,34 @@ class FixtureHA(FakeHACore):
         self.services = None
         if native:
             for state in self._states.values():
-                state.update(supported_color_modes=["hs", "color_temp"], supported_features=32)
+                state.update(supported_color_modes=["hs", "color_temp"], supported_features=36)
+
+    def http(self, method, path, body, timeout):
+        response = self.request(method, path, body)
+        if len(canonical_bytes(response)) > 1048576:
+            raise AdapterError("size-limit")
+        if method == "GET" and path == "/api/services" and isinstance(response, dict):
+            fields = {k: {} for k in ("brightness_pct", "transition", "rgb_color", "color_temp_kelvin", "effect")}
+            fields["advanced"] = dict(collapsed=True, fields={"hs_color": {}})
+            response = [dict(domain="light", services={service: dict(fields=fields)
+                        for service in response.get("light", [])})]
+        elif method == "GET" and path.startswith("/api/states/"):
+            if not self.native:
+                attrs = dict(response)
+                state = attrs.pop("state")
+                entity = attrs.pop("entity_id", path[12:])
+                attrs.setdefault("supported_color_modes", ["hs", "color_temp"])
+                attrs.setdefault("supported_features", 36)
+                response = dict(entity_id=entity, state=state, attributes=attrs)
+            attrs = response["attributes"]
+            if "color_temp" in attrs.get("supported_color_modes", []):
+                attrs.setdefault("min_color_temp_kelvin", 2000)
+                attrs.setdefault("max_color_temp_kelvin", 6535 if self.native else 6536)
+            # The fixture exposes authoritative mutations only on explicit reads.
+        return HTTPReply(200, response)
+
+    def websocket(self, timeout):
+        raise AdapterError("unsupported")
 
     def request(self, method, path, body=None):
         if self.before:
@@ -51,7 +80,7 @@ class FixtureHA(FakeHACore):
         if self.native and method == "GET" and path.startswith("/api/states/"):
             attrs = dict(response)
             state = attrs.pop("state")
-            response = dict(state=state, attributes=attrs)
+            response = dict(entity_id=path[12:], state=state, attributes=attrs)
         if self.after:
             callback, self.after = self.after, None
             callback(method, path, body)
@@ -67,11 +96,36 @@ def make_adapter(clock=None, listed_only=False, *, ha=None, entities=ENTITIES,
                  authorized=True, mode="home-assistant", is_current=lambda: True):
     clock = clock or ManualClock()
     ha = ha or FixtureHA(entities)
-    adapter = LaMetricSkyHAAdapter(
+    client = HomeAssistantClient(HABinding(entities, reviewed=True), ha, clock=clock, budget=ImmediateBudget())
+    client.authorized = authorized  # synthetic previously validated fixture authority
+    adapter = CapturingSky(
         AdapterConfig("sky", "lametric-sky", mode=mode, listed_only=listed_only),
-        ha=ha, entities=entities, clock=clock, authorized=authorized, is_current=is_current,
-        reference_profile=True)
+        ha=client, entities=entities, clock=clock, is_current=is_current)
     return adapter, ha, clock
+
+
+class CapturingSky(LaMetricSkyHAAdapter):
+    """Ordinal-only capture belongs in a fixture, never the production adapter."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.events = []
+
+    def refresh(self, surface):
+        if self.config.mode != "direct" and surface != "layout":
+            from service.adapters.memory import Capture
+            self.events.append(Capture(self.config.light, "read", self.clock().mono))
+            # Explicit fixture invalidation; real poll-floor/cache integration is
+            # covered separately with HABudget and unmodified production clients.
+            self.client._states.clear()
+            if getattr(self.client._io, "services", None) is not None:
+                self._services_at = None
+        return super().refresh(surface)
+
+    def _complete(self, candidate, current):
+        result = super()._complete(candidate, current)
+        from service.adapters.memory import Capture
+        self.events.append(Capture(self.config.light, "colour", self.clock().mono))
+        return result
 
 
 class SkyHAConformance(AdapterConformance, unittest.TestCase):
@@ -139,11 +193,12 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
     def test_unbound_and_unvalidated_authority_never_use_health_as_pairing(self):
         for entities, authorized, word in (((), True, "ha-unbound"), (ENTITIES, False, "needs-secret")):
             adapter, ha, _ = make_adapter(entities=entities, ha=FixtureHA(), authorized=authorized)
-            adapter.refresh("health")
             self.assertFalse(adapter.pairing_status())
             self.assertRefused(word, adapter.pairing_start)
             self.assertRefused(word, lambda: adapter.set_power(True))
             self.assertEqual((ha.calls, ha.reads), ([], []))
+            adapter.refresh("health")
+            self.assertEqual(adapter.pairing_status(), bool(entities))
 
     def test_exact_native_selectors_sorted_ids_acceptance_is_not_current(self):
         self.ha.state(effect_list=[" Reference ", "Aurora \u2603", "Reference"], effect=None)
@@ -168,7 +223,8 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
 
     def test_native_ha_attributes_and_services_shape(self):
         ha = FixtureHA(native=True)
-        ha.services = [dict(domain="light", services=dict(turn_on={}, turn_off={})),
+        fields = {k: {} for k in ("effect", "hs_color", "brightness_pct", "color_temp_kelvin", "transition")}
+        ha.services = [dict(domain="light", services=dict(turn_on=dict(fields=fields), turn_off=dict(fields={}))),
                        dict(domain="script", services=dict(turn_on={}))]
         adapter, _, _ = make_adapter(ha=ha)
         adapter.refresh("health")
@@ -265,8 +321,8 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         self.ha.failure = None
         before = list(self.ha.reads)
         self.adapter.refresh("health")
-        self.assertEqual(self.ha.reads, before)
-        self.assertRefused("needs-secret", self.adapter.pairing_start)
+        self.assertGreater(len(self.ha.reads), len(before))
+        self.assertTrue(self.adapter.pairing_start().paired)  # fresh authority was validated
 
     def test_unsafe_oversize_or_malformed_effects_fail_closed_and_recover(self):
         for selectors in (["x" * 97], ["\U0001f4a1" * 25], ["\u202eUnsafe"], ["\ud800"],
@@ -290,7 +346,7 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(self.adapter.read_effects().reason, "size-limit")
         self.assertFalse(self.adapter.capabilities().effects)
         self.ha.state(effect_list=["First", "Second"])
-        with patch("service.adapters.lametric_sky_ha.revision", return_value="0" * 64):
+        with patch("service.adapters.home_assistant.revision", return_value="0" * 64):
             self.adapter.refresh("effect-list")
         self.assertEqual(self.adapter.read_effects().reason, "size-limit")
 
@@ -362,7 +418,7 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
 
     def test_native_capability_intersection_omits_unsupported_brightness_and_fades(self):
         ha = FixtureHA(native=True)
-        ha.state(supported_color_modes=["onoff"], supported_features=0)
+        ha.state(supported_color_modes=["onoff"], supported_features=4)
         adapter, _, _ = make_adapter(ha=ha)
         adapter.refresh("health")
         self.assertFalse(adapter.capabilities().colour)
@@ -380,18 +436,15 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         adapter, _, _ = make_adapter(ha=ha)
         adapter.refresh("health")
         self.assertFalse(adapter.capabilities().colour)
-        adapter.set_power(True)
-        self.assertEqual(ha.calls[0].fields, {})
+        self.assertRefused("unsupported", lambda: adapter.set_power(True))
+        self.assertEqual(ha.calls, [])
 
-    def test_flat_reference_capabilities_need_explicit_private_test_profile(self):
+    def test_flat_reference_is_refused_at_the_production_client_boundary(self):
         ha, clock = FakeHACore(ENTITIES), ManualClock()
-        adapter = LaMetricSkyHAAdapter(AdapterConfig("sky", "lametric-sky", mode="home-assistant"),
-                                      ha=ha, entities=ENTITIES, clock=clock, authorized=True)
-        adapter.refresh("health")
-        self.assertFalse(adapter.capabilities().colour)
-        adapter.set_power(True)
-        self.assertEqual(ha.calls[0].fields, {})
-        self.assertEqual(adapter.events, [])
+        self.assertRefused("bad-request", lambda: LaMetricSkyHAAdapter(
+            AdapterConfig("sky", "lametric-sky", mode="home-assistant"),
+            ha=ha, entities=ENTITIES, clock=clock))
+        self.assertEqual(ha.calls, [])
 
     def test_rgb_fallback_and_ct_profile_apply_brightness_once(self):
         ha = FixtureHA(native=True)
@@ -458,9 +511,9 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         ha.state(supported_color_modes=["unverified"])
         adapter, _, _ = make_adapter(ha=ha)
         adapter.refresh("health")
-        self.assertEqual(adapter.truth().state, "offline")
+        self.assertEqual(adapter.truth().state, "unsupported")
         self.assertFalse(adapter.capabilities().colour)
-        self.assertRefused("device-unreachable", lambda: adapter.set_power(True))
+        self.assertRefused("unsupported", lambda: adapter.set_power(True))
 
     def test_listed_only_wins_over_invalid_inputs_direct_and_external_sync(self):
         for mode in ("home-assistant", "direct"):
@@ -491,7 +544,7 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         self.adapter.apply_colours(self.frame())
         before = list(self.adapter.events)
         self.ha.after = lambda *args: self.adapter.invalidate()
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertEqual(self.adapter.events, before)
         self.assertEqual(len(self.ha.calls), 2)  # accepted once, never retried
@@ -501,7 +554,7 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
         adapter, ha, _ = make_adapter(is_current=lambda: current[0])
         adapter.refresh("health")
         current[0] = False
-        self.assertRefused("stale", lambda: adapter.apply_colours(self.frame()))
+        self.assertRefused("deadline-exceeded", lambda: adapter.apply_colours(self.frame()))
         reads = list(ha.reads)
         adapter.refresh("effect-list")
         self.assertEqual(ha.reads, reads)
@@ -553,7 +606,7 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
 
     def test_one_inflight_request_and_no_reentrant_second_command(self):
         def reenter(*args):
-            self.assertRefused("device-unreachable", lambda: self.adapter.set_power(False))
+            self.assertRefused("deadline-exceeded", lambda: self.adapter.set_power(False))
         self.ha.before = reenter
         self.adapter.apply_colours(self.frame())
         self.assertEqual(len(self.ha.calls), 1)
@@ -595,7 +648,7 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
 
     def test_external_takeover_during_acceptance_cancels_publication(self):
         self.ha.after = lambda *args: self.adapter.update_guard(external_sync=True)
-        self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
         self.assertEqual(self.adapter.truth().state, "syncing")
         self.assertIsNone(self.adapter.read_frame()["frame"])
         self.assertRefused("syncing", lambda: self.adapter.set_power(False))
@@ -652,7 +705,8 @@ class SharedBudgetFixtureTests(ErrorAssertions, unittest.TestCase):
                 return super().request(method, path, body)
         ha = BudgetHA()
         adapters = [LaMetricSkyHAAdapter(AdapterConfig(f"sky-{i}", "lametric-sky", mode="home-assistant"),
-                    ha=ha, entities=(entity,), clock=clock, authorized=True) for i, entity in enumerate(entities)]
+                    ha=HomeAssistantClient(HABinding((entity,), True), ha, clock=clock, budget=ImmediateBudget()),
+                    clock=clock) for i, entity in enumerate(entities)]
         for adapter in adapters:
             adapter.refresh("health")
             adapter.refresh("effect-list")
@@ -661,8 +715,8 @@ class SharedBudgetFixtureTests(ErrorAssertions, unittest.TestCase):
         for (_, first), (_, second) in zip(ha.starts, ha.starts[1:]):
             self.assertGreaterEqual(second - first, .5)
         writes = [at for method, at in ha.starts if method == "POST"]
-        self.assertEqual(len(ha.starts), 10)  # 2 * (3 health + 1 list) + 2 writes
-        self.assertEqual(writes, [4, 5])
+        self.assertEqual(len(ha.starts), 8)  # 2 * 3 health + 2 writes; list uses cached states
+        self.assertEqual(writes, [3, 4])
         self.assertEqual(len(ha.calls), 2)
 
 

@@ -134,9 +134,10 @@ class BindingAndCallTests(ErrorAssertions, unittest.TestCase):
         self.assertEqual(self.core.calls, [])
 
     def test_response_acceptance_not_readback_and_public_ordinals(self):
-        original = deepcopy(self.core._states)
+        original = deepcopy(self.client._states)
         result = self.adapter.apply_colours(frame(self.adapter))
-        self.assertEqual(self.core._states, original)
+        self.assertEqual(self.client._states, original)  # acknowledgement is not an observation
+        self.assertIn("context", self.core._states["light.reference_0"])
         self.assertEqual(result["sent"]["confirmation"], "response")
         self.assertEqual(self.core.calls[0].points, ("entity:0",))
         output = json.dumps(dict(truth=self.adapter.truth().connection, frame=result,
@@ -202,6 +203,7 @@ class BindingAndCallTests(ErrorAssertions, unittest.TestCase):
         self.assertTrue(self.adapter.truth().paired)
         self.assertRefused("device-unreachable", lambda: self.adapter.set_power(False))
         self.core._states["light.reference_0"]["entity_id"] = "light.unbound"
+        self.core.availability(0, "on")  # identity alone must kill the route
         self.clock.advance(5)
         self.adapter.refresh("health")
         self.assertFalse(self.adapter.truth().reachable)
@@ -289,8 +291,9 @@ class CapabilityAndEffectTests(ErrorAssertions, unittest.TestCase):
         clock.advance(5)
         adapter.refresh("health")
         before = len(core.calls)
-        self.assertRefused("unsupported", lambda: adapter.set_power(True, colour=dict(ct=370)))
-        self.assertEqual(len(core.calls), before)  # second member invalidates WHOLE batch
+        adapter.set_power(True, colour=dict(ct=370))
+        self.assertEqual(len(core.calls), before + 2)
+        self.assertEqual(core.calls[-1].fields["color_temp_kelvin"], 3000)
 
     def test_no_invented_transition_or_unsupported_fields(self):
         adapter, _, core, _ = fixture()
@@ -465,6 +468,8 @@ class WebSocketTests(ErrorAssertions, unittest.TestCase):
             adapter.refresh("health")
             client.subscribe()
             adapter.apply_colours(frame(adapter))
+            adapter.poll_events()  # own context-correlated echo preserves playback
+            self.assertIsNotNone(adapter.read_frame()["frame"])
             count = len(core.calls)
             if lost:
                 core._wire.close()
@@ -478,7 +483,7 @@ class WebSocketTests(ErrorAssertions, unittest.TestCase):
     def test_explicit_filter_local_filter_membership_and_unsubscribe(self):
         adapter, client, core, _ = fixture(count=2)
         self.assertTrue(client.subscribe())
-        self.assertEqual(core.ws_commands, [("subscribe_trigger", ("entity:0", "entity:1"))])
+        self.assertEqual(core.ws_commands, [("subscribe_entities", ("entity:0", "entity:1"))])
         core.emit(entity="light.unbound", unsafe=True)
         self.assertEqual(client.poll_events(), {})
         core.emit(subscription=999, unsafe=True)
@@ -517,6 +522,7 @@ class WebSocketTests(ErrorAssertions, unittest.TestCase):
         adapter.refresh("health")
         self.assertTrue(client.subscribe())
         adapter.apply_colours(frame(adapter))
+        adapter.poll_events()  # own echo precedes the takeover event
         before = len(core.calls)
         core.emit(entity=client.binding.guard, state=dict(entity_id=client.binding.guard, state="on", attributes={}))
         adapter.poll_events()

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import colorsys
+from collections import deque
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 import hashlib
@@ -24,11 +25,11 @@ import stat
 import struct
 import threading
 import time
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 from urllib.parse import urlsplit
 
 from .base import (
-    AdapterConfig, AdapterError, ColourFrame, EffectCurrent, EffectRef, Effects,
+    AdapterConfig, AdapterError, ColourFrame, DispatchResult, EffectCurrent, EffectRef, Effects, HAClient,
     EffectsCache, Layout, Moment, PairingReply, PlaySettings, RouteObservation,
     Support, capabilities, connection_truth, fresh, require_fits, revision,
     MAX_RESPONSE_BYTES, MAX_RAW_BYTES, MAX_FRAME_SAMPLES, GUARD_VALID_SECONDS, REQUEST_SECONDS,
@@ -40,7 +41,7 @@ def _clock():
 
 
 def _number(value, low, high):
-    return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+    return type(value) in (int, float) and low <= value <= high and math.isfinite(value)
 
 
 def _integer(value, low, high):
@@ -110,6 +111,13 @@ class HTTPReply:
     status: int
     value: object = None
     retry_after: float | None = None
+
+
+class HARequestError(AdapterError):
+    """Value-free transport outcome. Never retain the underlying exception."""
+    def __init__(self, word, outcome):
+        super().__init__(word)
+        self.outcome = outcome
 
 
 class HAIO(Protocol):
@@ -249,11 +257,14 @@ class HAHTTPTransport:
                 raise ValueError()
             return token
         except Exception:
-            raise AdapterError("needs-secret") from None
+            pass
+        raise AdapterError("needs-secret")
 
     def http(self, method, path, body, timeout):
         connection = None
         timer = None
+        transmitting = False
+        failure = None
         try:
             token = self._token()
             connection = (http.client.HTTPSConnection if self._tls else http.client.HTTPConnection)(
@@ -273,21 +284,27 @@ class HAHTTPTransport:
             timer.start()
             headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
             raw = None if body is None else json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+            # Connect (including TLS) before the transmission boundary. A
+            # restart/refused connection cannot have changed a light.
+            connection.connect()
+            transmitting = True
             connection.request(method, path, body=raw, headers=headers)
             reply = connection.getresponse()
             retry = reply.getheader("Retry-After")
             retry = float(retry) if retry and re.fullmatch(r"\d+(?:\.\d+)?", retry) else None
             data = reply.read(MAX_RAW_BYTES + 1)
             return HTTPReply(reply.status, _json(data) if reply.status == 200 else None, retry)
-        except AdapterError:
-            raise
+        except AdapterError as exc:
+            failure = exc.word
         except Exception:
-            raise AdapterError("device-unreachable") from None
+            failure = "device-unreachable"
         finally:
             if timer:
                 timer.cancel()
             if connection:
                 connection.close()
+        outcome = "uncertain" if method == "POST" and transmitting else "not-sent"
+        raise HARequestError("ambiguous-command" if outcome == "uncertain" else failure, outcome)
 
     def websocket(self, timeout):
         wire = None
@@ -349,11 +366,11 @@ class HABudget:
 
     def __init__(self, *, clock=_clock, wait=time.sleep):
         self.clock, self.wait = clock, wait
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._next_global = 0
         self._lights, self._entities, self._controllers = {}, {}, {}
 
-    def perform(self, operation, *, light, controller, spacing, entity=None,
+    def perform(self, operation, *, light, controller, spacing, entity=None, poll_interval=5,
                 write=False, deadline, is_current):
         remaining = deadline - self.clock().mono
         if remaining <= 0 or not self._lock.acquire(timeout=remaining):
@@ -377,7 +394,7 @@ class HABudget:
             if write:
                 self._lights[light] = now + 1
             if entity:
-                self._entities[(controller, entity)] = now + 5
+                self._entities[(controller, entity)] = now + poll_interval
             return operation(deadline - now)
         finally:
             self._lock.release()
@@ -386,31 +403,12 @@ class HABudget:
 _SHARED_BUDGET = HABudget()  # lock/state only; importing performs no I/O
 
 
-@runtime_checkable
-class HAClient(Protocol):
-    """Private protocol for route adapters; never return it in public status.
-
-    A client is scoped to one logical binding. Share HABudget across instances.
-    The coordinator selects this route before construction/dispatch. No method
-    arbitrates fallback or retries a write. poll_events is scheduler work.
-    """
-    binding: HABinding
-    authorized: bool
-    @property
-    def stream_healthy(self) -> bool: ...
-    def validate_call(self, method, path, body): ...
-    def request(self, method, path, body=None, *, deadline=None, is_current=lambda: True): ...
-    def states(self, *, deadline, is_current=lambda: True): ...
-    def subscribe(self, *, deadline=None): ...
-    def poll_events(self, *, timeout=1): ...
-    def close(self): ...
-
-
 class HomeAssistantClient:
     """Closed HA client. All I/O is behind the allowlist and shared budget."""
 
     def __init__(self, binding: HABinding, io: HAIO, *, light="reference", clock=_clock,
-                 budget=None, controller="reference", controller_spacing=.5):
+                 budget=None, controller="reference", controller_spacing=.5,
+                 verify_observation=None):
         if not isinstance(binding, HABinding) or not _number(controller_spacing, .5, 60):
             raise AdapterError("bad-request")
         self.binding, self._io, self._clock = binding, io, clock
@@ -425,6 +423,12 @@ class HomeAssistantClient:
         self._epoch = 0
         self._closed = False
         self._service_fields = {}
+        self._echoes = deque(maxlen=128)
+        self._pending = 0
+        self._event_states = {}
+        self._state_lock = threading.RLock()
+        self._verify_observation = verify_observation
+        self.last_dispatch = DispatchResult("not-sent")
 
     @property
     def stream_healthy(self):
@@ -467,7 +471,7 @@ class HomeAssistantClient:
             EffectRef("ha:" + revision(["ha", body["effect"]]), body["effect"])
         require_fits(body)
         service = path.rsplit("/", 1)[-1]
-        if service not in self._service_fields or body.keys() - {"entity_id"} - self._service_fields[service]:
+        if service not in self._service_fields or body.keys() - {"entity_id"} - set(self._service_fields[service]):
             raise AdapterError("unsupported")
         for entity in entities:
             cached = self._states.get(entity)
@@ -475,8 +479,8 @@ class HomeAssistantClient:
                 raise AdapterError("device-unreachable")
             attrs = cached[0]["attributes"]
             modes, features = _entity_support(attrs)
-            if ("hs_color" in body and "hs" not in modes
-                    or "rgb_color" in body and not modes.intersection({"rgb", "rgbw", "rgbww", "xy"})
+            if ("hs_color" in body and not modes.intersection({"hs", "xy", "rgb", "rgbw", "rgbww"})
+                    or "rgb_color" in body and not modes.intersection({"hs", "rgb", "rgbw", "rgbww", "xy"})
                     or "color_temp_kelvin" in body and "color_temp" not in modes
                     or "brightness_pct" in body and not modes - {"onoff"}
                     or "transition" in body and not features & 32):
@@ -490,6 +494,8 @@ class HomeAssistantClient:
         return True, None
 
     def request(self, method, path, body=None, *, deadline=None, is_current=lambda: True):
+        if method == "POST":
+            self.last_dispatch = DispatchResult("not-sent")
         if self._closed:
             raise AdapterError("device-unreachable")
         write, entity = self.validate_call(method, path, body)
@@ -497,41 +503,81 @@ class HomeAssistantClient:
         if self._clock().mono < self._blocked_until:
             raise AdapterError("device-unreachable")
         epoch = self._epoch
-        current = lambda: self._epoch == epoch and is_current()
+        binding = self.binding
+        current = lambda: self._epoch == epoch and self.binding is binding and is_current()
         attempted = False
         def operation(timeout):
             nonlocal attempted
             self.validate_call(method, path, body)
             attempted = True
-            return self._io.http(method, path, deepcopy(body), timeout)
+            if write:
+                with self._state_lock:
+                    self._pending += 1
+            try:
+                reply = self._io.http(method, path, deepcopy(body), timeout)
+                if write and reply.status == 200 and isinstance(reply.value, list):
+                    # HA REST collects only states carrying THIS service-call
+                    # context (APIDomainServicesView). No equality/time heuristic.
+                    with self._state_lock:
+                        for raw in reply.value:
+                            if not isinstance(raw, dict) or raw.get("entity_id") not in body["entity_id"]:
+                                raise HARequestError("ambiguous-command", "uncertain")
+                            context = _context(raw.get("context"))
+                            if context.get("id"):
+                                self._echoes.append((raw["entity_id"], context["id"]))
+                return reply
+            finally:
+                if write:
+                    with self._state_lock:
+                        self._pending -= 1
+        failure = None
+        outcome = "not-sent"
         try:
             reply = self._budget.perform(operation, light=self._light, controller=self._controller,
-                spacing=self._spacing, entity=entity, write=write, deadline=deadline, is_current=current)
+                spacing=self._spacing, entity=entity,
+                # The verified Hue sensor is a guard, not a light/entity poll.
+                poll_interval=1 if entity == self.binding.guard else 5,
+                write=write, deadline=deadline, is_current=current)
         except AdapterError as exc:
-            if exc.word == "needs-secret":
-                self._revoke()
-                raise AdapterError("needs-secret") from None
-            raise AdapterError("ambiguous-command" if write and attempted else exc.word) from None
+            outcome = getattr(exc, "outcome", "rejected" if exc.word == "needs-secret"
+                              else "uncertain" if write and attempted else "not-sent")
+            failure = "ambiguous-command" if outcome == "uncertain" else exc.word
         except Exception:
-            raise AdapterError("ambiguous-command" if write and attempted else "device-unreachable") from None
+            outcome = "uncertain" if write and attempted else "not-sent"
+            failure = "ambiguous-command" if outcome == "uncertain" else "device-unreachable"
+        if failure:
+            if failure == "needs-secret":
+                self._revoke()
+            if write:
+                self.last_dispatch = DispatchResult(outcome)
+            raise HARequestError(failure, outcome)
         if reply.status in (401, 403):
             self._revoke()
-            raise AdapterError("needs-secret")
+            self.last_dispatch = DispatchResult("rejected") if write else self.last_dispatch
+            raise HARequestError("needs-secret", "rejected")
         if reply.status == 429:
             self._http_failures += 1
             retry = reply.retry_after
             self._blocked_until = self._clock().mono + (retry if _number(retry, 0, 60)
                 else (1, 2, 4, 8, 16, 30)[min(self._http_failures - 1, 5)])
-            raise AdapterError("device-unreachable")
+            self.last_dispatch = DispatchResult("rejected") if write else self.last_dispatch
+            raise HARequestError("device-unreachable", "rejected")
         if reply.status != 200:
-            raise AdapterError("ambiguous-command" if write and reply.status >= 500 else "device-unreachable")
+            uncertain = write and reply.status not in (400, 404, 422)
+            outcome = "uncertain" if uncertain else "rejected"
+            self.last_dispatch = DispatchResult(outcome) if write else self.last_dispatch
+            raise HARequestError("ambiguous-command" if uncertain else "device-unreachable", outcome)
         if self._clock().mono >= deadline or not current():
-            raise AdapterError("ambiguous-command" if write else "deadline-exceeded")
+            self.last_dispatch = DispatchResult("uncertain") if write else self.last_dispatch
+            raise HARequestError("ambiguous-command" if write else "deadline-exceeded",
+                                 "uncertain" if write else "not-sent")
         self.authorized = True
         self._http_failures = 0
         if write:
             if not isinstance(reply.value, list):
-                raise AdapterError("ambiguous-command")
+                self.last_dispatch = DispatchResult("uncertain")
+                raise HARequestError("ambiguous-command", "uncertain")
+            self.last_dispatch = DispatchResult("accepted")
             return []  # acceptance only; discard changed-state payloads
         if entity:
             state = _state(reply.value, entity)
@@ -550,6 +596,37 @@ class HomeAssistantClient:
                 self.request("GET", "/api/states/" + entity, deadline=deadline, is_current=is_current)
             result[entity] = deepcopy(self._states[entity])
         return result
+
+    def is_echo(self, entity, state):
+        context = state.get("context", {})
+        with self._state_lock:
+            return (entity, context.get("id")) in self._echoes
+
+    def reconciliation(self, epoch, *, deadline, is_current):
+        """Private integration evidence gate, disabled without a reviewed verifier.
+
+        The verifier must prove device provenance AND completion/ordering after
+        every potentially effective old write for this epoch. HA context,
+        assumed_state absence, timestamps and GET success cannot do that.
+        It returns the epoch it verified; older callbacks cannot clear a new one.
+        """
+        if self._verify_observation is None:
+            return None
+        observations = {}
+        for entity in self.binding.observed_entities:
+            self.request("GET", "/api/states/" + entity, deadline=deadline, is_current=is_current)
+            observations[entity] = deepcopy(self._states[entity])
+        if (not is_current() or any(s[0]["state"] not in ("on", "off") for s in observations.values())
+                or self.binding.guard and observations[self.binding.guard][0]["state"] != "off"):
+            return None
+        # A detached snapshot: the verifier cannot mutate the committed cache.
+        try:
+            proof = self._verify_observation(epoch, deepcopy(observations))
+        except Exception:
+            return None  # failed private evidence never clears an epoch or leaks
+        if type(proof) is int and proof == epoch and is_current():
+            return observations
+        return None
 
     def subscribe(self, *, deadline=None):
         if self._closed:
@@ -571,8 +648,8 @@ class HomeAssistantClient:
             self.authorized = True
             sid = self._next_id
             self._next_id += 1
-            wire.send(dict(id=sid, type="subscribe_trigger", trigger=dict(
-                platform="state", entity_id=list(self.binding.observed_entities))))
+            wire.send(dict(id=sid, type="subscribe_entities",
+                           entity_ids=list(self.binding.observed_entities)))
             reply = wire.receive(max(.001, deadline - self._clock().mono))
             if (not isinstance(reply, dict) or reply.get("type") != "result" or reply.get("id") != sid
                     or type(reply.get("success")) is not bool):
@@ -584,17 +661,25 @@ class HomeAssistantClient:
             # The positive result acknowledges the precise filter we sent. HA
             # has no filter echo; any incompatible echo is refused defensively.
             echoed = reply.get("result")
-            if isinstance(echoed, dict) and "trigger" in echoed and echoed["trigger"] != dict(
-                    platform="state", entity_id=list(self.binding.observed_entities)):
+            if isinstance(echoed, dict) and echoed.get("entity_ids", list(self.binding.observed_entities)) != list(
+                    self.binding.observed_entities):
                 raise AdapterError("device-unreachable")
             if self._clock().mono >= deadline or self._closed or self._epoch != epoch:
                 raise AdapterError("deadline-exceeded")
             self._wire, self._subscription = wire, sid
+            # HA sends the initial filtered snapshot immediately after result.
+            # Consume it before declaring the stream healthy or allowing it to
+            # masquerade as a foreign change after a subsequent command.
+            initial = self.poll_events(timeout=max(.001, deadline - self._clock().mono))
+            if (self._wire is None or set(initial) != set(self.binding.observed_entities)
+                    or self._clock().mono >= deadline):
+                raise AdapterError("device-unreachable")
             self._failures = 0
             return True
         except Exception as exc:
             if wire:
                 wire.close()
+            self.disconnect()
             if isinstance(exc, AdapterError) and exc.word == "needs-secret":
                 self._revoke()
             self._failures += 1
@@ -610,27 +695,60 @@ class HomeAssistantClient:
         """
         if self._wire is None:
             return {}
+        # Do not consume an echo before the REST reply has supplied its context.
+        # The bounded socket queue preserves event order while a call is pending.
+        with self._state_lock:
+            if self._pending:
+                return {}
         try:
             message = self._wire.receive(timeout)
             if (not isinstance(message, dict) or message.get("type") != "event"
                     or message.get("id") != self._subscription):
                 return {}
-            event = message.get("event", {})
-            trigger = event.get("variables", {}).get("trigger", {}) if isinstance(event, dict) else {}
-            if not isinstance(trigger, dict):
+            event = message.get("event")
+            if not isinstance(event, dict):
                 return {}
-            entity = trigger.get("entity_id")
-            if not isinstance(entity, str) or entity not in self.binding.observed_entities:
-                return {}
-            raw = trigger.get("to_state")
-            if raw is None:
-                raw = dict(entity_id=entity, state="unavailable", attributes={})
-            if not isinstance(raw, dict) or raw.get("entity_id") != entity:
-                return {}
-            state = _state(raw, entity)
-            observation = (state, self._clock())
-            self._states[entity] = observation
-            return {entity: deepcopy(observation)}
+            changes = {}
+            # subscribe_entities uses compressed additions, changes and removals.
+            # Keep its own baseline: REST snapshots must not corrupt a WS diff.
+            for entity in self.binding.observed_entities:
+                added = event.get("a", {}).get(entity)
+                delta = event.get("c", {}).get(entity)
+                removed = entity in event.get("r", [])
+                if added is not None:
+                    if not isinstance(added, dict):
+                        raise AdapterError("device-unreachable")
+                    raw = dict(entity_id=entity, state=added.get("s"), attributes=added.get("a"),
+                               context=_context(added.get("c")))
+                elif delta is not None:
+                    if not isinstance(delta, dict) or entity not in self._event_states:
+                        raise AdapterError("device-unreachable")
+                    raw = deepcopy(self._event_states[entity])
+                    plus, minus = delta.get("+", {}), delta.get("-", {})
+                    if "s" in plus:
+                        raw["state"] = plus["s"]
+                    if "a" in plus:
+                        raw["attributes"].update(plus["a"])
+                    for key in minus.get("a", []):
+                        raw["attributes"].pop(key, None)
+                    if "c" in plus:
+                        context = plus["c"]
+                        if isinstance(context, str):
+                            raw["context"] = dict(raw.get("context", {}), id=context)
+                        elif isinstance(context, dict):
+                            raw["context"] = _context(dict(raw.get("context", {}), **context))
+                        else:
+                            raise AdapterError("device-unreachable")
+                elif removed:
+                    raw = dict(entity_id=entity, state="unavailable", attributes={})
+                else:
+                    continue
+                state = _state(raw, entity)
+                self._event_states[entity] = dict(entity_id=entity, **deepcopy(state))
+                observation = (state, self._clock())
+                self._states[entity] = observation
+                changes[entity] = deepcopy(observation)
+            return changes
         except Exception:
             self.disconnect()
             self._failures += 1
@@ -641,6 +759,7 @@ class HomeAssistantClient:
         if self._wire:
             self._wire.close()
         self._wire = self._subscription = None
+        self._event_states.clear()
         if self.binding.guard:
             self._states.pop(self.binding.guard, None)
 
@@ -676,6 +795,16 @@ class HomeAssistantClient:
         self.disconnect()
 
 
+def _context(raw):
+    if isinstance(raw, str):
+        raw = {"id": raw}
+    if not isinstance(raw, dict):
+        return {}
+    return {key: value for key in ("id", "parent_id")
+            if isinstance(value := raw.get(key), str) and 1 <= len(value) <= 128
+            and re.fullmatch(r"[a-zA-Z0-9_-]+", value)}
+
+
 def _state(raw, entity):
     if not isinstance(raw, dict) or raw.get("entity_id") != entity:
         raise AdapterError("device-unreachable")
@@ -683,9 +812,11 @@ def _state(raw, entity):
     if not isinstance(attrs, dict) or raw.get("state") not in ("on", "off", "unknown", "unavailable"):
         raise AdapterError("device-unreachable")
     fields = ("supported_color_modes", "supported_features", "min_color_temp_kelvin",
-              "max_color_temp_kelvin", "effect_list", "effect")
-    # Identity, friendly names, context, URLs and arbitrary attributes are gone.
-    return dict(state=raw["state"], attributes={k: deepcopy(attrs[k]) for k in fields if k in attrs})
+              "max_color_temp_kelvin", "effect_list", "effect", "brightness", "color_mode",
+              "hs_color", "rgb_color", "xy_color", "color_temp_kelvin", "assumed_state")
+    # Context ids stay private for correlation/evidence; user identity is dropped.
+    return dict(state=raw["state"], attributes={k: deepcopy(attrs[k]) for k in fields if k in attrs},
+                context=_context(raw.get("context")))
 
 
 def _services(raw):
@@ -698,8 +829,14 @@ def _services(raw):
     for service in ("turn_on", "turn_off"):
         detail = domains[0]["services"].get(service)
         if isinstance(detail, dict) and isinstance(detail.get("fields"), dict):
-            result[service] = frozenset(detail["fields"]) & {
-                "brightness_pct", "transition", "hs_color", "rgb_color", "color_temp_kelvin", "effect"}
+            fields = set(detail["fields"])
+            # HA retains collapsed sections in /api/services. Flatten only field
+            # sections, never selector/filter metadata or arbitrary dictionaries.
+            for section in detail["fields"].values():
+                if isinstance(section, dict) and isinstance(section.get("fields"), dict):
+                    fields.update(section["fields"])
+            result[service] = sorted(fields & {
+                "brightness_pct", "transition", "hs_color", "rgb_color", "color_temp_kelvin", "effect"})
     return result
 
 
@@ -736,7 +873,7 @@ def _settings(settings):
         raise AdapterError("bad-request")
 
 
-def _rgb(colour):
+def _rgb(colour, *, channels_only=False):
     """Inherited xy-srgb-d65-v1 CT approximation; no alternate scene evaluator."""
     if "hue" in colour:
         channels = colorsys.hsv_to_rgb(colour["hue"] / 360, colour["sat"] / 100, 1)
@@ -755,7 +892,7 @@ def _rgb(colour):
         linear = [max(0, sum(a*b for a, b in zip(row, xyz))) for row in inverse]
         peak = max(1, *linear)
         channels = [12.92*(c/peak) if c/peak <= .0031308 else 1.055*(c/peak)**(1/2.4)-.055 for c in linear]
-    return [round(255*c) for c in channels]
+    return channels if channels_only else [round(255*c) for c in channels]
 
 
 class HomeAssistantAdapter:
@@ -775,6 +912,7 @@ class HomeAssistantAdapter:
             raise AdapterError("unsupported")
         self.config, self.client, self.clock = config, client, clock
         binding = client.binding
+        self._binding = binding
         bound = binding.bound and (config.adapter != "pendant" or len(binding.entities) == 2)
         self._obs = RouteObservation(selected="home-assistant", direct_paired=direct_paired,
             ha_bound=bound, guard_known=config.adapter != "hue")
@@ -786,8 +924,13 @@ class HomeAssistantAdapter:
         self._effects, self._frame = None, None
         self._selectors = {}
         self._effects_invalid = False
+        self._list_failed = self._current_failed = False
         self._guard = None
         self._lock = threading.RLock()
+        self._refreshing, self._command = threading.Lock(), threading.Lock()
+        self._quarantine_epoch = 0
+        self._seen_states = {}
+        self.last_dispatch = DispatchResult("not-sent")
 
     def observe(self):
         now = self.clock()
@@ -798,6 +941,7 @@ class HomeAssistantAdapter:
                                and fresh(guard[1].mono, now.mono, GUARD_VALID_SECONDS))
             external = bool(guard_known and guard[0] == "on")
         return replace(self._obs, ha_authorized=self.client.authorized,
+                       ha_bound=self._obs.ha_bound and self.client.binding is self._binding,
                        guard_known=guard_known, external_sync=external)
 
     def truth(self, *, at=None):
@@ -842,13 +986,23 @@ class HomeAssistantAdapter:
 
     def _fence(self):
         generation = self._generation
-        return lambda: (self._generation == generation and not self._obs.closing and self._parent_current())
+        return lambda: (self._generation == generation and not self._obs.closing
+                        and self.client.binding is self._binding and self._parent_current())
 
     def cancel(self):
         """Invalidate old callbacks/frames without a light command."""
         with self._lock:
             self._generation += 1
             self._frame = None
+
+    def update_guard(self, *, external_sync, known=True):
+        """Private verified controller ownership signal; never an HA command."""
+        if type(external_sync) is not bool or type(known) is not bool:
+            raise AdapterError("bad-request")
+        with self._lock:
+            if external_sync or not known:
+                self.cancel()
+            self._obs = replace(self._obs, external_sync=external_sync, guard_known=known)
 
     def close(self):
         self.cancel()
@@ -861,10 +1015,11 @@ class HomeAssistantAdapter:
         modes = [_entity_support(a)[0] for a in attrs]
         on_off = complete and all(modes) and {"turn_on", "turn_off"} <= self._services.keys()
         fields = self._services.get("turn_on", frozenset())
-        colour = on_off and all(("hs" in m and "hs_color" in fields)
-            or m.intersection({"rgb", "rgbw", "rgbww", "xy"}) and "rgb_color" in fields for m in modes)
+        colour = on_off and all((m.intersection({"hs", "rgb", "rgbw", "rgbww", "xy"})
+            and bool({"hs_color", "rgb_color"}.intersection(fields)))
+            or "color_temp" in m and "color_temp_kelvin" in fields for m in modes)
         effects = on_off and "effect" in fields and all(_entity_support(a)[1] & 4
-            and isinstance(a.get("effect_list"), list) for a in attrs)
+            and "effect_list" in a for a in attrs)
         self._support = Support(bool(on_off), bool(colour), bool(effects), False)
 
     def _guard_read(self, deadline, current):
@@ -893,7 +1048,39 @@ class HomeAssistantAdapter:
             raise AdapterError("bad-request")
         if surface == "layout" or self._obs.closing or not self._obs.ha_bound:
             return
-        deadline, current = self.clock().mono + REQUEST_SECONDS, self._fence()
+        # A scheduler collision is a skipped observation, never an outage. The
+        # transport permit is per request, so commands can run between reads.
+        if self._command.locked() or not self._refreshing.acquire(blocking=False):
+            return
+        try:
+            self._refresh(surface)
+        finally:
+            self._refreshing.release()
+
+    def _refresh(self, surface):
+        deadline, current = self.clock().mono + 10, self._fence()
+        if self._obs.ambiguous:
+            epoch = self._quarantine_epoch
+            current = lambda: (self._quarantine_epoch == epoch and self._obs.ambiguous
+                               and not self._obs.closing and self.client.binding is self._binding)
+            try:
+                states = self.client.reconciliation(epoch, deadline=deadline, is_current=current)
+            except AdapterError:
+                return
+            if states is not None:
+                with self._lock:
+                    if not current():
+                        return
+                    self._states = {e: states[e] for e in self.client.binding.entities}
+                    guard = self.client.binding.guard
+                    if guard:
+                        self._guard = (states[guard][0]["state"], states[guard][1])
+                    self._derive_support()
+                    self._seen_states = deepcopy(self._states)
+                    self._obs = replace(self._obs, ambiguous=False, ha_usable=True,
+                                        ha_health=self.clock().mono)
+                    self._frame = None
+            return
         if surface == "health":
             self._obs = replace(self._obs, checked_at=self.clock().wall)
         try:
@@ -905,6 +1092,7 @@ class HomeAssistantAdapter:
             states = self.client.states(deadline=deadline, is_current=current)
             if not current():
                 return
+            self._consume_states(states, event=False)
             self._states = states
             self._derive_support()
             usable = self._support.on_off and all(s[0]["state"] in ("on", "off") for s in states.values())
@@ -923,10 +1111,16 @@ class HomeAssistantAdapter:
         except AdapterError as exc:
             if not current():
                 return  # an obsolete refresh cannot clear a newer generation
-            if exc.word not in ("syncing", "sync-unknown"):
+            if exc.word == "deadline-exceeded":
+                return  # local permit/budget/fence refusal changes no freshness
+            if exc.word not in ("syncing", "sync-unknown") and (surface == "health" or exc.word == "needs-secret"):
                 self._obs = replace(self._obs, ha_health=None, ha_usable=False)
                 self.cancel()
             if self._effects:
+                if surface == "effect-list":
+                    self._list_failed = True
+                elif surface == "current":
+                    self._current_failed = True
                 self._effects = replace(self._effects, failed=True)
 
     def _cache_effects(self, states, *, include_list):
@@ -942,7 +1136,7 @@ class HomeAssistantAdapter:
             selectors = self._selectors
             if include_list:
                 lists = [a["effect_list"] for a in attrs]
-                if any(len(values) > 512 for values in lists):
+                if any(not isinstance(values, list) or len(values) > 512 for values in lists):
                     raise AdapterError("size-limit")
                 # Validate every observed selector, even one outside intersection.
                 for values in lists:
@@ -988,13 +1182,14 @@ class HomeAssistantAdapter:
                 self._effects = replace(self._effects, failed=True)
             return
         self._effects_invalid, self._effects, self._selectors = False, candidate, selectors
+        if include_list:
+            self._list_failed = False
+        else:
+            self._current_failed = False
+        self._effects = replace(self._effects, failed=self._list_failed or self._current_failed)
 
     def poll_events(self, *, timeout=1):
-        """Scheduler hook. Ordered events invalidate ownership, never repaint.
-
-        Until echo correlation is supplied by the controller, any light event
-        while a frame is owned conservatively ends it without a look.
-        """
+        """Scheduler hook. Correlate self echoes before foreign cancellation."""
         current = self._fence()
         was_healthy = self.client.stream_healthy
         changes = self.client.poll_events(timeout=timeout)
@@ -1015,9 +1210,7 @@ class HomeAssistantAdapter:
                     self._on_foreign()
             elif entity in self.client.binding.entities:
                 self._states[entity] = observation
-                if self._frame is not None:
-                    self.cancel()
-                    self._on_foreign()
+                self._consume_states({entity: observation}, event=True)
                 if state["state"] not in ("on", "off"):
                     self._obs = replace(self._obs, ha_health=None, ha_usable=False)
         if not changes and guard:
@@ -1027,6 +1220,16 @@ class HomeAssistantAdapter:
         if changes and self._states:
             self._derive_support()
             self._cache_effects(self._states, include_list=False)
+
+    def _consume_states(self, states, *, event):
+        for entity, observation in states.items():
+            previous = self._seen_states.get(entity)
+            self._seen_states[entity] = deepcopy(observation)
+            changed = previous is not None and previous[0] != observation[0]
+            if (self._frame is not None and (event or changed)
+                    and not self.client.is_echo(entity, observation[0])):
+                self.cancel()
+                self._on_foreign()
 
     def _allow(self):
         truth = self.truth()
@@ -1048,12 +1251,19 @@ class HomeAssistantAdapter:
             if "ct" in colour and "color_temp" in modes and "color_temp_kelvin" in supported:
                 low, high = _kelvin_bounds(attrs)
                 kelvin = round(1000000 / colour["ct"])
-                if not low <= kelvin <= high:
+                if low > high:
                     raise AdapterError("unsupported")
-                fields["color_temp_kelvin"] = kelvin
-            elif "hue" in colour and "hs" in modes and "hs_color" in supported:
+                fields["color_temp_kelvin"] = max(low, min(high, kelvin))
+            elif ("hue" in colour and "hs_color" in supported
+                    and (modes.intersection({"hs", "xy"}) or "rgb_color" not in supported
+                         and modes.intersection({"rgb", "rgbw", "rgbww"}))):
                 fields["hs_color"] = [colour["hue"], colour["sat"]]
-            elif modes.intersection({"rgb", "rgbw", "rgbww", "xy"}) and "rgb_color" in supported:
+            elif ("ct" in colour and "hs" in modes and "hs_color" in supported
+                    and ("rgb_color" not in supported or not modes.intersection({"rgb", "rgbw", "rgbww", "xy"}))):
+                # The inherited endpoint profile, not a second curve engine.
+                hue, sat, _ = colorsys.rgb_to_hsv(*_rgb(colour, channels_only=True))
+                fields["hs_color"] = [round(hue * 360, 1) % 360, round(sat * 100, 4)]
+            elif modes.intersection({"hs", "rgb", "rgbw", "rgbww", "xy"}) and "rgb_color" in supported:
                 fields["rgb_color"] = _rgb(colour)
             else:
                 raise AdapterError("unsupported")
@@ -1070,8 +1280,31 @@ class HomeAssistantAdapter:
         return result
 
     def _dispatch(self, commands):
+        self.last_dispatch = DispatchResult("not-sent")
+        deadline = self.clock().mono + REQUEST_SECONDS
+        if not self._command.acquire(timeout=max(0, deadline - self.clock().mono)):
+            raise AdapterError("deadline-exceeded")
+        try:
+            current = self._dispatch_locked(commands, deadline)
+        except BaseException:
+            self._command.release()
+            raise
+        # Keep the separate intent permit through snapshot publication. Releasing
+        # it between handoff and commit could let an older receipt replace a
+        # newer command's frame. No cache lock spans network I/O or rate waits.
+        current.release = self._command.release
+        return current
+
+    def _quarantine(self):
+        with self._lock:
+            self.cancel()
+            self._quarantine_epoch += 1
+            self._obs = replace(self._obs, ambiguous=True)
+            self.last_dispatch = DispatchResult("uncertain", True, self._quarantine_epoch)
+
+    def _dispatch_locked(self, commands, deadline):
         """Prevalidate WHOLE batch, then fence and guard every REST handoff."""
-        deadline, current = self.clock().mono + REQUEST_SECONDS, self._fence()
+        current = self._fence()
         # Protect all membership/fields before even a guard read or first write.
         for service, body in commands:
             self.client.validate_call("POST", "/api/services/light/" + service, body)
@@ -1093,22 +1326,31 @@ class HomeAssistantAdapter:
                     raise AdapterError("ambiguous-command")
             return current
         except AdapterError as exc:
-            if attempted or exc.word == "ambiguous-command":
-                self.cancel()
-                self._obs = replace(self._obs, ambiguous=True)
-                raise AdapterError("ambiguous-command") from None
-            if exc.word == "needs-secret":
-                self.cancel()
-            raise
+            if exc.word == "ambiguous-command":
+                self._quarantine()
+                word = "ambiguous-command"
+            else:
+                unavailable = exc.word == "device-unreachable" and getattr(exc, "outcome", None) == "not-sent"
+                if attempted or exc.word == "needs-secret" or unavailable:
+                    self.cancel()
+                if unavailable:
+                    self._obs = replace(self._obs, ha_health=None, ha_usable=False)
+                self.last_dispatch = DispatchResult("partial" if attempted else getattr(exc, "outcome", "not-sent"),
+                                                    cancelled=attempted or exc.word == "needs-secret" or unavailable)
+                word = exc.word
+        raise AdapterError(word)
 
     def _complete(self, candidate, current):
-        with self._lock:
-            if not current() or self.truth().state != "ready":
-                self.cancel()
-                self._obs = replace(self._obs, ambiguous=True)
-                raise AdapterError("ambiguous-command")
-            self._frame = deepcopy(candidate)
-            return deepcopy(candidate)
+        try:
+            with self._lock:
+                if not current() or self.truth().state != "ready":
+                    self._quarantine()
+                    raise AdapterError("ambiguous-command")
+                self._frame = deepcopy(candidate)
+                self.last_dispatch = DispatchResult("accepted")
+                return deepcopy(candidate)
+        finally:
+            current.release()
 
     @staticmethod
     def _group(entities, fields, service="turn_on"):
@@ -1122,6 +1364,7 @@ class HomeAssistantAdapter:
         return groups
 
     def apply_colours(self, frame: ColourFrame):
+        self.last_dispatch = DispatchResult("not-sent")
         self._allow()
         if not self.capabilities().colour:
             raise AdapterError("unsupported")
@@ -1129,7 +1372,7 @@ class HomeAssistantAdapter:
             raise AdapterError("bad-request")
         _settings(frame.settings)
         entities = self.client.binding.entities
-        if (not _number(frame.phase, 0, 1) or frame.phase == 1 or not isinstance(frame.samples, tuple)
+        if (not _number(frame.phase, 0, 1) or frame.phase == 1 or frame.layout_revision is not None or not isinstance(frame.samples, tuple)
                 or not 1 <= len(frame.samples) <= MAX_FRAME_SAMPLES
                 or any(not hasattr(s, "point") or not hasattr(s, "colour") or not _valid_colour(s.colour) for s in frame.samples)
                 or [s.point for s in frame.samples] != [f"entity:{i}" for i in range(len(entities))]
@@ -1144,6 +1387,7 @@ class HomeAssistantAdapter:
         return self._complete(candidate, current)
 
     def play_effect(self, effect, settings: PlaySettings):
+        self.last_dispatch = DispatchResult("not-sent")
         self._allow()
         _settings(settings)
         if not self._support.effects or self._effects_invalid:
@@ -1160,12 +1404,19 @@ class HomeAssistantAdapter:
         return self._complete(candidate, current)
 
     def set_power(self, on, *, colour=None, brightness=200, transition=2):
+        self.last_dispatch = DispatchResult("not-sent")
         self._allow()
         if not self.capabilities().on_off:
             raise AdapterError("unsupported")
-        if (type(on) is not bool or not _integer(brightness, 1, 254) or not _number(transition, 0, 3600)
-                or colour is not None and not _valid_colour(colour)):
+        if (type(on) is not bool or not _integer(brightness, 1, 254) or not _number(transition, 0, 3600)):
             raise AdapterError("bad-request")
+        if colour is not None:
+            if (isinstance(colour, dict) and colour.keys() == {"hue", "sat"}
+                    and _number(colour["hue"], 0, 720) and round(colour["hue"], 4) == colour["hue"]
+                    and _number(colour["sat"], 0, 100) and round(colour["sat"], 4) == colour["sat"]):
+                colour = dict(hue=round(colour["hue"], 1) % 360, sat=colour["sat"])
+            elif not _valid_colour(colour):
+                raise AdapterError("bad-request")
         entities = self.client.binding.entities
         if on:
             fields = [self._fields(e, colour=colour, brightness=brightness/254*100, transition=transition) for e in entities]
