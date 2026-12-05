@@ -667,8 +667,12 @@ This controller drives lights. A late old write shows a wrong colour or power st
 4. **Clearance.** The existing epoch, binding, ownership and atomic-clearance checks apply. Clearance is recorded as **"cleared by relaxation"**, distinct from a proof-based clearance, and it leaves playback stopped.
 5. **Suspected late write.** For a diagnostic monitoring period of 10 minutes after a relaxation clearance, an observed state that qualifyingly matches the cleared uncertain command but not the current intent records a **suspected late-write violation**, without asserting its origin.
    - Current local output is cancelled without a look, and the output is re-quarantined.
-   - The relaxation repeats as contract v3 §11 A9 defines: one suspicion per new transition, the triggering observation as baseline, a running output ending with last_end foreign/none and no look, and a new epoch with `W_k = max(S, min(2^k × S, 600 s))` starting at the suspicion. k, last-suspicion time and epoch persist across restarts; k resets after 24 hours without a suspicion.
-   - No suspicion disables relaxation and no state is permanent. Each suspicion and re-quarantine is logged as a bounded code with the output's local id and k, never raw values.
+   - The relaxation then runs again exactly as contract v3 §11 A9 defines. In short:
+     - one suspicion per new transition, with the triggering observation as the baseline;
+     - a running light ends with `last_end` foreign/none and no look;
+     - a new epoch, with the window `W_k = max(S, min(2^k × S, 600 s))` starting at the suspicion;
+     - k persisted across restarts and reset after 24 hours without a suspicion.
+   - No suspicion disables the relaxation, and no state is permanent. Each suspicion and re-quarantine is logged as a bounded code with the output's local id and k, never raw values, so repetition shows up as a pattern for human review.
    - The monitoring period is diagnostic coverage, not an execution-lifetime bound.
 6. **Restarts.**
    - A restart alone never clears ambiguity.
