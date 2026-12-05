@@ -21,4 +21,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
+      - run: python3 -m pip install paho-mqtt==2.1.0
       - run: ./scripts/test.sh
