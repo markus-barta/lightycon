@@ -226,3 +226,24 @@ def stage_layout_write(body, *, config, library_revision, device, overlay=None):
                                 base_revision=layout.revision, points=points))) > 16384:
         raise AdapterError("size-limit")
     return OverlayEdit(library_revision, effective.revision, config.light, candidate, layout)
+
+
+class ControllerLayouts:
+    """API binding to the shared overlay implementation and committed view."""
+    def read(self, api, light, at):
+        entry = api.registry.get(light)
+        device = entry.adapter.read_layout(at=at)
+        if entry.adapter.config.adapter != "hue":
+            return device
+        return compose_layout(device, api._view()["layout_overlays"].get(light), light=light)
+
+    def stage(self, api, value, candidate, at):
+        light = value["light"]
+        adapter = api.registry.get(light).adapter
+        edit = stage_layout_write(value, config=adapter.config,
+            library_revision=candidate["library_revision"], device=adapter.read_layout(at=at),
+            overlay=candidate["layout_overlays"].get(light))
+        if edit.overlay is None:
+            candidate["layout_overlays"].pop(light, None)
+        else:
+            candidate["layout_overlays"][light] = edit.overlay
