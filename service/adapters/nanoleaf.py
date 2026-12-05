@@ -32,6 +32,22 @@ class HTTPReply:
     retry_after: float | None = None
 
 
+class TransportFailure(Exception):
+    """Value-free transport outcome. False requires proof no bytes were sent."""
+
+    def __init__(self, *, may_have_sent):
+        self.may_have_sent = may_have_sent is not False
+        super().__init__("transport-failure")
+
+
+class _IOFailure(AdapterError):
+    """A real failed observation, distinct from local refusal or HTTP status."""
+
+
+class _DeferredRequest(AdapterError):
+    """A definite throttle/server reply; it is not evidence of lost transport."""
+
+
 class HTTPTransport(Protocol):
     def request(self, method, resource, *, credential, body, timeout,
                 is_current) -> HTTPReply:
@@ -42,6 +58,9 @@ class HTTPTransport(Protocol):
         Authenticated resources are suffixes of /api/v1/<private credential>;
         /api/v1/new is the complete unauthenticated pairing path. Keep the
         separately supplied credential out of every diagnostic and capture.
+        Refuse canceled work before I/O with AdapterError. For a proven connect
+        failure before sending raise TransportFailure(may_have_sent=False).
+        Other transport exceptions conservatively mean a write may have acted.
         """
         ...
 
@@ -77,7 +96,8 @@ def _json(raw):
         json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
         return value
     except (ValueError, UnicodeError, RecursionError, OverflowError):
-        raise AdapterError("bad-request") from None
+        pass
+    raise AdapterError("bad-request")  # do not retain raw JSON in exception context
 
 
 class ControllerLane:
@@ -114,7 +134,7 @@ class ControllerLane:
             self._lock.release()
 
     def failed(self, retry_after=None):
-        delay = (retry_after if _number(retry_after, 0, 60)
+        delay = (min(retry_after, 60) if _number(retry_after, 0, float("inf"))
                  else (1, 2, 4, 8, 16, 30)[min(self._failures, 5)])
         self._failures += 1
         self._blocked = self.clock().mono + delay
@@ -132,13 +152,23 @@ SHAPES = {0: "triangle", 1: "accessory", 2: "square", 3: "square", 4: "square",
           14: "hexagon", 16: "point", 17: "line", 18: "line",
           19: "accessory", 20: "accessory"}
 
+# Vendor OpenAPI v1 shapeType -> side length (layout units), reference ONLY.
+# A contract amendment is proposed to use these for firmware >=5's zero field.
+# Until approved, output still uses the binding zero -> 1 placeholder. None is
+# vendor N/A; type 15 has two documented sides. This table is deliberately unused.
+VENDOR_SIDE_LENGTHS = {
+    0: 150, 1: None, 2: 100, 3: 100, 4: 100, 7: 67, 8: 134, 9: 67,
+    12: None, 14: 134, 15: (33.5, 58), 16: 11, 17: 154, 18: 77,
+    19: 11, 20: 11, 29: 50, 30: 180, 31: 180, 32: 180,
+}
+
 
 class _InvalidLayout(Exception):
     pass
 
 
 def panel_layout(raw, global_orientation):
-    """Convert Cartesian/CCW native data to front-view/clockwise geometry.
+    """Convert native Cartesian centers and panel CCW angles to screen axes.
 
     Returns geometry, normalized path, and whether every footprint is supported.
     The zero square has axis-aligned edges; the zero triangle points up. These
@@ -165,7 +195,8 @@ def panel_layout(raw, global_orientation):
     size = 1 if native_size == 0 else size
     if size < .0001:
         raise _InvalidLayout()
-    angle = _rounded(-number(global_orientation.get("value")) % 360) % 360
+    # Global rotation is clockwise on screen; panel o is independently CCW.
+    angle = _rounded(number(global_orientation.get("value")) % 360) % 360
     panels, ids = [], set()
     safe = True
     for row in rows:
@@ -176,14 +207,9 @@ def panel_layout(raw, global_orientation):
         shape = SHAPES.get(row["shapeType"], "unknown")
         emitting = shape not in ("accessory", "unknown")
         safe = safe and shape in ("square", "triangle", "mini-triangle", "hexagon", "accessory")
-        native_side = row.get("sideLength", size)
-        side = number(native_side, 0)
-        side = 1 if native_side == 0 else side
-        if side < .0001:
-            raise _InvalidLayout()
         panels.append(dict(id=row["panelId"], x=number(row.get("x")), y=-number(row.get("y")),
                            orientation=_rounded(-number(row.get("o")) % 360) % 360,
-                           side_length=side, shape=shape, renderable=emitting))
+                           side_length=size, shape=shape, renderable=emitting))
     panels.sort(key=lambda panel: panel["id"])
     emitting = [panel for panel in panels if panel["renderable"]]
     if not emitting:
@@ -283,8 +309,9 @@ class NanoleafAdapter:
     """Direct controller adapter. HA routing belongs to the separate HA adapter.
 
     reviewed_panels is the private explicit emitting membership. verified_canvas
-    must remain false until a reviewed installed-firmware fixture passes. Neither
-    observation nor discovery changes that gate or the allowed output set.
+    must remain false until a real rotated layout AND installed-firmware bulk
+    fixture confirm this transform/envelope. Synthetic tests cannot enable it.
+    Neither observation nor discovery changes that gate or the allowed output set.
     """
 
     def __init__(self, config: AdapterConfig, *, transport: HTTPTransport, clock,
@@ -310,12 +337,15 @@ class NanoleafAdapter:
         self._reviewed = frozenset(reviewed_panels)
         self._verified_canvas, self._passive = verified_canvas, passive_allowed
         self._job = None
+        self._io_failures = 0
+        self._state = self._state_observed = None
 
     def invalidate(self):
         """Controller cancels a generation/lease; never auto-resume queued work."""
         self._generation += 1
         self._job = None
         self._frame = None
+        self._state = self._state_observed = None
 
     def _fence(self):
         generation = self._generation
@@ -338,7 +368,9 @@ class NanoleafAdapter:
 
     def capabilities(self, *, at=None):
         now = at or self.clock()
-        support = Support(on_off=self._obs.supported, colour=self._obs.supported,
+        # No independent whole-light colour command exists in the closed surface.
+        colour = self._spatial_safe and self.read_layout(at=now).status == "ready"
+        support = Support(on_off=self._obs.supported, colour=self._obs.supported and colour,
                           effects=self._obs.supported and self._effects_reason != "size-limit",
                           spatial=self._spatial_safe)
         return capabilities(self.config, self.truth(at=now), support,
@@ -384,7 +416,8 @@ class NanoleafAdapter:
         self._spatial_safe = False
 
     def _request(self, method, resource, *, body=None, deadline, current,
-                 credential=None, bulk=False, pairing=False, validate=lambda: None):
+                 credential=None, bulk=False, pairing=False, safe_off=False,
+                 validate=lambda: None):
         allowed = {("GET", "/state"), ("GET", "/panelLayout"), ("GET", "/effects"),
                    ("GET", "/effects/select"), ("PUT", "/state"), ("PUT", "/effects")}
         if (method, resource) not in allowed and not (pairing and (method, resource) == ("POST", "/api/v1/new")):
@@ -392,56 +425,68 @@ class NanoleafAdapter:
         mutation = method != "GET" and not pairing
         if (mutation or pairing) and self.config.listed_only:
             raise AdapterError("listed-only")
+        failure = None
         try:
             def send(timeout):
                 if mutation:
-                    self._allow()
+                    self._allow(safe_off=safe_off)
                     validate()
                 return self._transport.request(method, resource, credential=credential,
                                                body=body, timeout=timeout, is_current=current)
             reply = self._lane.call(send, deadline=deadline, is_current=current, bulk=bulk)
         except AdapterError:
             raise
+        except TransportFailure as error:
+            failure = error.may_have_sent
         except Exception:
+            failure = True
+        # Raise outside the handler: raw transport exception/context and its URL
+        # must not remain attached to the fixed public error.
+        if failure is not None:
             self._lane.failed()
-            if pairing and method == "POST":
+            if pairing and method == "POST" and failure:
                 self._job = None  # creation may have acted; never mint again automatically
-            self._obs = replace(self._obs, direct_health=None,
-                                ambiguous=self._obs.ambiguous or mutation)
-            if mutation:
-                self.invalidate()
-            raise AdapterError("ambiguous-command" if mutation else "device-unreachable") from None
-        if not current() or self.clock().mono >= deadline:
-            if mutation:
-                self._obs = replace(self._obs, ambiguous=True)
-                self.invalidate()
-            raise AdapterError("ambiguous-command" if mutation else "deadline-exceeded")
+            if mutation and failure:
+                self._quarantine()
+                raise AdapterError("ambiguous-command")
+            raise _IOFailure("device-unreachable")
         if not isinstance(reply, HTTPReply) or not _integer(reply.status, 100, 599):
             if pairing and method == "POST":
                 self._job = None
             if mutation:
-                self._obs = replace(self._obs, ambiguous=True)
-                self.invalidate()
+                self._quarantine()
             raise AdapterError("ambiguous-command" if mutation else "device-unreachable")
         if reply.status in (401, 403):
             if not pairing:
                 self._revoke()
             raise AdapterError("not-paired")
+        # A definite reply cannot make a command ambiguous, even if canceled or
+        # late. It still cannot publish a frame or authorize another command.
+        if not current() or self.clock().mono >= deadline:
+            raise AdapterError("deadline-exceeded")
         if reply.status == 429 or reply.status >= 500:
             self._lane.failed(reply.retry_after)
             if pairing and method == "POST" and reply.status >= 500:
                 self._job = None
-            if mutation and reply.status >= 500:
-                self._obs = replace(self._obs, ambiguous=True)
-                self.invalidate()
-                raise AdapterError("ambiguous-command")
-            raise AdapterError("device-unreachable")
+            raise _DeferredRequest("device-unreachable")
         if reply.status not in (200, 201, 204):
-            raise AdapterError("unsupported" if reply.status in (404, 405, 422) else "device-unreachable")
+            raise AdapterError("bad-request" if reply.status == 400 else "unsupported")
         self._lane.succeeded()
+        self._io_failures = 0
         return _json(reply.body) if method == "GET" or pairing else None
 
+    def _quarantine(self):
+        self.invalidate()
+        self._obs = replace(self._obs, ambiguous=True)
+
     def refresh(self, surface):
+        """Scheduler poll; local refusal/throttle preserves the committed cache.
+
+        Two consecutive real failed observations mark health offline; background
+        failures never cancel playback. A fresh /state observation reconciles an
+        uncertain write, recording actual on/brightness and clearing quarantine.
+        Recovery only permits a new intent; it never schedules output itself.
+        """
         if surface not in ("health", "layout", "effect-list", "current"):
             raise AdapterError("bad-request")
         if self.config.listed_only and not self._passive:
@@ -451,11 +496,11 @@ class NanoleafAdapter:
             return
         try:
             if not self._loaded:
-                self._loaded = True
                 try:
                     candidate = self._load() if self._load else None
                 except Exception:
-                    candidate = None
+                    return  # retry a transient private-store read on the next poll
+                self._loaded = True
                 if isinstance(candidate, bytes) and re.fullmatch(rb"[A-Za-z0-9_-]{1,256}", candidate):
                     self._credential = candidate
             if self._credential is None:
@@ -471,8 +516,10 @@ class NanoleafAdapter:
             if surface == "health":
                 self._validate_state(value)
                 self._accept(current, deadline)
+                self._state = (value["on"]["value"], value["brightness"]["value"])
+                self._state_observed = now
                 self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
-                                    checked_at=now.wall, supported=True)
+                                    checked_at=now.wall, supported=True, ambiguous=False)
             elif surface == "layout":
                 if not isinstance(value, dict):
                     raise _InvalidLayout()
@@ -502,9 +549,18 @@ class NanoleafAdapter:
             self.invalidate()
             self._layout, self._layout_reason, self._spatial_safe = None, "invalid-layout", False
         except AdapterError as error:
+            if isinstance(error, _DeferredRequest):
+                if surface == "health":
+                    self._obs = replace(self._obs, checked_at=_rounded(self.clock().wall))
+                return  # definite throttle/server reply preserves successful observations
+            if error.word == "deadline-exceeded":
+                return  # lane busy or expired preflight: no device observation
+            if isinstance(error, _IOFailure):
+                self._io_failures += 1
+                self._obs = replace(self._obs, checked_at=_rounded(self.clock().wall),
+                                    direct_health=None if self._io_failures >= 2 else self._obs.direct_health)
             if surface == "health":
-                self.invalidate()
-                self._obs = replace(self._obs, direct_health=None, checked_at=_rounded(self.clock().wall),
+                self._obs = replace(self._obs, checked_at=_rounded(self.clock().wall),
                                     supported=False if error.word == "unsupported" else self._obs.supported)
             elif error.word == "size-limit" or error.word == "bad-request":
                 if surface == "layout":
@@ -552,7 +608,8 @@ class NanoleafAdapter:
         return candidate, selectors
 
     def _current(self, cache, value, now):
-        known = isinstance(value, str) and value != ""
+        # An unrepresentable unlisted current is unknown, not a bad catalogue.
+        known = valid_text(value, byte_limit=96)
         if value in ("*Solid*", "*Static*"):
             ref = None
         elif isinstance(value, str) and value.startswith("*"):
@@ -564,8 +621,13 @@ class NanoleafAdapter:
         require_fits(candidate.read(now).envelope(self.config.light))
         return candidate
 
-    def _allow(self):
-        truth = self.truth()
+    def _allow(self, *, safe_off=False):
+        obs, now = self._obs, self.clock()
+        if safe_off and obs.ambiguous:
+            # Safe repeat while quarantined, still subject to authorization,
+            # listed-only, ownership, shutdown and the shared rate/deadline lane.
+            obs = replace(obs, ambiguous=False, direct_health=now.mono)
+        truth = connection_truth(self.config, obs, now)
         if truth.state != "ready":
             raise AdapterError(truth.connection["blocked"] or "device-unreachable")
         if not self._fence()():
@@ -581,24 +643,40 @@ class NanoleafAdapter:
         require_fits(dict(contract_version=3, light=self.config.light, frame=result))
         return result
 
-    def _dispatch(self, commands, result, *, current=None, validate=lambda: None):
+    def _dispatch(self, commands, result, *, deadline, current=None, safe_off=False,
+                  power_state=None, validate=lambda: None):
         current = current or self._fence()
-        deadline, wrote = self.clock().mono + 3, False
+        wrote = False
         try:
             for resource, body, bulk in commands:
                 self._request("PUT", resource, body=body, credential=self._credential,
-                              deadline=deadline, current=current, bulk=bulk, validate=validate)
+                              deadline=deadline, current=current, bulk=bulk,
+                              safe_off=safe_off, validate=validate)
                 wrote = True
         except AdapterError:
             if wrote:
-                self._obs = replace(self._obs, ambiguous=True)
-                self.invalidate()
-                raise AdapterError("ambiguous-command") from None
+                # A partial *definite* batch is not an uncertain command. Do
+                # not publish it, invent quarantine, or cancel for a local busy
+                # lane. Only an uncertain transport write quarantines above.
+                self._frame = None
+            self._state = self._state_observed = None
             raise
+        self._accept(current, deadline)
+        if power_state is not None:
+            self._state, self._state_observed = power_state, self.clock()
+        if safe_off:
+            self._obs = replace(self._obs, ambiguous=False)
         self._frame = deepcopy(result)
         return deepcopy(result)
 
+    def _power_commands(self, brightness):
+        if (self._state == (True, brightness) and self._state_observed is not None
+                and 0 <= self.clock().mono - self._state_observed.mono <= 30):
+            return ()
+        return (("/state", dict(on=dict(value=True), brightness=dict(value=brightness)), False),)
+
     def apply_colours(self, frame: ColourFrame):
+        deadline = self.clock().mono + 3
         self._allow()
         current = self._fence()
         if not isinstance(frame, ColourFrame):
@@ -633,10 +711,15 @@ class NanoleafAdapter:
             if not self._spatial_safe:
                 raise AdapterError("unsupported")
         # RGB is full scale; brightness is applied exactly once by the master.
-        return self._dispatch((("/state", dict(on=dict(value=True), brightness=dict(value=frame.settings.brightness)), False),
-                               ("/effects", body, True)), result, current=current, validate=validate)
+        # Install the temporary display before turning on, avoiding a flash of
+        # the previous effect. Stable frames consume only the bulk request,
+        # leaving aggregate HTTP capacity for required health/current polls.
+        commands = (("/effects", body, True),) + self._power_commands(frame.settings.brightness)
+        return self._dispatch(commands, result, deadline=deadline, current=current,
+                              power_state=(True, frame.settings.brightness), validate=validate)
 
     def play_effect(self, effect, settings: PlaySettings):
+        deadline = self.clock().mono + 3
         self._allow()
         current = self._fence()
         _settings(settings)
@@ -653,24 +736,25 @@ class NanoleafAdapter:
                 raise AdapterError("cache-stale")
             if self._selectors.get(effect) != ref.name:
                 raise AdapterError("bad-request")
-        return self._dispatch((("/state", dict(on=dict(value=True), brightness=dict(value=settings.brightness)), False),
-                               ("/effects", dict(select=self._selectors[effect]), False)), result,
-                              current=current, validate=validate)
+        commands = self._power_commands(settings.brightness) + (("/effects", dict(select=self._selectors[effect]), False),)
+        return self._dispatch(commands, result, deadline=deadline, current=current,
+                              power_state=(True, settings.brightness), validate=validate)
 
     def set_power(self, on, *, colour=None, brightness=200, transition=2):
-        self._allow()
+        deadline = self.clock().mono + 3
+        self._allow(safe_off=on is False)
         if (type(on) is not bool or not _integer(brightness, 1, 254)
                 or not _number(transition, 0, 3600) or colour is not None and not _colour(colour)):
             raise AdapterError("bad-request")
         body = dict(on=dict(value=on))
         if on:
-            body["brightness"] = dict(value=round(brightness / 254 * 100), duration=transition)
-            if colour:
-                if "ct" in colour:
-                    body["ct"] = dict(value=min(6500, round(1000000 / colour["ct"])))
-                else:
-                    body.update(hue=dict(value=round(colour["hue"]) % 360), sat=dict(value=round(colour["sat"])))
-        self._dispatch((("/state", body, False),), None)
+            body["brightness"] = dict(value=max(1, round(brightness / 254 * 100)), duration=round(transition))
+        # The closed Nanoleaf state surface is power/brightness only. The shared
+        # colour argument is validated, but only verified bulk frames set colour.
+        state = ((True, body["brightness"]["value"]) if on
+                 else (False, self._state[1] if self._state else None))
+        self._dispatch((("/state", body, False),), None, deadline=deadline,
+                       safe_off=on is False, power_state=state)
 
     def pairing_status(self):
         return self._obs.direct_paired
@@ -726,8 +810,10 @@ class NanoleafAdapter:
                                          deadline=deadline, is_current=current) is True and current():
                 self._credential, self._loaded = candidate, True
                 now = self.clock()
+                self._state = (state["on"]["value"], state["brightness"]["value"])
+                self._state_observed = now
                 self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
-                                    checked_at=_rounded(now.wall))
+                                    checked_at=_rounded(now.wall), ambiguous=False)
             self._job = None
         except AdapterError as error:
             if minted or error.word not in ("not-paired", "device-unreachable") or self.clock().mono >= deadline:

@@ -1,7 +1,9 @@
 """Strict in-process Canvas fixture. No sockets, disk credentials or LAN access.
 
-Synthetic Cartesian/CCW layout: panel 11 is an emitting master control square,
-panel 12 is a square; the extra panel makes the rotated fixture irregular.
+Synthetic Cartesian layout with CCW panel angles and clockwise global rotation:
+panel 11 is an emitting master control square, panel 12 a square; the optional
+third square makes an irregular staggered layout. Default sideLength=0 models
+firmware >=5; explicit zero=False models the legacy 100-unit Canvas field.
 Only typed, nonsecret commands are captured. Authentication traffic is counted,
 never recorded. This fixture establishes no installed-firmware interoperability.
 """
@@ -10,14 +12,15 @@ from copy import deepcopy
 from dataclasses import dataclass
 import json
 
-from service.adapters.nanoleaf import HTTPReply
+from service.adapters.base import AdapterError
+from service.adapters.nanoleaf import HTTPReply, TransportFailure
 
 
-def canvas_layout(*, irregular=False, zero=False):
+def canvas_layout(*, irregular=False, zero=True):
     panels = [dict(panelId=11, x=0, y=0, o=0, shapeType=3),
               dict(panelId=12, x=0, y=-100, o=0, shapeType=2)]
     if irregular:
-        panels.append(dict(panelId=19, x=150, y=-100, o=45, shapeType=4, sideLength=50))
+        panels.append(dict(panelId=19, x=150, y=-100, o=90, shapeType=4))
     return dict(layout=dict(numPanels=len(panels), sideLength=0 if zero else 100,
                             positionData=panels),
                 globalOrientation=dict(value=90 if irregular else 0))
@@ -32,7 +35,7 @@ class Command:
 
 
 class NanoleafFake:
-    def __init__(self, clock, *, authorized=True, irregular=False, zero=False):
+    def __init__(self, clock, *, authorized=True, irregular=False, zero=True):
         self.clock = clock
         self.layout = canvas_layout(irregular=irregular, zero=zero)
         self.state = dict(on=dict(value=True), brightness=dict(value=100), colorMode="hs")
@@ -71,13 +74,13 @@ class NanoleafFake:
                 callback, self.before = self.before, None
                 callback(method, resource)
             if not is_current():
-                raise TimeoutError("synthetic canceled request")
+                raise AdapterError("deadline-exceeded")
             if timeout <= 0:
                 raise AssertionError("unbounded request")
             if self.fault == "offline":
-                raise OSError("synthetic transport failure")
+                raise TransportFailure(may_have_sent=False)
             if self.fault == "timeout-before-write" and method == "PUT":
-                raise TimeoutError("synthetic uncertain transport")
+                raise TransportFailure(may_have_sent=False)
             if method == "POST" and resource == "/api/v1/new":
                 if credential is not None or body is not None:
                     raise AssertionError("invalid authorization request")
@@ -121,7 +124,7 @@ class NanoleafFake:
             self._active = False
 
     def _state(self, body):
-        if not isinstance(body, dict) or not body or body.keys() - {"on", "brightness", "hue", "sat", "ct"}:
+        if not isinstance(body, dict) or not body or body.keys() - {"on", "brightness"}:
             raise AssertionError("forbidden state write")
         for key, value in body.items():
             if not isinstance(value, dict) or value.keys() - {"value", "duration"} or "value" not in value:
@@ -130,18 +133,12 @@ class NanoleafFake:
             if key == "on":
                 if type(v) is not bool or value.keys() != {"value"}:
                     raise AssertionError("invalid on/off")
-            elif type(v) is not int or not {"brightness": (0, 100), "hue": (0, 359),
-                                           "sat": (0, 100), "ct": (1200, 6500)}[key][0] <= v <= {
-                                               "brightness": 100, "hue": 359, "sat": 100, "ct": 6500}[key]:
+            elif type(v) is not int or not 1 <= v <= 100:
                 raise AssertionError("invalid native state range")
-            if "duration" in value and (key != "brightness" or type(value["duration"]) not in (int, float)
+            if "duration" in value and (key != "brightness" or type(value["duration"]) is not int
                                          or not 0 <= value["duration"] <= 3600):
                 raise AssertionError("invented native fade")
-        if "ct" in body and ({"hue", "sat"} & body.keys()):
-            raise AssertionError("multiple colour forms")
         self.state.update(deepcopy(body))
-        if "ct" in body or "hue" in body:
-            self.current = "*Solid*"
         self.commands.append(Command("colour" if body.get("on", {}).get("value", True) else "off",
                                      self.clock().mono, fields=tuple((key, tuple(sorted(value.items())))
                                                                   for key, value in sorted(body.items()))))
