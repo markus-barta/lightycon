@@ -875,7 +875,10 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
     def test_nanoleaf_suite_is_in_shared_ci_gate(self):
         root = Path(__file__).resolve().parents[1]
         runner = (root / "scripts/test.sh").read_text()
-        self.assertIn("python3 -m unittest discover -s tests -p 'test_adapter_nanoleaf.py'", runner)
+        # The shared runner executes every tests/test_*.py suite (scripts/test.sh glob).
+        self.assertIn("suites=(tests/test_*.py)", runner)
+        self.assertIn('python3 -m unittest discover -s tests -p "$(basename -- "$suite")"', runner)
+        self.assertTrue((root / "tests/test_adapter_nanoleaf.py").is_file())
         self.assertIn("run: ./scripts/test.sh", (root / ".github/workflows/test.yml").read_text())
 
 
