@@ -29,6 +29,8 @@ class RecoveryJournal:
     0700. A held advisory lock excludes a second owner. No raw pixel payload,
     endpoint or response is stored. Invalid/missing existing state fails closed
     in the adapter; a new journal requires explicit commissioning opt-in.
+    Only the main path is committed. A safe owned .next file is uncommitted
+    scratch, ignored at startup and overwritten on the next save under flock.
     """
 
     def __init__(self, path, *, create=False):
@@ -84,10 +86,15 @@ class RecoveryJournal:
             return deepcopy(self._value)
 
     def save(self, value, *, deadline=None, mono=time.monotonic):
-        if deadline is None:
-            return self._save(value)
-        if not self._save_gate.acquire(timeout=max(0, deadline-mono())):
+        acquired = (self._save_gate.acquire() if deadline is None else
+                    self._save_gate.acquire(timeout=max(0, deadline-mono())))
+        if not acquired:
             raise AdapterError("ambiguous-command")
+        if deadline is None:
+            try:
+                return self._save(value)
+            finally:
+                self._save_gate.release()
         done, errors = threading.Event(), []
         def persist():
             try:
@@ -97,10 +104,15 @@ class RecoveryJournal:
             finally:
                 self._save_gate.release()
                 done.set()
-        threading.Thread(target=persist, daemon=True).start()
+        try:
+            threading.Thread(target=persist, daemon=True).start()
+        except Exception:
+            self._save_gate.release()
+            raise AdapterError("ambiguous-command") from None
         if not done.wait(max(0, deadline-mono())) or errors or mono() >= deadline:
             # At most one durable write remains in flight. Its possible late
-            # mark is conservative; the adapter fences all further output.
+            # mark is conservative. A later save must wait for this worker and
+            # durably supersede it before another transmission is authorized.
             raise AdapterError("ambiguous-command")
 
     def _save(self, value):
@@ -108,11 +120,14 @@ class RecoveryJournal:
         if len(raw) > 131072 or self._lock_fd is None:
             raise AdapterError("ambiguous-command")
         with self._mutex:
-            # A fixed owned temporary file is opened exclusively; a residue
-            # from a crash is refused, never silently overwritten or deleted.
+            # replace is the commit point. A crash before it leaves only an
+            # uncommitted scratch file. Reuse it after the same ownership,
+            # no-follow, mode and link checks as the main journal; never touch
+            # an unexpected file or weaken the committed record.
             temporary = self.path.with_name(self.path.name + ".next")
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = self._open(temporary, create=True)
             with os.fdopen(fd, "wb") as stream:
+                stream.truncate(0)
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -149,12 +164,16 @@ class _HttpAttempt:
         self._aborted = False
         self._read_shutdown = False
         # D starts at the caller's deadline, never at the socket timeout.
-        self.drain_until = deadline + 30
+        self.drain_until = deadline + 30 if method == "POST" else deadline
         self._timer = threading.Timer(max(0, self.drain_until-binding.mono()), self.abort)
         self._timer.daemon = True
         self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
         self._timer.start()
+        try:
+            self._thread.start()
+        except Exception:
+            self._timer.cancel()
+            raise
 
     def _shutdown_read(self):
         # Called under the mutex; keep the fd valid for a recv not yet entered.
@@ -247,7 +266,8 @@ class _HttpAttempt:
                 raise WledNotSent()
             encoded = b"" if self.body is None else canonical_bytes(self.body)
             # No caller headers, proxy path, redirect or retry logic exists.
-            headers = (f"{self.method} {self.path} HTTP/1.1\r\nHost: {self.binding.address}\r\n"
+            host = f"[{self.binding.address}]" if family == socket.AF_INET6 else str(self.binding.address)
+            headers = (f"{self.method} {self.path} HTTP/1.1\r\nHost: {host}\r\n"
                        f"Connection: close\r\nContent-Type: application/json\r\nContent-Length: {len(encoded)}\r\n\r\n").encode("ascii")
             sent = True  # partial send failure can already have an effect.
             sock.sendall(headers + encoded)
@@ -284,6 +304,13 @@ class _HttpAttempt:
             if key in headers:
                 raise ValueError()
             headers[key] = value.strip()
+        status = int(code)
+        # 0.15.3 serves its gzip HTML 404 page for an absent map. The status
+        # establishes absence; no JSON or content decoding is needed. Keep the
+        # exact read-path allowlist even when this parser is tested directly.
+        if (status == 404 and self.method == "GET"
+                and re.fullmatch(r"/ledmap(?:[1-9][0-9]{0,2})?\.json", self.path)):
+            raise WledMissingMap()
         length = headers.get("content-length", "")
         if (not length.isascii() or not length.isdecimal() or int(length) > MAX_RAW_BYTES
                 or "transfer-encoding" in headers or headers.get("content-encoding", "identity") != "identity"):
@@ -296,12 +323,12 @@ class _HttpAttempt:
             body += chunk
         if len(body) != length:
             raise ValueError()
-        status = int(code)
         if status == 429:
             retry = headers.get("retry-after", "")
             raise WledThrottle(float(retry) if retry.isascii() and retry.isdecimal() else None)
-        if status == 404 and self.method == "GET" and self.path.startswith("/ledmap"):
-            raise WledMissingMap()
+        if status == 503 and self.method == "GET" and body == b'{"error":3}':
+            retry = headers.get("retry-after", "")
+            raise WledThrottle(float(retry) if retry.isascii() and retry.isdecimal() else None)
         if status not in (200, 400, 503):
             raise ValueError()
         if status != 200 and body not in (b'{"error":3}', b'{"error":9}'):
@@ -342,5 +369,9 @@ class WledHttpBinding:
                 validate_state(body, ids, tuple(s["id"] for s in body["seg"] if s.get("frz") is False))
             except Exception:
                 raise WledNotSent() from None
-        self.last_attempt = _HttpAttempt(self, method, path, body, deadline, is_current)
+        self.last_attempt = None
+        try:
+            self.last_attempt = _HttpAttempt(self, method, path, body, deadline, is_current)
+        except Exception:
+            raise WledNotSent() from None
         return self.last_attempt.wait(deadline)

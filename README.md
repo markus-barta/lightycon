@@ -201,8 +201,21 @@ the existing journal. A missing, corrupt, mismatched or untrusted journal
 refuses construction. The lock prevents concurrent journal owners. Each
 dispatch is marked with file-fsync/replace/directory-fsync **before** transmission;
 unretired dispatches quarantine on startup, including crashes before timeout
-classification. Persistence failures fence output. Disk work holds no snapshot
-lock, is serialized and deadline bounded, and cannot authorize a late send.
+classification. An accepted spatial frame's retirement is batched into the next
+durable mark, saving one file/directory fsync pair per frame. A crash before that
+next mark conservatively quarantines the last marked frame; recovery still leaves
+playback stopped. Native looks retire immediately. A failed or slow **pre-send**
+commit is `not-sent` / `deadline-exceeded`, creates no command ambiguity and leaves
+a retryable storage-dirty flag. Every later send still requires a successful
+durable mark, which clears that flag. A potentially late storage worker is
+serialized before its replacement; it cannot authorize a late transmission.
+The main journal path alone is committed. A safe owned regular `.next` file is
+uncommitted scratch: startup ignores its contents, and the next save overwrites
+them under the journal flock before fsync/replace/directory-fsync. This also
+recovers from a crash before replace without operator deletion. Symlinks,
+unsafe modes, extra links or foreign ownership are refused and left untouched;
+a missing or invalid main record still fails closed. Disk work holds no snapshot
+lock, is serialized and deadline bounded.
 Private configuration supplies a stable transport `binding_id`, changed on
 retargeting; concrete HTTP also pins a digest of the numeric peer and port.
 Another light's, peer's or binding's recovery state is refused. Legacy
@@ -211,7 +224,7 @@ they do not enable automatic relaxation or supply production crash safety.
 
 Direct HTTP uses numeric configured addresses (loopback by default), with no
 proxy, retries, redirects, file wrappers or reused connection. An unresolved
-request keeps its socket and the controller lane until a complete late reply
+write keeps its socket and the controller lane until a complete late reply
 or D=30 seconds after the caller deadline. `SO_LINGER(1,0)` is set and read back
 before connecting; abort calls `shutdown(SHUT_RD)` under the request mutex,
 then waits outside it for at most one second for the request thread to close.
@@ -221,6 +234,12 @@ preceding FIN. Only a worker that has not finished within the bound requires
 an abort-side fallback close, recorded as `abort_fallback_close`. A request
 thread abort closes directly without waiting on itself. Closure evidence is
 computed after the actual close and verifies descriptor -1 and zero linger.
+Reads abort at their caller deadline, with no 30-second write drain. A firmware
+`503 {"error":3}` read response is a skipped observation respecting Retry-After;
+it changes neither the last successful observation nor the running frame.
+Missing-map GET 404s are classified before content decoding, including the
+firmware's gzip HTML error page. A gzip 200 map remains unsupported by this
+HTTP profile and never becomes a false absence or identity-map assumption.
 A late reply reclassifies
 acceptance separately from cancellation, never publishes the cancelled frame,
 and alone does not clear quarantine. An injected reviewed
@@ -248,14 +267,21 @@ allowed; colour/effect looks requiring an unowned release are `unsupported`.
 
 Steady spatial output sends only segment `id` and `i`. Power and master/segment
 brightness are asserted on the initial intent; an explicitly changed brightness
-setting adds only master brightness. Health retains the independently observed
+setting adds only master brightness after a fresh power observation, because a
+nonzero root `bri` implicitly powers on WLED. Off looks preserve master and
+segment brightness. Health retains the independently observed
 effect identity and checks power/brightness/freeze, realtime ownership and
 membership every 10 seconds. A trustworthy divergence cancels without a look.
+Adapter-originated ends (including failed health and partial/late dispatches)
+latch: further frames are `stale` until the controller calls `cancel()` to fence
+the old generation and start a new run. Recovery and later healthy observations
+never reset this latch. Invalid layouts refuse spatial Start as `400 unsupported`.
 The acknowledgement contains only `success`, so it does not refresh health or
 observe pixels, realtime status, or a freeze overwritten by the pixel write.
 At the one-second floor this costs 1 request/s, shared state/info health costs 0.1/s,
 and map plus identity confirmation and effect-list refresh cost 3/300/s:
-1.11 requests/s within the 2/s aggregate limit. All requests retain 0.5-second
+1.11 requests/s within the 2/s aggregate limit. Explicit brightness changes need
+an additional power read and share the same 2/s budget. All requests retain 0.5-second
 spacing; bulk writes retain one-second spacing. Power-up alone may need one
 extra preparation POST. Missed frames are not queued. The caller schedules
 health/current every 10 seconds and layout/list every 300 seconds; due health
@@ -278,6 +304,11 @@ slots and conservatively counts all strings without deduplication. The independe
 parser. Oversized complete frames/layouts are refused, never truncated or split
 into a misleading complete receipt. Real chip/count limits and firmware-specific
 gamma/2D mapping still need commissioning evidence.
+
+For native effects, the 0.15.3 `FX.h`/`FX.cpp` 2D-only mode IDs are excluded
+whenever any bound segment is 1D; labels never establish compatibility. A
+different firmware/build without a reviewed 1D effect profile exposes only Solid
+on a strip. This is separate from the parser-capacity and pixel-mapping pins.
 
 Deployment is owned by nixcfg through an immutable pinned lightycon input.
 That module supplies deployment-specific network options, lamp topics,

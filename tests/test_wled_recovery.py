@@ -15,9 +15,9 @@ from unittest.mock import patch
 
 from service.adapters.base import AdapterConfig, AdapterError, ColourFrame, PlaySettings, Sample
 from service.adapters.memory import ManualClock
-from service.adapters.wled import WledAdapter, WledPending, WledTransport
+from service.adapters.wled import WledAdapter, WledMissingMap, WledPending, WledThrottle, WledTransport
 from service.adapters.wled_io import RecoveryJournal, WledHttpBinding, _HttpAttempt
-from fakes.wled_fake import WledFake
+from fakes.wled_fake import WledFake, MISSING_MAP_PAGE, MISSING_MAP_RESPONSE
 from test_adapter_interface import ErrorAssertions
 
 
@@ -248,10 +248,15 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
     def test_pretransmission_persistence_failure_prevents_all_request_bytes(self):
         before = len([r for r in self.fake.requests if r[1] == "POST"])
         with patch.object(self.journal, "save", side_effect=OSError()):
-            self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
         self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), before)
         self.assertTrue(self.adapter.recovery_status()["storage_failed"])
-        self.assertTrue(self.adapter.observe().ambiguous)
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
+        self.assertIsNone(self.adapter.quarantine_status())
+        self.adapter.apply_colours(self.frame())
+        self.assertFalse(self.adapter.recovery_status()["storage_failed"])
+        self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
 
     def test_journal_io_holds_no_snapshot_lock_and_stop_cancels_before_disk_finishes(self):
         entered, release, cancelled = threading.Event(), threading.Event(), threading.Event()
@@ -291,9 +296,134 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
             self.fake.clock.advance(3)
             return save(*args, **kwargs)
         with patch.object(self.journal, "save", side_effect=late):
-            self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
+            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
         self.assertTrue(self.adapter.recovery_status()["storage_failed"])
         self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
+        self.assertIsNone(self.adapter.quarantine_status())
+        self.adapter.set_power(False)
+        self.assertFalse(self.adapter.recovery_status()["storage_failed"])
+        self.assertFalse(self.fake.state["on"])
+
+    def test_slow_actual_fsync_before_send_is_retryable_without_quarantine(self):
+        sync = os.fsync
+        def delayed(fd):
+            self.fake.clock.advance(3.2)
+            return sync(fd)
+        with patch("service.adapters.wled_io.os.fsync", side_effect=delayed):
+            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
+        self.assertEqual(self.adapter.dispatch_status().outcome, "not-sent")
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.assertIsNone(self.adapter.quarantine_status())
+        self.adapter.set_power(False)
+        self.assertFalse(self.adapter.recovery_status()["storage_failed"])
+        self.assertFalse(self.fake.state["on"])
+
+    def test_crash_scratch_is_discarded_by_commit_rule_and_next_save_recovers(self):
+        committed = self.journal.load()
+        candidate = dict(committed, epoch=999)
+        with patch("service.adapters.wled_io.os.replace", side_effect=OSError("synthetic crash")):
+            with self.assertRaises(OSError):
+                self.journal.save(candidate)
+        self.assertTrue(self.path.with_name(self.path.name+".next").exists())
+        self.journal.close()
+        self.journal = RecoveryJournal(self.path)
+        self.assertEqual(self.journal.load(), committed)
+        self.adapter = self.make_adapter()
+        self.adapter.refresh("health")
+        try:
+            self.adapter.set_power(False)
+        except AdapterError as error:
+            self.fail(f"safe scratch must allow the next save: {error.word}")
+        self.assertFalse(self.fake.state["on"])
+        self.assertIsNone(self.journal.load()["pending"])
+        self.assertFalse(self.adapter.observe().ambiguous)
+        # A second restart uses the committed replacement, never the residue.
+        self.journal.close()
+        self.journal = RecoveryJournal(self.path)
+        restored = self.make_adapter()
+        self.assertIsNone(restored.quarantine_status())
+
+    def test_same_process_retry_overwrites_only_safe_uncommitted_scratch(self):
+        with patch("service.adapters.wled_io.os.fsync", side_effect=OSError("synthetic fsync failure")):
+            self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
+        self.adapter.set_power(False)
+        self.assertFalse(self.adapter.recovery_status()["storage_failed"])
+        self.assertFalse(self.fake.state["on"])
+
+    def test_unsafe_scratch_remains_untouched_and_cannot_authorize_send(self):
+        scratch = self.path.with_name(self.path.name+".next")
+        target = self.path.with_name("untouched.json")
+        target.write_bytes(b"untouched")
+        scratch.symlink_to(target)
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(self.frame()))
+        self.assertEqual(target.read_bytes(), b"untouched")
+        self.assertTrue(scratch.is_symlink())
+        self.assertFalse(any(r[1] == "POST" for r in self.fake.requests))
+
+    def test_accepted_frames_use_one_save_and_crash_restores_last_mark(self):
+        with patch.object(self.journal, "save", wraps=self.journal.save) as save:
+            for _ in range(5):
+                self.adapter.apply_colours(self.frame())
+            self.assertEqual(save.call_count, 5)
+        self.assertEqual(len([r for r in self.fake.requests if r[1] == "POST"]), 5)
+        marked = self.journal.load()["pending"]
+        self.assertEqual(tuple(marked["writes"]), (self.adapter.dispatch_status().writes[-1],))
+        self.assertFalse(self.adapter.observe().ambiguous)
+        self.journal.close()
+        self.journal = RecoveryJournal(self.path)
+        restored = self.make_adapter()
+        self.assertTrue(restored.observe().ambiguous)
+        self.assertIsNone(restored.read_frame()["frame"])
+
+    def test_uncertain_write_stays_ambiguous_when_bookkeeping_save_fails_then_recovers(self):
+        self.uncertain()
+        with patch.object(self.journal, "save", side_effect=OSError()):
+            self.assertRefused("deadline-exceeded", self.adapter._save_recovery)
+        self.assertTrue(self.adapter.observe().ambiguous)
+        self.assertTrue(self.adapter.recovery_status()["storage_failed"])
+        self.finish_relaxation()
+        self.assertFalse(self.adapter.recovery_status()["storage_failed"])
+        self.assertFalse(self.adapter.observe().ambiguous)
+
+    def test_timed_out_read_aborts_at_deadline_and_does_not_drain_write_lane(self):
+        attempts = []
+        def pending_read(method, path, body=None, *, deadline, is_current):
+            self.assertEqual(method, "GET")
+            attempt = ControlledAttempt(self.fake.clock, deadline)
+            attempts.append(attempt)
+            self.fake.clock.advance(max(0, deadline-self.fake.clock().mono))
+            raise WledPending(attempt)
+        with patch.object(self.adapter.transport, "_request", side_effect=pending_read):
+            self.adapter.refresh("health", force=True)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0].aborts, 1)
+        self.assertIsNone(self.adapter.transport._draining)
+        self.assertNotIn(None, self.adapter.transport._recoveries)
+        self.adapter.refresh("health", force=True)
+        self.adapter.set_power(False)
+        self.assertFalse(self.fake.state["on"])
+        self.assertLess(self.fake.clock().mono, attempts[0].drain_until)
+
+    def test_firmware_busy_read_skips_observation_without_ending_run(self):
+        self.adapter.apply_colours(self.frame())
+        before = (self.adapter.observe(), self.adapter.read_frame(), self.adapter._state_at)
+        response = (b'HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n'
+                    b'Retry-After: 1\r\nContent-Length: 11\r\n\r\n{"error":3}')
+        binding = WledHttpBinding(mono=lambda: self.fake.clock().mono)
+        with patch.object(self.adapter.transport, "_request", binding), patch(
+                "service.adapters.wled_io.socket.socket", return_value=SocketStub(response)):
+            self.adapter.refresh("health", force=True)
+        self.assertEqual((self.adapter.observe(), self.adapter.read_frame(), self.adapter._state_at), before)
+        self.assertTrue(self.adapter._poll_required)
+        self.assertEqual(self.adapter.transport._retry_at, self.fake.clock().mono+1)
+        self.fake.clock.advance(1)
+        self.adapter.refresh("health")
+        self.assertFalse(self.adapter._poll_required)
+        self.adapter.apply_colours(self.frame())
 
     def test_ownership_guard_revalidated_after_durable_mark_before_handoff(self):
         save = self.journal.save
@@ -456,6 +586,76 @@ class SocketStub:
 
 
 class DirectHttpTests(ErrorAssertions, unittest.TestCase):
+    def test_gzip_missing_map_404_precedes_encoding_check_on_exact_read_paths(self):
+        import gzip
+        self.assertEqual(gzip.decompress(MISSING_MAP_PAGE),
+                         b"<!DOCTYPE html><html><body>404 Not Found</body></html>")
+        self.assertIn(b"Content-Encoding: gzip\r\n", MISSING_MAP_RESPONSE)
+        self.assertIn(b"Content-Length: %d\r\n" % len(MISSING_MAP_PAGE), MISSING_MAP_RESPONSE)
+        for path in ("/ledmap.json", "/ledmap1.json", "/ledmap999.json"):
+            with self.subTest(path=path):
+                clock = ManualClock()
+                binding = WledHttpBinding(mono=lambda: clock().mono)
+                sock = SocketStub(MISSING_MAP_RESPONSE)
+                with patch("service.adapters.wled_io.socket.socket", return_value=sock):
+                    error_type = None
+                    try:
+                        binding("GET", path, deadline=3, is_current=lambda: True)
+                    except Exception as error:
+                        error_type = type(error)
+                    self.assertIs(error_type, WledMissingMap)
+                self.assertTrue(sock.closed)
+                self.assertEqual(len(sock.sent), 1)
+        # A gzip 200 map is not equivalent to absence, nor is another 404.
+        for path, response in (("/ledmap.json", MISSING_MAP_RESPONSE.replace(b"404 Not Found", b"200 OK")),
+                               ("/json/si", MISSING_MAP_RESPONSE)):
+            sock = SocketStub(response)
+            with patch("service.adapters.wled_io.socket.socket", return_value=sock):
+                with self.assertRaises(ValueError):
+                    WledHttpBinding()("GET", path, deadline=time.monotonic()+3, is_current=lambda: True)
+
+    def test_fake_missing_map_uses_firmware_http_answer_and_production_parser(self):
+        fake = WledFake()
+        original = _HttpAttempt._response
+        calls = []
+        def checked(attempt, sock):
+            calls.append((attempt.method, attempt.path))
+            return original(attempt, sock)
+        with patch.object(_HttpAttempt, "_response", checked):
+            adapter = fake.adapter()
+            adapter.refresh("layout")
+        self.assertEqual(calls, [("GET", "/ledmap.json")])
+        self.assertEqual(adapter.read_layout().status, "ready")
+
+    def test_reads_have_no_uncertain_write_drain_allowance(self):
+        response = b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}'
+        clock = ManualClock()
+        binding = WledHttpBinding(mono=lambda: clock().mono)
+        with patch("service.adapters.wled_io.socket.socket", return_value=SocketStub(response)):
+            binding("GET", "/json/si", deadline=3, is_current=lambda: True)
+        self.assertEqual(binding.last_attempt.drain_until, 3)
+
+    def test_failed_attempt_construction_does_not_reuse_previous_attempt(self):
+        from service.adapters.wled import WledNotSent
+        binding = WledHttpBinding()
+        binding.last_attempt = object()
+        with patch("service.adapters.wled_io._HttpAttempt", side_effect=RuntimeError()):
+            error_type = None
+            try:
+                binding("POST", "/json/state", {"on": False, "seg": [{"id": 0, "on": False}]},
+                        deadline=time.monotonic()+3, is_current=lambda: True)
+            except Exception as error:
+                error_type = type(error)
+            self.assertIs(error_type, WledNotSent)
+        self.assertIsNone(binding.last_attempt)
+
+    def test_ipv6_host_header_is_bracketed(self):
+        response = b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}'
+        sock = SocketStub(response)
+        with patch("service.adapters.wled_io.socket.socket", return_value=sock):
+            WledHttpBinding("::1")("GET", "/json/si", deadline=time.monotonic()+3, is_current=lambda: True)
+        self.assertIn(b"Host: [::1]\r\n", sock.sent[0])
+
     def test_unverified_socket_linger_refuses_before_connect_or_transmission(self):
         from service.adapters.wled import WledNotSent
         clock = ManualClock()

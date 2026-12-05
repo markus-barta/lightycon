@@ -509,7 +509,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         frame = self.frame()
         self.fake.state["seg"][0]["rev"] = True
         self.adapter.refresh("health", force=True)
-        self.assertRefused("cache-stale", lambda: self.adapter.apply_colours(frame))
+        self.assertRefused("unsupported", lambda: self.adapter.apply_colours(frame))
         self.assertEqual(self.writes(), [])
 
     def test_map_change_without_identity_change_is_rechecked_before_frame(self):
@@ -560,7 +560,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         frame = self.frame()
         fake.info["leds"]["matrix"] = dict(w=3, h=4)
         self.adapter.refresh("health", force=True)
-        self.assertRefused("cache-stale", lambda: self.adapter.apply_colours(frame))
+        self.assertRefused("unsupported", lambda: self.adapter.apply_colours(frame))
         self.assertEqual(self.writes(), [])
 
     def test_timeout_before_or_after_write_is_quarantined_without_replay(self):
@@ -875,6 +875,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
     def test_old_reconciliation_epoch_never_clears_new_uncertainty(self):
         self.ready()
         for _ in range(2):
+            self.adapter.cancel()  # controller starts a new run after recovery
             self.fake.fault = "timeout-after-write"
             self.assertRefused("ambiguous-command", lambda: self.adapter.apply_colours(self.frame()))
             pending = self.adapter.dispatch_status()
@@ -934,7 +935,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.assertIs(self.writes()[-1][3]["seg"][0]["frz"], False)
         self.assertFalse(self.adapter.observe().external_sync)
 
-    def test_one_frame_request_brightness_merged_health_budget_reserved(self):
+    def test_explicit_brightness_changes_observe_power_within_shared_budget(self):
         self.ready()
         start = self.fake.clock().mono
         self.fake.requests.clear()
@@ -948,7 +949,7 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
         self.assertTrue(all("i" in r[3]["seg"][0] for r in writes))
         reads = [r for r in self.fake.requests if r[1] == "GET"]
         self.assertTrue(all(r[2] == "/json/si" for r in reads))
-        self.assertEqual(len(reads), 2)
+        self.assertEqual(len(reads), 20)
         self.assertTrue(all(b[0]-a[0] >= 1 for a, b in zip(writes, writes[1:])))
         self.assertTrue(all(b[0]-a[0] >= .5 for a, b in zip(self.fake.requests, self.fake.requests[1:])))
         self.assertTrue(all(b-a <= 10 for a, b in zip([observed] + [r[0] for r in reads], [r[0] for r in reads])))
@@ -989,6 +990,169 @@ class WledTests(FakeOracle, ErrorAssertions, unittest.TestCase):
                 self.assertEqual(self.adapter.last_end(), "foreign")
                 self.assertIsNone(self.adapter.read_frame()["frame"])
                 self.assertEqual(len(self.writes()), before)
+                # Queued frames of the ended run must never become initial
+                # intents, including frames carrying a brightness change.
+                for brightness in (80, 50, 80):
+                    self.assertRefused("stale", lambda: self.adapter.apply_colours(
+                        replace(frame, settings=replace(frame.settings, brightness=brightness))))
+                    self.assertEqual(len(self.writes()), before)
+                self.adapter.cancel()  # explicit controller new run
+                self.adapter.apply_colours(frame)
+                self.assertTrue(self.fake.state["on"])
+
+    def test_health_failure_latches_end_after_health_recovers(self):
+        self.ready()
+        frame = self.frame()
+        self.adapter.apply_colours(frame)
+        before = len(self.writes())
+        self.fake.offline = True
+        self.adapter.refresh("health", force=True)
+        self.fake.offline = False
+        self.adapter.refresh("health", force=True)
+        self.assertEqual(self.adapter.truth().state, "ready")
+        for _ in range(3):
+            self.assertRefused("stale", lambda: self.adapter.apply_colours(frame))
+        self.assertEqual(len(self.writes()), before)
+        self.adapter.cancel()
+        self.adapter.apply_colours(frame)
+
+    def test_accepted_but_late_frame_latches_end(self):
+        self.ready()
+        frame = self.frame()
+        def late(method, path, body):
+            if method == "POST":
+                self.fake.clock.advance(3)
+        self.fake.hook = late
+        self.assertRefused("deadline-exceeded", lambda: self.adapter.apply_colours(frame))
+        self.fake.hook = None
+        self.assertEqual(self.adapter.dispatch_status().outcome, "accepted")
+        self.assertIsNone(self.adapter.read_frame()["frame"])
+        before = len(self.writes())
+        self.assertRefused("stale", lambda: self.adapter.apply_colours(frame))
+        self.assertEqual(len(self.writes()), before)
+        self.adapter.cancel()
+        self.adapter.apply_colours(frame)
+
+    def test_known_partial_latches_end_until_controller_new_run(self):
+        self.ready()
+        self.fake.state["on"] = False
+        self.adapter.refresh("health", force=True)
+        frame = self.frame()
+        posts = []
+        def reject_pixels(method, path, body):
+            if method == "POST":
+                posts.append(body)
+                if len(posts) == 2:
+                    self.fake.fault = "reject-buffer"
+        self.fake.hook = reject_pixels
+        self.assertRefused("device-unreachable", lambda: self.adapter.apply_colours(frame))
+        self.fake.hook, self.fake.fault = None, None
+        self.assertEqual(self.adapter.dispatch_status().outcome, "known-partial")
+        self.assertFalse(self.adapter.observe().ambiguous)
+        before = len(self.writes())
+        self.assertRefused("stale", lambda: self.adapter.apply_colours(frame))
+        self.assertEqual(len(self.writes()), before)
+        self.adapter.cancel()
+        self.adapter.apply_colours(frame)
+
+    def test_brightness_change_observes_off_before_implicit_power_on(self):
+        self.ready()
+        self.adapter.apply_colours(self.frame(brightness=80))
+        self.fake.state["on"] = False
+        before = len(self.writes())
+        self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame(brightness=50)))
+        self.assertFalse(self.fake.state["on"])
+        self.assertEqual(len(self.writes()), before)
+        self.assertRefused("stale", lambda: self.adapter.apply_colours(self.frame(brightness=50)))
+
+    def test_fake_models_brightness_implied_power_on(self):
+        self.fake.state["on"] = False
+        self.fake._write(dict(bri=128, seg=[dict(id=0, on=False)]))
+        self.assertTrue(self.fake.state["on"])
+
+    def test_steady_brightness_retains_one_frame_request_and_health_budget(self):
+        self.ready()
+        start = self.fake.clock().mono
+        self.fake.requests.clear()
+        for n in range(21):
+            self.fake.clock.advance(max(0, start+n-self.fake.clock().mono))
+            self.adapter.apply_colours(self.frame(brightness=80))
+        self.assertEqual(len(self.writes()), 21)
+        reads = [r for r in self.fake.requests if r[1] == "GET"]
+        self.assertEqual(len(reads), 2)
+        self.assertTrue(all(b[0]-a[0] >= .5 for a, b in zip(self.fake.requests, self.fake.requests[1:])))
+
+    def test_invalid_layout_refuses_spatial_start_as_400_unsupported(self):
+        self.ready()
+        frame = self.frame()
+        self.fake.state["seg"][0]["stop"] = self.fake.info["leds"]["count"]+1
+        self.adapter.refresh("layout", force=True)
+        self.assertEqual(self.adapter.read_layout().reason, "invalid-layout")
+        self.assertFalse(self.adapter.capabilities().spatial)
+        with self.assertRaises(AdapterError) as caught:
+            self.adapter.apply_colours(frame)
+        self.assertEqual((caught.exception.status, caught.exception.word), (400, "unsupported"))
+        self.adapter.set_power(False)
+
+    def test_off_preserves_master_and_segment_brightness(self):
+        self.fake.state["bri"] = 71
+        self.fake.state["seg"][0]["bri"] = 93
+        self.adapter.refresh("health", force=True)
+        self.adapter.set_power(False)
+        body = self.writes()[-1][3]
+        self.assertNotIn("bri", body)
+        self.assertNotIn("bri", body["seg"][0])
+        self.assertEqual(self.fake.state["bri"], 71)
+        self.assertEqual(self.fake.state["seg"][0]["bri"], 93)
+        self.assertFalse(self.fake.state["on"])
+
+    def test_2d_only_effects_filtered_for_strip_and_kept_for_matrix(self):
+        # Pin IDs against the 0.15.3 FX.h/FX.cpp table; labels are irrelevant.
+        two_d = {114, *range(118, 128), 139, 146, 149, 150, 152, 153, 154, 160, 162,
+                 164, 165, 166, 167, 168, *range(172, 179), 180, 181, 182, 183, 186}
+        for matrix in (None, (2, 2)):
+            fake = WledFake(matrix=matrix, segments=[segment(stop=2, stopY=2)] if matrix else None)
+            fake.effects = ["Reference"]*187
+            adapter = fake.adapter()
+            adapter.refresh("health")
+            adapter.refresh("effect-list")
+            ids = {int(ref.id[5:]) for ref in adapter.read_effects().items}
+            self.assertEqual(ids, set(range(187)) if matrix else set(range(187))-two_d)
+            if not matrix:
+                self.assertRefused("bad-request", lambda: adapter.play_effect("wled:114", PlaySettings()))
+
+    def test_alternate_build_capacity_does_not_authorize_0153_pixel_codec(self):
+        fake = grouped_strip()
+        fake.info["ver"] = "0.16.0"
+        adapter = fake.adapter(build_firmware="0.16.0")
+        adapter.refresh("health")
+        self.assertEqual(adapter.truth().state, "ready")
+        self.assertGreater(adapter.transport.capacity(fake.info), 0)
+        adapter.refresh("layout")
+        self.assertEqual(adapter.read_layout().reason, "not-supported")
+        self.assertFalse(adapter.capabilities().spatial)
+        # An independently reviewed expansion still permits that build.
+        seg = dict(id=0, start=0, stop=11, start_y=0, stop_y=1, grouping=2, spacing=1,
+                   offset=0, reverse=False, mirror=True, reverse_y=False, mirror_y=False, transpose=False)
+        geometry = dict(type="wled", led_count=11, matrix=None, segments=[seg])
+        evidence = WireEvidence("0.16.0", revision(geometry), ((0, 0, (0, 1, 9, 10)), (0, 1, (3, 4, 6, 7))))
+        adapter.evidence = evidence
+        adapter.refresh("layout", force=True)
+        self.assertEqual(adapter.read_layout().status, "ready")
+
+    def test_observed_1d_change_withdraws_2d_modes_without_renewing_catalogue(self):
+        fake = WledFake(matrix=(2, 2), segments=[segment(stop=2, stopY=2)])
+        fake.effects = ["Reference"]*187
+        adapter = fake.adapter()
+        adapter.refresh("health")
+        adapter.refresh("effect-list")
+        listed = adapter._effects.listed
+        self.assertIn("wled:114", {ref.id for ref in adapter.read_effects().items})
+        fake.state["seg"][0]["stopY"] = 1
+        adapter.refresh("health", force=True)
+        self.assertNotIn("wled:114", {ref.id for ref in adapter.read_effects().items})
+        self.assertEqual(adapter._effects.listed, listed)
+        self.assertRefused("bad-request", lambda: adapter.play_effect("wled:114", PlaySettings()))
 
     def test_only_explicit_brightness_change_adds_master_brightness(self):
         self.ready()

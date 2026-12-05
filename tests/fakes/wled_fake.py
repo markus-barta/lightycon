@@ -7,11 +7,36 @@ Request details stay in-process; public capture is a minimized operation model.
 
 from copy import deepcopy
 from dataclasses import dataclass
+import gzip
 import re
 
 from service.adapters.base import AdapterConfig, AdapterError, revision
 from service.adapters.memory import ManualClock
 from service.adapters.wled import WireEvidence, WledAdapter, WledMissingMap, WledNotSent, WledThrottle, WledTransport
+
+
+# Firmware-shaped gate fixture: WLED 0.15.3 wled_server.cpp's onNotFound /
+# handleStaticContent uses gzip HTML, not a JSON error, for missing map files.
+# This is the supplied gate's HTML body, not a captured firmware page asset.
+MISSING_MAP_PAGE = gzip.compress(b"<!DOCTYPE html><html><body>404 Not Found</body></html>", mtime=0)
+MISSING_MAP_RESPONSE = (
+    b"HTTP/1.1 404 Not Found\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\nContent-Type: text/html\r\n"
+    b"Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: *\r\nAccess-Control-Allow-Headers: *\r\n"
+    b"Connection: close\r\n\r\n" % len(MISSING_MAP_PAGE)) + MISSING_MAP_PAGE
+
+
+def missing_map(path):
+    """Feed the firmware-shaped HTTP answer through the production parser."""
+    from service.adapters.wled_io import _HttpAttempt
+    class Reply:
+        def __init__(self):
+            self.remaining = MISSING_MAP_RESPONSE
+        def recv(self, size):
+            value, self.remaining = self.remaining[:size], self.remaining[size:]
+            return value
+    attempt = object.__new__(_HttpAttempt)
+    attempt.method, attempt.path = "GET", path
+    return attempt._response(Reply())
 
 
 def segment(sid=0, start=0, stop=4, **changes):
@@ -109,9 +134,9 @@ class WledFake:
             if self.fault == "throttle":
                 raise WledThrottle(2)
             if method == "GET" and body is None:
-                if path in ("/ledmap.json", "/ledmap1.json") and self.mapping is None:
+                if re.fullmatch(r"/ledmap(?:[1-9][0-9]{0,2})?\.json", path) and self.mapping is None:
                     self.events.append(Event(self.light, "read", self.clock().mono))
-                    raise WledMissingMap()
+                    return missing_map(path)
                 data = {"/json/info": self.info, "/json/state": self.state,
                         "/json/si": dict(info=self.info, state=self.state),
                         "/json/eff": self.effects, "/ledmap.json": self.mapping,
@@ -147,6 +172,12 @@ class WledFake:
                 or "tt" in body and (type(body["tt"]) is not int or not 0 <= body["tt"] <= 36000)):
             self.reject("fake rejects state values")
         by_id = {seg["id"]: seg for seg in self.state["seg"]}
+        # json.cpp deserializeState: a nonzero root bri implicitly powers on,
+        # even without an on key. Model this before segments (power-up unfreezes).
+        on = body.get("on", True if "bri" in body else self.state["on"])
+        if on and not self.state["on"]:
+            for seg in by_id.values():
+                seg["frz"] = False
         if (any(not isinstance(s, dict) for s in body["seg"])
                 or len(body["seg"]) != len(by_id)
                 or set(s.get("id") for s in body["seg"]) != set(by_id)):
@@ -193,6 +224,7 @@ class WledFake:
             self.events.append(Event(self.light, operation, self.clock().mono,
                                      (f"seg:{seg['id']}:0",)))
         self.state.update({k: v for k, v in body.items() if k in ("on", "bri")})
+        self.state["on"] = on
 
     def transport(self, **kwargs):
         kwargs.setdefault("writes_settled", lambda writes: not self._active and not self.pending_writes)

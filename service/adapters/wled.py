@@ -431,9 +431,10 @@ class WledTransport:
             if write:
                 self._track_attempt(sequence, error.attempt, on_late)
             else:
-                # Reads also occupy the single lane during drain. Their late
-                # result never renews observation time or publishes a cache.
-                self._track_attempt(None, error.attempt)
+                # Reads have no potentially effective command to drain. Abort
+                # at their caller deadline, retaining the lane only until the
+                # close finishes. Never retain their result as an observation.
+                error.attempt.abort()
             raise WledCallError("ambiguous-command" if write else "device-unreachable",
                                 outcome="uncertain" if write else "not-sent", write=sequence) from None
         except WledNotSent:
@@ -453,7 +454,8 @@ class WledTransport:
                 self._track_attempt(sequence, self._request.last_attempt, on_late)
             # A generic HTTP/intermediary refusal is no application proof.
             raise WledCallError("ambiguous-command" if write else "device-unreachable",
-                                outcome="uncertain" if write else "not-sent", write=sequence) from None
+                                outcome="uncertain" if write else "not-sent", write=sequence,
+                                skipped=read) from None
         except Exception:
             attempt = getattr(self._request, "last_attempt", None) if self.relaxation_profile else None
             if write and attempt is not None:
@@ -671,6 +673,22 @@ def _wire_plan(geometry, outputs, firmware, evidence):
     return {pid: tuple(sorted(indices)) for pid, indices in plan.items()}
 
 
+# WLED v0.15.3 FX.h mode IDs registered in FX.cpp's 2D block. These
+# require a 2D segment, including the audio 2D modes. Never filter by label
+# (names can be duplicated/renamed). Alternate builds need their own profile.
+_EFFECTS_2D_0153 = frozenset((
+    114, *range(118, 128), 139, 146, 149, 150, 152, 153, 154, 160, 162,
+    164, 165, 166, 167, 168, *range(172, 179), 180, 181, 182, 183, 186,
+))
+
+
+def _effect_supported(info, state, index):
+    all_2d = (isinstance(info["leds"].get("matrix"), dict)
+              and all(all(_integer(s.get(k), 0, 65535) for k in ("start", "stop", "startY", "stopY"))
+                      and s["stopY"]-s["startY"] > 1 and s["stop"]-s["start"] > 1 for s in state["seg"]))
+    return all_2d or (index not in _EFFECTS_2D_0153 if info.get("ver") == "0.15.3" else index == 0)
+
+
 class WledAdapter:
     """Direct-only adapter. HA mode is owned by the separate HA adapter."""
 
@@ -691,6 +709,7 @@ class WledAdapter:
         self._current = is_current or (lambda: True)
         self._snapshot_lock = threading.RLock()
         self._generation = 0
+        self._run_ended = False
         self._obs = RouteObservation(selected="direct", direct_paired=True, guard_known=False)
         self._layout = self._effects = self._frame = None
         self._layout_reason = "device-unreachable"
@@ -743,6 +762,7 @@ class WledAdapter:
             self._epoch = quarantine.epoch
             self.transport._sequence = max(self.transport._sequence, *quarantine.writes)
             self._obs = replace(self._obs, ambiguous=True)
+            self._run_ended = True
             self._journal_pending = quarantine
             self.transport.restore_uncertain(quarantine.writes)
 
@@ -847,12 +867,14 @@ class WledAdapter:
                     disabled=self._relaxation_disabled, last_clearance=deepcopy(self._last_clearance),
                     intent=deepcopy(self._intent))
             self._journal.save(saved, deadline=deadline, mono=lambda: self.clock().mono)
+            with self._snapshot_lock:
+                self._storage_failed = False
         except Exception:
             with self._snapshot_lock:
                 self._storage_failed = True
-                self.cancel()
-                self._obs = replace(self._obs, ambiguous=True)
-            raise AdapterError("ambiguous-command") from None
+            # A disk miss does not establish a transmitted command. Callers
+            # retain any existing quarantine; a pre-send miss is not-sent.
+            raise AdapterError("deadline-exceeded") from None
         finally:
             if acquired:
                 self._journal_lock.release()
@@ -893,7 +915,7 @@ class WledAdapter:
                 meaningful = bool(controls.keys() - {"seg"}) or any(set(s)-{"id"} for s in controls["seg"])
                 if meaningful and self._matches(controls, state) and not self._matches(controls, self._intent):
                     self._epoch += 1
-                    self.cancel()
+                    self._end_run()
                     self._relaxation_disabled = True
                     self._obs = replace(self._obs, ambiguous=True)
                     self._last_end = "unknown"
@@ -973,11 +995,18 @@ class WledAdapter:
         return PairingReply(200, True)
 
     def cancel(self):
-        """Controller generation fence; no device write or implicit resume."""
+        """Controller fence, admitting a new run; no device write."""
         with self._snapshot_lock:
             self._generation += 1
+            self._run_ended = False
             self._frame = None
             self._dispatch_status = replace(self._dispatch_status, cancelled=True)
+
+    def _end_run(self):
+        """Adapter end: queued frames remain fenced until controller cancel."""
+        with self._snapshot_lock:
+            self.cancel()
+            self._run_ended = True
 
     def _begin(self, *, stop=False):
         _need(not self.config.listed_only, "listed-only")
@@ -1053,12 +1082,18 @@ class WledAdapter:
         unowned_freeze = any(s["frz"] and s["id"] not in self._owned_freezes for s in state["seg"])
         if syncing or changed or unowned_freeze or layout_changed or not isolated:
             if self._frame is not None or syncing:
-                self.cancel()
+                self._end_run()
             self._owned_freezes.clear()
             self._expected = None
             self._last_end = "foreign"
         persist = isolated and not syncing and not layout_changed and self._detect_late_write(state)
         self._info, self._state = info, state
+        if self._effects:
+            items = tuple(ref for ref in self._effects.items if _effect_supported(info, state, int(ref.id[5:])))
+            if items != self._effects.items:
+                # Geometry can change between catalogue refreshes. Withdraw
+                # newly incompatible modes without renewing list freshness.
+                self._effects = replace(self._effects, items=items, current=(), unknown_current=True)
         self._info_at = self._state_at = observed.mono
         self._state_observed = observed
         self._poll_required = False
@@ -1087,7 +1122,7 @@ class WledAdapter:
             if surface in ("health", "current"):
                 self._obs = replace(self._obs, direct_health=None, checked_at=self.clock().wall, guard_known=False)
                 self._poll_required = True
-                self.cancel()
+                self._end_run()
             if surface == "layout" and self._layout:
                 self._layout = replace(self._layout, failed=True)
             if surface in ("effect-list", "current") and self._effects:
@@ -1112,10 +1147,11 @@ class WledAdapter:
         try:
             with self.transport.operation():
                 if surface == "effect-list":
+                    info, state = self._snapshot(deadline, fence)
                     raw = self._get("/json/eff", deadline, fence)
                     _need(isinstance(raw, list) and len(raw) <= 512, "size-limit")
                     items = tuple(sorted((EffectRef(f"wled:{i}", label) for i, label in enumerate(raw)
-                                          if label != "RSVD"), key=lambda r: r.id))
+                                          if label != "RSVD" and _effect_supported(info, state, i)), key=lambda r: r.id))
                     with self._snapshot_lock:
                         old = self._effects
                         cache = EffectsCache(items, old.current if old else (), self.clock(),
@@ -1140,7 +1176,7 @@ class WledAdapter:
         except _LayoutFailure as error:
             with self._snapshot_lock:
                 self._layout, self._plan, self._layout_reason = None, {}, error.reason
-                self.cancel()
+                self._end_run()
         except AdapterError as error:
             if isinstance(error, WledCallError) and error.skipped or error.word == "stale":
                 if surface in ("health", "current") and health_due:
@@ -1152,7 +1188,7 @@ class WledAdapter:
                     self._effects, self._effects_invalid = None, True
                 elif error.word == "size-limit" and surface == "layout":
                     self._layout, self._plan, self._layout_reason = None, {}, "size-limit"
-                    self.cancel()
+                    self._end_run()
                 else:
                     self._read_failed("health" if observing_health else surface)
                     if observing_health and surface == "layout" and self._layout:
@@ -1175,6 +1211,10 @@ class WledAdapter:
                 return self._quarantine is not None and self._quarantine.epoch == pending.epoch
         try:
             with self.transport.operation():
+                # Retry failed storage before recovery. In particular a late
+                # pre-send save must finish before a retirement supersedes it.
+                if self._storage_failed:
+                    self._save_recovery(deadline)
                 proof = self.transport.settled(pending.writes)
                 relaxation = (not self._storage_failed and not self._relaxation_disabled
                               and self._journal is not None and self.transport.relaxation_ready(pending.writes))
@@ -1229,6 +1269,7 @@ class WledAdapter:
                     self._obs = replace(self._obs, ambiguous=False)
                     self._quarantine = None
                     self._frame = None
+                    self._run_ended = True
                     self._last_end = "unknown"
                     with self.transport._recovery_lock:
                         for write in pending.writes:
@@ -1316,7 +1357,7 @@ class WledAdapter:
         with self._snapshot_lock:
             _need(fence(), "stale")
             if self._layout and self._layout.read(self.clock()).revision != candidate.read(self.clock()).revision:
-                self.cancel()
+                self._end_run()
             self._layout, self._plan, self._layout_reason = candidate, plan, None
             self._layout_map_id, self._layout_firmware = map_id, info.get("ver")
             self._layout_map = deepcopy(raw)
@@ -1362,12 +1403,12 @@ class WledAdapter:
             if not fence() or write != self._last_accepted:
                 raise AdapterError("stale")
             if deadline is None or self.clock().mono >= deadline:
-                self.cancel()
+                self._end_run()
                 raise AdapterError("deadline-exceeded")
             frame = self._publish(samples, settings, effect)
             answer = deepcopy(frame)
             if self.clock().mono >= deadline:
-                self.cancel()
+                self._end_run()
                 raise AdapterError("deadline-exceeded")
             _need(fence(), "stale")
             self._frame = frame
@@ -1421,7 +1462,6 @@ class WledAdapter:
             nonlocal marked
             with self._snapshot_lock:
                 _need(fence(), "stale")
-                _need(not self._storage_failed, "ambiguous-command")
                 if not marked:
                     self._epoch += 1
                     self._journal_commands = []
@@ -1474,7 +1514,11 @@ class WledAdapter:
         try:
             with self.transport.operation(deadline=deadline if layout_revision is None else None, is_current=fence):
                 reading = True
-                info, state = self._snapshot(deadline, fence, force=layout_revision is None)
+                # A root bri write implicitly turns an off 0.15.3 device on.
+                # Explicit in-run brightness changes therefore require a new
+                # power observation, rather than a cached on assumption.
+                info, state = self._snapshot(deadline, fence,
+                    force=layout_revision is None or "bri" in body and "on" not in body)
                 reading = False
                 preflight()
                 body = deepcopy(body)
@@ -1518,7 +1562,11 @@ class WledAdapter:
                     self._journal_pending = None
                     self._journal_commands = []
                     self._late_results = {}
-                self._save_recovery(deadline)
+                # Retire accepted frame marks with the next durable mark,
+                # rather than paying a second fsync pair for every frame.
+                # A crash in this interval conservatively restores quarantine.
+                if layout_revision is None:
+                    self._save_recovery(deadline)
                 return sequence
         except AdapterError as error:
             if not components:
@@ -1532,7 +1580,7 @@ class WledAdapter:
                 outcome = components[-1]
             with self._snapshot_lock:
                 if uncertain:
-                    self.cancel()
+                    self._end_run()
                     self._obs = replace(self._obs, ambiguous=True)
                     self._quarantine = DispatchStatus(outcome, tuple(components), True, self._epoch,
                         self.segment_ids, writes=tuple(writes), binding=self._binding)
@@ -1541,18 +1589,24 @@ class WledAdapter:
                 else:
                     cancelled = outcome in ("accepted", "known-partial") or not fence()
                     if cancelled and fence():
-                        self.cancel()
+                        self._end_run()
                     self._dispatch_status = DispatchStatus(outcome, tuple(components), cancelled,
                         segments=self.segment_ids, writes=tuple(writes), binding=self._binding)
                     if reading and error.word == "device-unreachable" and not getattr(error, "skipped", False):
                         self._read_failed("health")
-                    if marked and not self._storage_failed:
+                    if marked:
                         self._journal_pending = None
                         self._journal_commands = []
                         self._late_results = {}
             if uncertain or marked and not self._storage_failed:
                 if self.clock().mono < deadline:
-                    self._save_recovery(deadline)
+                    try:
+                        self._save_recovery(deadline)
+                    except AdapterError:
+                        # The pre-send mark already retains every transmitted
+                        # component. Failed bookkeeping cannot erase the real
+                        # transport outcome or strand a storage-only refusal.
+                        pass
             if uncertain:
                 with self._snapshot_lock:
                     late_results = tuple(self._late_results.items())
@@ -1571,8 +1625,9 @@ class WledAdapter:
               and all(hasattr(s, "point") and _colour(s.colour) for s in frame.samples))
         layout = self.read_layout()
         _need(layout.reason != "size-limit", "layout-size-limit")
-        _need(layout.reason != "not-supported", "unsupported")
+        _need(layout.reason not in ("not-supported", "invalid-layout"), "unsupported")
         _need(layout.status == "ready" and frame.layout_revision == layout.revision, "cache-stale")
+        _need(not self._run_ended, "stale")
         _need([s.point for s in frame.samples] == [p["id"] for p in layout.path["points"]])
         self._publish(frame.samples, frame.settings)  # full bound before I/O
         colours = {s.point: "".join(f"{v:02X}" for v in colour_rgb(s.colour)) for s in frame.samples}
@@ -1617,13 +1672,14 @@ class WledAdapter:
               and (colour is None or _colour(colour)))
         segments = []
         for sid in self.segment_ids:
-            seg = dict(id=sid, on=on, bri=255)
+            seg = dict(id=sid, on=on, **(dict(bri=255) if on else {}))
             if on and colour is not None:
                 seg["col"] = [list(colour_rgb(colour))]
                 seg["fx"] = 0
             if sid in self._owned_freezes:
                 seg["frz"] = False
             segments.append(seg)
-        self._dispatch(dict(on=on, bri=round(brightness*255/254), tt=round(transition*10), seg=segments),
+        self._dispatch(dict(on=on, **(dict(bri=round(brightness*255/254)) if on else {}),
+                            tt=round(transition*10), seg=segments),
                        fence, deadline)
         self.cancel()
