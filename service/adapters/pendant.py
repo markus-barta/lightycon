@@ -251,6 +251,7 @@ class PendantAdapter:
         self._early_suback = None
         self._suback = Event()
         self._ready = False
+        self._validation_refused = False
         self._closed = False
         self._socket_closed = True
         self._socket_linger = False
@@ -274,6 +275,7 @@ class PendantAdapter:
         self._incidents = []
         self._current_intent = None
         self._intent_at = -math.inf
+        self._own_off_until = dict(up=-math.inf, down=-math.inf)
         self._retire_job = None
         self._journal_loaded = self._journal_failed = False
         self._journal_untrusted = False
@@ -568,11 +570,12 @@ class PendantAdapter:
         if self._profile is None:
             return math.inf
         transition = max((p.get("transition", 0) for item in self._pending.values()
-                          for p in item["payloads"]), default=0)
+                          for p in item["payloads"] if p is not None), default=0)
         normal = self._profile.window(transition)
         return max(normal, min(2 ** min(self._k, 20) * normal, 600))
 
     def _quarantine_now(self):
+        self._recover_after = math.inf
         self._epoch += 1
         self._quarantine = QuarantineState(self._epoch, "direct", ("up", "down"),
                                            tuple(int(k) for k in self._pending) or (self._ordinal,),
@@ -610,9 +613,12 @@ class PendantAdapter:
             self._obs = replace(self._obs, checked_at=self.clock().wall, direct_health=None)
             if getattr(reason, "value", reason) != 0:
                 if getattr(reason, "value", reason) in (4, 5, 0x86, 0x87):
+                    self._validation_refused = True
                     self._obs = replace(self._obs, direct_paired=False)
                 return
+            self._validation_refused = False
             if getattr(properties, "WildcardSubscriptionAvailable", 1) == 0:
+                self._validation_refused = True
                 self._obs = replace(self._obs, direct_paired=False)
                 return
         self._subscribe(client)
@@ -653,6 +659,7 @@ class PendantAdapter:
             valid = (isinstance(reasons, (list, tuple)) and len(reasons) == 6
                      and all(type(getattr(r, "value", r)) is int and getattr(r, "value", r) == 0 for r in reasons))
             self._ready = valid
+            self._validation_refused = not valid
             self._obs = replace(self._obs, direct_paired=valid, checked_at=self.clock().wall,
                                 direct_health=self.clock().mono if valid else None)
             if not valid:
@@ -666,16 +673,20 @@ class PendantAdapter:
             self._ready, self._sub_mid = False, None
             self._lamps = dict(up="unknown", down="unknown")
             self._obs = replace(self._obs, direct_health=None, checked_at=self.clock().wall)
+            self._read_started, self._reports, self._report_times = None, {}, {}
             self._cancel()
             # An object with an unretired handoff is never reconnected/reused.
             if self._pending:
                 self._tainted = True
-        if self._tainted:
+        if self._tainted and not self._closed:
             try:
                 client.disconnect()  # stop Paho's automatic reconnect state machine
             except Exception:
                 pass
-        self._foreign()
+        # Connectivity loss pauses the controller's run, as in v2. Fence queued
+        # work and repaint on reconnect; it is not evidence of a foreign command.
+        with self._lane:
+            self._lane.notify_all()
 
     @staticmethod
     def _report(payload):
@@ -718,8 +729,9 @@ class PendantAdapter:
                             self._lamps[lamp] = state
                             if state == "offline":
                                 self._obs = replace(self._obs, direct_health=None)
-                        if state == "offline":
-                            self._foreign()
+                                self._read_started, self._reports, self._report_times = None, {}, {}
+                            if state == "offline":
+                                self._cancel()  # pause/repaint, without a foreign end
                     return
                 root = base + "/set"
                 if (topic == root or topic.startswith(root + "/")) and not message.retain:
@@ -765,10 +777,12 @@ class PendantAdapter:
                 if self._profile and self._owned:
                     command = self._current_intent[("up", "down").index(lamp)]
                     settled = self.clock().mono > (self._intent_at + command["transition"] + self._profile.report_delay)
-                    # In-flight native fades/queued reports lack exact source
-                    # attribution. A settled contradiction is device-derived;
-                    # observed off always fences local work without a look.
-                    divergence = state["state"] == "OFF" or settled and not self._matches(command, state)
+                    # A preceding accepted Off can report after Start. Correlate
+                    # it through that Off's transition plus reviewed report lag.
+                    own_off = (state["state"] == "OFF"
+                               and self.clock().mono <= self._own_off_until[lamp])
+                    divergence = not own_off and (state["state"] == "OFF"
+                                  or settled and not self._matches(command, state))
             if suspicion:
                 self._save()
         if suspicion:
@@ -778,14 +792,16 @@ class PendantAdapter:
             self._foreign()
 
     def _matches(self, command, state):
-        if command["state"] != state["state"]:
+        if command is None:
             return False
-        if command["state"] == "OFF":
+        if "state" in command and command["state"] != state["state"]:
+            return False
+        if command.get("state") == "OFF":
             return True
         expected = (dict(ct=command["color_temp"]) if "color_temp" in command else
                     dict(hue=command["color"]["hue"], sat=command["color"]["saturation"]))
         profile = self._profile
-        if abs(command["brightness"] - state["brightness"]) > (profile.brightness_tolerance if profile else 0):
+        if "brightness" in command and abs(command["brightness"] - state["brightness"]) > (profile.brightness_tolerance if profile else 0):
             return False
         actual = state["colour"]
         if set(expected) != set(actual):
@@ -840,11 +856,12 @@ class PendantAdapter:
         except Exception:
             raise AdapterError("device-unreachable") from None
 
-    def _abort(self, *, context=None, wait=True):
+    def _abort(self, *, context=None, wait=True, graceful=False):
         """Retire the entire client, including its private outgoing queue.
 
         Public Paho API has no discard-one-QoS0-packet primitive. Never mutate
-        its private queue or attach a new socket to this object.
+        its private queue or attach a new socket to this object. Only clean
+        shutdown uses graceful=True; it supplies no abortive-close evidence.
         """
         with self._lock:
             client = self._client
@@ -854,11 +871,14 @@ class PendantAdapter:
             return True
         try:
             sock = client.socket()
-            if sock is not None:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                sock.close()
-                if sock.fileno() != -1:
-                    return False
+            if sock is not None and sock.fileno() != -1:
+                if graceful:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0))
+                else:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    sock.close()
+                    if sock.fileno() != -1:
+                        return False
             client.disconnect()
             # Joining Paho's loop may wait for a select/connect operation. It
             # belongs to bounded background retirement, never a timed-out HTTP
@@ -983,7 +1003,15 @@ class PendantAdapter:
     def pairing_start(self, *, context=None):
         def action():
             self._check(context)
-            if not self._obs.direct_paired:
+            self._start(context)
+            expires = time.monotonic() + max(0, context.deadline - self.clock().mono)
+            while not self._ready and not self._validation_refused:
+                if (self._tainted or self.clock().mono >= context.deadline
+                        or time.monotonic() >= expires):
+                    raise AdapterError("device-unreachable")
+                self._check(context)
+                self._suback.wait(.01)
+            if not self._ready:
                 raise AdapterError("not-paired")
             return self._result(pairing=PairingReply(200, True))
         return self._run(context, action)
@@ -1012,8 +1040,14 @@ class PendantAdapter:
 
     @staticmethod
     def _valid_payloads(payloads):
-        if not isinstance(payloads, (list, tuple)) or len(payloads) != 2:
+        if (not isinstance(payloads, (list, tuple)) or len(payloads) != 2
+                or all(value is None for value in payloads)):
             return False
+        if any(value is None for value in payloads):
+            value = next(value for value in payloads if value is not None)
+            return (isinstance(value, dict) and set(value) == {"color_temp", "transition"}
+                    and type(value["color_temp"]) is int and value["color_temp"] == 427
+                    and type(value["transition"]) is int and value["transition"] == 2)
         for value in payloads:
             if not isinstance(value, dict) or not _number(value.get("transition"), 0, 3600):
                 return False
@@ -1052,6 +1086,9 @@ class PendantAdapter:
         self._allow()
         if not self._valid_payloads(payloads):
             raise AdapterError("bad-request")
+        targets = [(lamp, base, payload) for lamp, base, payload in
+                   zip(("up", "down"), self._binding.topics, payloads) if payload is not None]
+        count = len(targets)
         self._check(context)
         with self._lock:
             generation = self._operation_generation
@@ -1077,13 +1114,13 @@ class PendantAdapter:
                 self._pending.pop(str(ordinal), None)  # no Paho call followed the failed marker
             raise AdapterError(self._store_error or "internal")
         components = []
-        for index, (base, payload) in enumerate(zip(self._binding.topics, payloads)):
+        for index, (lamp, base, payload) in enumerate(targets):
             receipt = None
             try:
                 self._check(context, generation)
                 self._allow()
             except AdapterError as error:
-                return self._finish_partial(components, ordinal, error.word, context)
+                return self._finish_partial(components, ordinal, error.word, context, count=count)
             try:
                 command = dict(payload)
                 if animation and owned:
@@ -1093,12 +1130,12 @@ class PendantAdapter:
                     if payload.get("brightness") == old_brightness:
                         command.pop("brightness", None)
                 receipt = self._client.publish(base + "/set", json.dumps(command, separators=(",", ":")), qos=0, retain=False)
-                # Queue-full is Paho's documented no-enqueue result. All other
-                # errors after entering publish can conceal a partial packet.
-                if receipt.rc == 15:
-                    return self._finish_partial(components, ordinal, "deadline-exceeded", context)
+                # Threaded Paho 2.1.0 QoS 0: 0 means queued, 4 means no socket
+                # and nothing enqueued. Queue-size (15) only applies to QoS>0.
+                if receipt.rc == 4:
+                    return self._finish_partial(components, ordinal, "mqtt-disconnected", context, count=count)
                 if receipt.rc != 0:
-                    return self._uncertain(components + ["uncertain"] + ["not-sent"] * (1 - index), receipt, ordinal, context)
+                    return self._uncertain(components + ["uncertain"] + ["not-sent"] * (count - 1 - index), receipt, ordinal, context)
                 while not receipt.is_published():
                     self._check(context, generation)
                     if not self._ready or self._tainted or time.monotonic() >= expires:
@@ -1107,13 +1144,16 @@ class PendantAdapter:
                         self._lane.wait(.01)
                 components.append("accepted")
                 with self._lock:
+                    if payload.get("state") == "OFF" and self._profile:
+                        self._own_off_until[lamp] = max(self._own_off_until[lamp],
+                            self.clock().mono + payload["transition"] + self._profile.report_delay)
                     if animation:
                         self._last_animation = self.clock().mono
                     else:
                         self._last_look = self.clock().mono
             except Exception:
                 # is_published can raise too; no assumption that nothing left.
-                return self._uncertain(components + ["uncertain"] + ["not-sent"] * (1 - index), receipt, ordinal, context)
+                return self._uncertain(components + ["uncertain"] + ["not-sent"] * (count - 1 - index), receipt, ordinal, context)
         with self._lock:
             self._pending.pop(str(ordinal), None)
             self._records = (self._records + [DispatchRecord(ordinal, 0, "accepted")])[-64:]
@@ -1130,7 +1170,9 @@ class PendantAdapter:
             return self._result(error="deadline-exceeded" if self._store_error == "deadline-exceeded" else "internal",
                                 cancelled=True, components=tuple(components))
         with self._lock:
-            self._event("colour" if payloads[0]["state"] == "ON" else "off", ("up", "down"))
+            kind = targets[0][2].get("state")
+            self._event("colour" if kind == "ON" else "off" if kind == "OFF" else "correction",
+                        tuple(lamp for lamp, _, _ in targets))
             self._owned = animation
             self._owned_brightness = payloads[0].get("brightness") if animation else None
             self._current_intent = deepcopy(payloads)
@@ -1148,7 +1190,7 @@ class PendantAdapter:
             self._sent = dict(up=deepcopy(samples[0]["colour"]), down=deepcopy(samples[1]["colour"]), **asdict(settings))
             return self._result(components=tuple(components), frame=deepcopy(frame))
 
-    def _finish_partial(self, components, ordinal, word, context):
+    def _finish_partial(self, components, ordinal, word, context, *, count=2):
         with self._lock:
             self._pending.pop(str(ordinal), None)
             if components:
@@ -1156,7 +1198,7 @@ class PendantAdapter:
                 self._records = (self._records + [DispatchRecord(ordinal, 0, "known-partial")])[-64:]
         self._save(context)
         return self._result("known-partial" if components else "not-sent", error=word,
-                            cancelled=bool(components), components=tuple(components + ["not-sent"] * (2 - len(components))))
+                            cancelled=bool(components), components=tuple(components + ["not-sent"] * (count - len(components))))
 
     def apply_colours(self, frame, *, context=None):
         def action():
@@ -1200,6 +1242,21 @@ class PendantAdapter:
                 payload.update(brightness=brightness, **_native(colour if colour is not None else dict(ct=370)))
             return self._dispatch([payload, payload], None, context, animation=False)
         return self._run(context, action, output=True, look=True, stop=stop is True)
+
+    def correct_bare_on(self, lamp, *, context=None):
+        """Controller's v2 bare-ON correction after its debounce/summary fence.
+
+        Only the named lamp is touched. The controller must coalesce foreign
+        summaries exactly as v2 and cancel this intent on a newer command.
+        """
+        def action():
+            self._allow()
+            if lamp not in ("up", "down"):
+                raise AdapterError("bad-request")
+            payloads = [None, None]
+            payloads[("up", "down").index(lamp)] = dict(color_temp=427, transition=2)
+            return self._dispatch(payloads, None, context, animation=False)
+        return self._run(context, action, output=True, look=True)
 
     def tick(self, *, context=None):
         """Bounded background drain/close work; never resumes or repeats output."""
@@ -1257,13 +1314,26 @@ class PendantAdapter:
                     self._read_started, self._reports = self.clock().mono, {}
                     self._report_times = {}
                 for base in self._binding.topics:
-                    self._check(context)
-                    receipt = self._client.publish(base + "/get", '{"state":"","brightness":"","color":"","color_temp":""}',
-                                                   qos=0, retain=False)
-                    if receipt.rc != 0 or not receipt.is_published():
+                    try:
+                        self._check(context)
+                        expires = time.monotonic() + max(0, context.deadline - self.clock().mono)
+                        receipt = self._client.publish(base + "/get", '{"state":"","brightness":"","color":"","color_temp":""}',
+                                                       qos=0, retain=False)
+                        if receipt.rc != 0:
+                            raise AdapterError("device-unreachable")
+                        while not receipt.is_published():
+                            self._check(context)
+                            if not self._ready or self._tainted or time.monotonic() >= expires:
+                                raise AdapterError("device-unreachable")
+                            with self._lane:
+                                self._lane.wait(.01)
+                        self._check(context)
+                    except Exception as error:
                         with self._lock:
-                            self._read_started, self._reports = None, {}
-                        raise AdapterError("device-unreachable")
+                            self._read_started, self._reports, self._report_times = None, {}, {}
+                        if isinstance(error, AdapterError):
+                            raise
+                        raise AdapterError("device-unreachable") from None
                 return self._result()
             with self._lock:
                 self._check(context)
@@ -1315,30 +1385,34 @@ class PendantAdapter:
     def close(self):
         """Runtime shutdown fences work and retires the client; sends no look."""
         with self._lock:
+            graceful = not (self._tainted or self._drain or self._pending or self._busy)
             self._closed = True
             self._cancel()
             self._obs = replace(self._obs, closing=True)
-        self._abort()
+        self._abort(graceful=graceful)
 
 
-def build_runtime_adapter(row):
+def build_runtime_adapter(row, *, clock=None, on_foreign=None):
     """Inert optional-module seam over RuntimeLight's private reviewed row.
 
     options: pendant_topics (two base topics), pendant_recovery_file (private
     preprovisioned journal), pendant_recovery_profile (Z2MRecoveryProfile fields).
-    The owning runtime supplies its clock/callback through optional row attributes
-    or set_on_foreign before activation, registers close(), and schedules tick().
+    Runtime clock and foreign callback are required keyword arguments. Admission
+    also requires scheduled tick(context=...) with its result inspected, plus
+    registered close(). Construction refuses missing wiring before any I/O.
     """
     try:
+        if not callable(clock) or not callable(on_foreign):
+            raise AdapterError("bad-request")
         config, options = row.public.adapter, row.options
         endpoint = row.endpoint
         binding = PendantBinding(tuple(row.public.devices), tuple(options["pendant_topics"]),
                                  Path(row.credential.path), endpoint.address if endpoint else "127.0.0.1",
                                  endpoint.port if endpoint else 1883)
         profile = options.get("pendant_recovery_profile")
-        return PendantAdapter(config, binding, clock=getattr(row, "clock", None),
+        return PendantAdapter(config, binding, clock=clock,
                               recovery_store=PendantRecoveryFile(options["pendant_recovery_file"]),
                               recovery_profile=Z2MRecoveryProfile(**profile) if profile is not None else None,
-                              on_foreign=getattr(row, "on_foreign", lambda: None))
+                              on_foreign=on_foreign)
     except Exception:
         raise AdapterError("bad-request") from None

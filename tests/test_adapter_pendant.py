@@ -51,6 +51,8 @@ class Sock:
         self.options = []
 
     def setsockopt(self, *args):
+        if self.closed:
+            raise OSError(9, "closed fixture socket")
         self.options.append(args)
 
     def fileno(self):
@@ -61,11 +63,23 @@ class Sock:
 
 
 class Receipt:
-    def __init__(self, rc=0, published=True, hook=lambda: None):
-        self.rc, self.published, self.hook = rc, published, hook
+    def __init__(self, rc=0, published=None, hook=lambda: None, *, auto_handoff=None):
+        # Default success is queued. Explicit published=True scripts a network
+        # writer winning the race before the adapter's first receipt poll.
+        self.rc, self.published, self.hook = rc, False if published is None else published, hook
+        self.auto_handoff = published is None if auto_handoff is None else auto_handoff
+        self.polls, self.client = 0, None
 
     def is_published(self):
         self.hook()
+        if self.rc:
+            raise RuntimeError("publish failed")
+        if (self.auto_handoff and self.polls and self.client is not None
+                and self.client.socket() is not None and self.client.socket().fileno() != -1):
+            self.published = True
+        if self.published and self.client is not None and self in self.client.queued:
+            self.client.queued.remove(self)
+        self.polls += 1
         return self.published
 
 
@@ -73,6 +87,7 @@ class Client:
     def __init__(self, module, **kwargs):
         self.module, self.construction = module, kwargs
         self.calls, self.subscriptions = [], []
+        self.queued = []
         self._socket = Sock()
         self.connected = False
         self.connecting = False
@@ -102,6 +117,11 @@ class Client:
         self.connect()
 
     def connect(self, *, connack=0, suback=None):
+        for receipt in self.queued:
+            receipt.rc, receipt.published = 7, True  # reconnect drops QoS-0
+        self.queued.clear()
+        if self._socket is None or self._socket.fileno() == -1:
+            self._socket = Sock()
         self.connected = connack == 0
         self.connecting = True
         self.on_socket_open(self, None, self._socket)
@@ -126,16 +146,23 @@ class Client:
             assert self.module.store.value.get("pending")
         self.calls.append((topic, json.loads(payload), kwargs))
         self.on_publish_hook()
-        receipt = self.script.pop(0) if self.script else Receipt()
+        receipt = self.script.pop(0) if self.script else Receipt(
+            rc=4 if self._socket is None else 0, published=False, auto_handoff=True)
         if isinstance(receipt, BaseException):
             raise receipt
+        receipt.client = self
+        if receipt.rc == 0:
+            self.queued.append(receipt)
         return receipt
 
     def disconnect(self):
         self.connected = False
+        self.disconnect_called = True
 
     def lose(self):
         self.connected = False
+        if self._socket is not None:
+            self._socket.close()  # Paho can retain this closed object after errors
         self.on_disconnect(self, None, None, 128, None)
 
     def socket(self):
@@ -143,6 +170,8 @@ class Client:
 
     def loop_stop(self):
         self.stopped = True
+        if self._socket is not None:
+            self._socket.close()
 
     def message(self, topic, value, *, retain=False):
         payload = value if isinstance(value, bytes) else json.dumps(value).encode()
@@ -212,7 +241,12 @@ class Fixture:
         return self
 
     def uncertain(self):
-        self.client.script = [Receipt(published=False, hook=lambda: self.clock.advance(3))]
+        receipt = Receipt(published=False)
+        def expire_once():
+            receipt.hook = lambda: None
+            self.clock.advance(3)
+        receipt.hook = expire_once
+        self.client.script = [receipt]
         result = self.call("set_power", False)
         assert result.outcome == "uncertain", result
         return result
@@ -300,7 +334,7 @@ class PendantTests(unittest.TestCase):
         f = self.f
         f.uncertain()
         epoch = f.adapter.snapshot().quarantine.epoch
-        self.assertEqual(f.call("pairing_start").outcome, "accepted")
+        self.assertEqual(f.call("pairing_start").error, "device-unreachable")
         for surface in ("health", "layout", "effect-list", "current"):
             f.call("refresh", surface)
         self.assertEqual(f.adapter.snapshot().quarantine.epoch, epoch)
@@ -379,13 +413,14 @@ class PendantTests(unittest.TestCase):
         f.client.message(f.binding.topics[0] + "/set/color", b"opaque")
         self.assertEqual(f.foreign, 1)
         f.client.message(f.binding.topics[1] + "/availability", dict(state="offline"), retain=True)
-        self.assertEqual(f.foreign, 2)
+        self.assertEqual(f.foreign, 1)
         self.assertEqual(f.adapter.truth().state, "offline")
         self.assertEqual(f.adapter.pendant_snapshot()["lamps"]["down"], "offline")
         self.assertEqual(f.client.calls, [])
 
     def test_partial_pair_fenced_after_upper_never_publishes_complete_sent(self):
         f = self.f
+        f.client.script = [Receipt(published=True)]  # write completed before foreign callback
         f.client.on_publish_hook = lambda: f.client.message(f.binding.topics[0] + "/set", dict(state="OFF"))
         result = f.call("apply_colours", ColourFrame(0, PlaySettings(),
             (Sample("up", dict(ct=370)), Sample("down", dict(ct=370)))))
@@ -479,13 +514,149 @@ class PendantTests(unittest.TestCase):
             credential=SimpleNamespace(path=f.authority), options=dict(pendant_topics=list(f.binding.topics),
                 pendant_recovery_file=str(f.directory / "recovery"), pendant_recovery_profile=vars(profile())))
         with patch("service.adapters.pendant._private_read", side_effect=AssertionError()):
-            adapter = build_runtime_adapter(row)
+            for kwargs in ({}, dict(clock=f.clock), dict(on_foreign=f.on_foreign),
+                           dict(clock=42, on_foreign=f.on_foreign)):
+                with self.assertRaises(AdapterError):
+                    build_runtime_adapter(row, **kwargs)
+            adapter = build_runtime_adapter(row, clock=f.clock, on_foreign=f.on_foreign)
             self.assertFalse(adapter.pairing_status())
             self.assertIsNone(adapter._client)
         self.assertEqual(adapter.config, public.adapter)
+        self.assertIs(adapter.clock, f.clock)
+        adapter._foreign()
+        self.assertEqual(f.foreign, 1)
         row.options["pendant_topics"] = ["z2m/example/+", "z2m/example/other"]
         with self.assertRaises(AdapterError):
-            build_runtime_adapter(row)
+            build_runtime_adapter(row, clock=f.clock, on_foreign=f.on_foreign)
+
+    def test_short_suback_never_grants_authority(self):
+        f = self.f
+        for reasons in ([], [0], [0] * 5):
+            f.client.connect(suback=reasons)
+            self.assertFalse(f.adapter.pairing_status())
+            self.assertFalse(f.adapter._ready)
+            self.assertEqual(f.call("pairing_start").error, "not-paired")
+            self.assertEqual(f.call("set_power", False).outcome, "not-sent")
+        self.assertEqual(f.client.calls, [])
+        f.client.connect()
+        self.assertEqual(f.adapter.truth().state, "ready")
+
+    def test_disconnect_and_offline_pause_without_foreign_end_then_repaint(self):
+        f = self.f
+        frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))
+        self.assertIsNone(f.call("apply_colours", frame).error)
+        f.client.lose()
+        self.assertEqual(f.foreign, 0)
+        self.assertEqual(f.adapter.pendant_snapshot()["mqtt"], "disconnected")
+        self.assertIsNotNone(f.adapter._client)
+        self.assertEqual(f.call("apply_colours", frame).error, "mqtt-disconnected")
+        f.client.connect()
+        f.clock.advance(1)
+        self.assertIsNone(f.call("apply_colours", frame).error)
+        self.assertTrue(all(p["state"] == "ON" and p["brightness"] == 203 for _, p, _ in f.client.calls[-2:]))
+        f.client.message(f.binding.topics[0] + "/availability", b"offline")
+        self.assertEqual(f.foreign, 0)
+        f.clock.advance(6)
+        self.assertIsNone(f.call("refresh", "health").error)  # successful fresh SUBACK
+        self.assertIsNone(f.adapter.observe().direct_health)
+        self.assertEqual(f.adapter.truth().state, "offline")
+        self.assertEqual(f.call("apply_colours", frame).outcome, "not-sent")
+        f.client.message(f.binding.topics[0] + "/availability", b"online")
+        f.clock.advance(5)
+        self.assertIsNone(f.call("refresh", "health").error)
+        self.assertIsNone(f.call("apply_colours", frame).error)
+        self.assertTrue(all(p["state"] == "ON" for _, p, _ in f.client.calls[-2:]))
+        self.assertEqual(f.foreign, 0)
+
+    def test_delayed_own_off_after_start_is_correlated_until_original_transition_settles(self):
+        f = self.f
+        self.assertIsNone(f.call("set_power", False).error)
+        f.clock.advance(1.2)
+        frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))
+        self.assertIsNone(f.call("apply_colours", frame).error)
+        f.clock.advance(.5)
+        f.observation("up", on=False)
+        f.observation("down", on=False)
+        self.assertEqual(f.foreign, 0)
+        self.assertTrue(f.adapter._owned)
+        self.assertIsNotNone(f.adapter.pendant_snapshot()["sent"])
+        f.clock.advance(1.4)
+        f.observation("up", on=False)
+        self.assertEqual(f.foreign, 1)
+        self.assertEqual(len(f.client.calls), 4)
+
+    def test_bare_on_correction_is_exact_v2_per_lamp_payload_with_no_brightness(self):
+        f = self.f
+        self.assertIsNone(f.call("correct_bare_on", "down").error)
+        self.assertEqual(f.client.calls, [(f.binding.topics[1] + "/set",
+            dict(color_temp=427, transition=2), dict(qos=0, retain=False))])
+        self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
+        self.assertEqual(f.call("correct_bare_on", "other").error, "bad-request")
+        self.assertEqual(len(f.client.calls), 1)
+        f.clock.advance(1)
+        self.assertIsNone(f.call("correct_bare_on", "up").error)
+        self.assertEqual(f.client.calls[-1][0], f.binding.topics[0] + "/set")
+
+    def test_clean_close_disables_linger_and_disconnects_gracefully_abort_keeps_rst(self):
+        f, client = self.f, self.f.client
+        self.assertIsNone(f.call("set_power", False).error)
+        f.adapter.close()
+        self.assertEqual(client.socket().options[-1],
+                         (socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0)))
+        self.assertTrue(client.disconnect_called and client.stopped)
+        self.assertEqual(client.socket().fileno(), -1)
+        other = Fixture(self).ready()
+        other.uncertain()
+        old = other.client
+        other.adapter.close()
+        self.assertNotIn((socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 0, 0)), old.socket().options)
+        self.assertEqual(old.socket().fileno(), -1)
+
+    def test_animation_floor_and_profile_required_for_continued_output(self):
+        frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))
+        f = self.f
+        self.assertIsNone(f.call("apply_colours", frame).error)
+        second = f.adapter.apply_colours(frame, context=DispatchContext(f.clock().mono + .04, lambda: True))
+        self.assertEqual((second.outcome, second.error), ("not-sent", "deadline-exceeded"))
+        self.assertEqual(len(f.client.calls), 2)
+        other = Fixture(self, recovery_profile=False).ready()
+        self.assertIsNone(other.call("apply_colours", frame).error)
+        other.clock.advance(1)
+        self.assertEqual(other.call("apply_colours", frame).error, "unsupported")
+        self.assertEqual(len(other.client.calls), 2)
+
+    def test_pairing_validation_transport_failure_is_device_unreachable(self):
+        f = Fixture(self)
+        original = f.mqtt.Client
+        def disconnected(**kwargs):
+            client = original(**kwargs)
+            client.loop_start = lambda: None  # connection cannot complete
+            return client
+        f.mqtt.Client = disconnected
+        result = f.adapter.pairing_start(context=DispatchContext(f.clock().mono + .04, lambda: True))
+        self.assertEqual((result.outcome, result.error), ("not-sent", "device-unreachable"))
+
+    def test_fixture_models_paho_queued_success_no_conn_and_reconnect_drop(self):
+        f = self.f
+        receipt = f.client.publish(f.binding.topics[0] + "/get", "{}", qos=0, retain=False)
+        self.assertFalse(receipt.published)
+        self.assertEqual(f.client.queued, [receipt])
+        self.assertFalse(receipt.is_published())
+        self.assertTrue(receipt.is_published())
+        pending = Receipt(published=False)
+        f.client.script = [pending]
+        f.client.publish(f.binding.topics[0] + "/get", "{}", qos=0, retain=False)
+        f.client.lose()
+        self.assertEqual(f.client.socket().fileno(), -1)
+        with self.assertRaises(OSError):
+            f.client.socket().setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        f.client.connect()
+        self.assertEqual((pending.rc, pending.published, f.client.queued), (7, True, []))
+        with self.assertRaises(RuntimeError):
+            pending.is_published()
+        f.client._socket = None
+        failed = f.client.publish(f.binding.topics[0] + "/get", "{}", qos=0, retain=False)
+        self.assertEqual((failed.rc, f.client.queued), (4, []))
 
 
 if __name__ == "__main__":

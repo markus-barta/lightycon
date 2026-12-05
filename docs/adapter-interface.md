@@ -307,9 +307,17 @@ output. Control refuses `mqtt-disconnected` when disconnected, under the shared
 ordered truth (including quarantine). Periodic health requires an actual fresh
 broker SUBACK (reaffirming the same subscriptions); `is_connected()` alone never
 renews the 30-second success clock. A skipped/expired observation retains its
-old success time and stays due under the polling floor. Reconnect revalidates
-subscriptions and
-never resumes playback. HA selection/fallback belongs to the separate HA
+old success time and stays due under the polling floor. Disconnect and lamp
+availability offline pause output without a foreign end, preserving the v2 run.
+The controller retains its run/settings and resumes with a fresh first frame
+after connectivity, subscriptions and lamp health recover; queued old frames
+are fenced. Reconnect callbacks never publish a cached frame: the owning engine
+requests the current frame at its resumed phase, as inherited from v2. A QoS-0
+publish accepted into Paho's local queue but lost before confirmed handoff is
+still uncertain, even when reconnect marks its receipt lost. It cancels output
+and requires quarantine reconciliation; clearance leaves playback stopped and
+never repaints automatically. A fresh explicit intent is required in that case.
+HA selection/fallback belongs to the separate HA
 adapter; this direct binding refuses it with `ha-unbound` without changing route.
 
 Paho uses callback API v2, MQTT v5, QoS 0, retain false, queue setting 2,
@@ -337,16 +345,25 @@ The classification boundary is deliberately conservative:
 | Paho boundary | Component classification |
 | --- | --- |
 | Validation, permit, original deadline, ownership or connection refusal before `publish` | `not-sent`; no publication. |
-| Documented queue-full return (15), with nothing enqueued | `not-sent`; prior accepted components remain accounted. |
+| `MQTT_ERR_NO_CONN` (4) | `not-sent/mqtt-disconnected`: no socket and nothing enqueued; prior accepted components remain accounted. |
+| `MQTT_ERR_SUCCESS` (0) from threaded QoS-0 `publish()` | Queued only; wait within the original context for the complete network handoff. |
 | QoS-0 `MQTTMessageInfo.is_published()` succeeds and returns true | `accepted`, confirmation `handoff`; this proves local network write, never broker/application/device receipt. |
-| Entered `publish`, but exception/nonzero return other than proven queue-full, disconnect, cancellation or expiry before confirmed network write | `uncertain`; quarantine the pair and classify any unsent lower component separately. |
+| Entered `publish`, but exception/nonzero return other than 4, disconnect, cancellation or expiry before confirmed network write | `uncertain`; quarantine the pair and classify any unsent lower component separately. |
 | Upper accepted, lower proven unsent | `known-partial`; no complete frame or PendantSent. |
 | Both confirmed written, completion later fenced | `accepted` with cancellation/error and both components retained; no frame. |
 
-The [Paho client documentation](https://eclipse.dev/paho/files/paho.mqtt.python/html/client.html)
-states that client outgoing work survives disconnect and may be sent on reuse.
-Therefore an uncertain client is tainted, its socket is abortively closed with
-zero linger and descriptor closure is checked immediately. Bounded background
+In the reviewed Paho 2.1.0 source, threaded QoS-0 publication queues on success;
+code 4 returns before queueing. `MQTT_ERR_QUEUE_SIZE` (15) applies to QoS>0's
+message queue and is unreachable for these QoS-0 calls. `is_published()` raises
+for a nonzero receipt code. Reconnect marks queued QoS-0 packets lost (code 7,
+`MQTT_ERR_CONN_LOST`), marks their receipts published and discards the queue.
+Those packets do not survive reconnect. Bytes already handed to the old kernel
+socket and downstream broker/Z2M queues remain the relevant late-write vectors.
+The adapter conservatively retires the whole uncertain client: zero-linger RST
+fences remaining kernel output, while S covers the attested downstream queues.
+Descriptor closure is checked immediately; an already-closed socket (descriptor
+−1) is established closure and must not be reconfigured or closed again.
+Bounded background
 work joins its network loop before the **entire client is retired**. No private
 Paho queue is edited. A tainted/stale
 socket-open/CONNACK callback closes/refuses the socket instead of authorizing
@@ -357,6 +374,10 @@ and the one-request accounting permit remain retained through the direct
 30-second drain bound from the original deadline. A confirmed late local
 receipt can reclassify accounting earlier, never clear quarantine. An abort
 whose socket/loop closure cannot be established remains quarantined/draining.
+Normal `close()` after completed exchanges disables abortive linger, requests
+MQTT DISCONNECT, then joins the network loop within a bounded background job.
+Only tainted, pending or interrupted work uses the abort path. Graceful close
+does not provide abortive-close evidence and sends no additional look.
 
 The recovery policy is an adapter-specific A7 availability relaxation for
 review, not an ordering or firmware proof. Enabling `Z2MRecoveryProfile` requires
@@ -380,6 +401,9 @@ startup restarts it from a new monotonic origin. A suspected late-write window
 starts at the suspicion itself. Device boot/restart has no shortcut.
 
 After the window, an explicit `/get` batch begins the evidence observation.
+Each read publication waits for asynchronous QoS-0 handoff within the original
+context; a failed/expired read resets the observation. Disconnect/offline also
+invalidates the observation so reports cannot bridge a continuity gap.
 Both bound base topics must supply nonretained, complete device-derived power,
 brightness, colour mode and the corresponding HS/CT fields, with healthy MQTT
 subscription continuity and neither lamp known offline. Reconciliation records
@@ -418,13 +442,23 @@ diagnostic history is bounded at 128; admission refuses instead of dropping an
 active entry. No suspicion disables recovery permanently.
 
 Every nonretained foreign `/set` command, including an opaque/oversize command,
-immediately fences queued work and calls `on_foreign()`. Definitive offline
-availability and device-derived power/brightness divergence also cancel without
-a look; settled colour contradictions outside the reviewed report/transition
+immediately fences queued work and calls `on_foreign()`. Device-derived
+power/brightness divergence also cancels without a look; settled colour
+contradictions outside the reviewed report/transition
 window and tolerances cancel too. Intermediate fade reports stay unclassified.
+Delayed reports of a preceding accepted Off are correlated per lamp through
+that Off's original transition plus `report_delay`, including after a new Start.
+Such reports do not end the new run as foreign; an uncorrelated Off still does.
 The controller callback records `last_end` foreign/none for a running
-pendant. Retained `/set` commands are ignored as in v2. No speculative bare-ON
-warm correction is sent under R4. Initial accepted animation asserts on and
+pendant. Retained `/set` commands are ignored as in v2. The controller retains
+v2's debounced foreign-summary policy and calls `correct_bare_on("up"|"down",
+context=...)` only for its eligible bare-ON correction. That dedicated per-lamp
+method sends exactly `{"color_temp":427,"transition":2}`, with neither state
+nor brightness. It uses the same durable marker, deadline, permit, supersession
+and uncertainty handling as other writes. An untouched lamp is represented by
+null in that private two-slot recovery marker; complete pair markers retain
+their existing shape. The adapter does not schedule corrections from opaque
+commands. Initial accepted animation asserts on and
 brightness; later frames omit state and unchanged brightness.
 `colour_preserves_power=true` requires an installed-device fixture establishing
 that those colour-only writes preserve power. Without that profile, continued
@@ -438,16 +472,33 @@ generation handling. `pendant_snapshot()` supplies actual normalized complete
 PendantSent plus lamps/MQTT. Internal complete batch receipts have `handoff`
 confirmation; `read_frame` still refuses `unsupported`.
 
-`build_runtime_adapter(row)` consumes the private RuntimeLight shape:
+`build_runtime_adapter(row, *, clock=..., on_foreign=...)` consumes the private RuntimeLight shape:
 `row.public.adapter/devices`, `row.endpoint.address/port`, `row.credential.path`
 and `row.options.pendant_topics`, `pendant_recovery_file`,
 `pendant_recovery_profile` (the profile constructor fields). Endpoint defaults
-are loopback/1883. Factories perform no I/O. The owning runtime must admit
-pendant and these private options, provision its journal, inject its shared clock,
-wire `set_on_foreign`, register `close`, schedule/inspect `tick(context=...)`
-alongside refresh/reconciliation, and use the native-fade seam/PendantSent.
+are loopback/1883. Factories perform no I/O and refuse construction without an
+explicit callable shared runtime clock and foreign callback; there is no silent
+wall-clock/no-op fallback through optional row attributes. Scheduled
+`tick(context=...)`, with its dispatch result inspected, is a hard admission
+precondition: context-free ticks cannot retire a drain. The owning runtime must
+admit pendant and these private options, provision its journal, register
+`close`, schedule that tick alongside refresh/reconciliation, and use the
+native-fade seam/PendantSent. Transport failure while validating pairing returns
+`device-unreachable`; an explicit authorization refusal remains `not-paired`.
+The engine retains the existing pair-only still/retry seam; per-lamp retry of
+native frames requires an owning-engine policy review before admission.
 These are integration gates, not changes to the HTTP schema or an assertion of
 installed firmware, broker ACL, queue-bound or hardware commissioning evidence.
+
+Pendant tests include the gate-derived loopback MQTT v5 broker and real Paho
+2.1.0 paths. CI installs the pinned dependency. Local runs explicitly skip real
+MQTT checks when Paho is unavailable or the sandbox denies loopback binding;
+isolated receipt/queue tests remain available without a broker. The ordinary
+reconnect test waits for both first-frame commands to reach the broker before
+dropping the connection, then pins engine-requested repaint without a foreign
+end. A separate deterministic test drives real Paho enqueue/drop/reconnect
+against in-memory sockets and pins uncertainty, retirement, reconciliation and
+absence of replay when a queued command is lost.
 
 ## Ambiguity, quarantine, cancellation and locks (shared adapter rule)
 

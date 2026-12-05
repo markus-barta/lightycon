@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from service.adapters.base import ColourFrame, DispatchContext, PlaySettings, Sample
+from service.adapters.base import AdapterError, ColourFrame, DispatchContext, PlaySettings, Sample
 from service.adapters.pendant import PendantAdapter
 from test_adapter_pendant import Fixture, Receipt, profile
 
@@ -141,17 +141,20 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertEqual(f.client.calls, [])
         self.assertFalse(f.adapter.pairing_status())
 
-    def test_queue_full_is_not_sent_other_post_handoff_errors_are_uncertain(self):
+    def test_no_connection_is_not_sent_other_post_handoff_errors_are_uncertain(self):
         f = self.f
-        f.client.script = [Receipt(rc=15)]
-        result = f.call("set_power", False)
-        self.assertEqual((result.outcome, result.components), ("not-sent", ("not-sent", "not-sent")))
-        self.assertIsNone(f.adapter.snapshot().quarantine)
         f.client.script = [Receipt(rc=4)]
+        result = f.call("set_power", False)
+        self.assertEqual((result.outcome, result.error, result.components),
+                         ("not-sent", "mqtt-disconnected", ("not-sent", "not-sent")))
+        self.assertEqual(f.client.queued, [])
+        self.assertIsNone(f.adapter.snapshot().quarantine)
+        f.client.script = [Receipt(rc=7)]
         self.assertEqual(f.call("set_power", False).outcome, "uncertain")
 
     def test_both_paho_writes_accepted_but_late_fence_retains_acceptance_accounting(self):
         f = self.f
+        f.client.script = [Receipt(published=True), Receipt(published=True)]
         count = 0
         def fence_after_lower():
             nonlocal count
@@ -415,6 +418,160 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertGreater(f.store.value["epoch"], epoch)
         self.assertTrue(f.store.value["quarantined"])
         self.assertTrue(f.store.value["pending"])
+
+    def test_closed_socket_retirement_and_exact_drain_then_s_boundaries(self):
+        f = self.f
+        f.uncertain()
+        epoch = f.adapter.snapshot().quarantine.epoch
+        old = f.client
+        self.assertEqual(old.socket().fileno(), -1)
+        f.clock.advance(29.999)  # original deadline 3 + D 30, not 30 after abort
+        self.assertIsNone(f.call("tick").error)
+        self.assertIsNotNone(f.adapter._drain)
+        f.clock.advance(33 - f.clock().mono)
+        self.assertIsNone(f.call("tick").error)
+        self.assertIsNone(f.adapter._drain)
+        self.assertIsNone(f.adapter._client)
+        self.assertTrue(old.stopped)
+        self.assertFalse(f.adapter._journal_failed)
+        self.assertEqual(f.adapter._recover_after, f.clock().mono + f.adapter._window())
+        f.call("tick")  # establish new client, without advancing the manual clock
+        for _ in range(2):
+            self.assertEqual(f.call("reconcile", epoch=epoch).error, "ambiguous-command")
+            f.observation("up")
+            f.observation("down")
+        self.assertEqual(f.client.calls, [])
+        f.clock.advance(f.adapter._window() - .001)
+        self.assertEqual(f.call("reconcile", epoch=epoch).error, "ambiguous-command")
+        self.assertIsNotNone(f.adapter.snapshot().quarantine)
+        f.clock.advance(f.adapter._recover_after - f.clock().mono)
+        self.assertIsNone(f.call("reconcile", epoch=epoch).error)
+        self.assertEqual(len(f.client.calls), 2)
+
+    def test_get_waits_for_async_handoff_and_timeout_resets_read(self):
+        f = self.f
+        f.uncertain()
+        epoch = f.adapter.snapshot().quarantine.epoch
+        f.drain()
+        f.clock.advance(f.adapter._window())
+        f.call("tick")
+        f.client.script = [Receipt(published=False)]
+        before = time.monotonic()
+        result = f.adapter.reconcile(epoch=epoch, context=DispatchContext(f.clock().mono + .04, lambda: True))
+        self.assertLess(time.monotonic() - before, .5)
+        self.assertEqual(result.error, "device-unreachable")
+        self.assertIsNone(f.adapter._read_started)
+        self.assertEqual(len(f.client.calls), 1)
+        self.assertIsNone(f.call("reconcile", epoch=epoch).error)
+        f.observation("up")
+        f.observation("down")
+        self.assertIsNone(f.call("reconcile", epoch=epoch).error)
+        self.assertIsNone(f.adapter.snapshot().quarantine)
+
+    def test_unchanged_report_matching_already_effective_cleared_off_never_resuspects(self):
+        f = self.f
+        self.assertIsNone(f.call("set_power", True, colour=dict(hue=30, sat=100)).error)
+        f.clock.advance(4)
+        f.uncertain()
+        epoch = f.adapter.snapshot().quarantine.epoch
+        f.drain()
+        f.clock.advance(f.adapter._window())
+        f.call("tick")
+        self.assertIsNone(f.call("reconcile", epoch=epoch).error)
+        f.observation("up", on=False)
+        f.observation("down", on=False)
+        self.assertIsNone(f.call("reconcile", epoch=epoch).error)
+        self.assertFalse(f.adapter._clearance[-1]["consumed"])
+        for lamp in ("up", "down", "up"):
+            f.observation(lamp, on=False)
+        self.assertEqual(f.adapter._k, 0)
+        self.assertIsNone(f.adapter.snapshot().quarantine)
+
+    def test_lower_no_connection_preserves_upper_accounting_without_quarantine(self):
+        f = self.f
+        f.client.script = [Receipt(), Receipt(rc=4)]
+        result = f.call("set_power", False)
+        self.assertEqual((result.outcome, result.error, result.components),
+                         ("known-partial", "mqtt-disconnected", ("accepted", "not-sent")))
+        self.assertIsNone(f.adapter.snapshot().quarantine)
+        self.assertFalse(f.store.value["pending"])
+        self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
+
+    def test_queued_output_keeps_only_newest_intent(self):
+        f = self.f
+        with f.adapter._lane:
+            f.adapter._busy = True
+        start = f.adapter._ticket
+        results = {}
+        older_done = Event()
+        def send(key, ct):
+            frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=ct)), Sample("down", dict(ct=ct))))
+            results[key] = f.call("apply_colours", frame)
+            if key == "old":
+                older_done.set()
+        older = Thread(target=send, args=("old", 370))
+        newer = Thread(target=send, args=("new", 427))
+        def await_ticket(ticket):
+            end = time.monotonic() + 1
+            while f.adapter._ticket < ticket and time.monotonic() < end:
+                time.sleep(.001)
+            self.assertGreaterEqual(f.adapter._ticket, ticket)
+        try:
+            older.start()
+            await_ticket(start + 1)
+            newer.start()
+            await_ticket(start + 2)
+            # Prove supersession itself, before either writer can obtain the
+            # permit. A later rate-limit refusal cannot satisfy this assertion.
+            self.assertTrue(older_done.wait(.5), "superseded output retained while permit is busy")
+            self.assertEqual(f.client.calls, [])
+        finally:
+            with f.adapter._lane:
+                f.adapter._busy = False
+                f.adapter._lane.notify_all()
+            older.join(4)
+            if newer.ident is not None:
+                newer.join(4)
+        self.assertFalse(older.is_alive() or newer.is_alive())
+        self.assertEqual((results["old"].outcome, results["old"].error), ("not-sent", "deadline-exceeded"))
+        self.assertIsNone(results["new"].error)
+        self.assertEqual([p["color_temp"] for _, p, _ in f.client.calls], [427, 427])
+
+    def test_storage_overtake_guard_refuses_second_job_even_when_second_store_would_finish(self):
+        f = self.f
+        entered, release = Event(), Event()
+        calls = []
+        def first_only_slow():
+            calls.append(1)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(2)
+        f.store.hook = first_only_slow
+        context = DispatchContext(f.clock().mono + .04, lambda: True)
+        try:
+            with self.assertRaises(AdapterError):
+                f.adapter._store_call("save", f.adapter._journal(), context=context)
+            self.assertTrue(entered.is_set())
+            with self.assertRaises(AdapterError) as refused:
+                f.adapter._store_call("save", f.adapter._journal(),
+                    context=DispatchContext.from_receipt(f.clock(), lambda: True))
+            self.assertEqual(refused.exception.word, "deadline-exceeded")
+            self.assertEqual(len(calls), 1)
+        finally:
+            release.set()
+            f.adapter._store_job["done"].wait(1)
+
+    def test_bare_on_correction_uncertainty_is_durable_and_recovers_without_replay(self):
+        f = self.f
+        f.client.script = [Receipt(rc=7)]
+        result = f.call("correct_bare_on", "down")
+        self.assertEqual((result.outcome, result.components), ("uncertain", ("uncertain",)))
+        self.assertEqual(next(iter(f.store.value["pending"].values()))["payloads"],
+                         [None, dict(color_temp=427, transition=2)])
+        restarted = Fixture(self, store=f.store).ready()
+        self.assertIsNotNone(restarted.adapter.snapshot().quarantine)
+        self.assertIsNone(f.recover().error)
+        self.assertTrue(all(not topic.endswith("/set") for topic, _, _ in f.client.calls))
 
 
 if __name__ == "__main__":
