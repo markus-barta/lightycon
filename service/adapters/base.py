@@ -64,6 +64,18 @@ class Clock(Protocol):
     def __call__(self) -> Moment: ...
 
 
+class HAClient(Protocol):
+    """Injected authenticated, bounded HA requests; credentials stay in the client.
+
+    The transport/controller owns shared rate buckets and one in-flight request
+    per physical controller. Adapters restrict paths and private entity bindings.
+    Implementations report rejected authority with AdapterError('needs-secret').
+    No response, exception or private request may be logged by the client.
+    """
+
+    def request(self, method: str, path: str, body: dict | None = None) -> JSON: ...
+
+
 def fresh(observed: float | None, now: float, window: float) -> bool:
     """Validity includes the exact right boundary; wall jumps never renew it."""
     return observed is not None and 0 <= now - observed <= window
