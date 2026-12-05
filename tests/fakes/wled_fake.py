@@ -7,10 +7,11 @@ Request details stay in-process; public capture is a minimized operation model.
 
 from copy import deepcopy
 from dataclasses import dataclass
+import re
 
 from service.adapters.base import AdapterConfig, AdapterError, revision
 from service.adapters.memory import ManualClock
-from service.adapters.wled import WireEvidence, WledAdapter, WledMissingMap, WledThrottle, WledTransport
+from service.adapters.wled import WireEvidence, WledAdapter, WledMissingMap, WledNotSent, WledThrottle, WledTransport
 
 
 def segment(sid=0, start=0, stop=4, **changes):
@@ -30,10 +31,13 @@ class Event:
 
 
 class WledFake:
+    instances = []
+
     def __init__(self, *, clock=None, light="strip", count=4, segments=None,
-                 matrix=None, mapping=None, firmware="0.15.3", expansion=None):
+                 matrix=None, mapping=None, firmware="0.15.3", expansion=None, chip="esp32"):
+        self.instances.append(self)
         self.clock, self.light = clock or ManualClock(), light
-        self.info = dict(ver=firmware, live=False, leds=dict(count=count))
+        self.info = dict(ver=firmware, arch=chip, live=False, leds=dict(count=count))
         if matrix:
             self.info["leds"]["matrix"] = dict(w=matrix[0], h=matrix[1])
         self.state = dict(on=True, bri=255, ledmap=0, pl=-1, udpn=dict(send=False),
@@ -48,6 +52,27 @@ class WledFake:
         self.fault = None
         self.hook = None
         self._active = False
+        self.violations = []
+        self.pending_writes = False
+
+    def reject(self, code):
+        self.violations.append(code)
+        raise AssertionError(code)
+
+    @staticmethod
+    def document_usage(body):
+        # Independent ArduinoJson-6 zero-copy model: one variant slot for
+        # each object member and array entry, plus a conservative root slot.
+        todo, slots = [body], 1
+        while todo:
+            item = todo.pop()
+            if isinstance(item, dict):
+                slots += len(item)
+                todo.extend(item.values())
+            elif isinstance(item, list):
+                slots += len(item)
+                todo.extend(item)
+        return slots * 16
 
     def _expand(self, seg, index):
         if self.expansion is not None:
@@ -69,7 +94,7 @@ class WledFake:
 
     def request(self, method, path, body=None, *, deadline, is_current):
         if self._active:
-            raise RuntimeError("concurrent fake request")
+            self.reject("concurrent fake request")
         self._active = True
         try:
             if not is_current() or self.clock().mono >= deadline:
@@ -79,6 +104,8 @@ class WledFake:
                 self.hook(method, path, body)
             if self.offline:
                 raise ConnectionError("synthetic unavailable")
+            if self.fault == "connect-before-send":
+                raise WledNotSent()
             if self.fault == "throttle":
                 raise WledThrottle(2)
             if method == "GET" and body is None:
@@ -86,14 +113,20 @@ class WledFake:
                     self.events.append(Event(self.light, "read", self.clock().mono))
                     raise WledMissingMap()
                 data = {"/json/info": self.info, "/json/state": self.state,
+                        "/json/si": dict(info=self.info, state=self.state),
                         "/json/eff": self.effects, "/ledmap.json": self.mapping,
                         "/ledmap1.json": self.mapping}.get(path)
                 if data is None:
-                    raise AssertionError("fake rejects endpoint")
+                    self.reject("fake rejects endpoint")
                 self.events.append(Event(self.light, "read", self.clock().mono))
                 return deepcopy(data)
             if method != "POST" or path != "/json/state":
-                raise AssertionError("fake rejects endpoint")
+                self.reject("fake rejects endpoint")
+            if self.fault in ("reject-buffer", "reject-json"):
+                return {"error": 3 if self.fault == "reject-buffer" else 9}
+            limit = {"esp32": 32767, "ESP32-S2": 24576, "esp8266": 10240}.get(self.info.get("arch"), 10240)
+            if self.document_usage(body) > limit:
+                self.reject("fake rejects document capacity")
             if self.fault == "timeout-before-write":
                 raise TimeoutError("synthetic uncertain command")
             self._write(body)
@@ -107,22 +140,43 @@ class WledFake:
         # Deliberately independent of the adapter's allowlist implementation.
         if (not isinstance(body, dict) or set(body)-{"on", "bri", "tt", "seg"}
                 or not isinstance(body.get("seg"), list) or not body["seg"]):
-            raise AssertionError("fake rejects state keys")
+            self.reject("fake rejects state keys")
+        if ("on" in body and type(body["on"]) is not bool
+                or "bri" in body and (type(body["bri"]) is not int or not 1 <= body["bri"] <= 255)
+                or "tt" in body and (type(body["tt"]) is not int or not 0 <= body["tt"] <= 36000)):
+            self.reject("fake rejects state values")
         by_id = {seg["id"]: seg for seg in self.state["seg"]}
-        if set(s.get("id") for s in body["seg"]) != set(by_id):
-            raise AssertionError("fake rejects segment membership")
+        if (any(not isinstance(s, dict) for s in body["seg"])
+                or len(body["seg"]) != len(by_id)
+                or set(s.get("id") for s in body["seg"]) != set(by_id)):
+            self.reject("fake rejects segment membership")
         for command in body["seg"]:
             if set(command)-{"id", "on", "bri", "fx", "col", "frz", "i"}:
-                raise AssertionError("fake rejects segment keys")
+                self.reject("fake rejects segment keys")
+            if type(command.get("id")) is not int:
+                self.reject("fake rejects segment id")
             if command.get("frz", False) is not False:
-                raise AssertionError("fake rejects freeze override")
+                self.reject("fake rejects freeze override")
+            if ("on" in command and type(command["on"]) is not bool
+                    or "bri" in command and (type(command["bri"]) is not int or not 1 <= command["bri"] <= 255)
+                    or "fx" in command and (type(command["fx"]) is not int or not 0 <= command["fx"] < len(self.effects))):
+                self.reject("fake rejects segment values")
+            if "col" in command:
+                colour = command["col"]
+                if (not isinstance(colour, list) or len(colour) != 1 or not isinstance(colour[0], list)
+                        or len(colour[0]) != 3 or any(type(v) is not int or not 0 <= v <= 255 for v in colour[0])):
+                    self.reject("fake rejects colour data")
             seg = by_id[command["id"]]
             if "i" in command:
-                if "col" in command or "fx" in command:
-                    raise AssertionError("fake rejects mixed pixel command")
+                if "col" in command or "fx" in command or "frz" in command:
+                    self.reject("fake rejects mixed pixel command")
+                if (not isinstance(command["i"], list) or not command["i"] or len(command["i"]) % 2
+                        or len(set(command["i"][::2])) != len(command["i"][::2])):
+                    self.reject("fake rejects pixel shape")
                 for index, colour in zip(command["i"][::2], command["i"][1::2]):
-                    if type(index) is not int or not isinstance(colour, str) or len(colour) != 6:
-                        raise AssertionError("fake rejects pixel data")
+                    if (type(index) is not int or not 0 <= index <= 65534
+                            or not isinstance(colour, str) or not re.fullmatch("[0-9A-F]{6}", colour)):
+                        self.reject("fake rejects pixel data")
                     for target in self._expand(seg, index):
                         self.pixels[target] = tuple(bytes.fromhex(colour))
                 seg["frz"] = True
@@ -137,12 +191,14 @@ class WledFake:
         self.state.update({k: v for k, v in body.items() if k in ("on", "bri")})
 
     def transport(self, **kwargs):
+        kwargs.setdefault("writes_settled", lambda writes: not self._active and not self.pending_writes)
         return WledTransport(self.request, clock=self.clock, wait=self.clock.advance, **kwargs)
 
-    def adapter(self, *, listed_only=False, evidence=None, **transport_options):
+    def adapter(self, *, listed_only=False, evidence=None, quarantine=None, **transport_options):
         return WledAdapter(AdapterConfig(self.light, "wled", listed_only=listed_only),
                            transport=self.transport(**transport_options),
-                           segment_ids=tuple(s["id"] for s in self.state["seg"]), evidence=evidence)
+                           segment_ids=tuple(s["id"] for s in self.state["seg"]), evidence=evidence,
+                           quarantine=quarantine)
 
     def capture(self):
         from dataclasses import asdict

@@ -155,6 +155,50 @@ without an automatic rewrite. Settings/play acknowledgments retain in-memory
 semantics; a failed background save does not undo an accepted press.
 Contract changes still go through the agreed review and rollout gates.
 
+The standalone v3 WLED adapter accepts only explicit controller membership and
+the closed runtime `/json/state` write surface. Its 1D pixel codec is pinned to
+WLED 0.15.3; other firmware and 2D transforms require reviewed `WireEvidence`.
+It never writes presets, configuration, geometry, playlists or realtime override.
+The socket-free fake proves protocol behavior, not hardware commissioning.
+
+`dispatch_status()` reports not-sent, accepted, definitely-rejected,
+known-partial or uncertain components separately from cancellation. An uncertain
+write quarantines its bound outputs. Schedule health/current refreshes even
+while stopped or offline: they invoke epoch-scoped reconciliation. The injected
+controller must journal `quarantine_status()` and reinject it as `quarantine`
+when rebuilding an adapter; a restart cannot clear uncertainty. Private
+configuration supplies a stable transport `binding_id` (changed on retargeting);
+recovery state from another light or binding is refused. The injected
+`writes_settled(write_ids)` proof must establish that every potentially effective
+old write has finished at the device before recovery reads begin. Socket timeout,
+permit release and a later GET alone cannot establish that ordering. Without
+that proof, quarantine remains. Qualifying reads cover power/brightness,
+segment control/effect/freeze, realtime ownership and validated segment/map
+identity. Individual pixel colours cannot be read back; recovery never creates
+a frame receipt or resumes playback. Off can reconcile first; it cannot race
+an outstanding uncertain write. Unknown static freezes are foreign looks, so
+off and fresh spatial output are allowed; colour/effect looks requiring an
+unowned freeze release return `unsupported`.
+
+Steady spatial output uses one POST per frame with brightness included. At the
+one-second floor this costs 1 request/s, shared state/info health costs 0.1/s,
+and map plus identity confirmation and effect-list refresh cost 3/300/s:
+1.11 requests/s within the 2/s aggregate limit. All requests retain 0.5-second
+spacing; bulk writes retain one-second spacing. Power-up alone may need one
+extra preparation POST. Missed frames are not queued. The caller schedules
+health/current every 10 seconds and layout/list every 300 seconds; due health
+is also checked before frames, and local permit/budget refusals never renew
+freshness or poison caches. The three-second request deadline starts at adapter
+entry; the injected binding must enforce it at socket handoff and completion.
+
+Spatial preflight measures ArduinoJson-6 document memory independently from
+encoded JSON bytes: ESP32 32767 bytes, ESP32-S2 24576, ESP8266 10240, selected
+from reported `arch`. It budgets 16-byte variant slots and conservatively counts
+all strings without deduplication. The independent fake models WLED's zero-copy
+parser. Oversized complete frames/layouts are refused, never truncated or split
+into a misleading complete receipt. Real chip/count limits, binding completion
+proof and firmware-specific gamma/2D mapping still need commissioning evidence.
+
 Deployment is owned by nixcfg through an immutable pinned lightycon input.
 That module supplies deployment-specific network options, lamp topics,
 credentials, state-directory provisioning and packaged assets. Update and review
