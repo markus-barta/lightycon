@@ -35,7 +35,7 @@ OUTCOMES = {
 SAFE_HEADERS = frozenset(("host", "origin", "sec-fetch-site", "content-type",
                           "content-length", "accept", "x-farbspiel", "x-farbspiel-op",
                           "if-none-match"))
-SAFE_FIELDS = frozenset(("look",
+SAFE_FIELDS = frozenset(("look", "contract_version", "light", "transition", "plays", "direction",
                          "program", "round", "brightness", "offset", "duration", "end"))
 _network_guard_installed = False
 
@@ -86,7 +86,7 @@ def blocked_device(*args, **kwargs):
     raise RuntimeError("real device access disabled in lights fake")
 
 
-def load_services():
+def load_services(contract="2"):
     """Import the real controller with fail-closed MQTT import stubs."""
     mqtt = types.ModuleType("paho.mqtt.client")
     mqtt.Client = blocked_device
@@ -98,7 +98,8 @@ def load_services():
     previous = {name: sys.modules.get(name, missing) for name in stubs}
     sys.modules.update(stubs)
     try:
-        spec = importlib.util.spec_from_file_location("fake_farbspiel", ROOT / "service/farbspiel.py")
+        path = ROOT / ("tests/fakes/v1_1/farbspiel.py" if contract == "1.1" else "service/farbspiel.py")
+        spec = importlib.util.spec_from_file_location("fake_farbspiel", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         module.serve = module.MQTT = blocked_device
@@ -275,8 +276,11 @@ class ControllerBoundary:
 
 
 class LightsFake:
-    def __init__(self, bind="127.0.0.1", farbspiel_port=0, control_port=0):
+    def __init__(self, bind="127.0.0.1", farbspiel_port=0, control_port=0, contract="2"):
         guard_environment()
+        if contract not in ("1.1", "2"):
+            raise ValueError()
+        self.contract = contract
         self.bind = loopback(bind)
         guard_network()
         self.stop = threading.Event()
@@ -295,7 +299,7 @@ class LightsFake:
             root = Path(self.temporary.name)
             farbspiel_root = root / "farbspiel"
             farbspiel_root.mkdir()
-            self.f, = load_services()
+            self.f, = load_services(contract)
             self.clock = Clock()
             self.controller = self.f.Controller(MemoryMQTT(self.device_calls, self.lock), farbspiel_root, clock=self.clock)
             self.controller.connection(True)
@@ -304,7 +308,8 @@ class LightsFake:
                 pass
 
             self.handlers = {"farbspiel": Farbspiel, "control": Control}
-            self.page, self.csp = self.f.load_page(ROOT / "service/farbspiel-page.html")
+            self.page, self.csp = self.f.load_page(ROOT / (
+                "tests/fakes/v1_1/farbspiel-page.html" if contract == "1.1" else "service/farbspiel-page.html"))
             real_tick = self.controller.tick
 
             def observed_tick():
@@ -541,6 +546,7 @@ class Control(BaseHTTPRequestHandler):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="127.0.0.1", type=loopback)
+    parser.add_argument("--contract", choices=("1.1", "2"), default="2")
     for service in (*SERVICES, "control"):
         parser.add_argument("--" + service + "-port", type=int, default=0)
     args = parser.parse_args(argv)

@@ -1,6 +1,8 @@
 # Farbspiel contract v2 — r4, AGREED 2026-12-05 (r3 ca7e4bed… plus the item-1 amendment) — OPS-865 and OPS-866
 
-**Status: agreed v2, not yet implemented.** The current service and offline fake still implement v1.1. This public copy replaces private host and reader names and internal review-channel labels with neutral roles; protocol identifiers and requirements are retained. Historical attachment names refer to the original agreement record, not additional files shipped here.
+**Status: OPS-865 play-settings portion implemented locally; OPS-866 library/default-light behaviour remains pending. No push or deployment is authorized.** The service and default fake now emit the exact v2 status shape. Own/hidden scenes and overrides are empty, favourites/choice have their factory values, and library revision/pending start at `0`/`false`. Scene and favourites/chosen write routes are unimplemented (404); default/warm looks retain the existing 427-mired command until OPS-866. `--contract 1.1` preserves the frozen baseline fake. This intermediate build is not the combined v2 producer/fake required for rollout. This public copy replaces private host and reader names and internal review-channel labels with neutral roles; protocol identifiers and requirements are retained. Historical attachment names refer to the original agreement record, not additional files shipped here.
+
+Implemented OPS-865 sections: §1 baseline catalogue, settings, complete status/aliases/device refs and size cap; §2 settings/start/stop with legacy input validation and explicit v2 routing; §3 all 31 mappings and [actual exhaustive re-capture](goldens-v2-diff.md); §4 unified engine, scheduler, still receipts and page preview; §5 settings-only v2 snapshots, v1 import/create-only backup and existing asynchronous acceptance semantics. §5 library transactions and §6 editable favourites/captured chosen looks belong to OPS-866. The remaining review/release gates in §7 are retained. Producer arithmetic uses boundary-only phase snapping within `1e-10` before folding, residual track snapping within `5e-11`, boundary-phase deduplication at ten decimals, and Python ties-to-even wire rounding; cross-language byte-exact previews are not claimed while §4's numeric agreement remains open.
 
 **Revision r3, incorporating the binding decisions from the contract review group in decisions-r1.md and all 21 items in review-r2-reader.md; for posting on both tickets before implementation.** This document records the agreed choices, including one unified v2 engine and durable library-write acknowledgments; it does not authorize implementation, release or deployment by this worker. It incorporates all four additions in the supplied ac.md, including editable/hidden built-ins and the OPS-867 extension boundary; the later built-in CRUD requirement supersedes the earlier prohibition. Baseline: nixcfg `892e41c3b`, contract v1.1 from OPS-861. Ticket numbers and source paths are handoff references, not proposed public API content. `MUST` is normative within this proposed contract. Schema numbers here are protocol discriminators, not software release versions; no release-version migration is proposed.
 
@@ -335,7 +337,7 @@ Review-r3 reader/fake gates:
 * Discriminate integer 2 versus absent v1.1 on reads and writes; reject other values/types and v2-only unversioned writes. Still SceneInput rejects noncanonical defaults. A 0/1-stop scene accepts settings.plays loop with a hard seam while its own loop span rule stays strict. Deleting/hiding an unselected sent program clears now.sent too; a hidden selection is always idle.
 * Persist/increment revision exactly once per committed library transaction, including no-ops; failed/stale writes do not advance it. Exercise pending true/false, lost replies and ambiguous multi-page outcomes without replay, at most one in-flight library request per client, optional disable-only UI, expect conflicts and Undo after independent edits. Reader ideal-vector tolerances are 0.05° circular hue and 0.001 saturation before rounding; wire goldens stay producer-owned. Preserve both fake pins and the dual-reader rollback floor, including the reader deployment auto-rollback.
 
-Existing Python suites remain the starting gate; no NixOS build or real lamp call is needed for contract validation. Actual re-capture and implementation tests are builder work, not claimed by this document revision.
+Existing Python suites remain the starting gate; no NixOS build or real lamp call is needed for contract validation. The OPS-865 re-capture and implementation tests are included in this branch; OPS-866 gates remain pending. The builder report records actual local gate results and any loopback skips.
 
 ## 8. Agreed choices recorded for the contract review group
 
@@ -358,3 +360,27 @@ The supplied decisions-r1.md is binding: decision 1 and decision 12 replace r1's
 15. **Built-in CRUD:** immutable factory data plus overrides and hidden-ID layers, four explicit POST routes, edited marker and full hidden_programs restore list. Reset preserves visibility; restore preserves overrides. Owner name is copied into both languages; group/season policy stays with the factory ID.
 16. **Light model:** initial pendant entry, per-light playback object plus consistent reader-checked default-light top-level aliases, explicit optional light routing defaulting to pendant, and targets.pendant.source=self. Other kinds/target payloads and house operations are reserved for OPS-867 under a new contract version, with no room field or repository dependency. Scene writes never carry targets; the service keeps them.
 17. **Device references:** the exact one-key ieee/mac/z2m union, exactly two pendant refs upper then lower, ieee where known, runtime-only real references, placeholder-only contract/fake/examples and live matching/rooms owned by the reader application without reader storage/log/export. Unmatched devices stay unmatched rather than guessed. No key/pairing material is part of these refs.
+
+## 9. Amendments and clarifications after agreement
+
+Recorded 2026-12-05 with the contract review group (reader side). They refine
+the agreed text without changing any wire shape.
+
+1. **Release gate (amends §7).** The producer switches to v2 only after two
+   consecutive releases of the reader application carry the dual-version reader. A host's automatic
+   rollback targets the previous release, so that release must read v2 as well.
+   The same rule applies to contract v3 (docs/contract-v3.md).
+2. **Hue tie arithmetic (clarifies §4, hue↔hue).** With endpoint hues `a` and `b`
+   (any value, including above 360), compute `d = round(((b mod 360) - (a mod 360)) mod 360, 4)`.
+   - `d < 180`: the step is `d`.
+   - `d == 180` (the tie): the step is `+180` on the forward track.
+   - `d > 180`: the step is `d - 360`.
+   Contract hues have at most four decimals, so the tie test is exact. Reverse
+   traverses the same path backwards. Reference vectors at blend weight 0.5:
+   - `410.4 → 230.4` gives 140.4, as does `50.4 → 230.4`;
+   - `230.4 → 50.4` gives 320.4;
+   - `230.3999 → 50.4`, just off the tie, takes the short way.
+3. **Versioned presses.** A press without `contract_version` follows v1.1 rules,
+   so an unversioned stop accepts only the v1.1 end looks. Readers that send v2
+   look names (`default`) send `contract_version: 2` on every v2 press, including
+   stop.
