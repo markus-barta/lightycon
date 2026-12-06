@@ -567,7 +567,19 @@ class CredentialCustody:
                             _atomic(self.destination, previous)
                             restored = True
                         except Exception:
-                            pass  # Failed rollback must also discard the candidate.
+                            # Replace may have restored the old key before a
+                            # later failure. Preserve only those exact bytes.
+                            try:
+                                restored = PrivateFile(self.destination).read(missing=True) == previous
+                                if restored:
+                                    directory = os.open(self.destination.parent,
+                                                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                                    try:
+                                        os.fsync(directory)
+                                    finally:
+                                        os.close(directory)
+                            except Exception:
+                                pass
                     if not restored:
                         PrivateFile(self.destination).check(missing=True)
                         self.destination.unlink(missing_ok=True)

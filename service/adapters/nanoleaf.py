@@ -2308,6 +2308,11 @@ class NanoleafAdapter(Adapter):
                     self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
                                         checked_at=_rounded(now.wall))
             self._job = None
+        except _LocalSkip:
+            # Retry a busy/backed-off lane only before minting authority;
+            # a skipped candidate validation must not mint another token.
+            if minted:
+                self._job = None
         except AdapterError as error:
             if minted or error.word not in ("not-paired", "device-unreachable") or self.clock().mono >= deadline:
                 self._job = None

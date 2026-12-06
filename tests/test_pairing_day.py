@@ -460,6 +460,83 @@ class PairingDayTests(unittest.TestCase):
     def test_canvas_pairing_network_timeouts_keep_the_original_job_deadline(self):
         self.canvas_pairing_timeouts(2)
 
+    def test_canvas_pairing_post_mint_local_skip_ends_job_without_reminting(self):
+        runtime = self.runtime()
+        self.assertEqual(self.pair(runtime, "canvas")[0], 202)
+        adapter = runtime.registry.get("canvas").adapter
+        self.canvas.button()
+        original_call, calls = adapter._lane.call, []
+        def call(operation, **kwargs):
+            calls.append(kwargs.get("observation"))
+            if len(calls) == 2:  # Candidate validation after the successful mint.
+                raise nanoleaf._LocalSkip("deadline-exceeded")
+            return original_call(operation, **kwargs)
+        with patch.object(adapter._lane, "call", side_effect=call):
+            adapter.pairing_tick()
+            self.assertEqual(self.canvas.auth_requests, 1)
+            self.assertFalse(self.status(runtime, "canvas")["paired"])
+            self.assertFalse(self.authority_path(runtime, "canvas").exists())
+            ended = adapter._job is None
+            self.clock.advance(2)
+            adapter.pairing_tick()
+        self.assertEqual(self.canvas.auth_requests, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(ended)
+        self.assertIsNone(adapter._job)
+        self.assertFalse(self.status(runtime, "canvas")["paired"])
+        self.assertFalse(self.authority_path(runtime, "canvas").exists())
+        self.assertEqual(self.canvas.commands, [])
+        self.assert_public_surfaces(runtime)
+
+    def canvas_pairing_backoff(self, retry_after):
+        runtime = self.runtime()
+        self.assertEqual(self.pair(runtime, "canvas")[0], 202)
+        adapter = runtime.registry.get("canvas").adapter
+        deadline = adapter._job[0]
+        with patch.object(self.canvas, "request", return_value=nanoleaf.HTTPReply(
+                429, b"", retry_after, controller_response=True)) as request:
+            adapter.pairing_tick()
+        request.assert_called_once()
+        self.assertEqual(adapter._job[0], deadline)
+        self.clock.advance(2)
+        adapter.pairing_tick()  # Backoff cannot fit inside this tick's 2.5s budget.
+        self.assertEqual(self.canvas.auth_requests, 0)
+        self.assertIsNotNone(adapter._job)
+        self.assertEqual(adapter._job[0], deadline)
+        self.assertFalse(self.status(runtime, "canvas")["paired"])
+        self.assertFalse(self.authority_path(runtime, "canvas").exists())
+        return runtime, adapter, deadline
+
+    def test_canvas_pairing_retries_after_lane_backoff(self):
+        runtime, adapter, deadline = self.canvas_pairing_backoff(7)
+        self.canvas.button()
+        self.clock.now = deadline - 23  # The original seven-second backoff is over.
+        adapter.pairing_tick()
+        self.assertTrue(self.status(runtime, "canvas")["paired"])
+        self.assertIsNone(adapter._job)
+        self.assertEqual(self.canvas.auth_requests, 1)
+        self.assertEqual(self.canvas.commands, [])
+        self.assert_private(self.authority_path(runtime, "canvas"))
+        self.assert_public_surfaces(runtime)
+
+    def test_canvas_pairing_lane_backoff_expires_at_original_deadline(self):
+        runtime, adapter, deadline = self.canvas_pairing_backoff(60)
+        self.clock.now = deadline - 2
+        adapter.pairing_tick()
+        self.assertIsNotNone(adapter._job)
+        self.assertEqual(adapter._job[0], deadline)
+        self.clock.now = deadline
+        self.canvas.button()
+        adapter.pairing_tick()
+        self.assertIsNone(adapter._job)
+        self.clock.advance(60)
+        adapter.pairing_tick()
+        self.assertFalse(self.status(runtime, "canvas")["paired"])
+        self.assertFalse(self.authority_path(runtime, "canvas").exists())
+        self.assertEqual(self.canvas.auth_requests, 0)
+        self.assertEqual(self.canvas.commands, [])
+        self.assert_public_surfaces(runtime)
+
     def canvas_pairing_timeouts(self, remaining):
         runtime = self.runtime()
         self.assertEqual(self.pair(runtime, "canvas")[0], 202)
@@ -720,10 +797,15 @@ class CredentialFailureTests(unittest.TestCase):
     def test_failed_save_and_failed_rollback_leave_no_restartable_candidate(self):
         original_sync, original_replace = os.fsync, os.replace
         for format in (None, "hue"):
-            for existing, stage in ((False, "directory-fsync"), (True, "file-fsync"),
-                                    (True, "replace"), (True, "directory-fsync")):
-                with self.subTest(format=format, existing=existing, stage=stage):
-                    path = self.files.root / f"double-failure-{format}-{existing}-{stage}"
+            for existing, save_stage, stage in (
+                    (False, "directory-fsync", "directory-fsync"),
+                    (True, "directory-fsync", "file-fsync"),
+                    (True, "directory-fsync", "replace"),
+                    (True, "directory-fsync", "directory-fsync"),
+                    (True, "file-fsync", "file-fsync"),
+                    (True, "replace", "replace")):
+                with self.subTest(format=format, existing=existing, save_stage=save_stage, stage=stage):
+                    path = self.files.root / f"double-failure-{format}-{existing}-{save_stage}-{stage}"
                     previous, candidate = b"synthetic-previous-authority", b"synthetic-candidate-authority"
                     if format == "hue":
                         previous = json.dumps(dict(application_key="synthetic-previous", client_key="00" * 16)).encode()
@@ -734,14 +816,17 @@ class CredentialFailureTests(unittest.TestCase):
                     failures = []
                     def sync(fd):
                         directory = stat.S_ISDIR(os.fstat(fd).st_mode)
-                        if directory and not failures:
+                        if not failures and save_stage == ("directory-fsync" if directory else "file-fsync"):
                             failures.append("save")
-                            raise OSError("synthetic save directory fsync failure")
+                            raise OSError("synthetic save fsync failure")
                         if failures and stage == ("directory-fsync" if directory else "file-fsync"):
                             failures.append("rollback")
                             raise OSError("synthetic rollback fsync failure")
                         original_sync(fd)
                     def replace(source, target):
+                        if not failures and save_stage == "replace":
+                            failures.append("save")
+                            raise OSError("synthetic save replace failure")
                         if failures and stage == "replace":
                             failures.append("rollback")
                             raise OSError("synthetic rollback replace failure")
@@ -751,11 +836,44 @@ class CredentialFailureTests(unittest.TestCase):
                         self.assertFalse(custody("device", candidate, deadline=30, is_current=lambda: True))
                     self.assertEqual(logs.output, ["WARNING:service.v3_runtime:v3-pairing-save-failed"])
                     self.assertEqual(failures[:2], ["save", "rollback"])
-                    self.assertFalse(path.exists(), "refused authority survived rollback failure")
-                    self.assertIsNone(custody.load())
+                    preserved = existing and (save_stage != "directory-fsync" or stage == "directory-fsync")
+                    expected = custody._material(previous) if preserved else None
+                    self.assertEqual(path.exists(), preserved)
+                    if preserved:
+                        self.assertEqual(path.read_bytes(), previous)
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(custody.load(), expected)
                     restarted = v3.CredentialCustody(None, path, "device", self.clock, format=format)
-                    self.assertIsNone(restarted.load())
+                    self.assertEqual(restarted.load(), expected)
                     self.assertEqual(list(self.files.root.glob(".pending-*")), [])
+
+    def test_preserved_previous_authority_retries_directory_fsync_best_effort(self):
+        original_sync = os.fsync
+        for retry_fails in (False, True):
+            with self.subTest(retry_fails=retry_fails):
+                path = self.files.root / f"preserved-authority-{retry_fails}"
+                previous = b"synthetic-previous-authority"
+                v3._atomic(path, previous)
+                custody = v3.CredentialCustody(None, path, "device", self.clock)
+                directory_syncs = []
+                def sync(fd):
+                    if stat.S_ISDIR(os.fstat(fd).st_mode):
+                        directory_syncs.append(fd)
+                        if len(directory_syncs) <= 2 or retry_fails:
+                            raise OSError("synthetic directory fsync failure")
+                    original_sync(fd)
+                with self.assertLogs("service.v3_runtime", level="WARNING") as logs, \
+                     patch.object(v3.os, "fsync", sync):
+                    self.assertFalse(custody("device", b"synthetic-candidate-authority",
+                                             deadline=30, is_current=lambda: True))
+                self.assertEqual(logs.output, ["WARNING:service.v3_runtime:v3-pairing-save-failed"])
+                self.assertEqual(len(directory_syncs), 3)
+                self.assertEqual(path.read_bytes(), previous)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(custody.load(), previous)
+                restarted = v3.CredentialCustody(None, path, "device", self.clock)
+                self.assertEqual(restarted.load(), previous)
+                self.assertEqual(list(self.files.root.glob(".pending-*")), [])
 
     def test_every_save_failure_preserves_previous_authority_or_absence(self):
         original_sync, original_replace = os.fsync, os.replace
