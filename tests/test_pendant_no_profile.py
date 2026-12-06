@@ -1,12 +1,130 @@
 """OPS-941 gate regressions using isolated MQTT, clocks and private fake stores."""
 
+import subprocess
+import sys
 import threading
 import unittest
 from unittest.mock import patch
 
-from service.adapters.base import ColourFrame, PlaySettings, Sample
+from service.adapters.base import ColourFrame, DispatchContext, PlaySettings, Sample
 from test_adapter_pendant import Fixture, Receipt
 import test_v3_runtime_convergence as convergence
+
+
+def _off_report_dispatch_probe():
+    """Run probe f in a child so a regression cannot deadlock test cleanup."""
+    case = unittest.TestCase()
+    f = Fixture(case, recovery_profile=False).ready()
+    case.assertIsNone(f.call("apply_step", PlaySettings(), 0).error)
+    case.assertTrue(f.adapter._owned)
+    f.clock.advance(1)
+    in_lane, holds_lock = threading.Event(), threading.Event()
+    real_clock = f.adapter.clock
+    hooked, checks, done, errors = [], [], {}, []
+
+    def clock():
+        if threading.current_thread().name == "paho" and not hooked:
+            hooked.append(True)
+            holds_lock.set()
+            case.assertTrue(in_lane.wait(2), "dispatch did not reach its lane check")
+        return real_clock()
+
+    def is_current():
+        checks.append(True)
+        if len(checks) == 2:
+            in_lane.set()
+            case.assertTrue(holds_lock.wait(2), "OFF report did not acquire its lock")
+            f.adapter.truth()
+        return True
+
+    def controller():
+        try:
+            done["controller"] = f.adapter.apply_step(PlaySettings(), .1,
+                context=DispatchContext.from_receipt(real_clock(), is_current))
+        except Exception as error:
+            errors.append(error)
+
+    def paho():
+        try:
+            f.client.message(f.binding.topics[0], dict(state="OFF", brightness=94,
+                color_mode="color_temp", color_temp=370))
+            done["paho"] = True
+        except Exception as error:
+            errors.append(error)
+
+    f.adapter.clock = clock
+    threads = [threading.Thread(target=controller, name="controller", daemon=True),
+               threading.Thread(target=paho, name="paho", daemon=True)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(3)
+    alive = any(thread.is_alive() for thread in threads)
+    if not alive:
+        case.doCleanups()
+    case.assertFalse(alive, "lock-order deadlock (_lock -> _lane vs _lane -> _lock)")
+    case.assertEqual(errors, [])
+    case.assertEqual(set(done), {"controller", "paho"})
+    case.assertTrue(hooked)
+    case.assertEqual(f.foreign, 1)
+
+
+class PendantOffReportConcurrency(unittest.TestCase):
+    def test_probe_f_owned_off_report_vs_dispatch_lane(self):
+        # Bounded joins inside the child prove both paths completed; the outer
+        # deadline also bounds unexpected stalls before the joins are reached.
+        result = subprocess.run([sys.executable, "-c",
+            "import sys; sys.path.insert(0, 'tests'); "
+            "from test_pendant_no_profile import _off_report_dispatch_probe; "
+            "_off_report_dispatch_probe()"], capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_foreign_notifications_release_adapter_and_lane_locks(self):
+        for profile, event in ((False, "set"), (False, "off-report"),
+                               (False, "state-report"), (True, "set"), (True, "off-report")):
+            with self.subTest(profile=profile, event=event):
+                f = Fixture(self, recovery_profile=profile).ready()
+                seen = []
+                def notified(kind):
+                    seen.append((kind, f.adapter._lock._is_owned(), f.adapter._lane._is_owned()))
+                f.adapter.set_on_foreign(lambda: notified("foreign"))
+                f.adapter.set_on_foreign_summary(lambda summary: notified("summary"))
+                if event != "state-report":
+                    self.assertIsNone(f.call("apply_step", PlaySettings(), 0).error)
+                if event == "set":
+                    f.client.message(f.binding.topics[0] + "/set", dict(state="OFF"))
+                else:
+                    f.observation("up", on=False)
+                expected = (["summary"] if event == "state-report" else
+                            ["foreign"] if profile and event == "off-report" else
+                            ["summary", "foreign"])
+                self.assertEqual(seen, [(kind, False, False) for kind in expected])
+
+    def test_rejected_client_disconnect_callbacks_release_adapter_and_lane_locks(self):
+        for profile in (False, True):
+            for rejection in ("stale", "tainted", "closed"):
+                for callback in ("_on_socket_open", "_on_connect"):
+                    with self.subTest(profile=profile, rejection=rejection, callback=callback):
+                        f = Fixture(self, recovery_profile=profile).ready()
+                        client = f.mqtt.Client() if rejection == "stale" else f.client
+                        if rejection == "tainted":
+                            f.adapter._tainted = True
+                        elif rejection == "closed":
+                            f.adapter._closed = True
+                        seen = []
+                        disconnect = client.disconnect
+                        def disconnected():
+                            seen.append((f.adapter._lock._is_owned(), f.adapter._lane._is_owned()))
+                            if len(seen) == 1:
+                                f.adapter._on_disconnect(client, None)
+                            disconnect()
+                        with patch.object(client, "disconnect", disconnected):
+                            if callback == "_on_socket_open":
+                                f.adapter._on_socket_open(client, None, client.socket())
+                            else:
+                                f.adapter._on_connect(client, None, None, 0, None)
+                        self.assertTrue(seen)
+                        self.assertTrue(all(held == (False, False) for held in seen), seen)
 
 
 class NoProfilePendant(unittest.TestCase):
@@ -136,6 +254,67 @@ class NoProfilePendant(unittest.TestCase):
                 runtime.process_events()
                 self.assertFalse(runtime.api.status()["running"])
                 self.assertEqual(runtime.api.status()["last_end"]["reason"], "foreign")
+
+    def test_correction_off_echo_window_is_two_seconds_after_handoff(self):
+        self._own_off_echo_window(correction=True, window=2, ignored_at=1.5)
+
+    def test_two_second_off_look_echo_window_is_three_seconds_after_handoff(self):
+        self._own_off_echo_window(correction=False, window=3, ignored_at=2.9)
+
+    def _own_off_echo_window(self, *, correction, window, ignored_at):
+        runtime, adapter, client = self.playing()
+        if correction:
+            self.command(adapter, client, dict(state="OFF"))
+            self.clock.advance(.7)
+            runtime.paint("pendant")
+            self.assertEqual(client.calls[-1][1], dict(state="OFF"))
+        else:
+            self.clock.advance(1)
+            self.assertEqual(self.post(runtime, "/api/stop", look="off")[0], 200)
+            self.assertTrue(all(body == dict(state="OFF", transition=2)
+                                for _, body, _ in client.calls[-2:]))
+        handoff = self.clock().mono
+        self.clock.advance(.4)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        self.assertTrue(adapter._owned)
+        self.clock.advance(handoff + ignored_at - self.clock().mono)
+        before = len(client.calls)
+        self.report(adapter, client, "OFF")
+        runtime.process_events()
+        self.assertTrue(runtime.api.status()["running"])
+        # At the boundary the echo is still ignored; just beyond it, the same
+        # report must end the new run without publishing another command.
+        self.clock.advance(handoff + window - self.clock().mono)
+        self.report(adapter, client, "OFF")
+        runtime.process_events()
+        self.assertTrue(runtime.api.status()["running"])
+        self.clock.advance(.001)
+        self.report(adapter, client, "OFF")
+        runtime.process_events()
+        ended = runtime.api.status()["last_end"]
+        self.assertFalse(runtime.api.status()["running"])
+        self.assertEqual((ended["reason"], ended["look"]), ("foreign", "none"))
+        self.assertEqual(len(client.calls), before)
+
+    def test_set_power_own_off_window_clamps_transition_to_one_to_two_seconds(self):
+        for transition, window in ((0, 2), (.5, 2), (1, 2), (1.5, 2.5), (2, 3), (3600, 3)):
+            with self.subTest(transition=transition):
+                f = Fixture(self, recovery_profile=False).ready()
+                self.assertIsNone(f.call("set_power", False, transition=transition).error)
+                handoff = f.clock().mono
+                self.assertTrue(all(body == dict(state="OFF", transition=transition)
+                                    for _, body, _ in f.client.calls))
+                f.clock.advance(.4)
+                self.assertIsNone(f.call("apply_step", PlaySettings(), 0).error)
+                f.clock.advance(handoff + window - .1 - f.clock().mono)
+                f.client.message(f.binding.topics[0], dict(state="OFF"))
+                self.assertEqual(f.foreign, 0)
+                self.assertTrue(f.adapter._owned)
+                f.clock.advance(.101)
+                f.client.message(f.binding.topics[0], dict(state="OFF"))
+                self.assertEqual(f.foreign, 1)
+                self.assertFalse(f.adapter._owned)
 
     def test_report_suppression_is_per_lamp_and_last_report_before_due_wins(self):
         for reports in (("OFF",), ("OFF", "ON", "OFF"), ("ON", "OFF")):

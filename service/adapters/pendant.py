@@ -728,12 +728,13 @@ class PendantAdapter:
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             with self._lock:
-                if client is not self._client or self._tainted or self._closed:
-                    sock.close()
-                    client.disconnect()
-                    return
-                if client is self._client:
+                rejected = client is not self._client or self._tainted or self._closed
+                if not rejected:
                     self._socket_linger, self._socket_closed = True, False
+            if rejected:
+                sock.close()
+                client.disconnect()
+                return
         except Exception:
             with self._lock:
                 self._tainted = True
@@ -746,21 +747,23 @@ class PendantAdapter:
 
     def _on_connect(self, client, userdata, flags, reason, properties):
         with self._lock:
-            if client is not self._client or self._tainted or self._closed:
-                client.disconnect()
-                return
-            self._ready, self._sub_mid = False, None
-            self._obs = replace(self._obs, checked_at=self.clock().wall, direct_health=None)
-            if getattr(reason, "value", reason) != 0:
-                if getattr(reason, "value", reason) in (4, 5, 0x86, 0x87):
+            rejected = client is not self._client or self._tainted or self._closed
+            if not rejected:
+                self._ready, self._sub_mid = False, None
+                self._obs = replace(self._obs, checked_at=self.clock().wall, direct_health=None)
+                if getattr(reason, "value", reason) != 0:
+                    if getattr(reason, "value", reason) in (4, 5, 0x86, 0x87):
+                        self._validation_refused = True
+                        self._obs = replace(self._obs, direct_paired=False)
+                    return
+                self._validation_refused = False
+                if getattr(properties, "WildcardSubscriptionAvailable", 1) == 0:
                     self._validation_refused = True
                     self._obs = replace(self._obs, direct_paired=False)
-                return
-            self._validation_refused = False
-            if getattr(properties, "WildcardSubscriptionAvailable", 1) == 0:
-                self._validation_refused = True
-                self._obs = replace(self._obs, direct_paired=False)
-                return
+                    return
+        if rejected:
+            client.disconnect()
+            return
         self._subscribe(client)
 
     def _subscribe(self, client):
@@ -885,14 +888,17 @@ class PendantAdapter:
                     if self._profile is None:
                         value = _json(payload)
                         if isinstance(value, dict) and value.get("state") in ("ON", "OFF"):
+                            emit = None
                             with self._lock:
                                 arrived = self.clock().mono
                                 if value["state"] == "OFF":
                                     if arrived <= self._own_off_until[lamp]:
                                         return
                                     if self._owned:
-                                        self._foreign(OffReport(lamp, arrived))
-                                        return
+                                        emit = OffReport(lamp, arrived)
+                            if emit is not None:
+                                self._foreign(emit)
+                                return
                             # A /set has already cancelled ownership. Reports
                             # can still settle its one-shot correction, without
                             # cancelling idle work or claiming another end.
@@ -1337,10 +1343,10 @@ class PendantAdapter:
                         self._own_off_until[lamp] = max(self._own_off_until[lamp],
                             self.clock().mono + payload["transition"] + self._profile.report_delay)
                     elif payload.get("state") == "OFF":
-                        # No-profile reports have no reviewed provenance. Use
-                        # the known transition plus a fixed one-second lag.
+                        # No-profile reports have no reviewed provenance. Add
+                        # one second of lag to the transition clamped to 1-2 s.
                         self._own_off_until[lamp] = max(self._own_off_until[lamp],
-                            self.clock().mono + payload.get("transition", 0) + 1)
+                            self.clock().mono + 1 + min(max(payload.get("transition", 0), 1), 2))
                     if animation:
                         self._last_animation = self.clock().mono
                     else:
