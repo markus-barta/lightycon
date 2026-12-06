@@ -45,6 +45,16 @@ a fixed diagnostic that does not echo their values. Network access beyond
 loopback requires explicit configuration of the listeners, Host allow-list and
 peer networks independently. Changing a listener does not widen either allow-list.
 
+For a non-listed direct v3 pendant, provision a service-owned MQTT credential
+copy (`0600` in a `0700` runtime directory) at its `credential_file`. Pre-create
+its `pendant_recovery_file` as `{}` with mode `0600` in its own service-owned
+`0700` directory, outside `<state>/lights/`. Set both `pendant_topics`; a recovery
+profile is optional. The [v3 example](docs/v3-runtime.example.json) includes this
+setup with the default loopback broker, a direct Sky with an absolute credential
+path (the file may be absent, giving `needs-secret`; its service-owned `0700`
+directory must exist), a Canvas selected via HA with ordered
+`[direct, ha]` routes, and listed-only WLED.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FARBSPIEL_LISTEN_ADDRESSES` | `127.0.0.1` | Comma-separated unique IPv4 bind literals. No DNS or IPv6 HTTP listeners. |
@@ -143,7 +153,8 @@ For multiple routes, `routes` replaces the row-level `endpoint`,
 `credential_file` and `ha` fields. Each entry has `route` plus those route-specific
 fields. The only two-route order is direct first, optional HA second. For example,
 a Sky row can declare `routes:[{"route":"direct","endpoint":{"address":
-"192.0.2.20","port":80}},{"route":"ha","endpoint":{"address":"127.0.0.1",
+"192.0.2.20","port":4343},"credential_file":"/path/to/runtime/sky-authority"},
+{"route":"ha","endpoint":{"address":"127.0.0.1",
 "port":8123},"ha":{"entities":["light.reference_sky"],"reviewed":true,
 "profile":"reviewed-integration","user":"reference_user"}}]` and `route:"direct"`.
 The row's required `route` explicitly selects the initial constructor and
@@ -172,8 +183,9 @@ Listed-only lights have inert adapters: no credential load, transport, refresh,
 pairing job or per-light state file. Missing optional Hue/direct Sky drivers
 remain visible as `unsupported` and cannot drive. An unlisted direct pendant
 requires a registered owning driver before activation; this prevents the switch
-from silently dropping the required v2 MQTT stream. The example deliberately
-lists the pendant until that integration and commissioning are complete.
+from silently dropping the required v2 MQTT stream. The example configures a
+non-listed direct pendant without a recovery profile; provision the private files
+described under Configuration before constructing the runtime.
 HA pendant operation also requires a genuinely reviewed providing integration;
 the shipped profiles do not establish MQTT/pendant integration recovery.
 

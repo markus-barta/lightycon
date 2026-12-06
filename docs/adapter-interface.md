@@ -520,7 +520,7 @@ recovery profile treats a nonretained device state report of OFF for a configure
 owned lamp during a run as another foreign stop, with `look:none`. Before the
 first owned frame and while idle, reports never cancel adapter work.
 Ignore OFF reports for a lamp until 1 s after each of the service's own OFF writes to it is handed off, plus that write's transition clamped to 1-2 s: 2 s for the correction OFF, 3 s for the 2 s OFF looks, never more than 3 s. A person's OFF inside this window is ignored. This is harmless: the window only follows the service's own OFF, and a /set from the person is still detected.
-This includes across a quick Start; a missing transition counts as 0.
+This also applies across a quick Start; a missing transition counts as 0.
 A report alone publishes nothing. Under M1, an OFF report suppresses
 that lamp's pending one-time correction (OFF or bare-ON) only
 if no later ON report for the same lamp arrives before the correction is due.

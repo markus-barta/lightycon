@@ -1,5 +1,6 @@
 """OPS-941 gate regressions using isolated MQTT, clocks and private fake stores."""
 
+import os
 import subprocess
 import sys
 import threading
@@ -74,7 +75,7 @@ class PendantOffReportConcurrency(unittest.TestCase):
         # Bounded joins inside the child prove both paths completed; the outer
         # deadline also bounds unexpected stalls before the joins are reached.
         result = subprocess.run([sys.executable, "-c",
-            "import sys; sys.path.insert(0, 'tests'); "
+            f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); "
             "from test_pendant_no_profile import _off_report_dispatch_probe; "
             "_off_report_dispatch_probe()"], capture_output=True, text=True, timeout=12)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
