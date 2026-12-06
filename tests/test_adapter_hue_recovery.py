@@ -41,7 +41,8 @@ class DeferredHTTPS(HueHTTPS):
     def request(self, method, path, body=None, **kwargs):
         if method != "PUT":
             return self.model.request(method, path, body, **kwargs)
-        kwargs["timeout"] = min(.01, kwargs["timeout"])
+        if not self.finish.is_set():
+            kwargs["timeout"] = min(.1, kwargs["timeout"])
         return super().request(method, path, body, **kwargs)
 
     def _connection(self, timeout):
@@ -118,7 +119,7 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
 
     def uncertain(self):
         self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'set_power', True, colour={"ct": 370}))
-        self.assertTrue(self.transport.entered.is_set())
+        self.assertTrue(self.transport.entered.wait(2))
         self.assertTrue(self.adapter.observe().ambiguous)
         self.assertEqual(len(self.model.commands), 1)
 
@@ -268,16 +269,27 @@ class HueRecoveryTests(ErrorAssertions, unittest.TestCase):
 
     def test_marker_is_durable_before_the_transport_can_transmit(self):
         checks = []
+        lock_checks = []
         def before(method, path):
             if method == "PUT":
                 record = self.journal.load(self.adapter._recovery_key)
                 checks.append(bool(record["pending"]))
-                self.assertFalse(self.bridge._lock._is_owned())
+        caller = threading.current_thread()
+        request = self.transport.request
+        def unlocked_request(method, *args, **kwargs):
+            if method == "PUT":
+                # Observe caller ownership before the production HTTPS worker
+                # checks durability; assert after the adapter returns.
+                lock_checks.append((threading.current_thread(), self.bridge._lock._is_owned()))
+            return request(method, *args, **kwargs)
         self.model.before_request = before
         self.transport.finish.set()
-        with patch("service.adapters.hue.os.fsync", wraps=os.fsync) as sync:
+        with patch.object(self.transport, "request", side_effect=unlocked_request), patch(
+                "service.adapters.hue.os.fsync", wraps=os.fsync) as sync:
             _call(self.adapter, 'set_power', False)
         self.assertEqual(checks, [True, True, True])
+        self.assertEqual(len(lock_checks), 3)
+        self.assertEqual(lock_checks, [(caller, False)] * 3)
         self.assertGreaterEqual(sync.call_count, 12)  # file + directory, marking + retirement
         self.assertEqual(self.journal.load(self.adapter._recovery_key)["pending"], {})
 
@@ -554,7 +566,7 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
             try:
                 self.assertRefused("deadline-exceeded", lambda: transport.request(
                     "PUT", "/clip/v2/resource/light/" + resource_id(200), {"on": {"on": False}}, timeout=.01))
-                self.assertTrue(entered.is_set())
+                self.assertTrue(entered.wait(2))
                 self.assertFalse(transport._exchange.sent)
             finally:
                 finish.set()
