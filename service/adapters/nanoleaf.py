@@ -1975,6 +1975,11 @@ class NanoleafAdapter(Adapter):
             self._flush_retirements()
         if self._obs.closing:
             return
+        # Button jobs have their own FIRST-202 deadline and two-second poll
+        # floor. They must progress while ordinary authenticated reads cannot.
+        self.pairing_tick()
+        if self._job is not None:
+            return
         with self._lock:
             previous = self._suspicions
             self._reset_suspicions()
@@ -2257,7 +2262,7 @@ class NanoleafAdapter(Adapter):
             raise AdapterError("device-unreachable")
         now = self.clock().mono
         if self._job is None or now >= self._job[0]:
-            self._job = (now + 30, float("-inf"), self._fence())
+            self._job = (now + 30, float("-inf"), self._fence(operation["context"]))
         return PairingReply(202, False)
 
     def pairing_tick(self):
@@ -2280,7 +2285,8 @@ class NanoleafAdapter(Adapter):
         self._job = job
         minted = False
         try:
-            value = self._request("POST", "/api/v1/new", deadline=deadline, current=current, pairing=True)
+            value = self._request("POST", "/api/v1/new", deadline=min(deadline, self.clock().mono + 2.5),
+                                  current=current, pairing=True)
             if (not isinstance(value, dict) or value.keys() != {"auth_token"}
                     or not isinstance(value["auth_token"], str)
                     or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", value["auth_token"])):
@@ -2289,7 +2295,7 @@ class NanoleafAdapter(Adapter):
             candidate = value["auth_token"].encode("ascii")
             minted = True
             state = self._request("GET", "/state", credential=candidate,
-                                  deadline=deadline, current=current, pairing=True)
+                                  deadline=min(deadline, self.clock().mono + 2.5), current=current, pairing=True)
             self._validate_state(state)
             if current() and self._store(self.config.credential_owner, candidate,
                                          deadline=deadline, is_current=current) is True and current():

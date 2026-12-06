@@ -529,25 +529,58 @@ class CredentialCustody:
         return material
 
     def load(self):
+        # A concurrent durable save may be slow. Refuse this passive read
+        # immediately rather than exposing its candidate or waiting past a
+        # transport receipt's budget. Status projections never call load().
+        if not self._lock.acquire(blocking=False):
+            raise AdapterError("device-unreachable")
         try:
-            source = PrivateFile(self.destination) if self.destination.exists() else self.source or PrivateFile(self.destination)
+            source = (PrivateFile(self.destination) if self.destination.exists() or self.destination.is_symlink()
+                      else self.source or PrivateFile(self.destination))
             material = source.read(missing=True)
             if material is not None:
                 material = self._material(material)
             return material
         except Exception:
             raise AdapterError("not-paired") from None
+        finally:
+            self._lock.release()
 
     def __call__(self, owner, material, *, deadline, is_current):
         try:
             _need(owner == self.owner)
             material = self._material(material)
             with self._lock:
-                PrivateFile(self.destination).check(missing=True)
-                _atomic(self.destination, material, deadline=deadline, mono=lambda: self.clock().mono,
-                        current=is_current)
-            return is_current() is True and self.clock().mono < deadline
+                previous = PrivateFile(self.destination).read(missing=True)
+                try:
+                    _atomic(self.destination, material, deadline=deadline, mono=lambda: self.clock().mono,
+                            current=is_current)
+                    if is_current() is not True or self.clock().mono >= deadline:
+                        raise AdapterError("deadline-exceeded")
+                except Exception:
+                    # A directory-fsync failure or late completion can occur
+                    # AFTER replace. Never let a passive read/restart validate
+                    # that refused candidate. Readers share this custody lock.
+                    restored = False
+                    if previous is not None:
+                        try:
+                            _atomic(self.destination, previous)
+                            restored = True
+                        except Exception:
+                            pass  # Failed rollback must also discard the candidate.
+                    if not restored:
+                        PrivateFile(self.destination).check(missing=True)
+                        self.destination.unlink(missing_ok=True)
+                        directory = os.open(self.destination.parent,
+                                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
+                    raise
+            return True
         except Exception:
+            LOGGER.warning("v3-pairing-save-failed")
             return False
 
 
@@ -680,6 +713,9 @@ class ConstructionContext:
     register_close: object
     on_foreign: object
     _factory: object
+
+    def directory(self):
+        return self._factory.directory(self.row)[0]
 
     def journal(self, *, initial=None, name="recovery"):
         return self._factory.journal(self.row, initial=initial, name=name)
@@ -1398,7 +1434,7 @@ class Runtime:
             self.hue_lights = {entry.config.adapter.light for entry in self.registry
                                if entry.config.adapter.credential_owner in self.hue_jobs}
             self.api = RuntimeAPI(self.registry, self.library, clock=clock, allowed_hosts=allowed_hosts,
-                                  layouts=library_v3.Layouts())
+                                  layouts=library_v3.Layouts(), read_guard=self.house_guard)
             self.adapter_generations = {entry.config.adapter.light: entry.adapter.snapshot().generation
                                         for entry in self.registry}
             self.scheduler = Scheduler(self, workers=workers)
@@ -1410,6 +1446,10 @@ class Runtime:
         for job in self.hue_jobs.values():
             job.start()
         self.scheduler.start()
+
+    def house_guard(self, light, *, at):
+        observe = getattr(self.registry.get(light).adapter, "guard_observation", None)
+        return observe(at=at) if callable(observe) else None
 
     def journal_context(self):
         # HA/Nanoleaf's store protocol has no deadline argument. Their calls
