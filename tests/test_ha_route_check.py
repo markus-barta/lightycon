@@ -529,6 +529,266 @@ class RouteCheckTests(unittest.TestCase):
                 self.assertEqual(len(core.calls), 2)
                 self.assertEqual(output["steps"][-1]["outcome"], "failed")
 
+    def test_partial_read_keeps_foreign_evidence_when_retry_matches_the_look(self):
+        for stage in ("readback", "before-restore"):
+            for change in ("off", "brightness", "colour"):
+                with self.subTest(stage=stage, change=change), self.fixture(count=2) as f:
+                    core = f[3]
+                    original_http, original_step = core.http, check.Check.step
+                    current, reads, look = [], [], {}
+                    def stepped(checker, name, *args, **kwargs):
+                        current[:] = [name]
+                        return original_step(checker, name, *args, **kwargs)
+                    def transient(method, path, body, timeout):
+                        if current == [stage] and method == "GET" and path.startswith("/api/states/"):
+                            reads.append(path)
+                            if len(reads) == 1:
+                                look.update(deepcopy(core._states[core._entities[0]]))
+                                if change == "off":
+                                    core.availability(0, "off")
+                                elif change == "brightness":
+                                    core.state(0, brightness=123)
+                                else:
+                                    core.state(0, hs_color=[30, 70])
+                            elif len(reads) == 2:
+                                core._states[core._entities[0]] = deepcopy(look)
+                                return ha.HTTPReply(503)
+                        return original_http(method, path, body, timeout)
+                    core.http = transient
+                    with patch.object(check.Check, "step", stepped):
+                        output, code = self.run_check(f)
+                    self.assertEqual((output["verdict"], code), ("changed-by-someone-else", 3), output)
+                    self.assertEqual([c.points for c in core.calls],
+                                     [("entity:0",), ("entity:1",), ("entity:1",)])
+                    self.assertEqual(check.control(core._states[core._entities[0]]), check.control(look))
+                    self.assertEqual(core._states[core._entities[1]]["attributes"]["brightness"], 204)
+                    rows = [s for s in output["steps"] if s["step"] == stage]
+                    self.assertEqual(rows[0]["error"], "device-unreachable")
+                    self.assertEqual(rows[0]["retry"], "scheduled")
+                    self.assertEqual([s["attempt"] for s in rows], [1, 2])
+
+    def test_partial_late_exact_look_is_restored_but_other_controls_are_foreign(self):
+        for change in (None, dict(brightness=27), dict(hs_color=[30, 70])):
+            with self.subTest(change=change), self.fixture(count=2) as f:
+                core = f[3]
+                snapshot = {e: check.control(s) for e, s in core._states.items()}
+                core.echoes = False
+                original_http, original_step = core.http, check.Check.step
+                current, reads = [], []
+                def stepped(checker, name, *args, **kwargs):
+                    current[:] = [name]
+                    return original_step(checker, name, *args, **kwargs)
+                def late(method, path, body, timeout):
+                    if current == ["before-restore"] and method == "GET" and path.startswith("/api/states/"):
+                        reads.append(path)
+                        if len(reads) == 1:
+                            core.state(0, brightness=26)
+                            core.state(1, brightness=26)
+                            if change:
+                                core.state(0, **change)
+                            core.echoes = True
+                        elif len(reads) == 2:
+                            return ha.HTTPReply(503)
+                    return original_http(method, path, body, timeout)
+                core.http = late
+                with patch.object(check.Check, "step", stepped):
+                    output, code = self.run_check(f)
+                self.assertEqual((output["verdict"], code),
+                                 ("failed-restored", 1) if change is None else ("changed-by-someone-else", 3), output)
+                restored = [("entity:0",), ("entity:1",)] if change is None else [("entity:1",)]
+                self.assertEqual([c.points for c in core.calls], [("entity:0",), ("entity:1",)] + restored)
+                for index, entity in enumerate(core._entities):
+                    if change is None or index == 1:
+                        self.assertEqual(check.control(core._states[entity]), snapshot[entity])
+                    else:
+                        for key, value in change.items():
+                            self.assertEqual(core._states[entity]["attributes"][key], value)
+                rows = [s for s in output["steps"] if s["step"] == "before-restore"]
+                self.assertEqual(rows[0]["retry"], "scheduled")
+                self.assertEqual([s["attempt"] for s in rows], [1, 2])
+
+    def test_partial_late_power_look_is_restored_after_before_restore_retry(self):
+        # G1/G3: a power-only look need not match all snapshot attributes.
+        for initially_off in (True, False):
+            with self.subTest(initially_off=initially_off), self.fixture(count=2) as f:
+                core = f[3]
+                core.realistic_off = True
+                for index in range(2):
+                    if initially_off:
+                        core.availability(index, "off")
+                    else:
+                        core.state(index, color_mode="onoff", supported_color_modes=["onoff"],
+                                   brightness=None, hs_color=None)
+                snapshot = {e: check.control(s) for e, s in core._states.items()}
+                core.echoes = False
+                original_http, original_step = core.http, check.Check.step
+                current, reads = [], []
+                def stepped(checker, name, *args, **kwargs):
+                    current[:] = [name]
+                    return original_step(checker, name, *args, **kwargs)
+                def late(method, path, body, timeout):
+                    if current == ["before-restore"] and method == "GET" and path.startswith("/api/states/"):
+                        reads.append(path)
+                        if len(reads) == 1:
+                            for index in range(2):
+                                core.availability(index, "on" if initially_off else "off")
+                            core.echoes = True
+                        elif len(reads) == 2:
+                            return ha.HTTPReply(503)
+                    return original_http(method, path, body, timeout)
+                core.http = late
+                with patch.object(check.Check, "step", stepped):
+                    output, code = self.run_check(f)
+                self.assertEqual((output["verdict"], code), ("failed-restored", 1), output)
+                self.assertEqual({e: check.control(s) for e, s in core._states.items()}, snapshot)
+                self.assertEqual([c.points for c in core.calls],
+                                 [("entity:0",), ("entity:1",), ("entity:0",), ("entity:1",)])
+                rows = [s for s in output["steps"] if s["step"] == "before-restore"]
+                self.assertEqual(rows[0]["retry"], "scheduled")
+                self.assertEqual([s["attempt"] for s in rows], [1, 2])
+                self.assertEqual(core.violations, 0)
+
+    def test_partial_late_look_is_restored_after_second_readback_exhausts_retry(self):
+        # H1/H3: the first complete baseline survives a later partial read.
+        for power in (False, True):
+            with self.subTest(power=power), self.fixture(count=2) as f:
+                core = f[3]
+                if power:
+                    core.realistic_off = True
+                    for index in range(2):
+                        core.availability(index, "off")
+                snapshot = {e: check.control(s) for e, s in core._states.items()}
+                core.echoes = False
+                original_http, original_step, original_retry = core.http, check.Check.step, check.Check.retry
+                current, readbacks, reads = [], [], []
+                def stepped(checker, name, *args, **kwargs):
+                    current[:] = [name]
+                    return original_step(checker, name, *args, **kwargs)
+                def retry(checker, name, action):
+                    if name == "readback":
+                        readbacks.append(True)
+                    return original_retry(checker, name, action)
+                def late(method, path, body, timeout):
+                    if (len(readbacks) == 2 and current == ["readback"] and method == "GET"
+                            and path.startswith("/api/states/")):
+                        reads.append(path)
+                        if len(reads) == 1:
+                            for index in range(2):
+                                if power:
+                                    core.availability(index, "on")
+                                else:
+                                    core.state(index, brightness=26)
+                            core.echoes = True
+                        else:
+                            return ha.HTTPReply(503)
+                    return original_http(method, path, body, timeout)
+                core.http = late
+                with patch.object(check.Check, "step", stepped), patch.object(check.Check, "retry", retry):
+                    output, code = self.run_check(f)
+                self.assertEqual((output["verdict"], code), ("failed-restored", 1), output)
+                self.assertEqual({e: check.control(s) for e, s in core._states.items()}, snapshot)
+                self.assertEqual([c.points for c in core.calls],
+                                 [("entity:0",), ("entity:1",), ("entity:0",), ("entity:1",)])
+                rows = [s for s in output["steps"] if s["step"] == "readback"]
+                self.assertEqual([s["attempt"] for s in rows], [1, 1, 2])
+                self.assertEqual(rows[-1]["retry"], "exhausted")
+                self.assertEqual(output["steps"][-1]["message"], "readback-failed")
+                self.assertEqual(core.violations, 0)
+
+    def test_partial_foreign_readback_keeps_exit_three_when_cleanup_cannot_read(self):
+        for stage in ("restore-health", "before-restore"):
+            for change in ("off", "brightness", "colour"):
+                with self.subTest(stage=stage, change=change), self.fixture(count=2) as f:
+                    core = f[3]
+                    original_http, original_step = core.http, check.Check.step
+                    current, reads, look = [], [], {}
+                    def stepped(checker, name, *args, **kwargs):
+                        current[:] = [name]
+                        return original_step(checker, name, *args, **kwargs)
+                    def transient(method, path, body, timeout):
+                        if method == "GET":
+                            if current == [stage]:
+                                return ha.HTTPReply(503)
+                            if current == ["readback"] and path.startswith("/api/states/"):
+                                reads.append(path)
+                                if len(reads) == 1:
+                                    look.update(deepcopy(core._states[core._entities[0]]))
+                                    if change == "off":
+                                        core.availability(0, "off")
+                                    elif change == "brightness":
+                                        core.state(0, brightness=123)
+                                    else:
+                                        core.state(0, hs_color=[30, 70])
+                                elif len(reads) == 2:
+                                    core._states[core._entities[0]] = deepcopy(look)
+                                    return ha.HTTPReply(503)
+                        return original_http(method, path, body, timeout)
+                    core.http = transient
+                    with patch.object(check.Check, "step", stepped):
+                        output, code = self.run_check(f)
+                    self.assertEqual((output["verdict"], code), ("changed-by-someone-else", 3), output)
+                    self.assertEqual([c.points for c in core.calls], [("entity:0",), ("entity:1",)])
+                    self.assertFalse(any(s["step"] == "restore" for s in output["steps"]))
+                    self.assertEqual(check.control(core._states[core._entities[0]]), check.control(look))
+                    self.assertEqual(output["steps"][-1]["message"], stage + "-failed")
+
+    def test_unrestorable_snapshot_is_recorded_before_refusal_without_writes(self):
+        for index in (0, 1):
+            for reason in ("unavailable", "assumed"):
+                with self.subTest(index=index, reason=reason), self.fixture(count=2) as f:
+                    core = f[3]
+                    original_step = check.Check.step
+                    reads_before = []
+                    def stepped(checker, name, *args, **kwargs):
+                        if name == "snapshot":
+                            reads_before.append(len([r for r in core.reads if r[0] == "state"]))
+                            if reason == "unavailable":
+                                core.availability(index, "unavailable")
+                            else:
+                                core.state(index, assumed_state=True)
+                        return original_step(checker, name, *args, **kwargs)
+                    with patch.object(check.Check, "step", stepped):
+                        output, code = self.run_check(f)
+                    self.assertEqual((output["verdict"], code), ("refused", 2), output)
+                    rows = [s for s in output["steps"] if s["step"] == "snapshot"]
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["outcome"], "recorded")
+                    self.assertEqual(output["steps"][-1]["message"], "snapshot-not-restorable")
+                    self.assertEqual(len([r for r in core.reads if r[0] == "state"]) - reads_before[0], 2)
+                    self.assertEqual(core.calls, [])
+                    self.assertEqual(core.violations, 0)
+
+    def test_rejected_entity_foreign_readback_keeps_exit_three_when_cleanup_fails(self):
+        for stage in ("restore-health", "before-restore"):
+            for change in ("off", "brightness"):
+                with self.subTest(stage=stage, change=change), self.fixture(count=2) as f:
+                    core = f[3]
+                    original_http, original_step = core.http, check.Check.step
+                    current = []
+                    def stepped(checker, name, *args, **kwargs):
+                        current[:] = [name]
+                        return original_step(checker, name, *args, **kwargs)
+                    def failing(method, path, body, timeout):
+                        if method == "POST" and body["entity_id"] == [core._entities[1]]:
+                            if change == "off":
+                                core.availability(1, "off")
+                            else:
+                                core.state(1, brightness=123)
+                            return ha.HTTPReply(400)
+                        if current == [stage] and method == "GET":
+                            return ha.HTTPReply(503)
+                        return original_http(method, path, body, timeout)
+                    core.http = failing
+                    with patch.object(check.Check, "step", stepped):
+                        output, code = self.run_check(f)
+                    self.assertEqual((output["verdict"], code), ("changed-by-someone-else", 3), output)
+                    self.assertEqual([c.points for c in core.calls], [("entity:0",)])
+                    self.assertFalse(any(s["step"] == "restore" for s in output["steps"]))
+                    self.assertEqual(core._states[core._entities[1]]["state"], "off" if change == "off" else "on")
+                    self.assertEqual(core._states[core._entities[1]]["attributes"]["brightness"],
+                                     204 if change == "off" else 123)
+                    self.assertEqual(output["steps"][-1]["message"], stage + "-failed")
+
     def test_partial_apply_never_restores_a_rejected_entity_changed_by_someone_else(self):
         with self.fixture(count=2) as f:
             core = f[3]
@@ -831,6 +1091,22 @@ class RouteCheckTests(unittest.TestCase):
             self.assertEqual(code, 0, output)
             self.assertAlmostEqual(writes[1] - writes[0], 10)
             self.assertAlmostEqual(f[2]().mono - writes[1], 4.5)
+
+    def test_readme_and_pre_write_signal_report_refused_exit_two(self):
+        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=number), self.fixture() as f:
+                stop = check.threading.Event()
+                def interrupted(method, path, body):
+                    if method == "GET" and path.startswith("/api/states/"):
+                        stop.signal = number
+                f[3].before = interrupted
+                output, code = self.run_check(f, stop=stop)
+                self.assertEqual((output["verdict"], code), ("refused", 2), output)
+                self.assertEqual(output["steps"][-1]["message"], "interrupted-before-write")
+                self.assertEqual(f[3].calls, [])
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        exit_codes = " ".join(readme.split("Exit codes:", 1)[1].split("## Test", 1)[0].split())
+        self.assertRegex(exit_codes, r"signal before the first write.*?`refused`.*?exit `2`.*?`interrupted-before-write`")
 
     def test_restore_readback_failure_is_reported(self):
         with self.fixture() as f:
