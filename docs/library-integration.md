@@ -12,6 +12,26 @@ lock released. Disk I/O uses the one store writer; final validation, the deadlin
 check, publication and coupled effects share the controller boundary. A late
 rejected worker cannot clear a newer transaction's pending state or repair barrier.
 
+After binding, `api.library.lock`, `api.lock` and `api.house.lock` are the same
+RLock, for both the durable library and `MemoryLibrary`. The library's initial
+state lock is replaced before requests or maintenance start. Runtime's startup
+`LibraryPreview` deliberately does not rebind the writer: its projection only
+reads the initial library during construction, before the serving API exists.
+
+The library/controller lock order is admission/transaction serialization, then
+the store writer (when needed), then the transaction fence guard (when needed),
+then the shared controller state RLock, then any detached plan's private library
+RLock. Skip locks that a path does not need; request and persistence workers
+hold their own portions of this order. Never acquire a writer, serializer or
+fence guard while holding the state lock. The operation-ledger lock is released
+before state admission. A detached plan's `MemoryLibrary.view()` only copies its
+private state under its own RLock and never calls back into the controller.
+
+Keep `MemoryLibrary.lock` and `MemoryLibrary.serial` constructors on separate
+source lines: creation-site lock tracers otherwise merge the serial-to-state
+edge with the state-to-private-plan edge and report a false inversion. Binding
+replaces the first lock only; it does not replace transaction serialization.
+
 The v3 snapshot has exactly the nine v2 keys plus `light_states`, `scene_targets`
 and `layout_overlays`, with `storage_version:3` and an independent 2 MiB limit.
 V1/v2 imports retain their 128 KiB read ceiling and perform no startup write.
