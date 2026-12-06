@@ -234,10 +234,11 @@ one-second schedule per bridge and retain their original dispatch context.
 House preflight receives the same complete, timestamped guard snapshot; reading
 it cannot renew freshness or perform transport I/O.
 Pairing polling preserves the bridge's
-first-202 pairing deadline. The production Hue seam supplies no reviewed stream
-codec: pairing, observation and supported power operations are admitted, while
-scene Start refuses `unsupported`. Reviewed stream injection in tests establishes
-no production codec or physical commissioning claim. Direct/HA route eligibility
+first-202 pairing deadline. The production Hue seam has a DTLS 1.2 PSK codec,
+but streaming remains closed pending physical commissioning; pairing,
+observation and supported power operations are admitted, while
+scene Start refuses `unsupported`. Test stream injection supplies no physical
+commissioning evidence or permission to open the production gate. Direct/HA route eligibility
 and the Hue ownership guard remain owning-module responsibilities.
 
 The pendant constructor receives its validated `pendant_*` options, explicit
@@ -486,6 +487,30 @@ exclude and listed-only controllers. Hue house frames use the fake's explicit
 reviewed stream implementation; the production stream/firmware gates above
 remain open. Install the CI-pinned `paho-mqtt==2.1.0` to also run the separate
 real-Paho queue and loopback-broker suites; otherwise those suites report skips.
+
+Hue streaming never sends CLIP Stop. Stop/end/cancel closes DTLS once and keeps
+the latest default/off look pending until an authoritative read or ordered event
+shows inactive; the look then uses the normal guard and a two-second fade.
+After 15 seconds the look is dropped with one `hue-release-timeout` diagnostic;
+Start stays refused until inactive. Own-residual activity after release/restart
+is private known activity, not external syncing, and never auto-resumes.
+
+On pairing day, keep `reviewed_nonstealing=False`. Only after recording physical
+evidence that Start on an active area preserves its owner, close_notify and
+lost-session timeout lead to inactive (with measured durations), and the lights'
+end state is understood, set the private service process flag
+`LIGHTYCON_HUE_STREAM_COMMISSIONED=1` and restart. Default is closed; other values
+do not open it. This flag is separate from the public API. The full ordering
+procedure is in [the adapter interface](docs/adapter-interface.md).
+
+The codec needs matching OpenSSL 3 libraries. Optional `LIGHTYCON_LIBSSL` and
+`LIGHTYCON_LIBCRYPTO` overrides must be absolute library paths; symlinks are
+resolved and macOS `/usr/lib/` stubs are refused. Success and failure are cached
+for the process. With the commissioning flag set, construction probes the
+codec; unavailable libraries leave stream support and spatial capabilities
+disabled. Bindings above 20 channels also refuse streaming before any claim.
+The DTLS loopback tests use `openssl s_server` from `PATH`;
+without usable libraries they skip with a reason. No real devices are used.
 
 Tests use placeholder hosts and in-memory devices. Real HTTP checks bind only to
 loopback. Locally they may skip on a sandbox's EPERM/EACCES; CI requires these

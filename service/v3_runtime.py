@@ -801,6 +801,7 @@ class HueJobs:
             self.guard_due = now + 1
             try:
                 self.bridge._read_areas(context.deadline, fence=context.is_current)
+                self.bridge.finish_releases(context.deadline)
             finally:
                 for adapter in self.bridge._adapters:
                     self.bridge._notify_cancellation(adapter)

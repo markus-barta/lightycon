@@ -2,9 +2,9 @@
 
 Scheduler calls refresh()/bridge.poll_pairing()/bridge.pump_events(); readers
 never perform I/O. Share ONE HueBridge per physical bridge, including areas.
-The production HTTPS transport deliberately cannot claim entertainment: a
-reviewed non-stealing claim implementation AND DTLS codec must be injected.
-An unconditional CLIP action=start is not a safe claim primitive (§7).
+The OpenSSL 3 codec is provisioned only on Start from private custody.
+Release closes DTLS locally and never sends CLIP Stop. Streaming stays gated
+until the operator records commissioning evidence and explicitly enables it.
 """
 
 from copy import deepcopy
@@ -531,6 +531,8 @@ class HueHTTPS:
     @staticmethod
     def _allowed(method, path, body):
         root = "/clip/v2/resource/"
+        if method == "GET" and path == "/auth/v1" and body is None:
+            return True
         if method == "GET" and body is None and path in {
                 root + kind for kind in ("light", "device", "entertainment", "entertainment_configuration")}:
             return True
@@ -586,9 +588,17 @@ class HueHTTPS:
         connection.response_class = Response
         return connection
 
+    def stream_request(self, method, path, body=None, **kwargs):
+        """Private claim lane only; generic CLIP callers cannot Start/Stop."""
+        return self.request(method, path, body, _stream=True, **kwargs)
+
     def request(self, method, path, body=None, *, timeout=2, application_key=None,
-                drain_deadline=None, closed_clock=system_clock):
-        if not self._allowed(method, path, body) or not _number(timeout, .000001, 3):
+                drain_deadline=None, closed_clock=system_clock, _stream=False, send_fence=lambda: True):
+        root = "/clip/v2/resource/entertainment_configuration/"
+        stream_action = (_stream is True and method == "PUT" and path.startswith(root)
+                         and _rid(path[len(root):]) and isinstance(body, dict)
+                         and body == {"action": "start"})
+        if not (self._allowed(method, path, body) or stream_action) or not _number(timeout, .000001, 3):
             raise AdapterError("unsupported")
         with self._exchange_lock:
             if self._exchange is not None and not self._exchange.done.is_set():
@@ -606,7 +616,8 @@ class HueHTTPS:
             worker = threading.Thread(target=self._perform, args=(method, path, body),
                                       kwargs=dict(timeout=timeout, application_key=application_key,
                                                   exchange=exchange, drain_deadline=end,
-                                                  send_deadline=send_deadline, closed_clock=closed_clock), daemon=True)
+                                                  send_deadline=send_deadline, closed_clock=closed_clock,
+                                                  send_fence=send_fence), daemon=True)
             worker.start()
             if not exchange.done.wait(timeout):
                 with exchange.send_lock:
@@ -628,7 +639,7 @@ class HueHTTPS:
         return exchange.reply
 
     def _perform(self, method, path, body, *, timeout, application_key, exchange, drain_deadline,
-                 send_deadline=None, closed_clock=system_clock):
+                 send_deadline=None, closed_clock=system_clock, send_fence=lambda: True):
         connection, response, socket_guard, completed = None, None, None, False
         try:
             key = application_key if application_key is not None else self._key()
@@ -644,12 +655,16 @@ class HueHTTPS:
             if remaining <= 0:
                 raise AdapterError("deadline-exceeded")
             connection = self._connection(remaining)
+            def before_send():
+                if send_fence() is not True:
+                    raise AdapterError("sync-unknown")
+                exchange.before_send()
             if isinstance(connection, _BridgeHTTPSConnection):
-                connection._on_send = exchange.before_send if method == "PUT" else lambda: None
+                connection._on_send = before_send if method == "PUT" else lambda: None
             connection.connect()  # TCP/TLS failures before send are definitive
             socket_guard = self._hold_socket(connection)
             if method == "PUT" and not isinstance(connection, _BridgeHTTPSConnection):
-                exchange.before_send()  # no reviewed byte boundary on an injected connection
+                before_send()  # no reviewed byte boundary on an injected connection
             try:
                 connection.request(method, path, payload, headers)
             except Exception:
@@ -681,6 +696,9 @@ class HueHTTPS:
                 body = _decode(raw) if raw else None
             except AdapterError:
                 body = None  # malformed application semantics remain uncertain for a write
+            if path == "/auth/v1":
+                identity = response.getheader("hue-application-id")
+                body = {"application_id": identity} if _rid(identity) else None
             if isinstance(connection, _BridgeHTTPSConnection):
                 connection._complete_response(completed)
             exchange.reply = ClipReply(response.status, body, retry)
@@ -1122,7 +1140,8 @@ class HueBridge:
     after the separate review/firmware CI gate. claim_if_idle MUST reject a busy
     owner atomically, including a race after the guard read. owns() is a passive
     internal ownership proof, cancel() local-only. release_if_owned must never
-    release a different owner. Neither production claim nor DTLS is faked here.
+    release a different owner. Production provisions its codec only on Start;
+    its separate commissioning flag defaults closed. Release is local only.
     """
 
     REST_INTERVAL = 1 / 8
@@ -1170,6 +1189,9 @@ class HueBridge:
         self._event_reader = None
         self._guard_epoch = 0
         self._pending_observations = set()
+        if self._stream is None and isinstance(transport, HueHTTPS):
+            from .hue_stream import HueEntertainment
+            self._stream = HueEntertainment(self, transport)  # no custody or network I/O
 
     def close(self):
         """Retire an idle bridge before reconfiguration, including live refs.
@@ -1211,8 +1233,10 @@ class HueBridge:
     @property
     def stream_supported(self):
         return (self._stream is not None
-                and getattr(self._stream, "reviewed_nonstealing", False) is True
-                and getattr(self._stream, "reviewed_codec", False) is True)
+                and (getattr(self._stream, "reviewed_nonstealing", False) is True
+                     or getattr(self._stream, "commissioned", False) is True)
+                and getattr(self._stream, "reviewed_codec", False) is True
+                and getattr(self._stream, "codec_available", True) is True)
 
     @property
     def direct_paired(self):
@@ -1239,6 +1263,7 @@ class HueBridge:
         """
         try:
             self._read_areas(self.clock().mono + 2)
+            self.finish_releases(self.clock().mono + 3)
             return True
         except AdapterError:
             return False
@@ -1320,11 +1345,11 @@ class HueBridge:
             adapter._dispatch_cancelled = True
             if end_reason is not None or not adapter._cancel_pending:
                 adapter._cancel_reason = end_reason
-        if self._leases.get(adapter.binding.area) is adapter:
-            try:
-                self._stream.cancel(adapter.binding.area)  # closes LOCAL work only
-            except Exception:
-                pass
+            if self._leases.get(adapter.binding.area) is adapter:
+                try:
+                    self._stream.cancel(adapter.binding.area)  # LOCAL work only
+                except Exception:
+                    pass
         # Controller invalidation is explicit and outside our cache lock.
         # Event callers drain notifications after their bounded commit.
         adapter._cancel_pending = True
@@ -1365,7 +1390,11 @@ class HueBridge:
             self._next_claim = now + self.CLAIM_INTERVAL
 
     def _request(self, method, path, *, body=None, deadline, kind="read", application_key=None,
-                 fence=lambda: True, adapter=None):
+                 fence=lambda: True, adapter=None, optional_identity=False):
+        # /auth/v1 identity is optional guard evidence, not a CLIP authority
+        # check. Its failure leaves all active owners foreign. Claims still use
+        # their mandatory authenticated identity lookup and revoke on failure.
+        optional_identity = optional_identity and method == "GET" and path == "/auth/v1"
         # No cache lock is held during the slot wait, network or controller fence.
         if method == "PUT":
             self._serve_current(deadline)
@@ -1383,6 +1412,7 @@ class HueBridge:
                     method == "PUT" and isinstance(self._transport, HueHTTPS)) else {}
                 if extra:
                     extra["closed_clock"] = self.clock
+                    extra["send_fence"] = fence
                 if dispatch is not None:
                     adapter._remember_command(dispatch, path.rsplit("/", 1)[-1], body)
                 reply = self._transport.request(method, path, body,
@@ -1411,7 +1441,7 @@ class HueBridge:
                     adapter._retire(dispatch)
                 word = "ambiguous-command" if uncertain else (
                     error.word if isinstance(error, AdapterError) else "device-unreachable")
-                if word == "not-paired":
+                if word == "not-paired" and not optional_identity:
                     self._revoke_authority()
                 raise AdapterError(word) from None
             finally:
@@ -1439,7 +1469,8 @@ class HueBridge:
             if not isinstance(reply, ClipReply) or not _integer(reply.status, 100, 599):
                 raise AdapterError("ambiguous-command" if method == "PUT" else "device-unreachable")
             if reply.status in (401, 403):
-                self._revoke_authority()
+                if not optional_identity:
+                    self._revoke_authority()
                 raise AdapterError("not-paired")
             if reply.status == 429:
                 retry = reply.retry_after
@@ -1511,14 +1542,18 @@ class HueBridge:
                 if status not in ("active", "inactive") or status == "inactive" and streamer is not None:
                     known = False
                 elif status == "active":
-                    own = (adapter is not None and identity == binding.area and self._leases.get(identity) is adapter
-                           and self.stream_supported and self._stream.owns(identity, streamer))
+                    own = (self._stream is not None and (
+                        getattr(self._stream, "own_identity", lambda s: False)(streamer)
+                        or adapter is not None and identity == binding.area and self._leases.get(identity) is adapter
+                        and self.stream_supported and self._stream.owns(identity, streamer)))
                     external |= not own
             return known, external
         except Exception:
             return False, False
 
     def _read_areas(self, deadline, *, fence=lambda: True):
+        if getattr(self._stream, "expire", None) is not None:
+            self._stream.expire()  # the release bound also runs through read failures
         epoch = [None]
         def capture():
             if epoch[0] is None:
@@ -1529,6 +1564,7 @@ class HueBridge:
             # A collection read finds overlapping configurations without guessing IDs.
             for area in areas.values():
                 _services(area)
+            observed_at = self.clock()
         except AdapterError as error:
             if error.word in ("device-unreachable", "bad-request", "not-paired"):
                 with self._lock:
@@ -1536,14 +1572,23 @@ class HueBridge:
                     self._guard_epoch += 1
                     self._cancel_all()
             raise
+        if (self.stream_supported and getattr(self._stream, "identify", None) is not None
+                and self._stream._identity is None
+                and any(a.get("status") == "active" for a in areas.values())):
+            try:
+                self._stream.identify(deadline, fence=fence)
+            except AdapterError:
+                pass  # unknown identity: every active streamer remains foreign
         if not fence():
             raise AdapterError("deadline-exceeded")
         with self._lock:
             if epoch[0] != self._guard_epoch:
                 raise AdapterError("sync-unknown")
             self._guard_epoch += 1
-            self._guard_moment = self.clock()
+            self._guard_moment = observed_at
             self._areas, self._guard_at = areas, self._guard_moment.mono
+            if getattr(self._stream, "observe", None) is not None:
+                self._stream.observe(areas, complete=True)
             self._paired = True  # complete authenticated CLIP observation
             for adapter in self._adapters:
                 adapter._busy = False  # only a complete authoritative observation clears busy evidence
@@ -1566,6 +1611,10 @@ class HueBridge:
                         adapter._topology_epoch += 1
                         self._cancel(adapter)
             return areas
+
+    def finish_releases(self, deadline):
+        if getattr(self._stream, "flush_looks", None) is not None:
+            self._stream.flush_looks(deadline)
 
     def authoritative(self, adapter, deadline, token):
         start = self.clock().mono
@@ -1642,6 +1691,12 @@ class HueBridge:
                                     self.event_lost()
                                     continue
                                 self._areas[identity] = dict(old, **deepcopy(update))
+                                if update.get("status") == "inactive" and "active_streamer" not in update:
+                                    self._areas[identity].pop("active_streamer", None)
+                                if (self._events_healthy and self._guard_at is not None
+                                        and {"status", "active_streamer"}.intersection(update)
+                                        and getattr(self._stream, "observe", None) is not None):
+                                    self._stream.observe({identity: self._areas[identity]})
                                 # Sparse events never renew complete guard freshness.
                                 for adapter in relevant:
                                     if (self._leases.get(identity) is adapter
@@ -1659,6 +1714,8 @@ class HueBridge:
                                         self._cancel(adapter)
                                     known, external = self._guard(adapter, self.clock())
                                     if not known or external:
+                                        if external and getattr(self._stream, "drop_look", None) is not None:
+                                            self._stream.drop_look(adapter.binding)
                                         self._cancel(adapter)
                             elif kind in ("light", "device", "entertainment"):
                                 for adapter in self._adapters:
@@ -2240,6 +2297,9 @@ class HueAdapter(Adapter):
             element = next(e for e in self.binding.elements if e.light == update["id"])
             if update["owner"] != dict(rtype="device", rid=element.device):
                 return False
+        if (getattr(self.bridge._stream, "ending_members", lambda a: False)(self.binding.area)
+                and not self._topology_changed(kind, update)):
+            return True  # session-ending member changes until first inactive
         fields = self._echo_state(update)
         now = self.clock().mono
         self._commands = [c for c in self._commands if c["until"] >= now]
@@ -2506,6 +2566,8 @@ class HueAdapter(Adapter):
     def cancel(self):
         if self.config.listed_only:
             return self._result("not-sent", error="listed-only")
+        if getattr(self.bridge._stream, "cancel_look", None) is not None:
+            self.bridge._stream.cancel_look(self.binding)
         self.bridge._cancel(self)
         try:
             self.bridge._notify_cancellation(self)
@@ -2548,7 +2610,8 @@ class HueAdapter(Adapter):
         with self.bridge._lock:
             now = at or self.clock()
             return capabilities(self.config, self.truth(at=now),
-                                replace(self._support, spatial=self._support.spatial and self.bridge.stream_supported),
+                                replace(self._support, spatial=self._support.spatial and len(self.binding.channels) <= 20
+                                        and self.bridge.stream_supported),
                                 self.read_layout(at=now).status == "ready", False)
 
     def _record_support(self, lights, *, reconciliation=None, observation_fence=None):
@@ -2874,6 +2937,7 @@ class HueAdapter(Adapter):
                         for kind, resources, attribute in (("light", lights, "light"),
                             ("device", devices, "device"), ("entertainment", services, "service"))
                         for identity in {getattr(e, attribute) for e in self.binding.elements}}
+            self.bridge.finish_releases(deadline)
         except AdapterError as error:
             with self.bridge._lock:
                 # Local contention/backoff/deadline never falsifies observations.
@@ -2976,7 +3040,7 @@ class HueAdapter(Adapter):
     def _stream_write(self, kind, deadline, token, invoke):
         self.bridge._serve_current(deadline)
         with self.bridge._lane(deadline, mutation=True):
-            if kind != "stream":
+            if kind != "stream" and not getattr(self.bridge._stream, "manages_rest_budget", False):
                 self.bridge._slot("claim", deadline)
             known, external = self.bridge._guard(self, self.clock())
             if not known or external or not self._current(token):
@@ -2998,9 +3062,22 @@ class HueAdapter(Adapter):
                             # still requires stream.owns() for the actual owner.
                             self.bridge._leases[self.binding.area] = self
                 result = invoke(min(1, deadline - self.clock().mono))
-            except Exception:
+            except Exception as error:
                 if kind in ("claim", "release"):
                     self._mode_command = None
+                from .hue_stream import StreamRefusal
+                if isinstance(error, StreamRefusal):
+                    if kind == "claim":
+                        self.bridge._leases.pop(self.binding.area, None)
+                    self._record_write(error.outcome)
+                    self._retire(dispatch)
+                    self.bridge._cancel(self)
+                    raise AdapterError(error.word) from None
+                exchange = getattr(error, "exchange", None)
+                if exchange is not None:
+                    self._drain_until[dispatch] = deadline + 30
+                    self._exchanges[dispatch] = exchange
+                    self.bridge._draining = (self, dispatch, exchange)
                 self._record_write("uncertain")
                 self.bridge._cancel(self, ambiguous=True, kind=kind)
                 self._persist_uncertainty()
@@ -3040,6 +3117,8 @@ class HueAdapter(Adapter):
     @_mutation()
     def apply_colours(self, frame, *, context=None, start=False):
         deadline = context.deadline
+        if start:
+            self.check_start()
         with self._operation(deadline):
             self._allow()
             if type(start) is not bool:
@@ -3065,7 +3144,8 @@ class HueAdapter(Adapter):
             if [s.point for s in frame.samples] != expected:
                 raise AdapterError("bad-request")
             self._snapshot(frame.samples, frame.settings, reserve=True)  # all bounds BEFORE claim or send
-            if not self.bridge.stream_supported or not self._support.spatial or not self._support.colour:
+            if (not self.bridge.stream_supported or len(self.binding.channels) > 20
+                    or not self._support.spatial or not self._support.colour):
                 raise AdapterError("unsupported")
             if self._needs_start and not start:
                 raise AdapterError("deadline-exceeded")
@@ -3129,6 +3209,15 @@ class HueAdapter(Adapter):
                 self._needs_start = False
             return result
 
+    def check_start(self):
+        """Dispatch refusal independent of the public guard classification."""
+        stream = self.bridge._stream
+        if getattr(stream, "drop_look", None) is not None:
+            stream.drop_look(self.binding)
+            if stream.releasing(self.binding):
+                _, external = self.bridge._guard(self, self.clock())
+                raise AdapterError("syncing" if external else "sync-unknown")
+
     @_mutation()
     def play_effect(self, effect, settings, *, context=None):
         self._allow()
@@ -3171,6 +3260,8 @@ class HueAdapter(Adapter):
         self._listed()
         if type(on) is not bool or type(stop) is not bool:
             raise AdapterError("bad-request")
+        if getattr(self.bridge._stream, "cancel_look", None) is not None:
+            self.bridge._stream.cancel_look(self.binding)
         deadline = context.deadline
         with self._operation(deadline, look=True):
             self._listed()
@@ -3187,6 +3278,10 @@ class HueAdapter(Adapter):
                 self._generation += 1  # Stop cancels local output even if its unsafe look refuses.
                 self._frame = None
                 self._dispatch_cancelled = True
+                stream = self.bridge._stream
+                if (getattr(stream, "defer_look", None) is not None
+                        and self.bridge._leases.get(self.binding.area) is self):
+                    stream.cancel(self.binding.area)
             self._allow()
             if not self._support.on_off or on and colour is not None and not self._support.colour:
                 raise AdapterError("unsupported")
@@ -3210,6 +3305,10 @@ class HueAdapter(Adapter):
                         command["dimming"]["brightness"], self._brightness_min[element.light])
                 commands.append((element, command))
             self._expected_writes = len(commands) + int(self.bridge._leases.get(self.binding.area) is self)
+            stream = self.bridge._stream
+            if getattr(stream, "defer_look", None) is not None and stream.defer_look(self,
+                    dict(on=on, colour=colour, brightness=brightness)):
+                return self._result(cancelled=True)  # accepted local pending intent, no wire receipt
             self._dispatch_lights(commands, deadline, _LookToken(self._look_epoch))
 
     def _dispatch_lights(self, commands, deadline, token, *, release=True):
@@ -3301,7 +3400,8 @@ def build_runtime_adapter(row):
     dataclass JSON shape), and an absolute private recovery_directory. The host
     must admit these options and schedule the bridge's guard/events/pairing jobs.
     Authority is provisioned in the private credential file; this seam never
-    rewrites that deployment-owned file. No stream claim/codec is fabricated.
+    rewrites that deployment-owned file. Commissioned construction probes the codec.
+    Direct streaming remains unsupported until operator commissioning.
     """
     try:
         construction = row if hasattr(row, "row") else None

@@ -529,8 +529,8 @@ Signify public root certificates from the [vendor HTTPS guidance](https://develo
 using the [OpenHue public mirror](https://github.com/openhue/openhue-go/blob/main/certs.go).
 No system CA or verification-disabled fallback is used. A private injected
 context must retain `CERT_REQUIRED` and hostname checking; tests trust only a
-committed public test-only CA and server credentials. Runtime tests use Python
-`ssl` and do not invoke the OpenSSL CLI. TLS failures refuse
+committed public test-only CA and server credentials. HTTPS runtime tests use
+Python `ssl`; the DTLS loopback gate invokes an OpenSSL PSK server. TLS failures refuse
 `device-unreachable` before any write. Construction with no identity remains inert and cannot connect. Share
 one `HueBridge` per physical bridge; duplicate live transport/bridge identities
 are refused so guard, credential custody and rate budgets cannot split. For
@@ -547,13 +547,106 @@ dataclass shape), and `recovery_directory`. Disjoint areas share one live bridge
 and its budgets when configured with the same credential owner; the host retains
 that owner in its controller permit table. Conflicting owners/identities or
 overlapping outputs refuse. Construction
-does no network or file I/O. Lazy authority reads require an owned 0700 parent,
+does no network or credential I/O. Lazy authority reads require an owned 0700 parent,
 an owned single-link 0600 regular file, and no symlink in the path. The file
 contains `application_key` and `client_key`; inline authority is refused.
-The host must admit these options and schedule guard/event/pairing work. The
-seam provisions no stream claim/codec or credential writer. Explicit new Hue
-stream Starts retain the reviewed `apply_colours(..., start=True, context=...)`
-hook; ordinary frame refreshes cannot resume a cancelled stream.
+The host must admit these options and schedule guard/event/pairing work.
+Construction creates a `hue_stream.HueEntertainment` lifecycle. When streaming
+is enabled, construction probes OpenSSL once; the process memoizes both
+successful and failed library loads. Stream support and spatial capabilities
+require a successful probe. Guard observations, snapshots and status never load it.
+The runtime uses the existing complete guard timestamp for house preflight;
+identity lookup or codec setup cannot renew that observation's freshness.
+Guard reads look up the private identity only when streaming is enabled. A
+failed identity lookup leaves it unknown without failing the guard read or
+revoking authenticated CLIP authority; every active streamer then counts as
+foreign (`syncing`). Sparse inactive area events without `active_streamer`
+clear the cached streamer for both own and foreign activity. Such events never
+renew the complete guard timestamp or finish release across an event gap.
+
+The global lock order is `HueBridge._lock` before `HueEntertainment._lock`.
+Stream code calls adapter/current and dispatch fences before taking its lock;
+inside it, send/install checks use only local session and claim state. Guard
+reads, cancellation and event ingestion may take the bridge lock and then the
+stream lock. Session writes/close serialize under the stream lock and cannot
+call back into bridge guards, adapter truth or controller fences. A frame write
+has at most 0.25 seconds, also capped by the remaining receipt deadline, because
+cancellation can hold the bridge lock while waiting for that write to release
+the stream lock. A stalled peer must not hold up bridge-wide cancellation for
+the full request budget; close remains one nonblocking best-effort attempt.
+
+Every production HTTPS PUT rechecks its generation and guard fence after TLS
+connect and before the first request byte, including ordinary light PUTs. A
+stale ordinary light PUT is refused as `not-sent / sync-unknown` with no bytes
+written and no uncertain-command quarantine.
+
+Production **never sends CLIP Stop**, including on errors, takeover, event loss,
+shutdown, timeout or restart. The private HTTPS stream lane admits only the
+exact body `{"action":"start"}`; generic callers cannot send entertainment
+actions. The private application UUID comes from authenticated `GET /auth/v1`.
+Every claim requires a complete authoritative observation at most two seconds
+old: the selected area and every overlapping area must be inactive with no
+streamer. Start then requires authoritative readback of matching `auth_v1`
+ownership. A foreign owner refuses and cancels local work; missing ownership
+is `ambiguous-command` and quarantines. Start uses the bridge's 0.5/s budget;
+reads use its 8/s REST budget and retain the original receipt/guard deadlines.
+Ordinary frames cannot resume cancelled output; only explicit new Start uses
+`apply_colours(...,start=True,context=...)`.
+
+The release ordering procedure is:
+
+1. Under the stream lock, stop frames, send one best-effort nonblocking DTLS
+   `close_notify`, and free the session. Remember the private identity and mark
+   the area releasing. Do not wait, retry, keep alive or issue CLIP Stop.
+2. Own-residual activity (matching identity with no live session, also after a
+   restart) is known activity, with `blocked=null` while the normal guard is
+   fresh; it is never external `syncing`. The identity stays private. Start for
+   that area or an overlapping area refuses `503 sync-unknown` at dispatch,
+   without changing the status projection. A known foreign streamer takes
+   precedence and refuses `409 syncing`. A new Start cancels any pending look.
+3. Keep only the latest default/off look pending under its requested area,
+   including when it overlaps another releasing area. Retain it until all
+   matching releases time out or all have been observed inactive. Member-light
+   state changes belong to their ending session until its inactive observation;
+   topology changes still invalidate the binding. Another streamer means
+   `syncing` and drops the look. No look can override a foreign streamer.
+4. A fresh authoritative collection or ordered area event showing inactive
+   returns release to idle. The scheduler sends the pending look through the
+   ordinary two-second guard and request fences, with a two-second fade.
+   Events after loss require an authoritative collection before they can finish
+   release. No event handler performs the look's network I/O.
+   A complete collection also retires deleted areas: cancel their local sessions
+   and discard their claims, release state and pending looks. Sparse events do
+   not imply deletion of other areas. A deleted area cannot block a surviving
+   disjoint area on the same bridge.
+5. At 15 seconds without inactive, drop the look and emit one fixed diagnostic,
+   `hue-release-timeout`. `last_end` is already recorded. Continue refusing Start
+   until inactive is observed; never escalate. Restart does not resume a stream.
+
+`reviewed_nonstealing` remains **false** in production. The separate private
+process flag `LIGHTYCON_HUE_STREAM_COMMISSIONED=1` opens the lifecycle only after
+operator commissioning; absent or any other value leaves streaming closed.
+Restart the service after changing this flag. Before enabling it, record
+physical bridge/firmware evidence that Start on an active area preserves the
+existing owner, that `close_notify` and lost-session timeout lead to inactive
+(with measured durations), and what member lights do at session end. Synthetic
+fakes and loopback DTLS tests provide no commissioning evidence. There is no
+public API field or credential writer for opening the gate.
+
+`hue_dtls` binds OpenSSL 3 through ctypes with DTLS 1.2 and
+`PSK-AES128-GCM-SHA256` exclusively. It sends HueStream v2 RGB16 frames to the
+configured numeric bridge address on UDP 2100 at at most 20 Hz. An encoder
+accepts at most 20 channels (192 bytes), and the write boundary enforces the
+same byte ceiling. Bindings with more than 20 channels advertise `spatial=false`
+and refuse streaming before any claim. There is no discovery, protocol debug logging, automatic
+retry or frame replay. `LIGHTYCON_LIBSSL` and `LIGHTYCON_LIBCRYPTO` overrides
+must be absolute paths to matching OpenSSL 3 libraries; paths are resolved
+through `realpath`, and macOS `/usr/lib/` compatibility stubs are rejected even
+through symlinks. Without overrides, platform library discovery is used only
+once; unavailable, mismatched or incompatible libraries leave streaming
+unsupported until a process restart. macOS discovered bare names are refused
+before loading. `struct timeval` uses native `long` seconds, 32-bit microseconds
+on macOS and native `long` microseconds on Linux.
 
 Hue implements Interface v2: output, pairing, refresh and reconciliation accept
 the original `DispatchContext`; missing, expired or superseded contexts refuse
@@ -1090,7 +1183,7 @@ stays due for the next eligible tick; it never renews a success timestamp.
 | `observe`, `snapshot`, `truth`, `capabilities`, `read_layout`, `read_effects`, `read_frame`, `effect_list_valid(at=...)`, `pairing_status` | Bounded detached snapshots; no I/O, waits, implicit refresh or route arbitration. `snapshot()` atomically returns observation, generation, quarantine scope/route/opaque binding/uncertain dispatch ordinals, and the last normalized reconciliation observation. Keep its private binding internal. List validity uses its separate 900-second success clock, including the boundary. |
 | `connection_refusal(mode=...,fallback=...)`, `verified_direct` | Pure pre-commit connection decision and public direct-Sky verification query. Serialize the decision and publication with connection/binding changes; a passed decision must not gain a new refusal after durability. No private attribute probing. |
 | `configure_connection(mode=...,fallback=...)` | I/O-free publication of committed preferences after the pre-commit listed-only/type/binding/support decision. Caller drains playback before a selected-route change; adapter fences local work as well. A no-op/fallback-only save retains the accepted route and valid caches. Route changes can reuse still-valid route-specific caches and never clear physical-output quarantine. |
-| `clear_frame`, `cancel` | I/O-free local invalidation; `cancel` additionally fences owned unsent work and reports `cancelled=true`. Neither sends a look, stops another owner, clears quarantine or discards sent accounting. Listed-only refuses before mutation. |
+| `clear_frame`, `cancel` | Local invalidation; `cancel` additionally fences owned unsent work and reports `cancelled=true`. Hue uses the reviewed one-shot, nonblocking local DTLS close procedure above; otherwise these calls are I/O-free. Neither sends a look, stops another owner, clears quarantine or discards sent accounting. Listed-only refuses before mutation. |
 | `publish_frame(frame,context=...)` | I/O-free, fenced remap of the current complete accepted receipt's scene program, with exact shape/sample preservation, recomputed canonical hash and size validation. Cannot fabricate a receipt from partial output, an old cleared generation or reconciliation. |
 | `apply_colours`, `play_effect`, `set_power`, `pairing_start`, `refresh`, `reconcile` | May perform bounded I/O; caller must release snapshot/cache locks first. Separate transport permits may span I/O. All require context; output retains listed-only and ordered truth precedence, complete validation, route/ownership/guard and budget gates. Ordinary failed reads never produce uncertain write outcomes; local skipped refreshes do not mark caches failed or renew freshness. |
 

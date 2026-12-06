@@ -178,6 +178,8 @@ class HueBridgeFake:
                 return ClipReply(200, result)
             if self.unauthorized or not (self.authorized or application_key == self._synthetic_app):
                 return ClipReply(401, dict(errors=[dict(description="synthetic authority refusal")], data=[]))
+            if method == "GET" and path == "/auth/v1":
+                return ClipReply(200, dict(application_id=resource_id(700)))
             if method == "GET":
                 result = ClipReply(200, dict(errors=[], data=deepcopy(self.resources[path.rsplit("/", 1)[1]])))
             else:

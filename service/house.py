@@ -453,6 +453,8 @@ class House:
         self._deadline(deadline)
         entry = self.registry.require_control(light)
         adapter = entry.adapter
+        if look is None and callable(getattr(adapter, "check_start", None)):
+            adapter.check_start()
         truth = self.read_truth(light, at=at)
         if truth.state != "ready":
             raise AdapterError(truth.connection["blocked"] or "device-unreachable")

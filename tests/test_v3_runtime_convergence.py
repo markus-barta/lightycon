@@ -561,14 +561,15 @@ class RuntimeConvergence(unittest.TestCase):
         self.assertEqual(runtime.registry.get("sky").adapter.context.deadline, self.clock().mono + 3)
         self.assertEqual(runtime.scheduler.errors, 0)
 
-    def hue_runtime(self, *, authority=True):
-        model = HueBridgeFake(self.clock)
+    def hue_runtime(self, *, authority=True, model=None):
+        model = model or HueBridgeFake(self.clock)
+        model.clock = self.clock
         second = model.add_disjoint_area()
         recovery = self.files.root / "hue-recovery"
         recovery.mkdir(mode=0o700, exist_ok=True)
         source = self.files.root / "hue-authority"
         if authority:
-            source.write_text(json.dumps(dict(application_key="synthetic-fixture", client_key="00" * 16)))
+            source.write_text(json.dumps(dict(application_key="synthetic-fixture", client_key=model._synthetic_client)))
             source.chmod(0o600)
         first, other = light("area", "hue", index=2), light("area-two", "hue", index=3)
         for row, binding in ((first, model.binding), (other, second)):
@@ -603,7 +604,8 @@ class RuntimeConvergence(unittest.TestCase):
         self.assertEqual(custody.destination.parent.parent, self.files.state / "controllers")
         self.assertEqual(len(runtime.hue_jobs), 1)
         self.assertEqual(first.bridge._transport._key(), "synthetic-fixture")
-        with patch.object(hue.HueHTTPS, "request", request):
+        from service.adapters.hue_dtls import OpenSSL
+        with patch.object(hue.HueHTTPS, "request", request), patch.object(OpenSSL, "load", return_value=None):
             result = first.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
             self.assertIsNone(result.error)
             result = first.refresh("layout", context=DispatchContext(self.clock().mono + 3, lambda: True))
@@ -738,6 +740,132 @@ class RuntimeConvergence(unittest.TestCase):
                 self.assertTrue(apply.call_args.kwargs["start"])
         self.assertTrue(runtime.api.playbacks["area"]["running"])
         self.assertTrue(model.frames)
+
+    def test_hue_foreign_takeover_during_release_returns_409_syncing(self):
+        from test_hue_stream import ClipModel, CommissionedStream, CodecModel
+        runtime, model, _, request = self.hue_runtime(model=ClipModel())
+        adapter = runtime.registry.get("area").adapter
+        adapter.bridge._stream = CommissionedStream(adapter.bridge, adapter.bridge._transport, CodecModel())
+        context = lambda: DispatchContext(self.clock().mono + 3, lambda: True)
+        with patch.object(hue.HueHTTPS, "request", request):
+            self.assertIsNone(adapter.refresh("health", context=context()).error)
+            self.assertIsNone(adapter.refresh("layout", context=context()).error)
+            self.assertEqual(self.post(runtime, "/api/scenes/target", id="rainbow", light="area",
+                                      target={"source": "self"})[0], 200)
+            self.assertEqual(self.post(runtime, "/api/start", light="area")[0], 200)
+            runtime.paint("area")
+            self.assertEqual(self.post(runtime, "/api/stop", light="area", look="off")[0], 200)
+            self.assertTrue(adapter.bridge._stream.releasing(adapter.binding))
+            model.external()
+            model.event(adapter.bridge, model.area())
+            self.assertEqual(self.post(runtime, "/api/start", light="area"), (409, dict(error="syncing")))
+            self.assertEqual(adapter.bridge._stream._looks, {})
+            self.assertEqual(model.commands, [])
+            self.assertEqual(model.actions, ["start"])
+
+    def test_house_hue_guard_snapshot_is_passive_and_expires(self):
+        from service.adapters.hue_dtls import OpenSSL
+        runtime, model, _, request = self.hue_runtime()
+        adapter = runtime.registry.get("area").adapter
+        self.assertIsNone(runtime.house_guard("area", at=self.clock()))
+        with patch.object(hue.HueHTTPS, "request", request), patch.object(OpenSSL, "load", return_value=None):
+            self.assertIsNone(adapter.refresh("health",
+                context=DispatchContext(self.clock().mono + 3, lambda: True)).error)
+        before = len(model.calls)
+        observed = runtime.house_guard("area", at=self.clock())
+        self.assertIsNone(observed.reason)
+        self.assertEqual(observed.route, "direct")
+        self.clock.advance(2)
+        self.assertEqual(runtime.house_guard("area", at=self.clock()).at, observed.at)
+        self.clock.advance(.0001)
+        self.assertEqual(runtime.house_guard("area", at=self.clock()).reason, "sync-unknown")
+        self.assertEqual(len(model.calls), before)
+        model.external()
+        model.event(adapter.bridge, model.area())
+        self.assertEqual(runtime.house_guard("area", at=self.clock()).reason, "syncing")
+        adapter.bridge.event_lost()
+        self.assertIsNone(runtime.house_guard("area", at=self.clock()))
+
+    def test_hue_release_start_refuses_at_http_dispatch_without_status_change(self):
+        from test_hue_stream import ClipModel, CommissionedStream, CodecModel
+        runtime, model, _, request = self.hue_runtime(model=ClipModel())
+        adapter = runtime.registry.get("area").adapter
+        codec = CodecModel()
+        adapter.bridge._stream = CommissionedStream(adapter.bridge, adapter.bridge._transport, codec)
+        context = lambda: DispatchContext(self.clock().mono + 3, lambda: True)
+        with patch.object(hue.HueHTTPS, "request", request):
+            self.assertIsNone(adapter.refresh("health", context=context()).error)
+            self.assertIsNone(adapter.refresh("layout", context=context()).error)
+            self.assertEqual(self.post(runtime, "/api/scenes/target", id="rainbow", light="area",
+                                      target={"source": "self"})[0], 200)
+            self.assertEqual(self.post(runtime, "/api/start", light="area")[0], 200)
+            runtime.paint("area")
+            self.assertTrue(codec.clients)
+            code, status = self.post(runtime, "/api/stop", light="area", look="default")
+            self.assertEqual(code, 200, status)
+            last_end = deepcopy(runtime.api.playbacks["area"]["last_end"])
+            self.assertEqual(last_end["look"], "default")
+            self.assertEqual(model.commands, [])
+            before = deepcopy(runtime.api.status())
+            self.assertEqual(self.post(runtime, "/api/start", light="area"),
+                             (503, dict(error="sync-unknown")))
+            self.assertEqual(runtime.api.status(), before)
+            self.assertEqual(model.actions, ["start"])
+            self.assertEqual(adapter.bridge._stream._looks, {})
+            # A later explicit Stop replaces the cancelled pending look.
+            self.assertEqual(self.post(runtime, "/api/stop", light="area", look="off")[0], 200)
+            last_end = deepcopy(runtime.api.playbacks["area"]["last_end"])
+            model.idle()
+            self.assertIsNone(adapter.refresh("health", context=context()).error)
+            self.assertEqual(runtime.api.playbacks["area"]["last_end"], last_end)
+            self.assertFalse(runtime.api.playbacks["area"]["running"])
+            self.assertEqual(len(model.commands), len(adapter.binding.elements))
+            self.assertTrue(all(c.fields["dynamics"] == dict(duration=2000) for c in model.commands))
+            self.assertEqual(model.actions, ["start"])
+            public = json.dumps(runtime.api.status())
+            self.assertNotIn(adapter.bridge._stream._identity, public)
+
+    def test_house_scene_streams_real_dtls_with_explicit_modeled_claim_proof(self):
+        from service.adapters.hue_dtls import OpenSSL, encode_frame, rgb16
+        from service.adapters.hue_stream import HueEntertainment
+        from test_hue_dtls import AREA, dtls_server, receive
+        from test_hue_stream import ClipModel, CommissionedStream
+        if OpenSSL.load() is None:
+            self.skipTest("OpenSSL 3 shared libraries unavailable for house-scene DTLS gate")
+        with dtls_server(self) as (process, port):
+            runtime, model, _, request = self.hue_runtime(model=ClipModel())
+            adapter = runtime.registry.get("area").adapter
+            self.assertIsNone(adapter.bridge._stream._library)  # construction did no library I/O
+            with patch.object(hue.HueHTTPS, "request", request):
+                context = lambda: DispatchContext(self.clock().mono + 3, lambda: True)
+                self.assertIsNone(adapter.refresh("health", context=context()).error)
+                self.assertIsNone(adapter.refresh("layout", context=context()).error)
+                self.assertIsInstance(adapter.bridge._stream, HueEntertainment)
+                self.assertFalse(adapter.bridge.stream_supported)
+                # Only this synthetic fixture opens the commissioning gate.
+                adapter.bridge._stream = CommissionedStream(adapter.bridge, adapter.bridge._transport,
+                    OpenSSL.load(), port=port)
+                self.assertEqual(self.post(runtime, "/api/scenes/target", id="rainbow", light="area",
+                    target={"source": "self"})[0], 200)
+                self.assertEqual(self.post(runtime, "/api/lights/participation", light="area", enabled=True)[0], 200)
+                code, status = self.post(runtime, "/api/house/start", program="rainbow")
+                self.assertEqual(code, 200, status)
+                runtime.paint("area")
+                self.assertTrue(runtime.api.playbacks["area"]["running"])
+                sent = adapter.read_frame()["frame"]
+                self.assertIsNotNone(sent)
+                samples = sent["samples"]
+                inverse = {local: wire for wire, local in model.binding.channels}
+                expected = encode_frame(AREA, 0, tuple((inverse[int(s["point"].split(":")[1])],
+                    rgb16(s["colour"], sent["sent"]["brightness"])) for s in samples))
+                receive(self, process, expected)
+                self.assertEqual(model.actions, ["start"])
+                self.assertEqual(model.commands, [])
+                # Payload-free status/captures do not reveal transport identity.
+                public = json.dumps(runtime.api.status())
+                self.assertNotIn(model._synthetic_client, public)
+                self.assertNotIn(adapter.bridge._stream._identity, public)
+                runtime.close()
 
 
 if __name__ == "__main__":
