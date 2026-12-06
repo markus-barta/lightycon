@@ -18,7 +18,7 @@ import logging
 import math
 import os
 from pathlib import Path
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 import re
 import stat
 import tempfile
@@ -1396,6 +1396,11 @@ class PendantForeign:
     adapter_generation: int
     due: float
     lamps: dict = field(default_factory=dict)
+    correct_off: bool = False
+    source_epoch: int | None = None
+    run_epoch: int | None = None
+    source_cancellations: int = 1
+    arrived: float | None = None
 
 
 class Runtime:
@@ -1481,13 +1486,19 @@ class Runtime:
             self.events.put((light, owned[0] if owned else self.api.generations[light]))
 
     def pendant_foreign_summary(self, summary):
-        """Coalesce at most two lamps, outside the adapter's snapshot lock.
+        """Queue no-profile detections without taking the controller lock.
 
-        Like v2, only an interrupted run opens an ON-correction window. Idle
-        commands can extend that window but cannot create one. No OFF is queued.
+        Paho must keep processing receipts while paint holds api.lock. The
+        controller merges immutable events in process_events and resolves the
+        correction against the completed handoff. The eligible-profile path
+        retains its existing synchronous policy.
         """
-        from .adapters.pendant import ForeignSummary
-        if not isinstance(summary, ForeignSummary) or self.api is None or self.closing:
+        from .adapters.pendant import ForeignSummary, OffReport, StateReport
+        if not isinstance(summary, (ForeignSummary, OffReport, StateReport)) or self.api is None or self.closing:
+            return
+        adapter = self.registry.get("pendant").adapter
+        if adapter._profile is None:
+            self.events.put(("pendant", self.api.run_epochs["pendant"], summary, adapter.snapshot().generation))
             return
         with self.api.lock:
             if self.closing:
@@ -1521,6 +1532,60 @@ class Runtime:
             pending.adapter_generation = adapter.snapshot().generation
             pending.due = max(pending.due, summary.arrived + .7)
 
+    def _merge_pendant_foreign(self, summary, epoch, observed):
+        """Merge a no-profile event under api.lock, preserving cancellation fences."""
+        from .adapters.pendant import OffReport, StateReport
+        lid = "pendant"
+        adapter = self.registry.get(lid).adapter
+        pending = self.pendant_foreign
+        current = self.api.generations[lid]
+        current_epoch = self.api.run_epochs[lid]
+        if epoch != current_epoch and not (pending is not None
+                and pending.run_epoch == current_epoch and pending.source_epoch == epoch):
+            return  # only a newer Start/Stop supersedes a queued detection
+        # clear() cancels the adapter, as does ending an owned house member.
+        # Events from the source run epoch need those cancellations added. Passive
+        # reports observe a generation; only detections cancel one themselves.
+        effective = observed + (pending.source_cancellations
+            if pending is not None and epoch == pending.source_epoch else 0)
+        passive = isinstance(summary, StateReport)
+        if pending is not None and effective != pending.adapter_generation + int(not passive):
+            pending = self.pendant_foreign = None
+        if not passive and self.api.playbacks[lid]["running"]:
+            cancellations = 1 + int(self.api.house._owned(lid))
+            self.api.house.ended(lid, current, "foreign")
+            self.api.clear(lid, self.clock(), "foreign", "none", detach=False)
+            self.engine.pop(lid, None)
+            self.owned_generations.pop(lid, None)
+            pending = self.pendant_foreign = PendantForeign(
+                self.api.generations[lid], observed + cancellations, summary.arrived + .7,
+                correct_off=adapter.recent_output(summary.arrived), source_epoch=epoch,
+                run_epoch=self.api.run_epochs[lid], source_cancellations=cancellations,
+                arrived=summary.arrived)
+            effective = observed + cancellations
+        if pending is None:
+            return
+        if isinstance(summary, (OffReport, StateReport)):
+            lamp = pending.lamps.get(summary.lamp)
+            if lamp is not None and summary.arrived < pending.due:
+                # OFF settles this lamp unless a later ON exposes the late
+                # frame race before M1 is due. Reports never extend debounce.
+                lamp["report_off"] = isinstance(summary, OffReport) or summary.state == "OFF"
+            pending.adapter_generation = effective
+            if not pending.lamps:
+                self.pendant_foreign = None  # a report alone never creates M1
+            return
+        lamp = pending.lamps.setdefault(summary.lamp, dict(state=None, colour=False, report_off=False))
+        state = summary.state
+        if state == "TOGGLE":
+            state = "ON" if lamp["state"] == "OFF" else "OFF"
+        if state is not None:
+            lamp["state"] = state
+            lamp["report_off"] = False
+        lamp["colour"] |= summary.colour
+        pending.adapter_generation = effective
+        pending.due = max(pending.due, summary.arrived + .7)
+
     def _correct_pendant_foreign(self, adapter, at):
         # Called under the API lock and the existing controller permit. The
         # adapter retains its normal journal, look floor, deadline and recovery
@@ -1537,17 +1602,24 @@ class Runtime:
         if at.mono < pending.due:
             return
         eligible = tuple(lamp for lamp, summary in pending.lamps.items()
-                         if summary["state"] != "OFF" and not summary["colour"])
-        if not eligible:
+                         if summary["state"] != "OFF" and not summary["colour"]
+                         and not summary.get("report_off", False))
+        # A scheduler may merge the event before the in-flight receipt hands.
+        # Resolve the original arrival against that final handoff too, as v2.
+        correct_off = pending.correct_off or (pending.arrived is not None and adapter.recent_output(pending.arrived))
+        off = tuple(lamp for lamp, summary in pending.lamps.items()
+                    if correct_off and summary["state"] == "OFF" and not summary.get("report_off", False))
+        if not eligible and not off:
             self.pendant_foreign = None
             return
-        for lamp in eligible:
+        for lamp in (*eligible, *off):
             pending.lamps.pop(lamp)
         generation = pending.adapter_generation
         def correct(context):
             fence = DispatchContext(context.deadline, lambda: not self.closing
                 and context.is_current() and adapter.snapshot().generation == generation)
-            return adapter.correct_bare_on(eligible, context=fence)
+            return (adapter.correct_off(off, bare_on=eligible, context=fence) if off else
+                    adapter.correct_bare_on(eligible, context=fence))
         try:
             self.api.preflight(lid, at=at)
             self.api.dispatch(lid, correct)
@@ -1561,9 +1633,19 @@ class Runtime:
             self.pendant_foreign = None
 
     def process_events(self):
-        while not self.events.empty():
-            lid, generation = self.events.get()
-            with self.api.lock:
+        # Dequeue under the controller lock as well as merge: concurrent
+        # scheduler/paint drains must not apply a later cancellation first.
+        with self.api.lock:
+            while True:
+                try:
+                    event = self.events.get_nowait()
+                except Empty:
+                    break
+                lid, generation = event[:2]
+                if len(event) == 4:
+                    if not self.closing:
+                        self._merge_pendant_foreign(event[2], generation, event[3])
+                    continue
                 if self.api.generations[lid] == generation and self.api.playbacks[lid]["running"]:
                     self.api.house.ended(lid, generation, "foreign")
                     self.api.clear(lid, self.clock(), "foreign", "none", detach=False)
@@ -1637,6 +1719,8 @@ class Runtime:
             return
         try:
             with api.lock:
+                if lid == "pendant" and getattr(adapter, "_profile", True) is None:
+                    self.process_events()
                 previous = self.engine.get(lid) or api.intents.get(lid)
                 if previous and api.playbacks[lid]["running"] and previous["generation"] == api.generations[lid]:
                     layout_revision = api._layout(lid, self.clock()).revision
@@ -1664,7 +1748,8 @@ class Runtime:
                     self.engine.pop(lid, None)
                     try:
                         api.preflight(lid, stop=True, at=at)
-                        api.dispatch(lid, lambda context: adapter.set_power(look == "default", stop=True,
+                        options = {"owner_intent": False} if "owner_intent" in inspect.signature(adapter.set_power).parameters else {}
+                        api.dispatch(lid, lambda context: adapter.set_power(look == "default", stop=True, **options,
                             colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"] if look == "default" else None,
                             context=context))
                     except AdapterError:
@@ -1676,7 +1761,8 @@ class Runtime:
                     if intent["generation"] == api.generations[lid]:
                         try:
                             api.preflight(lid, stop=True, at=at)
-                            api.dispatch(lid, lambda context: adapter.set_power(intent["timer_look"] == "default",
+                            options = {"owner_intent": False} if "owner_intent" in inspect.signature(adapter.set_power).parameters else {}
+                            api.dispatch(lid, lambda context: adapter.set_power(intent["timer_look"] == "default", **options,
                                 stop=True, colour=intent["colour"] if intent["timer_look"] == "default" else None,
                                 context=context))
                         except AdapterError:
@@ -1692,13 +1778,21 @@ class Runtime:
                         and adapter.truth(at=at).state in ("mqtt-disconnected", "offline")):
                     return
                 try:
-                    api.preflight(lid, scene=p["settings"]["program"], at=at)
+                    owner_intent = intent.get("owner_intent", False)
+                    api.preflight(lid, scene=p["settings"]["program"], at=at, owner_intent=owner_intent)
                     native_pendant = lid == "pendant" and adapter.config.mode == "direct"
                     if native_pendant:
                         settings, phase = api.play_settings(lid), api.phase(lid, at)
                         programs = {settings.program: intent["recipe"]}
-                        result = api.dispatch(lid, lambda context: adapter.apply_step(
-                            settings, phase, programs=programs, context=context))
+                        options = {"start": owner_intent} if "start" in inspect.signature(adapter.apply_step).parameters else {}
+                        def step(context):
+                            result = adapter.apply_step(settings, phase, programs=programs, context=context, **options)
+                            if getattr(adapter, "_profile", True) is None:
+                                # Record queued foreign/none before dispatch can
+                                # classify the cancelled completion as a failure.
+                                self.process_events()
+                            return result
+                        result = api.dispatch(lid, step)
                     else:
                         frame = self._samples(lid, intent, at)
                         options = {}
@@ -1708,6 +1802,7 @@ class Runtime:
                         result = api.dispatch(lid, lambda context: adapter.apply_colours(frame, context=context, **options))
                         if result.frame is None:
                             raise AdapterError("internal")
+                    intent["owner_intent"] = False
                     self.owned_generations[lid] = (api.generations[lid], adapter.snapshot().generation)
                     if native_pendant:
                         observed = adapter.pendant_snapshot()

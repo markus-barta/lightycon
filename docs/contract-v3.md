@@ -633,3 +633,16 @@ Constraints:
 - **Never disabled.** Nothing disables the relaxation pending review, and no state is permanent. Repeated suspicions show up as a pattern in the log for a human to look at.
 - **Reader view.** Readers see the existing words; there are no new fields.
 
+**A10. No-profile pendant ambiguity recovery.**
+- **Scope.** The direct pendant only, and only while no Z2M recovery profile is attested. A7/A9 profile recovery stays unchanged.
+- **Window and clearance.** After an ambiguous command, quarantine holds for at least 600 s. After that, the next explicit owner intent that writes full state (Start, a look, power) clears quarantine and is sent. Background ticks, refresh, foreign observations and pairing never clear it.
+- **No automatic resume and no replay.** Nothing is published automatically when the window expires; the clearing intent is the full-state write and is sent once.
+- **Weaker guarantee.** A late write could still land after the window, as in v2.
+- **Restart.** A restart inside the window keeps the quarantine and its remaining time. After the window, the quarantine stays armed for the next intent. Clock uncertainty never shortens the hold.
+- **Reader view.** `blocked=ambiguous-command` while held, then the normal state. No new field or word.
+
+**A11. No-profile pendant OFF-report detection.**
+- **Scope.** Pendant, no-profile only.
+- **Detection.** A nonretained device state report of OFF for an owned lamp during a run ends the run as `{reason:"foreign", look:"none"}`. Reports before the first owned frame or while idle do not cancel work. Ignore OFF reports for a lamp until 1 s after each of the service's own OFF writes to it is handed off, plus that write's transition clamped to 1-2 s: 2 s for the correction OFF, 3 s for the 2 s OFF looks, never more than 3 s. A person's OFF inside this window is ignored. This is harmless: the window only follows the service's own OFF, and a /set from the person is still detected. This includes after a quick Start; a missing transition counts as 0.
+- **Pending correction.** A report alone publishes nothing and never resumes playback. Under M1, an OFF report suppresses that lamp's pending one-time correction (OFF or bare-ON) only if no later ON report for that lamp arrives before the correction is due. A later ON report within that window exposes a late-frame race and permits the single correction. Reports do not extend the debounce, record another end, or create another correction; at most one correction per lamp, never a loop. A person's later ON command still supersedes the OFF summary under M1.
+- **Detection only.** No wire change and no new reason word; this is one more trigger for the existing foreign stop.

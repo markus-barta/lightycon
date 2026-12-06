@@ -17,6 +17,7 @@ from copy import copy, deepcopy
 from dataclasses import replace
 from decimal import Decimal
 import ipaddress
+import inspect
 import json
 import math
 import re
@@ -272,6 +273,9 @@ class ControllerPlayback:
         p = api.playbacks[light]
         if name in self._fields:
             p[name] = value
+            if name == "running":
+                # House starts/stops use this projection rather than begin/clear.
+                api.run_epochs[light] += 1
             if name == "running" and light != "pendant":
                 p["playing"] = "scene" if value else None
         elif name in ("phase", "sent"):
@@ -426,7 +430,7 @@ class _PlanAdapter:
 
 class _LibraryTransaction:
     """Rebasable controller plan. Never installed until durable acknowledgement."""
-    _tables = ("playbacks", "phase_at", "generations", "intents")
+    _tables = ("playbacks", "phase_at", "generations", "run_epochs", "intents")
     _house_fields = ("run", "program", "started_at", "run_revision", "members", "intents")
 
     def __init__(self, api, path, value, before, candidate, at, deadline, created, repaired, overlay, participation):
@@ -530,6 +534,7 @@ class APIv3:
         self.dispatching = set()
         self.playbacks, self.phase_at = {}, {}
         self.generations = {}
+        self.run_epochs = {}  # lifecycle only; settings/layout/replans keep it
         self.intents = {}
         self.restored_ha_unbound = set()
         self.library.bind(lock=self.lock, capture=self._runtime_capture, saved=self._runtime_saved)
@@ -549,6 +554,7 @@ class APIv3:
                 self.playbacks[lid]["playing"] = None
             self.phase_at[lid] = clock().mono
             self.generations[lid] = 0
+            self.run_epochs[lid] = 0
         for lid, value in library.runtime().items():
             if lid not in self.playbacks:
                 continue
@@ -870,17 +876,20 @@ class APIv3:
             p["playing"] = None
         p["now"].update(sent=None, interval=None)
         self.generations[light] += 1
+        self.run_epochs[light] += 1
         self.intents.pop(light, None)
         # Adapter snapshots must be invalidated at the same generation boundary.
         self.local_result(self.registry.get(light).adapter.cancel())
 
-    def preflight(self, light, *, effect=None, scene=None, stop=False, at=None):
+    def preflight(self, light, *, effect=None, scene=None, stop=False, at=None, owner_intent=False):
         at = at or self.clock()
         entry = self.registry.require_control(light)
         adapter = entry.adapter
         if not stop and callable(getattr(adapter, "check_start", None)):
             adapter.check_start()
         truth = self._truth(light, at=at)
+        if owner_intent and callable(getattr(adapter, "owner_intent_truth", None)):
+            truth = adapter.owner_intent_truth(at=at)
         if truth.state != "ready":
             word = truth.connection["blocked"] or "device-unreachable"
             if word == "device-unreachable" and light == "pendant" and adapter.config.mode == "direct":
@@ -961,9 +970,10 @@ class APIv3:
         self.playbacks[light] = p
         self.phase_at[light] = at.mono
         self.generations[light] += 1
+        self.run_epochs[light] += 1
         self.intents.pop(light, None)
         if not effect:
-            self._queue_scene(light, at)
+            self._queue_scene(light, at, owner_intent=True)
 
     def context(self, light, deadline=None, *, pairing=False):
         # Pairing can acquire an active route by validating its authority.
@@ -1036,9 +1046,11 @@ class APIv3:
                         failures[light] = member["reason"]
                     continue
                 if intent.operation == "look":
+                    options = ({"owner_intent": True}
+                               if "owner_intent" in inspect.signature(adapter.set_power).parameters else {})
                     self.dispatch(light, lambda context: adapter.set_power(intent.look == "default",
                         colour=intent.colour, brightness=intent.power_brightness,
-                        transition=intent.power_transition, stop=True, context=context), deadline=deadline)
+                        transition=intent.power_transition, stop=True, **options, context=context), deadline=deadline)
                 elif intent.target["source"] == "effect":
                     settings = self.play_settings(light)
                     result = self.dispatch(light, lambda context: adapter.play_effect(
@@ -1070,13 +1082,13 @@ class APIv3:
                 result.update(outcome="refused", reason=failures[result["light"]])
         return self.house._reply(results).status, dict(contract_version=3, status=self.house.status(), results=results)
 
-    def _queue_scene(self, light, at):
+    def _queue_scene(self, light, at, *, owner_intent=False):
         p = self.playbacks[light]
         self.intents[light] = dict(light=light, generation=self.generations[light],
             settings=deepcopy(p["settings"]), recipe=deepcopy(self.recipe(light, p["settings"]["program"])),
             phase=self.phase(light, at), at=at.mono,
             route=self._truth(light, at=at).connection["active"],
-            layout_revision=self._layout(light, at).revision)
+            layout_revision=self._layout(light, at).revision, owner_intent=owner_intent)
 
     def take_intents(self):
         """Engine seam: latest accepted unsent scene per light, in status order.
@@ -1352,7 +1364,8 @@ class APIv3:
                     self._keys(value, {"light"})
                 scene = self.playbacks[light]["settings"]["program"]
                 self.scene(scene, visible=True)
-                self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None)
+                self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
+                               owner_intent=path == "/api/start")
             if path == "/api/stop":
                 legacy_stop = "contract_version" not in value
                 if legacy_stop:
@@ -1486,11 +1499,14 @@ class APIv3:
             self.clear(light, at, "user", look)
             if self.house:
                 self.house.detach(light)
-            self.preflight(light, stop=True, at=at)
+            self.preflight(light, stop=True, at=at, owner_intent=True)
             self._check_deadline(deadline)
             prefs = self._playback(light, at)
             colour = prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
-            self.dispatch(light, lambda context: entry.adapter.set_power(look == "default", colour=colour if look == "default" else None, stop=True, context=context), deadline=deadline)
+            options = ({"owner_intent": True}
+                       if "owner_intent" in inspect.signature(entry.adapter.set_power).parameters else {})
+            self.dispatch(light, lambda context: entry.adapter.set_power(look == "default", colour=colour if look == "default" else None,
+                stop=True, **options, context=context), deadline=deadline)
             return 200, self.status(at=at)
         if path == "/api/effects/play":
             self._keys(value, {"light", "effect"}, {"light", "effect"})
@@ -1506,7 +1522,7 @@ class APIv3:
             return 200, self.status(at=at)
         self._keys(value, {"light"})
         self.scene(p["settings"]["program"], visible=True)
-        self.preflight(light, scene=p["settings"]["program"], at=at)
+        self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
         self._check_deadline(deadline)
         recipe = self.recipe(light, p["settings"]["program"])
         self.begin(light, at, effect=recipe.get("effect"), mapped=True, deadline=deadline)

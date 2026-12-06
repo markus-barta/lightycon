@@ -421,9 +421,33 @@ not qualify on a later tick. The
 [Z2M device options](https://www.zigbee2mqtt.io/guide/configuration/devices-groups.html)
 document optimistic state updates and report coalescing; these behaviors require
 explicit review, not a provenance inference from a recent MQTT message.
-Without the profile/evidence, quarantine stays in place. A matching epoch is
+On the profile path, without the required evidence, quarantine stays in place. A matching epoch is
 retired durably before atomic clearance, marked `cleared_by_relaxation`; playback
 and frame stay stopped/null even when actual state differs from intent.
+
+**No-profile recovery (contract v3 §11 A10).** Only the direct pendant without
+an attested Z2M recovery profile uses this weaker v2-style guarantee: quarantine
+holds for at least 600 seconds after ambiguity, then the next explicit owner
+Start, look or power intent clears it and sends that full-state batch once.
+There is no automatic resume or replay, and a late write can still land after
+the window. Refresh, background ticks (including animation and timer looks),
+foreign observations, pairing and unproven matching reports never clear it.
+The old client must still be fully retired; failed retirement or an untrusted
+journal stays blocked. Readers retain `blocked=ambiguous-command` until the
+clearing intent, then use normal state; there are no new fields or words.
+
+The private no-profile journal records the wall-clock window start and a
+checkpoint of its remaining duration, wall and monotonic clocks and boot
+identity. Elapsed credit is the smaller nonnegative clock advance. A wall jump
+cannot shorten the hold. A process restart on the same proven boot preserves
+the remaining window, guarded by monotonic elapsed time. Across a reboot,
+unknown boot identity or a reset monotonic clock, the last durable remaining
+duration is retained without downtime credit. This conservative case may
+extend the hold. Pre-A10 or unclassified pre-send crash markers have no proven
+window start and receive a fresh 600-second hold. An expired hold remains armed
+across restarts until explicit intent. The clearing intent atomically replaces
+the old pending journal with its own durable pre-send marker before publication.
+The profile path and its A7/A9 evidence and monitoring rules are unchanged.
 
 Before each control batch, a durable potentially-effective marker precedes any
 Paho call. Startup quarantines every unretired marker. Storage jobs are bounded
@@ -458,11 +482,61 @@ nor brightness. It uses the same durable marker, deadline, permit, supersession
 and uncertainty handling as other writes. An untouched lamp is represented by
 null in that private two-slot recovery marker; complete pair markers retain
 their existing shape. The adapter does not schedule corrections from opaque
-commands. Initial accepted animation asserts on and
+commands. With an eligible profile, initial accepted animation asserts on and
 brightness; later frames omit state and unchanged brightness.
 `colour_preserves_power=true` requires an installed-device fixture establishing
-that those colour-only writes preserve power. Without that profile, continued
-animation is refused. No observed divergence is repaired by reasserting output.
+that those colour-only writes preserve power. Without a profile, every animation
+frame instead retains the inherited v2 `state:ON`, brightness and HS/CT payload,
+including the original native-fade horizon or 0.3-second cut. Contract v3 §1 and
+the §4 Pendant row retain this pendant scheduler; v2 §4 specifies its full-state
+payloads. This baseline applies to pendant without an eligible recovery profile
+and takes precedence over R4's general initial-assertion rule. A detected foreign
+command cancels playback and queued work without a look; no later animation
+frame may overwrite it. No observed divergence is repaired by reasserting output.
+An undetected intervening change can still be overwritten, as in v2; a profile
+is required to establish colour-only writes and device-report provenance.
+
+Without a profile, v2's one-time OFF correction is also retained. If the first
+foreign command arrives within one second of the last frame/warm-look handoff
+(including a frame handed during arrival), each lamp whose effective final
+summary is OFF receives exactly one `{"state":"OFF"}` after the 0.7-second
+last-command debounce. A later ON suppresses that lamp's OFF correction. The
+dedicated `correct_off(lamps, bare_on=..., context=...)` method shares the normal
+journal, permit, deadline, look floor and uncertainty gates; a mixed OFF/bare-ON
+pair is one dispatch. Corrections never clear A10 quarantine or resume playback.
+After Paho returns rc 0 on this path, its receipt wait is bounded by the original
+deadline, readiness and taint, rather than foreign generation changes. A known
+handoff fences the next lamp without quarantine; actual receipt uncertainty
+still quarantines. No-profile callbacks enqueue immutable summaries without
+taking `api.lock`, so the Paho network thread can complete receipts while paint
+holds the controller lock. `process_events` merges them under that lock before
+classifying a cancelled frame completion, preserving the foreign/none end. If a
+concurrent scheduler merges first, correction still accounts for the later
+handoff. Known handoff markers retire after controller cancellation within the
+original deadline; this bookkeeping cannot publish output.
+
+**OFF-report detection (contract v3 §11 A11).** Pendant without an eligible
+recovery profile treats a nonretained device state report of OFF for a configured
+owned lamp during a run as another foreign stop, with `look:none`. Before the
+first owned frame and while idle, reports never cancel adapter work.
+Ignore OFF reports for a lamp until 1 s after each of the service's own OFF writes to it is handed off, plus that write's transition clamped to 1-2 s: 2 s for the correction OFF, 3 s for the 2 s OFF looks, never more than 3 s. A person's OFF inside this window is ignored. This is harmless: the window only follows the service's own OFF, and a /set from the person is still detected.
+This includes across a quick Start; a missing transition counts as 0.
+A report alone publishes nothing. Under M1, an OFF report suppresses
+that lamp's pending one-time correction (OFF or bare-ON) only
+if no later ON report for the same lamp arrives before the correction is due.
+That later ON exposes the late-frame race and permits the single correction.
+Reports neither extend the 0.7-second debounce nor record a second end,
+create another correction or resume playback: at most one correction per lamp,
+never a loop. ON and colour reports, including an ON replay from a Z2M startup
+cache (`cache_state=true`), leave an active run alone; an ON report only updates
+the report evidence for an already pending correction.
+This is detection only: no wire change or new reason word. Eligible-profile
+recovery, correlation and divergence detection keep their existing behavior.
+
+No-profile detections are queued with a run epoch that changes only on a new
+Start or a stop, including the equivalent house lifecycle boundaries. Settings,
+layout, recipe and replan generation bumps do not discard a person's queued
+OFF. A newer run or stop fences the older detection and its correction.
 
 `apply_colours` handles a complete pre-evaluated fixed pair with a 0.3-second
 cut. Native-fade integration uses `apply_step(settings, phase, programs=...)`,
@@ -471,6 +545,12 @@ owning engine must retain `step_delay`/interval, still scheduling and explicit
 generation handling. `pendant_snapshot()` supplies actual normalized complete
 PendantSent plus lamps/MQTT. Internal complete batch receipts have `handoff`
 confirmation; `read_frame` still refuses `unsupported`.
+For A10, `start=True` marks only the first frame of an explicit Start on either
+colour method; continuations leave it false. `owner_intent_truth(at=...)` is
+pure admission for that intent and never changes reader truth or clears state.
+`set_power` defaults to `owner_intent=False`; explicit owner power/look paths,
+including `/api/stop` and house looks, pass `owner_intent=True`. Background timer
+looks pass false. Bare-ON and OFF corrections never qualify.
 
 `build_runtime_adapter(row, *, clock=..., on_foreign=...)` consumes the private RuntimeLight shape:
 `row.public.adapter/devices`, `row.endpoint.address/port`, `row.credential.path`
@@ -1110,7 +1190,7 @@ The R3 correlation rules above apply to whichever filtered subscription is in ef
 
 ### R4. Playback ownership
 
-- **No re-assertion.** During a run, power and brightness (global and segment) are asserted only for the initial accepted intent or an explicitly accepted change. An observed divergence is never a reason to restore our value.
+- **No re-assertion.** During a run, power and brightness (global and segment) are asserted only for the initial accepted intent or an explicitly accepted change, except for pendant without an eligible recovery profile, which uses the inherited v2 full-state scheduler described above (contract §1 and the §4 Pendant row). An observed divergence is never a reason to restore our value.
 - **Response observations** establish only the fields the write preserves and the exact endpoint reports. Examples:
   - WLED `/json/state` lacks the realtime-owner info fields;
   - individual-colour writes freeze the segment themselves.

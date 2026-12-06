@@ -714,7 +714,7 @@ class PendantTests(unittest.TestCase):
         self.assertEqual(old.socket().fileno(), -1)
         self.assertTrue(old.stopped)
 
-    def test_animation_floor_and_profile_required_for_continued_output(self):
+    def test_animation_floor_with_and_without_profile(self):
         frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))
         f = self.f
         self.assertIsNone(f.call("apply_colours", frame).error)
@@ -723,9 +723,30 @@ class PendantTests(unittest.TestCase):
         self.assertEqual(len(f.client.calls), 2)
         other = Fixture(self, recovery_profile=False).ready()
         self.assertIsNone(other.call("apply_colours", frame).error)
+        second = other.adapter.apply_colours(frame, context=DispatchContext(other.clock().mono + .04, lambda: True))
+        self.assertEqual((second.outcome, second.error), ("not-sent", "deadline-exceeded"))
         other.clock.advance(1)
-        self.assertEqual(other.call("apply_colours", frame).error, "unsupported")
-        self.assertEqual(len(other.client.calls), 2)
+        self.assertIsNone(other.call("apply_colours", frame).error)
+        self.assertEqual(len(other.client.calls), 4)
+        self.assertEqual([body for _, body, _ in other.client.calls],
+                         [dict(state="ON", brightness=203, color_temp=370, transition=.3)] * 4)
+
+    def test_no_profile_foreign_between_lamps_fences_remaining_frame(self):
+        f = Fixture(self, recovery_profile=False).ready()
+        frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))
+        self.assertIsNone(f.call("apply_colours", frame).error)
+        f.clock.advance(1)
+        def intervene():
+            f.client.message(f.binding.topics[0] + "/set", dict(state="OFF"))
+        f.client.script = [Receipt(published=True, hook=intervene)]
+        result = f.call("apply_colours", frame)
+        self.assertEqual((result.outcome, result.error, result.cancelled),
+                         ("known-partial", "deadline-exceeded", True))
+        self.assertEqual(result.components, ("accepted", "not-sent"))
+        self.assertEqual(f.foreign, 1)
+        self.assertEqual(len(f.client.calls), 3)
+        self.assertIsNone(result.frame)
+        self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
 
     def test_pairing_validation_transport_failure_is_device_unreachable(self):
         f = Fixture(self)
