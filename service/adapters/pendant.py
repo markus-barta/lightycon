@@ -40,11 +40,11 @@ def _clock():
 def _boot_marker():
     """Value-free clock provenance; unknown boot identity gets no restart credit."""
     try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
     except OSError:
         try:
             return subprocess.check_output(["sysctl", "-n", "kern.boottime"],
-                                           stderr=subprocess.DEVNULL, timeout=1).decode().strip()
+                                           stderr=subprocess.DEVNULL, timeout=1).decode().strip() or None
         except (OSError, subprocess.SubprocessError):
             return None
 
@@ -262,6 +262,19 @@ class OffReport:
             raise AdapterError("bad-request")
 
 
+@dataclass(frozen=True, slots=True)
+class StateReport:
+    """Passive no-profile evidence for an already pending correction."""
+    lamp: str
+    state: str
+    arrived: float
+
+    def __post_init__(self):
+        if (self.lamp not in ("up", "down") or self.state not in ("ON", "OFF")
+                or not _number(self.arrived, 0, 1e20)):
+            raise AdapterError("bad-request")
+
+
 def _foreign_summary(lamp, suffix, payload, arrived) -> ForeignSummary:
     # Share v2's state/colour normalization, including its 4096-byte bound and
     # opaque-command fence. Brightness alone does not select a colour.
@@ -331,7 +344,7 @@ class PendantAdapter:
         self._journal_untrusted = False
         self._store_job = None
         self._store_error = None
-        self._last_animation = self._last_look = -math.inf
+        self._last_animation = self._last_look = self._last_warm = -math.inf
         self._last_refresh = -math.inf
         self._lamps = dict(up="unknown", down="unknown")
         self.events = []  # bounded, value-free fixture/diagnostic events
@@ -350,7 +363,7 @@ class PendantAdapter:
         with self._lock:
             self._on_foreign = callback
 
-    def set_on_foreign_summary(self, callback: Callable[[ForeignSummary | OffReport], None]):
+    def set_on_foreign_summary(self, callback: Callable[[ForeignSummary | OffReport | StateReport], None]):
         """Wire bounded foreign detections alongside zero-argument cancellation."""
         if not callable(callback):
             raise AdapterError("bad-request")
@@ -446,7 +459,7 @@ class PendantAdapter:
     def recent_output(self, arrived):
         """V2's one-second OFF fence, including a handoff during arrival."""
         with self._lock:
-            return arrived - max(self._last_animation, self._last_look) < 1
+            return arrived - max(self._last_animation, self._last_warm) < 1
 
     def pairing_status(self):
         return self.observe().direct_paired
@@ -871,8 +884,19 @@ class PendantAdapter:
                         return
                     if self._profile is None:
                         value = _json(payload)
-                        if isinstance(value, dict) and value.get("state") == "OFF":
-                            self._foreign(OffReport(lamp, self.clock().mono))
+                        if isinstance(value, dict) and value.get("state") in ("ON", "OFF"):
+                            with self._lock:
+                                arrived = self.clock().mono
+                                if value["state"] == "OFF":
+                                    if arrived <= self._own_off_until[lamp]:
+                                        return
+                                    if self._owned:
+                                        self._foreign(OffReport(lamp, arrived))
+                                        return
+                            # A /set has already cancelled ownership. Reports
+                            # can still settle its one-shot correction, without
+                            # cancelling idle work or claiming another end.
+                            self._on_foreign_summary(StateReport(lamp, value["state"], arrived))
                         return
                     self._observe_state(lamp, self._report(payload))
                     return
@@ -1312,10 +1336,17 @@ class PendantAdapter:
                     if payload.get("state") == "OFF" and self._profile:
                         self._own_off_until[lamp] = max(self._own_off_until[lamp],
                             self.clock().mono + payload["transition"] + self._profile.report_delay)
+                    elif payload.get("state") == "OFF":
+                        # No-profile reports have no reviewed provenance. Use
+                        # the known transition plus a fixed one-second lag.
+                        self._own_off_until[lamp] = max(self._own_off_until[lamp],
+                            self.clock().mono + payload.get("transition", 0) + 1)
                     if animation:
                         self._last_animation = self.clock().mono
                     else:
                         self._last_look = self.clock().mono
+                        if payload.get("state") == "ON":
+                            self._last_warm = self.clock().mono
             except Exception:
                 # is_published can raise too; no assumption that nothing left.
                 return self._uncertain(components + ["uncertain"] + ["not-sent"] * (count - 1 - index), receipt, ordinal, context)
@@ -1406,7 +1437,7 @@ class PendantAdapter:
                                   animation=True, owner_intent=start is True)
         return self._run(context, action, output=True)
 
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, owner_intent=True, context=None):
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, owner_intent=False, context=None):
         def action():
             self._allow(owner_intent=owner_intent is True)
             if (type(on) is not bool or type(stop) is not bool or type(brightness) is not int

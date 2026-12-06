@@ -128,7 +128,7 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertEqual(f.adapter.truth().connection["blocked"], "ambiguous-command")
         self.assertEqual(f.client.calls, [])
         f.clock.advance(1)
-        self.assertIsNone(f.call("set_power", True, colour=dict(ct=370)).error)
+        self.assertIsNone(f.call("set_power", True, colour=dict(ct=370), owner_intent=True).error)
         self.assertEqual([body["state"] for _, body, _ in f.client.calls], ["ON", "ON"])
         self.assertIsNone(f.adapter.snapshot().quarantine)
         self.assertEqual(f.adapter.truth().state, "ready")
@@ -161,7 +161,7 @@ class PendantRecoveryTests(unittest.TestCase):
                 self.assertEqual(restarted.store.value["pending"], pending)
                 self.assertTrue(restarted.store.value["quarantined"])
                 self.assertIsNone(restarted.adapter.snapshot().reconciliation)
-                self.assertIsNone(restarted.call("set_power", True).error)
+                self.assertIsNone(restarted.call("set_power", True, owner_intent=True).error)
                 self.assertEqual(len(restarted.client.calls), 2)
 
     def test_no_profile_restart_inside_window_preserves_remaining_time(self):
@@ -181,7 +181,7 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertEqual(restarted.call("set_power", True).error, "ambiguous-command")
         self.assertEqual(restarted.client.calls, [])
         restarted.clock.advance(1)
-        self.assertIsNone(restarted.call("set_power", True).error)
+        self.assertIsNone(restarted.call("set_power", True, owner_intent=True).error)
         self.assertEqual(len(restarted.client.calls), 2)
         self.assertEqual(stored_start, 1003)
 
@@ -205,7 +205,10 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertEqual(f.client.calls, [])
         self.assertEqual(f.adapter.truth().connection["blocked"], "ambiguous-command")
         self.assertTrue(f.store.value["quarantined"])
-        self.assertIsNone(f.call("set_power", True, colour=dict(ct=370)).error)
+        # A plain/default power call is background work, even after expiry.
+        self.assertEqual(f.call("set_power", True, colour=dict(ct=370)).error, "ambiguous-command")
+        self.assertEqual(f.client.calls, [])
+        self.assertIsNone(f.call("set_power", True, colour=dict(ct=370), owner_intent=True).error)
         self.assertEqual(len(f.client.calls), 2)
         self.assertTrue(all(body["state"] == "ON" and "brightness" in body
                             and ("color" in body or "color_temp" in body) for _, body, _ in f.client.calls))
@@ -231,7 +234,7 @@ class PendantRecoveryTests(unittest.TestCase):
                 f.call("tick")
                 f.clock.advance(1)
                 f.call("refresh", "health")
-                self.assertIsNone(f.call("set_power", True).error)
+                self.assertIsNone(f.call("set_power", True, owner_intent=True).error)
                 self.assertEqual(len(f.client.calls), 2)
 
     def test_no_profile_reboot_keeps_durable_remaining_and_expired_restart_stays_armed(self):
@@ -255,7 +258,7 @@ class PendantRecoveryTests(unittest.TestCase):
             expired = Fixture(self, recovery_profile=False, store=f.store).ready()
         self.assertEqual(expired.adapter.truth().connection["blocked"], "ambiguous-command")
         self.assertEqual(expired.client.calls, [])
-        self.assertIsNone(expired.call("set_power", False, stop=True).error)
+        self.assertIsNone(expired.call("set_power", False, stop=True, owner_intent=True).error)
         self.assertEqual([body["state"] for _, body, _ in expired.client.calls], ["OFF", "OFF"])
 
     def test_no_profile_clearing_save_failure_keeps_old_quarantine_and_sends_nothing(self):
@@ -267,7 +270,7 @@ class PendantRecoveryTests(unittest.TestCase):
         f.call("refresh", "health")
         pending = deepcopy(f.store.value["pending"])
         f.store.fail = True
-        self.assertEqual(f.call("set_power", True).error, "internal")
+        self.assertEqual(f.call("set_power", True, owner_intent=True).error, "internal")
         self.assertIsNotNone(f.adapter.snapshot().quarantine)
         self.assertEqual(f.store.value["pending"], pending)
         self.assertEqual(f.client.calls, [])

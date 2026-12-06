@@ -1397,7 +1397,9 @@ class PendantForeign:
     due: float
     lamps: dict = field(default_factory=dict)
     correct_off: bool = False
-    source_generation: int | None = None
+    source_epoch: int | None = None
+    run_epoch: int | None = None
+    source_cancellations: int = 1
     arrived: float | None = None
 
 
@@ -1491,12 +1493,12 @@ class Runtime:
         correction against the completed handoff. The eligible-profile path
         retains its existing synchronous policy.
         """
-        from .adapters.pendant import ForeignSummary, OffReport
-        if not isinstance(summary, (ForeignSummary, OffReport)) or self.api is None or self.closing:
+        from .adapters.pendant import ForeignSummary, OffReport, StateReport
+        if not isinstance(summary, (ForeignSummary, OffReport, StateReport)) or self.api is None or self.closing:
             return
         adapter = self.registry.get("pendant").adapter
         if adapter._profile is None:
-            self.events.put(("pendant", self.api.generations["pendant"], summary, adapter.snapshot().generation))
+            self.events.put(("pendant", self.api.run_epochs["pendant"], summary, adapter.snapshot().generation))
             return
         with self.api.lock:
             if self.closing:
@@ -1530,42 +1532,56 @@ class Runtime:
             pending.adapter_generation = adapter.snapshot().generation
             pending.due = max(pending.due, summary.arrived + .7)
 
-    def _merge_pendant_foreign(self, summary, generation, observed):
+    def _merge_pendant_foreign(self, summary, epoch, observed):
         """Merge a no-profile event under api.lock, preserving cancellation fences."""
-        from .adapters.pendant import OffReport
+        from .adapters.pendant import OffReport, StateReport
         lid = "pendant"
         adapter = self.registry.get(lid).adapter
         pending = self.pendant_foreign
         current = self.api.generations[lid]
-        if generation != current and not (pending is not None
-                and pending.generation == current and pending.source_generation == generation):
-            return  # a newer accepted owner intent wins over queued detections
-        # clear() cancels the adapter once. Events queued before that clear have
-        # the source controller generation and need that one cancellation added.
-        effective = observed + int(pending is not None and generation == pending.source_generation)
-        if pending is not None and effective != pending.adapter_generation + 1:
+        current_epoch = self.api.run_epochs[lid]
+        if epoch != current_epoch and not (pending is not None
+                and pending.run_epoch == current_epoch and pending.source_epoch == epoch):
+            return  # only a newer Start/Stop supersedes a queued detection
+        # clear() cancels the adapter, as does ending an owned house member.
+        # Events from the source run epoch need those cancellations added. Passive
+        # reports observe a generation; only detections cancel one themselves.
+        effective = observed + (pending.source_cancellations
+            if pending is not None and epoch == pending.source_epoch else 0)
+        passive = isinstance(summary, StateReport)
+        if pending is not None and effective != pending.adapter_generation + int(not passive):
             pending = self.pendant_foreign = None
-        if self.api.playbacks[lid]["running"]:
+        if not passive and self.api.playbacks[lid]["running"]:
+            cancellations = 1 + int(self.api.house._owned(lid))
             self.api.house.ended(lid, current, "foreign")
             self.api.clear(lid, self.clock(), "foreign", "none", detach=False)
             self.engine.pop(lid, None)
             self.owned_generations.pop(lid, None)
             pending = self.pendant_foreign = PendantForeign(
-                self.api.generations[lid], observed + 1, summary.arrived + .7,
-                correct_off=adapter.recent_output(summary.arrived), source_generation=generation,
+                self.api.generations[lid], observed + cancellations, summary.arrived + .7,
+                correct_off=adapter.recent_output(summary.arrived), source_epoch=epoch,
+                run_epoch=self.api.run_epochs[lid], source_cancellations=cancellations,
                 arrived=summary.arrived)
-            effective = observed + 1
-        if isinstance(summary, OffReport):
-            self.pendant_foreign = None  # A11: detection only, also cancels M1
-            return
+            effective = observed + cancellations
         if pending is None:
             return
-        lamp = pending.lamps.setdefault(summary.lamp, dict(state=None, colour=False))
+        if isinstance(summary, (OffReport, StateReport)):
+            lamp = pending.lamps.get(summary.lamp)
+            if lamp is not None and summary.arrived < pending.due:
+                # OFF settles this lamp unless a later ON exposes the late
+                # frame race before M1 is due. Reports never extend debounce.
+                lamp["report_off"] = isinstance(summary, OffReport) or summary.state == "OFF"
+            pending.adapter_generation = effective
+            if not pending.lamps:
+                self.pendant_foreign = None  # a report alone never creates M1
+            return
+        lamp = pending.lamps.setdefault(summary.lamp, dict(state=None, colour=False, report_off=False))
         state = summary.state
         if state == "TOGGLE":
             state = "ON" if lamp["state"] == "OFF" else "OFF"
         if state is not None:
             lamp["state"] = state
+            lamp["report_off"] = False
         lamp["colour"] |= summary.colour
         pending.adapter_generation = effective
         pending.due = max(pending.due, summary.arrived + .7)
@@ -1586,12 +1602,13 @@ class Runtime:
         if at.mono < pending.due:
             return
         eligible = tuple(lamp for lamp, summary in pending.lamps.items()
-                         if summary["state"] != "OFF" and not summary["colour"])
+                         if summary["state"] != "OFF" and not summary["colour"]
+                         and not summary.get("report_off", False))
         # A scheduler may merge the event before the in-flight receipt hands.
         # Resolve the original arrival against that final handoff too, as v2.
         correct_off = pending.correct_off or (pending.arrived is not None and adapter.recent_output(pending.arrived))
         off = tuple(lamp for lamp, summary in pending.lamps.items()
-                    if correct_off and summary["state"] == "OFF")
+                    if correct_off and summary["state"] == "OFF" and not summary.get("report_off", False))
         if not eligible and not off:
             self.pendant_foreign = None
             return

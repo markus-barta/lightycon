@@ -75,6 +75,14 @@ original backup and the protected v3 snapshot; a rollback does not merge them.
 If the installation originated from v1 and has no v2 backup, prepare a reviewed
 v2-compatible recovery snapshot before starting v2; never relabel v3 bytes as v2.
 
+The pendant recovery journal has a separate rollback hazard: a journal containing
+`no_profile_hold` fails the exact-key check in older code, which then treats the
+journal as untrusted. Before starting that older pendant adapter, inspect the
+lamp, preserve the current private journal with the rollback backup, and reset
+the pendant journal to `{}` once while the service is stopped. This explicitly
+discards its pending-write history; do not carry the newer journal into older
+code unchanged.
+
 Before roll-forward, stop v2; no state-file preparation is needed. V3 imports the
 current v2 live snapshot. Its first write keeps the initial create-only
 `settings-v2.json` untouched. If v2 changed the live bytes during rollback, v3

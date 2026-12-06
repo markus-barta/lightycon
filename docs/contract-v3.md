@@ -643,5 +643,6 @@ Constraints:
 
 **A11. No-profile pendant OFF-report detection.**
 - **Scope.** Pendant, no-profile only.
-- **Detection.** A device state report of OFF for an owned lamp during a run ends the run as `{reason:"foreign", look:"none"}`, and nothing is published afterwards.
+- **Detection.** A nonretained device state report of OFF for an owned lamp during a run ends the run as `{reason:"foreign", look:"none"}`. Reports before the first owned frame or while idle do not cancel work. Ignore echoes of the service's own OFF writes through their transition plus a fixed one-second report lag, including after a quick Start.
+- **Pending correction.** A report alone publishes nothing and never resumes playback. If M1's one-time OFF correction is already pending for that lamp, an OFF report suppresses it only if no later ON report for that lamp arrives before the correction is due. A later ON report within that window exposes a late-frame race and permits the single correction OFF. Reports do not extend the debounce, record another end, or create another correction; at most one correction per lamp, never a loop. A person's later ON command still supersedes the OFF summary under M1.
 - **Detection only.** No wire change and no new reason word; this is one more trigger for the existing foreign stop.

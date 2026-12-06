@@ -497,7 +497,7 @@ An undetected intervening change can still be overwritten, as in v2; a profile
 is required to establish colour-only writes and device-report provenance.
 
 Without a profile, v2's one-time OFF correction is also retained. If the first
-foreign command arrives within one second of the last frame/look handoff
+foreign command arrives within one second of the last frame/warm-look handoff
 (including a frame handed during arrival), each lamp whose effective final
 summary is OFF receives exactly one `{"state":"OFF"}` after the 0.7-second
 last-command debounce. A later ON suppresses that lamp's OFF correction. The
@@ -517,12 +517,26 @@ original deadline; this bookkeeping cannot publish output.
 
 **OFF-report detection (contract v3 §11 A11).** Pendant without an eligible
 recovery profile treats a nonretained device state report of OFF for a configured
-owned lamp during a run as another foreign stop, with `look:none`. It publishes
-nothing in response and cancels any pending 0.7-second correction, including M1's
-one-time OFF, without recording a second end. ON and colour reports, including
-an ON replay from a Z2M startup cache (`cache_state=true`), leave the run alone.
+owned lamp during a run as another foreign stop, with `look:none`. Before the
+first owned frame and while idle, reports never cancel adapter work. Echoes of
+the service's own OFF writes (`look:off` or `correct_off`) are ignored through
+the write's transition plus a fixed one-second report lag, including across a
+quick Start. A report alone publishes nothing. For an already pending M1
+one-time OFF correction, an OFF report suppresses that lamp's correction only
+if no later ON report for the same lamp arrives before the correction is due.
+That later ON exposes the late-frame race and permits the single correction
+OFF. Reports neither extend the 0.7-second debounce nor record a second end,
+create another correction or resume playback: at most one correction per lamp,
+never a loop. ON and colour reports, including an ON replay from a Z2M startup
+cache (`cache_state=true`), leave an active run alone; an ON report only updates
+the report evidence for an already pending correction.
 This is detection only: no wire change or new reason word. Eligible-profile
 recovery, correlation and divergence detection keep their existing behavior.
+
+No-profile detections are queued with a run epoch that changes only on a new
+Start or a stop, including the equivalent house lifecycle boundaries. Settings,
+layout, recipe and replan generation bumps do not discard a person's queued
+OFF. A newer run or stop fences the older detection and its correction.
 
 `apply_colours` handles a complete pre-evaluated fixed pair with a 0.3-second
 cut. Native-fade integration uses `apply_step(settings, phase, programs=...)`,
@@ -534,8 +548,9 @@ confirmation; `read_frame` still refuses `unsupported`.
 For A10, `start=True` marks only the first frame of an explicit Start on either
 colour method; continuations leave it false. `owner_intent_truth(at=...)` is
 pure admission for that intent and never changes reader truth or clears state.
-`set_power` defaults to an explicit owner intent; background timer looks pass
-`owner_intent=False`. Bare-ON and OFF corrections never qualify.
+`set_power` defaults to `owner_intent=False`; explicit owner power/look paths,
+including `/api/stop` and house looks, pass `owner_intent=True`. Background timer
+looks pass false. Bare-ON and OFF corrections never qualify.
 
 `build_runtime_adapter(row, *, clock=..., on_foreign=...)` consumes the private RuntimeLight shape:
 `row.public.adapter/devices`, `row.endpoint.address/port`, `row.credential.path`
