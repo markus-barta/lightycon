@@ -458,8 +458,9 @@ the standalone factory supplies none, so Hue is refused. Sky is always refused
 One JSON line reports the public light ID, kind, route, step outcomes, timings
 and verdict, without tokens, endpoints, entities or HA users. Exit codes: `0`
 passed/restored, `1` failed, `2` refused, `3` foreign change, `129`/`130`/`143`
-SIGHUP/SIGINT/SIGTERM with restoration. Inspect failed or unconfirmed restoration before
-restarting v3.
+SIGHUP/SIGINT/SIGTERM with restoration. A signal before the first write gives
+`refused` (exit `2`) with `interrupted-before-write`. Inspect failed or unconfirmed
+restoration before restarting v3.
 
 ## Test
 

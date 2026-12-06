@@ -181,6 +181,7 @@ class Check:
         self.stop, self.clock = stop, clock
         self.wait = wait or time.sleep
         self.restored = False
+        self.observed = {}
         self.output = dict(light=None, kind=None, route="ha", steps=[], timings={}, verdict="refused")
 
     def step(self, name, action, outcome="confirmed"):
@@ -234,8 +235,18 @@ class Check:
 
     def read(self, adapter, entities=None):
         deadline = self.context().deadline
-        return {entity: adapter.client.request("GET", "/api/states/" + entity, deadline=deadline)
-                for entity in (adapter.client.binding.entities if entities is None else entities)}
+        states = {}
+        for entity in (adapter.client.binding.entities if entities is None else entities):
+            raw = adapter.client.request("GET", "/api/states/" + entity, deadline=deadline)
+            # Keep each observation even if a later entity fails this attempt.
+            try:
+                self.observed.setdefault(entity, []).append(control(raw))
+            except Refused:
+                # Record raw snapshots before validating their restoration.
+                # controls() still refuses unusable post-write observations.
+                pass
+            states[entity] = raw
+        return states
 
     def controls(self, adapter, entities=None):
         return {entity: control(raw) for entity, raw in self.read(adapter, entities).items()}
@@ -305,8 +316,22 @@ class Check:
         finally:
             if baseline is None:
                 raise Refused("look-baseline-unavailable")
-            if any(entity in accepted and baseline[entity] != snapshot[entity]
-                   and baseline[entity]["state"] != expected[entity]["state"] for entity in snapshot):
+            def our_late_look(entity, value):
+                before, after, wanted = snapshot[entity], baseline[entity], expected[entity]
+                return (entity in accepted and after == before and value != before
+                        and value["state"] == wanted["state"]
+                        and (wanted["state"] != before["state"] or value == wanted))
+
+            # Quarantine leaves unaccepted outcomes unknown, not rejected.
+            # Preserve accepted-write evidence there without claiming ownership
+            # of an uncertain look; known outcomes include every entity.
+            early_entities = accepted if adapter.observe().ambiguous else snapshot
+            if any(baseline[entity] != snapshot[entity]
+                   and (entity not in accepted or baseline[entity]["state"] != expected[entity]["state"])
+                   for entity in early_entities) or any(
+                       value not in (snapshot[entity], baseline[entity])
+                       and not our_late_look(entity, value)
+                       for entity in early_entities for value in self.observed[entity]):
                 # Keep contradictory evidence even if a later cleanup check
                 # fails. Cleanup failures must not erase a person's change.
                 self.output["verdict"] = "changed-by-someone-else"
@@ -324,15 +349,19 @@ class Check:
             foreign = self.output["verdict"] == "changed-by-someone-else"
             for entity, actual in fresh.items():
                 before, after = snapshot[entity], baseline[entity]
+                # Earlier late looks must still match the final fresh read.
+                # Other observations from failed attempts remain evidence.
+                if any(value not in (before, after)
+                       and not (value == actual and our_late_look(entity, value))
+                       for value in self.observed[entity][:-1]):
+                    foreign = True
+                    continue
                 landed = entity in accepted and self.look_applied(before, after, expected[entity])
                 if entity in accepted and not landed:
-                    wanted = expected[entity]
-                    if (after == before and actual != before and actual["state"] == wanted["state"]
-                            and (wanted["state"] != before["state"] or actual == wanted)):
+                    if our_late_look(entity, actual):
                         # The accepted look can arrive after both observations.
-                        # Neither observation may show a change. Match every
-                        # control it sets exactly. A power-only look sets no
-                        # brightness, colour or effect controls.
+                        # A power-only look needs the wanted on/off state;
+                        # other looks must match every control exactly.
                         eligible[entity] = before
                         continue
                     # A different colour alone is not evidence that our
