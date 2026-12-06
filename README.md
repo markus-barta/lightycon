@@ -2,7 +2,8 @@
 
 lightycon is the light controller of the house, formerly Farbspiel. The current
 service controls an upper/lower pendant pair through MQTT v5 and provides a local
-web page and HTTP API. It does not discover devices or start playback on restart.
+web page, named lightycon, and an HTTP API. It does not discover devices or start
+playback on restart.
 The existing Farbspiel filenames, HTTP headers, JSON keys and MQTT suffixes are
 retained for compatibility.
 
@@ -156,9 +157,17 @@ Authority enters through `credential_file`, never JSON material. Existing files
 must be service-owned regular `0600` files with one link, in a `0700` directory.
 HA routes also accept `0400` files and `0500` parent directories; the one-shot
 check below describes systemd delivery and ownership requirements.
-Missing authority stays unpaired/needs-secret. Nanoleaf button jobs save new
-authority privately under their light's state directory using file/directory
-fsync; no token, endpoint, path or HA binding is exposed in API JSON or logs.
+Missing authority stays unpaired/needs-secret. Hue and Nanoleaf button jobs save
+new authority privately under the shared bridge or light state directory using
+file-fsync/replace/directory-fsync. Refused or late saves restore the prior
+authority (or absence) before readers can load a candidate, and emit only a fixed
+diagnostic. No token, endpoint, path or HA binding is exposed in API JSON or logs.
+Repeated pending presses retain the first 202's 30-second deadline; expiry or a
+service restart leaves no running job and never initiates a retry automatically.
+Nanoleaf's scheduler tick drives its two-second pairing polls. Direct Sky uses
+the owning module's runtime directory and clock; its pairing route passively
+validates a privately provisioned key that can appear after startup, without
+creating or copying it. Pendant pairing only validates existing MQTT authority.
 Listed-only lights have inert adapters: no credential load, transport, refresh,
 pairing job or per-light state file. Missing optional Hue/direct Sky drivers
 remain visible as `unsupported` and cannot drive. An unlisted direct pendant
@@ -178,6 +187,7 @@ construction boundary, with no wire-schema change. `context` supplies:
 - `row`, including the explicitly selected endpoint/authority, all ordered
   `routes`, public config/devices and validated private `options`;
 - `clock` and `state_dir`, the light's service-owned `0700` directory;
+  `directory()` reserves that directory after checking its retained binding;
 - `journal(initial=..., name="recovery")`, locked recovery storage with atomic, fenced
   `save(value, deadline=..., is_current=...)` and service-managed close. Journals
   are isolated by route automatically; names distinguish ledgers within a route.
@@ -221,6 +231,8 @@ the bridge's fenced store callback before scheduling any button job. A single
 bridge event reader runs separately from playback, and shutdown interrupts its
 read through the owning transport's abort hook. Guard observations share one
 one-second schedule per bridge and retain their original dispatch context.
+House preflight receives the same complete, timestamped guard snapshot; reading
+it cannot renew freshness or perform transport I/O.
 Pairing polling preserves the bridge's
 first-202 pairing deadline. The production Hue seam supplies no reviewed stream
 codec: pairing, observation and supported power operations are admitted, while
@@ -461,7 +473,18 @@ module with Node. The suites can also run individually from the repository root:
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_farbspiel.py'
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_lights_fake.py'
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_pairing_day.py'
 ```
+
+The pairing-day rehearsal uses the production HTTP handler, v3 runtime, adapters
+and private stores with injected in-process Hue, Canvas, Sky and MQTT peers.
+Socket creation and DNS are forbidden throughout that suite. It commissions in
+that order, reloads authority after restart, applies looks, exercises failure
+and retry, then evaluates house frames and Stop with saved opt-out, per-run
+exclude and listed-only controllers. Hue house frames use the fake's explicit
+reviewed stream implementation; the production stream/firmware gates above
+remain open. Install the CI-pinned `paho-mqtt==2.1.0` to also run the separate
+real-Paho queue and loopback-broker suites; otherwise those suites report skips.
 
 Tests use placeholder hosts and in-memory devices. Real HTTP checks bind only to
 loopback. Locally they may skip on a sandbox's EPERM/EACCES; CI requires these
@@ -615,7 +638,10 @@ fsync. Pending candidates remain private. A failed durable save returns fixed
 `persistence_failed`, discards its in-memory effects and repairs a possibly
 replaced disk image before accepting further library commits.
 
-The German page includes an own-scene editor, built-in edit/reset/hide/restore,
+The German lightycon page labels the start button “Abspielen”, idle playback
+“Keine Wiedergabe”, the play mode “Wiedergabe”, moving scenes
+“Farbwechsel”, still scenes “Feste Farben” and the default end look
+“Lieblingsfarben”. It includes an own-scene editor, built-in edit/reset/hide/restore,
 and favourites with a separate choice button. After a confirmed write from this
 page, unchanged editor data advance to that revision without losing unsaved
 edits; the saved scene itself refreshes from the reply. Hiding or restoring a

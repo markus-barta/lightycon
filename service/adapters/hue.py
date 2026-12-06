@@ -1163,6 +1163,7 @@ class HueBridge:
         self._backoff_until, self._failures = -math.inf, 0
         self._paired, self._health, self._checked = False, None, None
         self._areas, self._guard_at = {}, None
+        self._guard_moment = None
         self._adapters, self._leases = [], {}
         self._job, self._last_event = None, None
         self._events_healthy = False
@@ -1541,7 +1542,8 @@ class HueBridge:
             if epoch[0] != self._guard_epoch:
                 raise AdapterError("sync-unknown")
             self._guard_epoch += 1
-            self._areas, self._guard_at = areas, self.clock().mono
+            self._guard_moment = self.clock()
+            self._areas, self._guard_at = areas, self._guard_moment.mono
             self._paired = True  # complete authenticated CLIP observation
             for adapter in self._adapters:
                 adapter._busy = False  # only a complete authoritative observation clears busy evidence
@@ -2442,6 +2444,16 @@ class HueAdapter(Adapter):
         with self.bridge._lock:
             return self._observation(self.clock())
 
+    def guard_observation(self, *, at):
+        """House preflight uses the last complete guard, never a new timestamp."""
+        from ..house import GuardObservation
+        with self.bridge._lock:
+            if self.bridge._guard_at is None or self.bridge._guard_moment is None:
+                return None
+            known, external = self.bridge._guard(self, at)
+            return GuardObservation(self.bridge._guard_moment, self.config.mode,
+                "syncing" if external else "sync-unknown" if not known else None, ordered=known)
+
     def snapshot(self):
         with self.bridge._lock:
             pending = self._quarantine
@@ -3318,8 +3330,18 @@ def build_runtime_adapter(row):
                 tuple(tuple(pair) for pair in binding["channels"]), tuple(binding["strip_order"]))
         if not isinstance(binding, HueBinding):
             raise AdapterError("bad-request")
+        controller = getattr(construction, "controller", None)
+        custody = controller().custody if callable(controller) else None
+        def load_credentials():
+            if custody is None:
+                return _runtime_credentials(path)
+            try:
+                material = custody.load()
+                return _decode(material) if material is not None else None
+            except AdapterError:
+                return None  # a pending/failed save never supplies authority
         transport = HueHTTPS(endpoint, bridge_id=options["bridge_id"], bridge_mac=options["bridge_mac"],
-                             load_credentials=lambda: _runtime_credentials(path))
+                             load_credentials=load_credentials)
         key = (options["bridge_id"], endpoint, path, directory)
         owner = config.credential_owner
         with _runtime_bridge_lock:
