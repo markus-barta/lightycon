@@ -400,7 +400,7 @@ class HueRecoveryR5Tests(ErrorAssertions, unittest.TestCase):
 
     def test_slow_healthy_reply_starts_s_at_close_without_adding_a_poll_interval(self):
         self.assertRefused("ambiguous-command", lambda: _call(self.adapter, 'set_power', True, colour={"ct": 370}))
-        self.assertTrue(self.transport.entered.is_set())
+        self.assertTrue(self.transport.entered.wait(2))
         self.transport.finish.set()
         self.assertTrue(self.transport._exchange.done.wait(2))
         closed = self.fake.clock().mono
