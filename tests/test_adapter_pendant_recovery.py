@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from service.adapters.base import AdapterError, ColourFrame, DispatchContext, PlaySettings, Sample
 from service.adapters.pendant import PendantAdapter
+from service.adapters.memory import ManualClock
 from test_adapter_pendant import Fixture, Receipt, profile
 
 
@@ -115,26 +116,24 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertEqual(f.adapter.snapshot().quarantine.epoch, epoch)
         self.assertIsNone(f.adapter.snapshot().reconciliation)
 
-    def test_no_profile_quarantine_cannot_be_cleared_by_cap_matching_report_or_new_write(self):
-        # A9 caps backoff, not A7's evidence requirement. Bounded no-profile
-        # recovery needs a contract amendment before these refusals may change.
+    def test_no_profile_599_refused_then_explicit_power_clears(self):
         f = Fixture(self, recovery_profile=False).ready()
         f.uncertain()
+        started = f.clock().mono
         f.drain()
-        self.assertIsNone(f.call("tick").error)  # replacement client, no replay
-        epoch = f.adapter.snapshot().quarantine.epoch
-        for elapsed in (599, 1, 86400):
-            f.clock.advance(elapsed)
-            if elapsed >= 5:
-                self.assertIsNone(f.call("refresh", "health").error)
-            f.observation("up", on=False)
-            f.observation("down", on=False)
-            before = len(f.client.calls)
-            self.assertEqual(f.call("reconcile", epoch=epoch).error, "ambiguous-command")
-            self.assertEqual(f.call("set_power", True, colour=dict(ct=370)).error, "ambiguous-command")
-            self.assertEqual(len(f.client.calls), before)
-            self.assertEqual(f.adapter.snapshot().quarantine.epoch, epoch)
-            self.assertTrue(f.store.value["quarantined"])
+        f.call("tick")  # replacement client, never replay the old OFF
+        f.clock.advance(599 - (f.clock().mono - started))
+        f.call("refresh", "health")
+        self.assertEqual(f.call("set_power", True).error, "ambiguous-command")
+        self.assertEqual(f.adapter.truth().connection["blocked"], "ambiguous-command")
+        self.assertEqual(f.client.calls, [])
+        f.clock.advance(1)
+        self.assertIsNone(f.call("set_power", True, colour=dict(ct=370)).error)
+        self.assertEqual([body["state"] for _, body, _ in f.client.calls], ["ON", "ON"])
+        self.assertIsNone(f.adapter.snapshot().quarantine)
+        self.assertEqual(f.adapter.truth().state, "ready")
+        self.assertFalse(f.store.value["quarantined"])
+        self.assertEqual(f.store.value["pending"], {})
 
     def test_no_profile_restart_preserves_unretired_journal_without_replay(self):
         for persisted_classification in (False, True):
@@ -158,11 +157,120 @@ class PendantRecoveryTests(unittest.TestCase):
                 restarted.observation("down", on=False)
                 epoch = restarted.adapter.snapshot().quarantine.epoch
                 self.assertEqual(restarted.call("reconcile", epoch=epoch).error, "ambiguous-command")
-                self.assertEqual(restarted.call("set_power", True).error, "ambiguous-command")
                 self.assertEqual(restarted.client.calls, [])
                 self.assertEqual(restarted.store.value["pending"], pending)
                 self.assertTrue(restarted.store.value["quarantined"])
                 self.assertIsNone(restarted.adapter.snapshot().reconciliation)
+                self.assertIsNone(restarted.call("set_power", True).error)
+                self.assertEqual(len(restarted.client.calls), 2)
+
+    def test_no_profile_restart_inside_window_preserves_remaining_time(self):
+        f = Fixture(self, recovery_profile=False).ready()
+        f.uncertain()
+        started = f.clock().mono
+        f.drain()
+        f.clock.advance(200 - (f.clock().mono - started))
+        stored_start = f.store.value.get("no_profile_hold", {}).get("started")
+        # No checkpoint at 200: same-boot monotonic and wall deltas must both
+        # preserve the elapsed interval since the last durable drain checkpoint.
+        f.adapter.close()
+        restarted = Fixture(self, recovery_profile=False, store=f.store,
+                            clock=ManualClock(f.clock().wall, f.clock().mono)).ready()
+        restarted.clock.advance(399)
+        restarted.call("refresh", "health")
+        self.assertEqual(restarted.call("set_power", True).error, "ambiguous-command")
+        self.assertEqual(restarted.client.calls, [])
+        restarted.clock.advance(1)
+        self.assertIsNone(restarted.call("set_power", True).error)
+        self.assertEqual(len(restarted.client.calls), 2)
+        self.assertEqual(stored_start, 1003)
+
+    def test_no_profile_expired_window_waits_for_owner_intent_and_sends_one_new_full_state_batch(self):
+        f = Fixture(self, recovery_profile=False).ready()
+        f.uncertain()
+        f.drain()
+        f.call("tick")
+        f.clock.advance(600)
+        f.call("tick")
+        f.call("refresh", "health")
+        f.call("pairing_start")
+        f.observation("up", on=False)
+        f.observation("down", on=False)
+        epoch = f.adapter.snapshot().quarantine.epoch
+        self.assertEqual(f.call("reconcile", epoch=epoch).error, "ambiguous-command")
+        self.assertEqual(f.call("apply_step", PlaySettings(), .25).error, "ambiguous-command")
+        frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))
+        self.assertEqual(f.call("apply_colours", frame).error, "ambiguous-command")
+        self.assertEqual(f.call("correct_bare_on", "up").error, "ambiguous-command")
+        self.assertEqual(f.client.calls, [])
+        self.assertEqual(f.adapter.truth().connection["blocked"], "ambiguous-command")
+        self.assertTrue(f.store.value["quarantined"])
+        self.assertIsNone(f.call("set_power", True, colour=dict(ct=370)).error)
+        self.assertEqual(len(f.client.calls), 2)
+        self.assertTrue(all(body["state"] == "ON" and "brightness" in body
+                            and ("color" in body or "color_temp" in body) for _, body, _ in f.client.calls))
+        f.call("tick")
+        self.assertEqual(len(f.client.calls), 2)
+        self.assertIsNone(f.adapter.snapshot().quarantine)
+
+    def test_no_profile_backwards_and_forward_wall_jumps_never_clear_early(self):
+        for jump in (-300, 100000):
+            with self.subTest(jump=jump):
+                f = Fixture(self, recovery_profile=False).ready()
+                f.uncertain()
+                started = f.clock().mono
+                f.drain()
+                f.call("tick")
+                f.clock.advance(599 - (f.clock().mono - started))
+                f.call("tick")  # durable one-second remainder before the jump
+                f.clock.wall += jump
+                f.call("refresh", "health")
+                self.assertEqual(f.call("set_power", True).error, "ambiguous-command")
+                self.assertEqual(f.client.calls, [])
+                # The conservative backwards correction may lengthen the wait.
+                f.call("tick")
+                f.clock.advance(1)
+                f.call("refresh", "health")
+                self.assertIsNone(f.call("set_power", True).error)
+                self.assertEqual(len(f.client.calls), 2)
+
+    def test_no_profile_reboot_keeps_durable_remaining_and_expired_restart_stays_armed(self):
+        f = Fixture(self, recovery_profile=False).ready()
+        f.uncertain()
+        started = f.clock().mono
+        f.drain()
+        f.clock.advance(200 - (f.clock().mono - started))
+        f.call("tick")
+        self.assertEqual(f.store.value.get("no_profile_hold", {}).get("remaining"), 400)
+        f.adapter.close()
+        with patch("service.adapters.pendant._boot_marker", return_value="synthetic-new-boot"):
+            rebooted = Fixture(self, recovery_profile=False, store=f.store,
+                               clock=ManualClock(f.clock().wall + 100000, 0)).ready()
+        self.assertEqual(rebooted.adapter._hold_remaining(rebooted.clock()), 400)
+        self.assertEqual(rebooted.call("set_power", True).error, "ambiguous-command")
+        rebooted.clock.advance(400)
+        rebooted.call("tick")
+        rebooted.adapter.close()
+        with patch("service.adapters.pendant._boot_marker", return_value="synthetic-third-boot"):
+            expired = Fixture(self, recovery_profile=False, store=f.store).ready()
+        self.assertEqual(expired.adapter.truth().connection["blocked"], "ambiguous-command")
+        self.assertEqual(expired.client.calls, [])
+        self.assertIsNone(expired.call("set_power", False, stop=True).error)
+        self.assertEqual([body["state"] for _, body, _ in expired.client.calls], ["OFF", "OFF"])
+
+    def test_no_profile_clearing_save_failure_keeps_old_quarantine_and_sends_nothing(self):
+        f = Fixture(self, recovery_profile=False).ready()
+        f.uncertain()
+        f.drain()
+        f.call("tick")
+        f.clock.advance(600)
+        f.call("refresh", "health")
+        pending = deepcopy(f.store.value["pending"])
+        f.store.fail = True
+        self.assertEqual(f.call("set_power", True).error, "internal")
+        self.assertIsNotNone(f.adapter.snapshot().quarantine)
+        self.assertEqual(f.store.value["pending"], pending)
+        self.assertEqual(f.client.calls, [])
 
     def test_failed_abort_proof_keeps_drain_and_quarantine(self):
         f, old = self.f, self.f.client

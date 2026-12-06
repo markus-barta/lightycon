@@ -421,24 +421,33 @@ not qualify on a later tick. The
 [Z2M device options](https://www.zigbee2mqtt.io/guide/configuration/devices-groups.html)
 document optimistic state updates and report coalescing; these behaviors require
 explicit review, not a provenance inference from a recent MQTT message.
-Without the profile/evidence, quarantine stays in place. A matching epoch is
+On the profile path, without the required evidence, quarantine stays in place. A matching epoch is
 retired durably before atomic clearance, marked `cleared_by_relaxation`; playback
 and frame stay stopped/null even when actual state differs from intent.
 
-**No-profile recovery: amendment candidate, not enabled.** Contract v3 §11 A7
-requires a full qualifying observation after the recovery window and preserves
-unresolved quarantine across a service restart. A9 caps only the backoff of an
-established normal window S; it neither supplies S for unknown Z2M queues nor
-turns cached/optimistic reports into device evidence. A new full-state user
-command is another write, not that observation. Therefore neither waiting 600
-seconds, a matching unproven MQTT report, a new Start nor restarting can clear a
-no-profile journal under the current agreement. Bounded no-profile recovery
-needs a reviewed contract amendment specifying its finite window, weaker
-evidence/explicit-intent clearance, late-write monitoring and restart rules.
-No such relaxation or journal reset is implemented here; this remains a
-limitation for deployments without an eligible profile. The no-profile
-availability gap needs contract review, not a claim that permanent quarantine
-satisfies A9.
+**No-profile recovery (contract v3 §11 A10).** Only the direct pendant without
+an attested Z2M recovery profile uses this weaker v2-style guarantee: quarantine
+holds for at least 600 seconds after ambiguity, then the next explicit owner
+Start, look or power intent clears it and sends that full-state batch once.
+There is no automatic resume or replay, and a late write can still land after
+the window. Refresh, background ticks (including animation and timer looks),
+foreign observations, pairing and unproven matching reports never clear it.
+The old client must still be fully retired; failed retirement or an untrusted
+journal stays blocked. Readers retain `blocked=ambiguous-command` until the
+clearing intent, then use normal state; there are no new fields or words.
+
+The private no-profile journal records the wall-clock window start and a
+checkpoint of its remaining duration, wall and monotonic clocks and boot
+identity. Elapsed credit is the smaller nonnegative clock advance. A wall jump
+cannot shorten the hold. A process restart on the same proven boot preserves
+the remaining window, guarded by monotonic elapsed time. Across a reboot,
+unknown boot identity or a reset monotonic clock, the last durable remaining
+duration is retained without downtime credit. This conservative case may
+extend the hold. Pre-A10 or unclassified pre-send crash markers have no proven
+window start and receive a fresh 600-second hold. An expired hold remains armed
+across restarts until explicit intent. The clearing intent atomically replaces
+the old pending journal with its own durable pre-send marker before publication.
+The profile path and its A7/A9 evidence and monitoring rules are unchanged.
 
 Before each control batch, a durable potentially-effective marker precedes any
 Paho call. Startup quarantines every unretired marker. Storage jobs are bounded
@@ -494,6 +503,11 @@ owning engine must retain `step_delay`/interval, still scheduling and explicit
 generation handling. `pendant_snapshot()` supplies actual normalized complete
 PendantSent plus lamps/MQTT. Internal complete batch receipts have `handoff`
 confirmation; `read_frame` still refuses `unsupported`.
+For A10, `start=True` marks only the first frame of an explicit Start on either
+colour method; continuations leave it false. `owner_intent_truth(at=...)` is
+pure admission for that intent and never changes reader truth or clears state.
+`set_power` defaults to an explicit owner intent; background timer looks pass
+`owner_intent=False`. Bare-ON corrections never qualify.
 
 `build_runtime_adapter(row, *, clock=..., on_foreign=...)` consumes the private RuntimeLight shape:
 `row.public.adapter/devices`, `row.endpoint.address/port`, `row.credential.path`

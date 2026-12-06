@@ -18,6 +18,7 @@ import re
 import socket
 import stat
 import struct
+import subprocess
 import tempfile
 from threading import Condition, Event, RLock, Thread
 import time
@@ -34,6 +35,18 @@ from ..lights import DeviceRef
 
 def _clock():
     return Moment(time.time(), time.monotonic())
+
+
+def _boot_marker():
+    """Value-free clock provenance; unknown boot identity gets no restart credit."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        try:
+            return subprocess.check_output(["sysctl", "-n", "kern.boottime"],
+                                           stderr=subprocess.DEVNULL, timeout=1).decode().strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
 
 
 def _number(value, low, high):
@@ -287,6 +300,8 @@ class PendantAdapter:
         self._owned = False
         self._owned_brightness = None
         self._pending = {}
+        self._no_profile_hold = None
+        self._boot = None
         self._recover_after = math.inf
         self._read_started = None
         self._reports = {}
@@ -381,6 +396,15 @@ class PendantAdapter:
         with self._lock:
             return connection_truth(self.config, self.observe(), at or self.clock())
 
+    def owner_intent_truth(self, *, at=None):
+        """Pure A10 admission only. The full-state dispatch performs clearance."""
+        with self._lock:
+            at = at or self.clock()
+            obs = self.observe()
+            if self._no_profile_recoverable(at):
+                obs = replace(obs, ambiguous=False)
+            return connection_truth(self.config, obs, at)
+
     def capabilities(self, *, at=None):
         return capabilities(self.config, self.truth(at=at), Support(), False, False)
 
@@ -471,12 +495,35 @@ class PendantAdapter:
                 return self._result("not-sent", error="internal")
 
     def _journal(self):
-        return dict(version=1, binding=revision([self._binding.host, self._binding.port,
+        value = dict(version=1, binding=revision([self._binding.host, self._binding.port,
                     [d.public() for d in self._binding.devices], self._binding.topics,
                     asdict(self._profile) if self._profile else None]), ordinal=self._ordinal,
                     epoch=self._epoch, pending=deepcopy(self._pending), quarantined=self._quarantine is not None,
                     k=self._k, last_suspicion=self._last_suspicion, clearance=deepcopy(self._clearance),
                     incidents=deepcopy(self._incidents))
+        if self._profile is None:
+            self._checkpoint_hold()
+            value["no_profile_hold"] = deepcopy(self._no_profile_hold)
+        return value
+
+    def _hold_remaining(self, at):
+        hold = self._no_profile_hold
+        if hold is None:
+            return math.inf
+        # Both clocks must advance. Neither a forward wall jump nor a backwards
+        # correction can consume more than the actual monotonic interval.
+        elapsed = max(0, min(at.wall - hold["wall"], at.mono - hold["mono"]))
+        return max(0, hold["remaining"] - elapsed)
+
+    def _checkpoint_hold(self):
+        if self._no_profile_hold is not None:
+            at = self.clock()
+            self._no_profile_hold.update(remaining=self._hold_remaining(at), wall=at.wall, mono=at.mono)
+
+    def _no_profile_recoverable(self, at):
+        return (self._profile is None and self._quarantine is not None
+                and not self._journal_failed and self._drain is None
+                and not self._tainted and self._hold_remaining(at) == 0)
 
     def _store_call(self, method, value=None, *, context=None):
         """One bounded private storage job; a timed-out save cannot be overtaken.
@@ -530,8 +577,13 @@ class PendantAdapter:
         self._journal_loaded = True
         try:
             value = self._store_call("load", context=context)
+            if self._profile is None:
+                self._boot = _boot_marker()
             if value == {}:  # explicit commissioning empty file/store
                 return
+            # Pre-A10 journals remain valid, but have no trustworthy window.
+            if self._profile is None and isinstance(value, dict) and "no_profile_hold" not in value:
+                value = dict(value, no_profile_hold=None)
             if (not isinstance(value, dict) or value.keys() != self._journal().keys()
                     or value["version"] != 1 or type(value["version"]) is not int
                     or value["binding"] != self._journal()["binding"]
@@ -568,6 +620,15 @@ class PendantAdapter:
                         or entry["code"] != "suspected-late-write" or entry["light"] != self.config.light
                         or any(type(entry[k]) is not int or not 1 <= entry[k] <= 2**53 - 1 for k in ("k", "epoch"))):
                     raise ValueError()
+            hold = value.get("no_profile_hold")
+            if self._profile is None and hold is not None:
+                if (not isinstance(hold, dict) or set(hold) != {"started", "wall", "mono", "boot", "remaining"}
+                        or any(not _number(hold[k], 0, 253402300800) for k in ("started", "wall", "mono"))
+                        or not _number(hold["remaining"], 0, 600)
+                        or hold["boot"] is not None and (not isinstance(hold["boot"], str)
+                            or not 1 <= len(hold["boot"]) <= 128)
+                        or not (value["pending"] or value["quarantined"])):
+                    raise ValueError()
             self._ordinal, self._epoch, self._k = value["ordinal"], value["epoch"], value["k"]
             self._pending, self._clearance = deepcopy(value["pending"]), deepcopy(clearance)
             self._incidents = deepcopy(value["incidents"])
@@ -581,16 +642,25 @@ class PendantAdapter:
             if self._pending or value["quarantined"]:
                 self._quarantine_now()
                 self._recover_after = self.clock().mono + self._window()
+                if self._profile is None and hold is not None:
+                    at = self.clock()
+                    self._no_profile_hold = deepcopy(hold)
+                    # A monotonic reading is reusable only on the same proven
+                    # boot. Across reboot/unknown clocks retain the last durable
+                    # remaining duration; downtime never clears the hold early.
+                    same_boot = self._boot is not None and hold["boot"] == self._boot and at.mono >= hold["mono"]
+                    remaining = self._hold_remaining(at) if same_boot else hold["remaining"]
+                    self._no_profile_hold.update(remaining=remaining, wall=at.wall, mono=at.mono, boot=self._boot)
         except Exception:
             self._journal_failed = self._journal_untrusted = True
             self._quarantine_now()
 
-    def _save(self, context=None):
+    def _save(self, context=None, *, value=None):
         if self._journal_untrusted:
             return False
         with self._journal_lock:
             with self._lock:
-                value = self._journal()
+                value = self._journal() if value is None else value
             try:
                 self._store_error = None
                 saved = self._store_call("save", value, context=context) is True
@@ -613,6 +683,10 @@ class PendantAdapter:
 
     def _quarantine_now(self):
         self._recover_after = math.inf
+        if self._profile is None:
+            at = self.clock()
+            self._no_profile_hold = dict(started=at.wall, wall=at.wall, mono=at.mono,
+                                         boot=self._boot, remaining=600)
         self._epoch += 1
         self._quarantine = QuarantineState(self._epoch, "direct", ("up", "down"),
                                            tuple(int(k) for k in self._pending) or (self._ordinal,),
@@ -1061,8 +1135,8 @@ class PendantAdapter:
             raise AdapterError("unsupported")
         return self._run(context, action, output=True)
 
-    def _allow(self):
-        truth = self.truth()
+    def _allow(self, *, owner_intent=False):
+        truth = self.owner_intent_truth() if owner_intent else self.truth()
         if truth.state != "ready":
             word = truth.connection["blocked"] or "device-unreachable"
             if word == "device-unreachable" and not self._ready:
@@ -1124,8 +1198,8 @@ class PendantAdapter:
         # classification; never restart the expired caller's storage deadline.
         return self._result("uncertain", error="ambiguous-command", cancelled=True, components=tuple(components))
 
-    def _dispatch(self, payloads, settings, context, *, animation):
-        self._allow()
+    def _dispatch(self, payloads, settings, context, *, animation, owner_intent=False):
+        self._allow(owner_intent=owner_intent)
         if not self._valid_payloads(payloads):
             raise AdapterError("bad-request")
         targets = [(lamp, base, payload) for lamp, base, payload in
@@ -1146,13 +1220,35 @@ class PendantAdapter:
             with self._lane:
                 self._lane.wait(min(.02, wait_until - self.clock().mono))
         with self._lock:
-            self._ordinal += 1
-            ordinal = self._ordinal
-            self._pending[str(ordinal)] = dict(payloads=deepcopy(payloads), monitor=True)
-        if not self._save(context):
+            clearing = owner_intent and self._no_profile_recoverable(self.clock())
+        if not clearing:
             with self._lock:
-                self._pending.pop(str(ordinal), None)  # no Paho call followed the failed marker
-            raise AdapterError(self._store_error or "internal")
+                self._ordinal += 1
+                ordinal = self._ordinal
+                self._pending[str(ordinal)] = dict(payloads=deepcopy(payloads), monitor=True)
+            if not self._save(context):
+                with self._lock:
+                    self._pending.pop(str(ordinal), None)  # no Paho call followed the failed marker
+                raise AdapterError(self._store_error or "internal")
+        else:
+            with self._journal_lock:
+                with self._lock:
+                    self._check(context, generation)
+                    self._allow(owner_intent=True)
+                    self._ordinal += 1
+                    ordinal = self._ordinal
+                    marker = dict(payloads=deepcopy(payloads), monitor=True)
+                    # Retire the old journal and install ONLY the new intent's
+                    # crash marker in one durable write before touching Paho.
+                    value = self._journal()
+                    value.update(pending={str(ordinal): marker}, quarantined=False, no_profile_hold=None)
+                if not self._save(context, value=value):
+                    raise AdapterError(self._store_error or "internal")
+                with self._lock:
+                    self._check(context, generation)
+                    self._pending = {str(ordinal): marker}
+                    self._quarantine = self._no_profile_hold = None
+                    self._read_started, self._reports, self._report_times = None, {}, {}
         components = []
         for index, (lamp, base, payload) in enumerate(targets):
             receipt = None
@@ -1241,9 +1337,9 @@ class PendantAdapter:
         return self._result("known-partial" if components else "not-sent", error=word,
                             cancelled=bool(components), components=tuple(components + ["not-sent"] * (count - len(components))))
 
-    def apply_colours(self, frame, *, context=None):
+    def apply_colours(self, frame, *, start=False, context=None):
         def action():
-            self._allow()
+            self._allow(owner_intent=start is True)
             if (not isinstance(frame, ColourFrame) or not _number(frame.phase, 0, 1) or frame.phase == 1
                     or not isinstance(frame.samples, (tuple, list)) or len(frame.samples) != 2
                     or any(not isinstance(s, Sample) or not _colour(s.colour) for s in frame.samples)
@@ -1252,28 +1348,29 @@ class PendantAdapter:
             _settings(frame.settings)
             payloads = [dict(state="ON", brightness=max(1, round(frame.settings.brightness * 254 / 100)),
                              transition=.3, **_native(s.colour)) for s in frame.samples]
-            return self._dispatch(payloads, frame.settings, context, animation=True)
+            return self._dispatch(payloads, frame.settings, context, animation=True, owner_intent=start is True)
         return self._run(context, action, output=True)
 
-    def apply_step(self, settings, phase, *, programs=None, context=None):
+    def apply_step(self, settings, phase, *, programs=None, start=False, context=None):
         """Controller seam for inherited native-fade scheduling, evaluated once.
 
         The controller also uses farbspiel.step_delay/interval and its own still
         generation/receipt scheduling. This adapter does not invent a curve.
         """
         def action():
-            self._allow()
+            self._allow(owner_intent=start is True)
             _settings(settings)
             if not _number(phase, 0, 1) or phase == 1:
                 raise AdapterError("bad-request")
             from ..farbspiel import step_payloads
             payloads = step_payloads(asdict(settings), phase, programs)
-            return self._dispatch([payloads[p] for p in ("up", "down")], settings, context, animation=True)
+            return self._dispatch([payloads[p] for p in ("up", "down")], settings, context,
+                                  animation=True, owner_intent=start is True)
         return self._run(context, action, output=True)
 
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, context=None):
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, owner_intent=True, context=None):
         def action():
-            self._allow()
+            self._allow(owner_intent=owner_intent is True)
             if (type(on) is not bool or type(stop) is not bool or type(brightness) is not int
                     or not 1 <= brightness <= 254 or not _number(transition, 0, 3600)
                     or colour is not None and not _colour(colour)):
@@ -1281,7 +1378,7 @@ class PendantAdapter:
             payload = dict(state="ON" if on else "OFF", transition=transition)
             if on:
                 payload.update(brightness=brightness, **_native(colour if colour is not None else dict(ct=370)))
-            return self._dispatch([payload, payload], None, context, animation=False)
+            return self._dispatch([payload, payload], None, context, animation=False, owner_intent=owner_intent is True)
         return self._run(context, action, output=True, look=True, stop=stop is True)
 
     def correct_bare_on(self, lamp, *, context=None):

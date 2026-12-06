@@ -874,13 +874,15 @@ class APIv3:
         # Adapter snapshots must be invalidated at the same generation boundary.
         self.local_result(self.registry.get(light).adapter.cancel())
 
-    def preflight(self, light, *, effect=None, scene=None, stop=False, at=None):
+    def preflight(self, light, *, effect=None, scene=None, stop=False, at=None, owner_intent=False):
         at = at or self.clock()
         entry = self.registry.require_control(light)
         adapter = entry.adapter
         if not stop and callable(getattr(adapter, "check_start", None)):
             adapter.check_start()
         truth = self._truth(light, at=at)
+        if owner_intent and callable(getattr(adapter, "owner_intent_truth", None)):
+            truth = adapter.owner_intent_truth(at=at)
         if truth.state != "ready":
             word = truth.connection["blocked"] or "device-unreachable"
             if word == "device-unreachable" and light == "pendant" and adapter.config.mode == "direct":
@@ -963,7 +965,7 @@ class APIv3:
         self.generations[light] += 1
         self.intents.pop(light, None)
         if not effect:
-            self._queue_scene(light, at)
+            self._queue_scene(light, at, owner_intent=True)
 
     def context(self, light, deadline=None, *, pairing=False):
         # Pairing can acquire an active route by validating its authority.
@@ -1070,13 +1072,13 @@ class APIv3:
                 result.update(outcome="refused", reason=failures[result["light"]])
         return self.house._reply(results).status, dict(contract_version=3, status=self.house.status(), results=results)
 
-    def _queue_scene(self, light, at):
+    def _queue_scene(self, light, at, *, owner_intent=False):
         p = self.playbacks[light]
         self.intents[light] = dict(light=light, generation=self.generations[light],
             settings=deepcopy(p["settings"]), recipe=deepcopy(self.recipe(light, p["settings"]["program"])),
             phase=self.phase(light, at), at=at.mono,
             route=self._truth(light, at=at).connection["active"],
-            layout_revision=self._layout(light, at).revision)
+            layout_revision=self._layout(light, at).revision, owner_intent=owner_intent)
 
     def take_intents(self):
         """Engine seam: latest accepted unsent scene per light, in status order.
@@ -1352,7 +1354,8 @@ class APIv3:
                     self._keys(value, {"light"})
                 scene = self.playbacks[light]["settings"]["program"]
                 self.scene(scene, visible=True)
-                self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None)
+                self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
+                               owner_intent=path == "/api/start")
             if path == "/api/stop":
                 legacy_stop = "contract_version" not in value
                 if legacy_stop:
@@ -1486,7 +1489,7 @@ class APIv3:
             self.clear(light, at, "user", look)
             if self.house:
                 self.house.detach(light)
-            self.preflight(light, stop=True, at=at)
+            self.preflight(light, stop=True, at=at, owner_intent=True)
             self._check_deadline(deadline)
             prefs = self._playback(light, at)
             colour = prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
@@ -1506,7 +1509,7 @@ class APIv3:
             return 200, self.status(at=at)
         self._keys(value, {"light"})
         self.scene(p["settings"]["program"], visible=True)
-        self.preflight(light, scene=p["settings"]["program"], at=at)
+        self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
         self._check_deadline(deadline)
         recipe = self.recipe(light, p["settings"]["program"])
         self.begin(light, at, effect=recipe.get("effect"), mapped=True, deadline=deadline)

@@ -101,6 +101,65 @@ class RuntimeConvergence(unittest.TestCase):
         self.paint_no_profile_frames(runtime, adapter, mqtt.clients[-1], 48)
         self.assertTrue(any(body["transition"] > .3 for _, body, _ in mqtt.clients[-1].calls))
 
+    def test_no_profile_a10_http_start_waits_for_window_then_publishes_only_new_intent_once(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        receipt = Receipt(published=False)
+        def expire_once():
+            receipt.hook = lambda: None
+            self.clock.advance(3)
+        receipt.hook = expire_once
+        mqtt.clients[-1].script = [receipt]
+        runtime.paint("pendant")
+        started = self.clock().mono
+        self.assertIsNotNone(adapter.snapshot().quarantine)
+        self.assertFalse(runtime.api.status()["running"])
+        self.clock.advance(33)
+        for _ in range(2):
+            self.assertIsNone(adapter.tick(context=DispatchContext(self.clock().mono + 3, lambda: True)).error)
+        client = mqtt.clients[-1]
+        self.assertEqual(client.calls, [])
+        self.clock.advance(599 - (self.clock().mono - started))
+        adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
+        code, body = self.post(runtime, "/api/start")
+        self.assertEqual((code, body["error"]), (503, "ambiguous-command"))
+        self.clock.advance(1)
+        runtime.engine["pendant"] = dict(timer_look="default", colour=dict(ct=370),
+                                         generation=runtime.api.generations["pendant"])
+        runtime.paint("pendant")
+        adapter.tick(context=DispatchContext(self.clock().mono + 3, lambda: True))
+        self.assertFalse(runtime.api.status()["running"])
+        self.assertEqual(client.calls, [])
+        self.assertEqual(runtime.api.status()["lights"][0]["connection"]["blocked"], "ambiguous-command")
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        self.assertEqual(client.calls, [])  # admission never clears or publishes
+        runtime.paint("pendant")
+        self.assertEqual(len(client.calls), 2)
+        self.assertTrue(all(body["state"] == "ON" and "brightness" in body for _, body, _ in client.calls))
+        self.assertIsNone(adapter.snapshot().quarantine)
+        self.assertIsNone(runtime.api.status()["lights"][0]["connection"]["blocked"])
+        runtime.paint("pendant")
+        adapter.tick(context=DispatchContext(self.clock().mono + 3, lambda: True))
+        self.assertEqual(len(client.calls), 2)
+
+    def test_no_profile_a10_http_look_clears_after_window_without_starting_playback(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        mqtt.clients[-1].script = [Receipt(rc=7)]
+        result = adapter.set_power(False, context=DispatchContext(self.clock().mono + 3, lambda: True))
+        self.assertEqual(result.error, "ambiguous-command")
+        self.clock.advance(33)
+        for _ in range(2):
+            adapter.tick(context=DispatchContext(self.clock().mono + 3, lambda: True))
+        self.clock.advance(600)
+        adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
+        client = mqtt.clients[-1]
+        self.assertEqual(client.calls, [])
+        self.assertEqual(self.post(runtime, "/api/stop", look="default")[0], 200)
+        self.assertEqual(len(client.calls), 2)
+        self.assertTrue(all(body["state"] == "ON" and "color_temp" in body for _, body, _ in client.calls))
+        self.assertFalse(runtime.api.status()["running"])
+        self.assertIsNone(adapter.snapshot().quarantine)
+
     def test_no_profile_continuous_hard_animation_includes_ct_and_full_state_every_frame(self):
         runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
         self.assertEqual(self.post(runtime, "/api/settings", program="nikolaus", round=12,

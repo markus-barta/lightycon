@@ -1664,7 +1664,8 @@ class Runtime:
                     self.engine.pop(lid, None)
                     try:
                         api.preflight(lid, stop=True, at=at)
-                        api.dispatch(lid, lambda context: adapter.set_power(look == "default", stop=True,
+                        options = {"owner_intent": False} if "owner_intent" in inspect.signature(adapter.set_power).parameters else {}
+                        api.dispatch(lid, lambda context: adapter.set_power(look == "default", stop=True, **options,
                             colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"] if look == "default" else None,
                             context=context))
                     except AdapterError:
@@ -1676,7 +1677,8 @@ class Runtime:
                     if intent["generation"] == api.generations[lid]:
                         try:
                             api.preflight(lid, stop=True, at=at)
-                            api.dispatch(lid, lambda context: adapter.set_power(intent["timer_look"] == "default",
+                            options = {"owner_intent": False} if "owner_intent" in inspect.signature(adapter.set_power).parameters else {}
+                            api.dispatch(lid, lambda context: adapter.set_power(intent["timer_look"] == "default", **options,
                                 stop=True, colour=intent["colour"] if intent["timer_look"] == "default" else None,
                                 context=context))
                         except AdapterError:
@@ -1692,13 +1694,15 @@ class Runtime:
                         and adapter.truth(at=at).state in ("mqtt-disconnected", "offline")):
                     return
                 try:
-                    api.preflight(lid, scene=p["settings"]["program"], at=at)
+                    owner_intent = intent.get("owner_intent", False)
+                    api.preflight(lid, scene=p["settings"]["program"], at=at, owner_intent=owner_intent)
                     native_pendant = lid == "pendant" and adapter.config.mode == "direct"
                     if native_pendant:
                         settings, phase = api.play_settings(lid), api.phase(lid, at)
                         programs = {settings.program: intent["recipe"]}
+                        options = {"start": owner_intent} if "start" in inspect.signature(adapter.apply_step).parameters else {}
                         result = api.dispatch(lid, lambda context: adapter.apply_step(
-                            settings, phase, programs=programs, context=context))
+                            settings, phase, programs=programs, context=context, **options))
                     else:
                         frame = self._samples(lid, intent, at)
                         options = {}
@@ -1708,6 +1712,7 @@ class Runtime:
                         result = api.dispatch(lid, lambda context: adapter.apply_colours(frame, context=context, **options))
                         if result.frame is None:
                             raise AdapterError("internal")
+                    intent["owner_intent"] = False
                     self.owned_generations[lid] = (api.generations[lid], adapter.snapshot().generation)
                     if native_pendant:
                         observed = adapter.pendant_snapshot()
