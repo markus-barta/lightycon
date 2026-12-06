@@ -778,6 +778,36 @@ class BudgetAndCustodyTests(ErrorAssertions, unittest.TestCase):
             self.assertRefused("needs-secret", lambda: HAHTTPTransport(token_file=link).http("GET", "/api/", None, .1))
             self.assertRefused("needs-secret", lambda: HAHTTPTransport(token_file=root).http("GET", "/api/", None, .1))
 
+    def test_transport_accepts_readonly_service_owned_credential(self):
+        with FakeHAServer(socketpairs=True) as server:
+            server.token_file.chmod(0o400)
+            self.assertEqual(server.transport().http("GET", "/api/", None, 3).status, 200)
+            self.assertEqual(server.core.reads, [("health",)])
+
+    def test_transport_refuses_group_read_and_hard_link_before_connect(self):
+        for unsafe in ("group-read", "hard-link"):
+            with self.subTest(unsafe=unsafe), FakeHAServer(socketpairs=True) as server:
+                if unsafe == "group-read":
+                    server.token_file.chmod(0o440)
+                else:
+                    os.link(server.token_file, server.token_file.parent / "linked.token")
+                transport = HAHTTPTransport(token_file=server.token_file,
+                    socket_factory=lambda *a, **k: self.fail("unsafe credential reached the network"))
+                self.assertRefused("needs-secret", lambda: transport.http("GET", "/api/", None, 3))
+                self.assertEqual(server.core.reads, [])
+
+    def test_transport_refuses_root_owned_credential_even_if_readable(self):
+        with FakeHAServer(socketpairs=True) as server:
+            original = os.fstat
+            def root_owned(fd):
+                values = list(original(fd))
+                values[4] = 0
+                return os.stat_result(values)
+            transport = HAHTTPTransport(token_file=server.token_file,
+                socket_factory=lambda *a, **k: self.fail("root-owned credential reached the network"))
+            with patch.object(os, "fstat", side_effect=root_owned), patch.object(os, "getuid", return_value=12345):
+                self.assertRefused("needs-secret", lambda: transport.http("GET", "/api/", None, 3))
+
     def test_raw_transport_exception_redacted_before_formatting(self):
         adapter, client, core, _ = fixture()
         ha_call(adapter, 'refresh', "health")
