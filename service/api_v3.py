@@ -875,6 +875,8 @@ class APIv3:
         at = at or self.clock()
         entry = self.registry.require_control(light)
         adapter = entry.adapter
+        if not stop and callable(getattr(adapter, "check_start", None)):
+            adapter.check_start()
         truth = self._truth(light, at=at)
         if truth.state != "ready":
             word = truth.connection["blocked"] or "device-unreachable"
