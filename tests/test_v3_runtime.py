@@ -385,6 +385,12 @@ class SchedulerTests(unittest.TestCase):
         self.adapter = self.adapters[0]
         self.adapter.runtime = self.runtime
 
+    def test_durable_library_and_house_share_the_serving_controller_lock(self):
+        self.assertIsInstance(self.runtime.library, v3.library_v3.Library)
+        self.assertIs(self.runtime.api.library, self.runtime.library)
+        self.assertIs(self.runtime.library.lock, self.runtime.api.lock)
+        self.assertIs(self.runtime.api.house.lock, self.runtime.api.lock)
+
     def test_health_current_static_cadence_and_no_catchup_burst(self):
         scheduler = self.runtime.scheduler
         for second in range(311):

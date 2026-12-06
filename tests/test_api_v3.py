@@ -77,6 +77,16 @@ class CoreTests(unittest.TestCase):
     def error(self, path, word, code, **value):
         self.assertEqual(self.post(path, **value), (code, {"error": word}))
 
+    def test_memory_library_and_house_share_the_bound_controller_lock(self):
+        library = MemoryLibrary(self.api.factory)
+        initial_lock = library.lock
+        api = APIv3(self.runtime.registry, library, clock=self.runtime.clock)
+        self.addCleanup(api.close)
+        self.assertIsNot(library.lock, initial_lock)
+        self.assertIs(library.lock, api.lock)
+        self.assertIs(api.house.lock, api.lock)
+        self.assertIsNot(library.serial, api.lock)
+
     def test_exact_status_aliases_and_summaries(self):
         code, status = self.get()
         self.assertEqual(code, 200)

@@ -304,7 +304,10 @@ class MemoryLibrary:
                           layout_overlays={}, light_states={}, builtin_overrides={})
         self._factory = deepcopy(programs)
         self.fail = False
-        self.lock, self.serial = RLock(), Lock()
+        # Serial precedes the bound controller lock; bind replaces only lock.
+        # Distinct creation sites keep lock-order probes from conflating them.
+        self.lock = RLock()
+        self.serial = Lock()
         self.maintenance_enabled = False
         self._runtime = {}
 
