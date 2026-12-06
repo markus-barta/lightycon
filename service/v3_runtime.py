@@ -1560,7 +1560,9 @@ class Runtime:
             self.hue_lights = {entry.config.adapter.light for entry in self.registry
                                if entry.config.adapter.credential_owner in self.hue_jobs}
             self.api = RuntimeAPI(self.registry, self.library, clock=clock, allowed_hosts=allowed_hosts,
-                                  layouts=library_v3.Layouts(), read_guard=self.house_guard)
+                                  layouts=library_v3.Layouts(), read_guard=self.house_guard,
+                                  request_boundary=lambda peer, headers: (
+                                      producer.allowed_peer(peer) and producer.allowed_request(headers)))
             self.adapter_generations = {entry.config.adapter.light: entry.adapter.snapshot().generation
                                         for entry in self.registry}
             self.scheduler = Scheduler(self, workers=workers)

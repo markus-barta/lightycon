@@ -16,6 +16,7 @@ from contextlib import contextmanager, ExitStack
 from copy import copy, deepcopy
 from dataclasses import replace
 from decimal import Decimal
+from email.message import Message
 import ipaddress
 import inspect
 import json
@@ -516,11 +517,15 @@ class _LibraryTransaction:
 
 class APIv3:
     def __init__(self, registry: LightRegistry, library: Library, *, clock, read_guard=None,
-                 layouts: Layouts | None = None, allowed_hosts=("127.0.0.1", "localhost"), id_factory=None):
+                 layouts: Layouts | None = None, allowed_hosts=("127.0.0.1", "localhost"), id_factory=None,
+                 request_boundary=None):
         self.registry, self.library, self.clock = registry, library, clock
         self.layouts = layouts or ControllerLayouts()
         self.factory = deepcopy(getattr(library, "_factory", library.view()["programs"]))
         self.allowed_hosts = frozenset(allowed_hosts)
+        # A trusted producer may supply its existing network/header policy.
+        # Standalone APIs and the fake retain the loopback-only default.
+        self.request_boundary = request_boundary
         self.id_factory = id_factory or (lambda: "mine-" + secrets.token_hex(8))
         self.lock, self.operations = RLock(), OperationLedger()
         self.library_permit = Lock()
@@ -1265,11 +1270,12 @@ class APIv3:
         return False
 
     def _boundary(self, request):
-        try:
-            if not ipaddress.ip_address(request.get("peer", "")).is_loopback:
+        if self.request_boundary is None:
+            try:
+                if not ipaddress.ip_address(request.get("peer", "")).is_loopback:
+                    return False
+            except ValueError:
                 return False
-        except ValueError:
-            return False
         headers = request.get("headers", [])
         if not isinstance(headers, (tuple, list)):
             return False
@@ -1279,6 +1285,11 @@ class APIv3:
                 return False
             key, value = pair
             grouped.setdefault(key.lower(), []).append(value)
+        if self.request_boundary is not None:
+            message = Message()
+            for key, value in headers:
+                message[key] = value
+            return grouped if self.request_boundary(request.get("peer", ""), message) else False
         hosts = grouped.get("host", [])
         return (len(hosts) == 1 and hosts[0].lower() in self.allowed_hosts
                 and grouped.get("origin", []) in ([], ["http://" + hosts[0].lower()])

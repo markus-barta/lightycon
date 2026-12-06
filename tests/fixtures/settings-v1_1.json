@@ -1,0 +1,15 @@
+{
+  "settings": {
+    "program": "forest",
+    "round": 72,
+    "brightness": 47,
+    "offset": 90,
+    "duration": 30,
+    "end": "warm"
+  },
+  "last_end": {
+    "at": 1700000000.123456,
+    "reason": "timer",
+    "look": "warm"
+  }
+}

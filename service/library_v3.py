@@ -41,7 +41,8 @@ STORAGE_KEYS = v2.STORAGE_KEYS | {"light_states", "scene_targets", "layout_overl
 CONNECTION_KEYS = {"mode", "fallback", "house_enabled"}
 LIGHT_KEYS = CONNECTION_KEYS | {"settings", "last_end", "favourites", "chosen"}
 ENTRY_KEYS = v2.ENTRY_KEYS - {"targets"}
-INVALID_STATE = "lightycon: saved state invalid; using safe defaults"
+INVALID_STATE = ("lightycon: saved state invalid; using safe defaults "
+                 "stage=state field=settings.json check=import")
 PERSISTENCE_FAILURE = "lightycon: state persistence failed"
 PERSISTENCE_RECOVERED = "lightycon: state persistence recovered"
 V2_ROLLFORWARD = "lightycon: v2 roll-forward backup preserved"
@@ -387,7 +388,9 @@ class Library:
 
     @staticmethod
     def _last(value):
-        return (value is None or v2.valid_last_end(value) and number(value["at"], 0, TIME_MAX))
+        # Inherited timestamps are finite Unix seconds, not recipe/geometry
+        # numbers. Preserve their precision; wire projection rounds separately.
+        return (value is None or v2.valid_last_end(value) and 0 <= value["at"] <= TIME_MAX)
 
     def _validate(self, state):
         if (not isinstance(state, dict) or state.keys() != STORAGE_KEYS
