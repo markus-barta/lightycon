@@ -238,7 +238,7 @@ def valid_broker_host(host):
 
 
 def log(message):
-    # Call sites use literals only; never interpolate payloads or exceptions.
+    # V2 literals or v3's fixed configuration labels; never payloads/exception text.
     print(message, file=sys.stderr, flush=True)
 
 
@@ -1465,8 +1465,12 @@ def main():
     try:
         serve()
         return 0
-    except Exception:
-        log("farbspiel: startup failed; check service configuration")
+    except Exception as error:
+        v3 = sys.modules.get("service.v3_runtime") if os.environ.get("FARBSPIEL_V3_ENABLED") == "1" else None
+        if v3 is not None and isinstance(error, v3.ConfigurationError):
+            error.log_startup(log)
+        else:
+            log("farbspiel: startup failed; check service configuration")
         return 1
 
 
