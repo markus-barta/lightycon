@@ -51,7 +51,8 @@ its `pendant_recovery_file` as `{}` with mode `0600` in its own service-owned
 `0700` directory, outside `<state>/lights/`. Set both `pendant_topics`; a recovery
 profile is optional. The [v3 example](docs/v3-runtime.example.json) includes this
 setup with the default loopback broker, a direct Sky with an absolute credential
-path (the file may be absent: `needs-secret`), a Canvas selected via HA with ordered
+path (the file may be absent, giving `needs-secret`; its service-owned `0700`
+directory must exist), a Canvas selected via HA with ordered
 `[direct, ha]` routes, and listed-only WLED.
 
 | Variable | Default | Meaning |
@@ -152,7 +153,7 @@ For multiple routes, `routes` replaces the row-level `endpoint`,
 `credential_file` and `ha` fields. Each entry has `route` plus those route-specific
 fields. The only two-route order is direct first, optional HA second. For example,
 a Sky row can declare `routes:[{"route":"direct","endpoint":{"address":
-"192.0.2.20","port":80},"credential_file":"/path/to/runtime/sky-authority"},
+"192.0.2.20","port":4343},"credential_file":"/path/to/runtime/sky-authority"},
 {"route":"ha","endpoint":{"address":"127.0.0.1",
 "port":8123},"ha":{"entities":["light.reference_sky"],"reviewed":true,
 "profile":"reviewed-integration","user":"reference_user"}}]` and `route:"direct"`.
