@@ -348,9 +348,11 @@ producer's listener/Host/network allowlists.
 
 ### One-shot HA route check
 
-Stop v3 first and run as its service user with the existing private config and
-state directory. This command **changes one light**, takes the runtime lock, and
-reuses its HA adapter, transport, budgets and durable recovery journal:
+Stop the service unit containing v3 first. **This pauses all light control,
+the pendant included, so use an announced quiet slot.** Run as its service user
+with the existing private config and state directory. This command **changes
+one light**, takes the runtime lock, and reuses its HA adapter, transport,
+budgets and durable recovery journal:
 
 ```sh
 python3 scripts/ha-route-check.py --config /path/to/private/v3-runtime.json \
@@ -365,16 +367,94 @@ selects another credential name. HA credentials must be service-owned `0400` or
 and state custody requirements apply. A `LoadCredential` directory exists only while
 its unit runs; a stopped v3 unit's credential path cannot be reused.
 
-For production, run this only while v3 is stopped. The shared runtime lock
-stops the check from driving lights while v3 holds it; the pre-check below
+For production, run this only while the whole service unit is stopped. The shared
+runtime lock stops the check from driving lights while v3 holds it; the pre-check below
 protects v3's runtime directory and credential copy before the transient unit
-starts. Keep the production config unchanged, including
-`credential_file: /run/farbspiel-v3/ha-authority`. From a privileged shell,
-substitute the existing v3 unit name for `<v3-unit>`, service user and group,
-protected credential source, executable search path, checkout, production config
-and state paths. This
-reproduces the unit's `RuntimeDirectory=farbspiel-v3` and service-user
-`ExecStartPre` credential copy before executing the check:
+starts. Keep the unit stopped until the transient unit has exited and removed
+its runtime directory; prevent concurrent operator, timer or socket starts.
+The pre-check is not an interlock against a later start. Afterwards, first review
+and record the result (including any restoration failure), then restart the
+original unit with `systemctl start "<v3-unit>"` and confirm
+`systemctl is-active "<v3-unit>"`.
+
+Before the quiet slot, check these **metadata only** on the deployment host as
+root, substituting placeholders. Keep deployment details local; do not dump
+the unit's environment, config or credential contents:
+
+```sh
+systemctl show "<v3-unit>" -p ActiveState -p MainPID \
+  -p DynamicUser -p User -p Group -p UID -p GID \
+  -p StateDirectory -p StateDirectoryMode \
+  -p RuntimeDirectory -p RuntimeDirectoryMode -p RuntimeDirectoryPreserve
+id -u "<service-user>"   # needs nss-systemd for a dynamic user;
+id -g "<service-user>"   # otherwise rely on systemctl show -p UID -p GID
+stat -Lc 'owner=%u:%g mode=%a links=%h type=%F' \
+  "/var/lib/<state-name>" "/var/lib/<state-name>/v3" \
+  /path/to/private /path/to/private/v3-runtime.json
+test -r /path/to/protected/ha-authority && echo credential-source-readable
+```
+
+For `DynamicUser=yes`, record the resolved `User=` name (even if it was
+derived from the unit name), `UID` and `GID` while the service is running;
+the `id` results must agree. These namespace checks assume no additional
+user namespace or alternate root; adapt them to the unit's setup if present.
+An unset UID after stopping is not a fixed account to pass to `--uid`.
+Check ownership in the running service's mount namespace too, using its
+nonzero `MainPID` from above:
+
+```sh
+nsenter --target "<main-pid>" --mount -- stat -Lc 'owner=%u:%g mode=%a links=%h type=%F' \
+  "/var/lib/<state-name>" "/var/lib/<state-name>/v3" \
+  /path/to/private /path/to/private/v3-runtime.json \
+  /run/farbspiel-v3 /run/farbspiel-v3/ha-authority
+nsenter --target "<main-pid>" --mount -- readlink -e \
+  "/var/lib/<state-name>/v3" /path/to/private/v3-runtime.json \
+  "<configured pendant_recovery_file>" "<each configured recovery_directory>"
+```
+
+Every configured private path must already be canonical: `readlink -e` must print
+it unchanged. Under `DynamicUser=yes`, write state paths as
+`/var/lib/private/<state-name>/...`, never through the `/var/lib/<state-name>`
+symlink; lightycon refuses symlinked paths at configuration time.
+
+Verify the following assumptions before choosing either invocation:
+
+- Use a privileged shell and the system service manager on a host supporting
+  these properties. Replace `<v3-unit>` with the **whole light service unit**;
+  replace the checkout, PATH, config, state, account and credential placeholders
+  with the deployment's existing values. The transient unit does not inherit
+  the original unit's environment, mounts, groups or other setup: reproduce any
+  additional required setup before proceeding. `DynamicUser=yes` also implies
+  `ProtectSystem=strict`, `ProtectHome=read-only`, a private temporary directory
+  (`PrivateTmp=`, "disconnected" on current systemd unless set otherwise),
+  `RemoveIPC=yes` and `NoNewPrivileges=yes`. Apart from that private `/tmp` and
+  `/var/tmp`, writes to other persistent paths outside the state and runtime
+  directories fail unless the original unit's `ReadWritePaths=`/`BindPaths=` are
+  reproduced.
+- The unchanged production config is `/path/to/private/v3-runtime.json` in these
+  examples, with `credential_file: /run/farbspiel-v3/ha-authority`. Its file must
+  be service-owned `0600`, single-link, in a service-owned `0700` directory.
+  The existing v3 state and recovery directories must be service-owned `0700`,
+  their private files `0600`, with canonical paths (no symlinks). Check the
+  namespace view against `UID`/`GID`, not just the host view. Do not repair a
+  custody mismatch by weakening permissions or replacing recovery journals.
+- `RuntimeDirectory=farbspiel-v3`, mode `0700`, is exclusively used by this
+  stopped service. The examples assume the default `RuntimeDirectoryPreserve=no`.
+  The check must repeat its service-user `ExecStartPre` copy, `install -m 0600`.
+- Confirm the credential source from the deployment's reviewed wiring. Use
+  `-p LoadCredential=ha-authority:/path/to/protected/ha-authority` for a plaintext
+  source, or replace it with
+  `-p LoadCredentialEncrypted=ha-authority:/path/to/protected/ha-authority.cred`
+  for a systemd-encrypted source. If provisioned in the manager's credential
+  store, use `-p LoadCredential=ha-authority` or
+  `-p LoadCredentialEncrypted=ha-authority` by identifier instead. A transient
+  unit cannot inherit the stopped unit's credential directory. Identifier-only
+  lookup can succeed without delivering a missing credential; the copy must
+  fail closed before the check. Never put credential values in arguments.
+
+**Fixed account variant:** use this only when the unit has a statically
+provisioned service user and group. Substitute both `lightycon` account names;
+the config and state must already belong to that fixed uid:
 
 ```sh
 sh -c '
@@ -396,14 +476,74 @@ sh -c '
 '
 ```
 
-The outer `sh -c` keeps refusal exits inside a child shell, including when pasted
-into fish or an interactive shell. It requires an existing unit in `inactive`
+**DynamicUser variant:** use `DynamicUser=yes` and the **same `User=` name**
+as the original unit, not the transient unit's name or a remembered numeric uid.
+This assumes no statically provisioned account of that name: systemd would use
+it even with `DynamicUser=yes`. Systemd's manager shares a dynamic user
+allocation by name. Once the service
+stops, that allocation can be released: the allocator tries a managed state
+directory's owner, then a name-derived candidate, then another free uid. The
+same name therefore does **not guarantee the same numeric uid across stops**.
+See the [systemd dynamic-user allocator](https://github.com/systemd/systemd/blob/v262/src/core/dynamic-user.c).
+
+Pass the **same `StateDirectory=` name** as the original unit (the parent of
+the `v3` subdirectory), and its existing `StateDirectoryMode=`. Systemd reuses
+matching ownership or recursively adjusts it when the managed directory's
+owner changes; if its top-level ownership already matches, it leaves children
+alone. With id-mapped mounts, the host may instead show `nobody`, while the
+service namespace sees the allocated uid. `StateDirectory=` provides that
+mapping and writable access; guessing a numeric uid or just allowing writes
+to the host path does not. State persists when the transient unit stops.
+See [systemd managed directories](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RuntimeDirectory=).
+
+This example assumes one `StateDirectory=<state-name>`, v3 state at
+`/var/lib/<state-name>/v3`, and an unset `Group=` (or the same name as `User=`).
+If the unit sets a different group, reproduce it with `-p Group=...` too.
+The production config and any other uid-owned inputs must be **inside that
+managed tree**, or staged by the same service-user setup on every invocation;
+an external file owned by the previous dynamic uid will not be fixed by
+`StateDirectory=`. Substitute the actual unchanged production config path below.
+Systemd normally exposes `/var/lib/<state-name>` as a symlink into
+`/var/lib/private`; this alias can remain a symlink inside the service namespace.
+The checker refuses symlinked paths, so the script below resolves the existing
+`$STATE_DIRECTORY/v3` there with `cd -P` and `pwd -P` before invoking it.
+The preflight's `readlink -e` must also confirm that the unchanged production
+config path is already canonical. See [systemd's private-directory setup](https://github.com/systemd/systemd/blob/v262/src/core/exec-invoke.c).
+
+```sh
+sh -c '
+  systemctl cat "<v3-unit>" >/dev/null || exit 2
+  case "$(systemctl is-active "<v3-unit>")" in
+    inactive|failed) ;;
+    *) echo "stop v3 first" >&2; exit 2 ;;
+  esac
+  systemd-run --unit=lightycon-ha-route-check --collect \
+    -p DynamicUser=yes -p "User=<service-user>" \
+    -p "StateDirectory=<state-name>" -p "StateDirectoryMode=<state-mode>" \
+    -p LoadCredential=ha-authority:/path/to/protected/ha-authority \
+    -p RuntimeDirectory=farbspiel-v3 -p RuntimeDirectoryMode=0700 \
+    -p Environment=PATH=/run/current-system/sw/bin:/usr/bin:/bin \
+    -p TimeoutStopSec=8min --pipe --wait /bin/sh -eu -c "$1"
+' lightycon-ha-route-check '
+  state_directory=$(cd -P "$STATE_DIRECTORY/v3" && pwd -P)
+  install -m 0600 "$CREDENTIALS_DIRECTORY/ha-authority" "$RUNTIME_DIRECTORY/ha-authority"
+  exec python3 /opt/lightycon/scripts/ha-route-check.py \
+    --config /path/to/private/v3-runtime.json \
+    --state-directory "$state_directory" --light reference-light --hold 3
+'
+```
+
+Both outer `sh -c` wrappers keep refusal exits inside a child shell, including
+when pasted into fish or an interactive shell. Each requires an existing unit in `inactive`
 or `failed` state; active, transitional and unknown states stop before
-`systemd-run`. Its final argument supplies the service-user credential-copy script.
+`systemd-run` can change state ownership, create runtime storage or copy credentials.
+The final argument supplies the service-user credential-copy script. The inner
+`sh -eu` runs both the copy and the checker as the selected fixed or dynamic
+user; a failed copy prevents the checker from starting.
 
 On filesystems with ACLs, systemd may deliver a root-owned credential readable
 by the service uid through an ACL. Both custody checks deliberately refuse that
-inode. The command above copies it **as the service user** into its own `0700`
+inode. Both commands copy it **as the service user** into its own `0700`
 runtime directory at `/run/farbspiel-v3`, producing a service-owned `0600`,
 single-link `ha-authority` file at the production config's existing path. It does
 not change the source's owner or permissions. Systemd removes the copied file

@@ -16,7 +16,9 @@ from pathlib import Path
 import re
 import signal
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -1005,75 +1007,145 @@ class RouteCheckTests(unittest.TestCase):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
         section = readme.split("### One-shot HA route check", 1)[1].split("## Test", 1)[0]
         commands = re.findall(r"```sh\n(.*?)```", section, re.S)
-        command = next((c for c in commands if "systemd-run" in c), "")
-        self.assertTrue(command, "missing production systemd-run invocation")
-        operator_argv = shlex.split(command)
-        self.assertEqual(operator_argv[:2], ["sh", "-c"])
-        operator_script = operator_argv[2]
-        guard = 'systemctl cat "<v3-unit>" >/dev/null || exit 2'
-        self.assertIn(guard, operator_script)
-        self.assertLess(operator_script.index(guard), operator_script.index("systemd-run"))
-        with tempfile.TemporaryDirectory() as temporary:
-            runner = Path(temporary) / "systemd-run"
-            runner.write_text("#!/bin/sh\necho check-started\n")
-            runner.chmod(0o700)
-            systemctl = Path(temporary) / "systemctl"
-            systemctl.write_text('#!/bin/sh\ncase "$1" in\n'
-                                 'cat) [ "$TEST_UNIT_EXISTS" = 1 ] || { echo "unknown unit" >&2; exit 1; } ;;\n'
-                                 'is-active) echo "$TEST_V3_STATE"; [ "$TEST_V3_STATE" = active ] ;;\n'
-                                 '*) exit 99 ;;\nesac\n')
-            systemctl.chmod(0o700)
-            for state, exists in (("active", True), ("inactive", True), ("failed", True),
-                                  ("activating", True), ("deactivating", True), ("reloading", True),
-                                  ("unknown", True), ("", True), ("inactive", False)):
-                with self.subTest(state=state, exists=exists):
-                    allowed = exists and state in ("inactive", "failed")
-                    result = subprocess.run(["/bin/sh", "-c", command +
-                                             '\nprobe_status=$?\necho operator-shell-alive:$probe_status\n'],
-                                            env={"PATH": temporary + os.pathsep + os.defpath,
-                                                 "TEST_V3_STATE": state, "TEST_UNIT_EXISTS": "1" if exists else "0"},
-                                            capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.strip(), "check-started\noperator-shell-alive:0" if allowed
-                                     else "operator-shell-alive:2")
-                    self.assertEqual(result.stderr.strip(), "" if allowed else
-                                     "stop v3 first" if exists else "unknown unit")
-        argv = shlex.split(("systemd-run " + operator_script.split("systemd-run ", 1)[1]).replace("\\\n", ""))
-        self.assertIn("--uid=lightycon", argv)
-        self.assertIn("--gid=lightycon", argv)
-        self.assertIn("--collect", argv)
-        self.assertIn("LoadCredential=ha-authority:/path/to/protected/ha-authority", argv)
-        self.assertIn("--pipe", argv)
-        self.assertIn("--wait", argv)
-        self.assertIn("RuntimeDirectoryMode=0700", argv)
-        self.assertIn("RuntimeDirectory=farbspiel-v3", argv)
-        self.assertIn("/run/farbspiel-v3/ha-authority", section)
-        self.assertIn("runtime lock", section)
-        self.assertIn("only while", section)
-        self.assertIn("root-owned", section)
-        with self.fixture() as f:
-            target = f[0].root / "credential-copy"
-            target.mkdir(mode=0o700)
-            delivered = f[4].token_file.parent / "ha-authority"
-            delivered.write_bytes(f[4].token_file.read_bytes())
-            delivered.chmod(0o400)
-            self.assertEqual(argv[argv.index("-c") + 1], "$1")
-            script = operator_argv[4]
-            self.assertIn('install -m 0600 "$CREDENTIALS_DIRECTORY/ha-authority" "$RUNTIME_DIRECTORY/ha-authority"', script)
-            copy_part = script.split("exec python3", 1)[0]
-            self.assertNotEqual(copy_part, script)
-            result = subprocess.run(["/bin/sh", "-eu", "-c", copy_part],
-                env={"PATH": os.defpath, "CREDENTIALS_DIRECTORY": str(f[4].token_file.parent),
-                     "RUNTIME_DIRECTORY": str(target)}, capture_output=True)
-            self.assertEqual(result.returncode, 0)
-            copied = target / "ha-authority"
-            check.v3.PrivateFile(copied).check(readonly=True)
-            self.assertEqual(copied.stat().st_mode & 0o777, 0o600)
-            transport = ha.HAHTTPTransport(token_file=copied, socket_factory=f[4].connect)
-            self.assertEqual(transport.http("GET", "/api/", None, 3).status, 200)
-            f[1]["credential_file"] = str(copied)
-            output, code = self.run_check(f)
-            self.assertEqual((output["verdict"], code), ("passed", 0), output)
+        commands = [c for c in commands if "systemd-run" in c]
+        self.assertEqual(len(commands), 2, "document both fixed and dynamic accounts")
+        self.assertEqual(sum("DynamicUser=yes" in c for c in commands), 1)
+        for required in ("runtime lock", "only while", "root-owned", "announced quiet slot",
+                         "pauses all light control", "pendant included", "-p UID", "-p GID",
+                         "nsenter --target", "LoadCredentialEncrypted=ha-authority",
+                         "same numeric uid across stops", "id-mapped mounts"):
+            self.assertIn(required, section)
+
+        for command in commands:
+            dynamic = "DynamicUser=yes" in command
+            user = "<service-user>" if dynamic else "lightycon"
+            identity = f"{user}:{'yes' if dynamic else 'no'}"
+            operator_argv = shlex.split(command)
+            self.assertEqual(operator_argv[:2], ["sh", "-c"])
+            operator_script = operator_argv[2]
+            guard = 'systemctl cat "<v3-unit>" >/dev/null || exit 2'
+            self.assertIn(guard, operator_script)
+            self.assertLess(operator_script.index(guard), operator_script.index("systemctl is-active"))
+            self.assertLess(operator_script.index("systemctl is-active"), operator_script.index("systemd-run"))
+            with self.subTest(dynamic=dynamic), self.fixture() as f:
+                # Fakes model the service-user boundary; never invoke systemd or switch uid.
+                binaries = f[0].root / "bin"
+                binaries.mkdir()
+                managed = f[0].root / "managed-state"
+                managed.mkdir(mode=0o700)
+                (managed / "v3").mkdir(mode=0o700)
+                state_alias = f[0].root / "state-alias"
+                state_alias.symlink_to(managed, target_is_directory=True)
+                def stub(name, script):
+                    path = binaries / name
+                    path.write_text(script)
+                    path.chmod(0o700)
+                stub("systemctl", '#!/bin/sh\n'
+                     'echo "systemctl:$1" >> "$STUB_TRACE"\n'
+                     '[ "$2" = "<v3-unit>" ] || exit 99\ncase "$1" in\n'
+                     'cat) [ "$TEST_UNIT_EXISTS" = 1 ] || { echo "unknown unit" >&2; exit 1; } ;;\n'
+                     'is-active) echo "$TEST_V3_STATE"; [ "$TEST_V3_STATE" = active ] ;;\n'
+                     '*) exit 99 ;;\nesac\n')
+                stub("systemd-run", f"#!{sys.executable}\n" + '''import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+properties = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "-p")
+user = properties.get("User", next((a.split("=", 1)[1] for a in args if a.startswith("--uid=")), "root"))
+dynamic = properties.get("DynamicUser", "no")
+with open(os.environ["STUB_TRACE"], "a") as trace:
+    trace.write(f"systemd-run:{user}:{dynamic}\\n")
+Path(os.environ["STUB_RUNNER_ARGS"]).write_text(json.dumps(args))
+service_env = dict(os.environ, STUB_SERVICE_USER=user, STUB_DYNAMIC_USER=dynamic,
+                   CREDENTIALS_DIRECTORY=os.environ["STUB_CREDENTIALS"],
+                   STATE_DIRECTORY=os.environ["STUB_STATE"],
+                   RUNTIME_DIRECTORY=os.environ["STUB_RUNTIME"])
+sys.exit(subprocess.run(args[args.index("/bin/sh"):], env=service_env).returncode)
+''')
+                real_install = shutil.which("install", path=os.defpath)
+                self.assertIsNotNone(real_install)
+                stub("install", '#!/bin/sh\nset -eu\n'
+                     '[ "$STUB_SERVICE_USER:$STUB_DYNAMIC_USER" = "$STUB_EXPECTED_IDENTITY" ] || exit 98\n'
+                     '[ "$#" = 4 ] && [ "$1:$2" = "-m:0600" ] && '
+                     '[ "$3" = "$CREDENTIALS_DIRECTORY/ha-authority" ] && '
+                     '[ "$4" = "$RUNTIME_DIRECTORY/ha-authority" ] || exit 97\n'
+                     'echo "install:$STUB_SERVICE_USER:$STUB_DYNAMIC_USER" >> "$STUB_TRACE"\n'
+                     f'exec {shlex.quote(real_install)} "$@"\n')
+                stub("python3", f"#!{sys.executable}\n" + '''import json, os, sys
+from pathlib import Path
+identity = os.environ["STUB_SERVICE_USER"] + ":" + os.environ["STUB_DYNAMIC_USER"]
+assert identity == os.environ["STUB_EXPECTED_IDENTITY"]
+with open(os.environ["STUB_TRACE"], "a") as trace:
+    trace.write("check:" + identity + "\\n")
+Path(os.environ["STUB_CHECK_ARGS"]).write_text(json.dumps(sys.argv[1:]))
+print("check-started")
+''')
+                delivered = f[4].token_file.parent / "ha-authority"
+                delivered.write_bytes(f[4].token_file.read_bytes())
+                delivered.chmod(0o400)
+                cases = [(state, True, True) for state in
+                         ("active", "inactive", "failed", "activating", "deactivating",
+                          "reloading", "unknown", "")]
+                cases += [("inactive", False, True), ("inactive", True, False)]
+                for number, (state, exists, credential_exists) in enumerate(cases):
+                    with self.subTest(state=state, exists=exists, credential_exists=credential_exists):
+                        target = f[0].root / f"copy-{number}"
+                        target.mkdir(mode=0o700)
+                        trace, runner_args, check_args = [target / n for n in ("trace", "runner-args", "check-args")]
+                        allowed = exists and state in ("inactive", "failed")
+                        result = subprocess.run(["/bin/sh", "-c", command +
+                                                 '\nprobe_status=$?\necho operator-shell-alive:$probe_status\n'],
+                            env={"PATH": str(binaries) + os.pathsep + os.defpath,
+                                 "TEST_V3_STATE": state, "TEST_UNIT_EXISTS": "1" if exists else "0",
+                                 "STUB_TRACE": str(trace), "STUB_RUNNER_ARGS": str(runner_args),
+                                 "STUB_CHECK_ARGS": str(check_args), "STUB_EXPECTED_IDENTITY": identity,
+                                 "STUB_CREDENTIALS": str(delivered.parent if credential_exists else target),
+                                 "STUB_STATE": str(state_alias),
+                                 "STUB_RUNTIME": str(target)}, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        events = ["systemctl:cat"] + (["systemctl:is-active"] if exists else [])
+                        if allowed:
+                            events += [f"systemd-run:{identity}", f"install:{identity}"]
+                        if allowed and credential_exists:
+                            events += [f"check:{identity}"]
+                            self.assertEqual(result.stdout.strip(), "check-started\noperator-shell-alive:0")
+                            self.assertEqual(result.stderr, "")
+                            argv = json.loads(runner_args.read_text())
+                            for required in ("--collect", "--pipe", "--wait", "RuntimeDirectoryMode=0700",
+                                             "RuntimeDirectory=farbspiel-v3", "TimeoutStopSec=8min",
+                                             "LoadCredential=ha-authority:/path/to/protected/ha-authority",
+                                             "Environment=PATH=/run/current-system/sw/bin:/usr/bin:/bin"):
+                                self.assertIn(required, argv)
+                            if dynamic:
+                                for required in ("DynamicUser=yes", "User=<service-user>",
+                                                 "StateDirectory=<state-name>", "StateDirectoryMode=<state-mode>"):
+                                    self.assertIn(required, argv)
+                                self.assertFalse(any(a.startswith(("--uid=", "--gid=")) for a in argv))
+                            else:
+                                self.assertIn("--uid=lightycon", argv)
+                                self.assertIn("--gid=lightycon", argv)
+                            self.assertEqual(argv[argv.index("/bin/sh") + 1:], ["-eu", "-c", operator_argv[4]])
+                            state_path = str(managed / "v3") if dynamic else "/path/to/private/v3-state"
+                            self.assertEqual(json.loads(check_args.read_text()), [
+                                "/opt/lightycon/scripts/ha-route-check.py", "--config", "/path/to/private/v3-runtime.json",
+                                "--state-directory", state_path, "--light", "reference-light", "--hold", "3"])
+                            copied = target / "ha-authority"
+                            check.v3.PrivateFile(copied).check(readonly=True)
+                            self.assertEqual(copied.stat().st_mode & 0o777, 0o600)
+                            transport = ha.HAHTTPTransport(token_file=copied, socket_factory=f[4].connect)
+                            self.assertEqual(transport.http("GET", "/api/", None, 3).status, 200)
+                            f[1]["credential_file"] = str(copied)
+                        elif allowed:
+                            self.assertRegex(result.stdout.strip(), r"^operator-shell-alive:[1-9][0-9]*$")
+                            self.assertFalse(check_args.exists())
+                            self.assertFalse((target / "ha-authority").exists())
+                        else:
+                            self.assertEqual(result.stdout.strip(), "operator-shell-alive:2")
+                            self.assertEqual(result.stderr.strip(), "stop v3 first" if exists else "unknown unit")
+                            self.assertFalse(runner_args.exists())
+                            self.assertFalse((target / "ha-authority").exists())
+                        self.assertEqual(trace.read_text().splitlines(), events)
+                output, code = self.run_check(f)
+                self.assertEqual((output["verdict"], code), ("passed", 0), output)
 
     def test_readme_explains_initially_off_and_worst_case_changed_time(self):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
