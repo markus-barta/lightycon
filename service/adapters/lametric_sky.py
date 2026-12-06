@@ -1084,6 +1084,7 @@ class LaMetricSkyAdapter(Adapter):
         self._budget = budget or SkyBudget(clock)
         self._is_current, self._cancel, self._warn = is_current, cancel, warn
         self._end_foreign, self._recovery_log = end_foreign, recovery_log
+        self._on_foreign = None
         self._lock = threading.RLock()
         self._recovery_lock = threading.RLock()
         self._operation = _Operation()
@@ -1142,6 +1143,10 @@ class LaMetricSkyAdapter(Adapter):
 
     def __repr__(self):
         return "<LaMetricSkyAdapter>"
+
+    def set_on_foreign(self, callback):
+        with self._lock:
+            self._on_foreign = callback
 
     def observe(self):
         with self._lock:
@@ -1432,6 +1437,7 @@ class LaMetricSkyAdapter(Adapter):
             self._ordinal += 1
             self._pending_ordinal = self._ordinal
             self._obs = replace(self._obs, ambiguous=True)
+            generation = self._generation
             self._generation += 1
             self._frame = self._session = self._owned_display = None
             if running:
@@ -1459,7 +1465,10 @@ class LaMetricSkyAdapter(Adapter):
         finally:
             self._operation.notify(self._cancel)
             if running:
-                self._operation.notify(self._end_foreign, last_end)
+                if self._on_foreign is not None:
+                    self._operation.notify(self._on_foreign, generation)
+                else:
+                    self._operation.notify(self._end_foreign, last_end)
         self._warning("suspected-late-write")
         self._operation.notify(self._recovery_log, dict(entry))
 
@@ -1780,11 +1789,11 @@ class LaMetricSkyAdapter(Adapter):
         finally:
             self._operation.release()
 
-    def _refresh(self, surface):
+    def _refresh(self, surface, *, pairing=False):
         generation = self._generation
         started = self.clock()
         self.observation_skipped = False
-        if surface in self._last_attempt and started.mono - self._last_attempt[surface] < 5:
+        if not pairing and surface in self._last_attempt and started.mono - self._last_attempt[surface] < 5:
             self.observation_skipped = True
             raise AdapterError("deadline-exceeded")
         self._last_attempt[surface] = started.mono
@@ -1912,6 +1921,7 @@ class LaMetricSkyAdapter(Adapter):
             if lost:
                 self._session = None
         if new_foreign or lost or diverged or changed_off:
+            generation = self._generation
             self._stop_local()
             with self._lock:
                 running = self._run_active
@@ -1920,7 +1930,10 @@ class LaMetricSkyAdapter(Adapter):
                     self.last_end = {"reason": "foreign", "look": "none"}
                     last_end = deepcopy(self.last_end)
             if running:
-                self._operation.notify(self._end_foreign, last_end)
+                if self._on_foreign is not None:
+                    self._operation.notify(self._on_foreign, generation)
+                else:
+                    self._operation.notify(self._end_foreign, last_end)
             if diverged:
                 # This is an observed owner change, not an uncertain command
                 # or a disk failure. Retain ownership until an ordinary guarded
@@ -2342,7 +2355,15 @@ class LaMetricSkyAdapter(Adapter):
         self._listed()
         if self.pairing_status():
             return PairingReply(200, True)
-        raise AdapterError("needs-secret")
+        # A privately provisioned file may appear after startup. Validate it
+        # through the ordinary passive health path, within this receipt budget.
+        if not self._operation.acquire(blocking=False):
+            raise AdapterError("deadline-exceeded")
+        try:
+            self._refresh("health", pairing=True)
+            return PairingReply(200, True)
+        finally:
+            self._operation.release()
 
     def pairing_status(self):
         return self.observe().direct_paired
@@ -2394,29 +2415,35 @@ class _RuntimeBinding(PrivateState):
 
 
 def build_runtime_adapter(row):
-    """Private optional-module seam: RuntimeLight.public/endpoint/credential/options.
+    """Private optional-module seam: runtime ConstructionContext or legacy row.
 
-    options.state_directory is an explicit pre-created 0700 per-output directory;
-    row.end_foreign is the runtime's deferred foreign-end callback. The runtime
-    lane must admit those fields before activation. Optional reset_pin
-    preserves the owner-operated one-shot re-pair latch. The credential object
-    supplies only .path; material is loaded by OwnerKeyFile at guarded I/O time.
+    ConstructionContext reserves the runtime's binding-checked 0700 per-output
+    directory and supplies its clock/foreign callback. A legacy private row
+    supplies options.state_directory and row.end_foreign explicitly; optional
+    reset_pin preserves its owner-operated one-shot re-pair latch. The credential
+    object supplies only .path; OwnerKeyFile loads material at guarded I/O time.
     Sky binds one MAC/canvas, with no Hue bridge/entertainment-area semantics.
     Construction does no network I/O; no inline authority or implicit state path.
     """
     descriptor = None
     try:
-        config, options = row.public.adapter, row.options
+        construction = row if hasattr(row, "row") else None
+        if construction is not None:
+            row = construction.row
+        config = row.public.adapter
         if config.listed_only:
             raise AdapterError("listed-only")
         if config.adapter != "lametric-sky" or config.mode != "direct":
             raise AdapterError("ha-unbound")
         row.public.validate()
+        options = dict(state_directory=str(construction.directory())) if construction else row.options
+        runtime_clock = construction.clock if construction else system_clock
         if (not isinstance(options, dict) or not {"state_directory"} <= options.keys()
                 or not options.keys() <= {"state_directory", "reset_pin"}
                 or type(options.get("reset_pin", False)) is not bool):
             raise AdapterError("bad-request")
-        end_foreign = getattr(row, "end_foreign", None)
+        end_foreign = ((lambda last_end: construction.on_foreign()) if construction
+                       else getattr(row, "end_foreign", None))
         if not callable(end_foreign):
             raise AdapterError("bad-request")
         directory = os.fspath(options["state_directory"])
@@ -2443,7 +2470,7 @@ def build_runtime_adapter(row):
         _RuntimeBinding(directory, binding)
         adapter = LaMetricSkyAdapter(config, key_file=credential, state_directory=directory,
                                     transport=transport, end_foreign=end_foreign,
-                                    reset_pin=options.get("reset_pin", False))
+                                    reset_pin=options.get("reset_pin", False), clock=runtime_clock)
         adapter._binding, adapter._runtime_lock = binding, descriptor
         return adapter
     except AdapterError:
