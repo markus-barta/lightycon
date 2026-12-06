@@ -9,8 +9,8 @@ const code = source.slice(source.indexOf("        function validStatus("), sourc
 const presentation = source.slice(source.indexOf("        const LOOK ="), source.indexOf("        const ROUND_MIN"))
   + source.slice(source.indexOf("        function options("), source.indexOf('        options($("offs")'))
   + source.slice(source.indexOf('        options($("endl")'), source.indexOf('        options($("plays")'));
-const endStatus = source.slice(source.indexOf('            say(\n              "st2",\n              status.ends_at'),
-  source.indexOf('          } else {\n            say("st1", "Kein Farbspiel");'));
+const endStart = source.indexOf('            say(\n              "st2",\n              status.ends_at');
+const endStatus = source.slice(endStart, source.indexOf('          } else {', endStart));
 
 class Element {
   constructor(tag) {
@@ -83,8 +83,50 @@ const name = () => $("favourite-fields").children[0].children[1].children[0];
 const choose = slot => $("favourite-fields").querySelectorAll("button[data-slot]")[slot-1].onclick();
 const enabled = () => { assert.equal($("scene-save").disabled,false); assert.equal(submit.disabled,false); };
 const locked = () => { assert.equal($("scene-save").disabled,true); assert.equal(submit.disabled,true); };
+const lockMessage = "Der Stand wurde geändert. Entwürfe prüfen oder Stand übernehmen.";
+const editScene = () => {
+  $("scene-name").value="Ungespeicherte Szene"; $("scene-tempo").value=75; $("scene-bri").value=42;
+  $("scene-transition").value=20; $("scene-plays").value="pingpong"; $("scene-direction").value="reverse";
+  const stop = $("scene-stops").children[0];
+  stop.children[0].children[0].value="ct"; stop.children[1].children[0].value=2500;
+  stop.children[4].children[0].value=.01;
+  return T.readScene();
+};
 
 (async () => {
+  // Independent regressions can also run against the pre-fix page, without
+  // unrelated copy or Kelvin assertions masking the behaviour under test.
+  const regression = process.argv[3];
+  if (regression === "foreign-lock") {
+    T.renderLibrary(); enabled();
+    await choose(2); enabled();
+    assert.equal($("library-message").textContent,"Gespeichert.");
+    name().value="Ungespeichert"; $("scene-name").value="Lokal";
+    status=fixture.foreign; T.renderLibrary(); locked();
+    assert.equal($("library-message").textContent,lockMessage,"foreign lock replaces saved notice");
+    T.renderLibrary(); locked();
+    assert.equal($("library-message").textContent,lockMessage);
+    assert.equal(name().value,"Ungespeichert"); assert.equal($("scene-name").value,"Lokal");
+    assert.equal(index,1);
+    console.log(JSON.stringify({regression,requests:index})); return;
+  }
+  if (regression === "visibility-draft") {
+    status=fixture.steps[6].reply; index=7;
+    T.renderLibrary(); T.openScene("rainbow");
+    name().value="Ungespeichert";
+    const unsavedScene=editScene(), stops=$("scene-stops").children.slice();
+    for (const label of ["Wieder anzeigen","Ausblenden"]) {
+      await $("scene-hide").onclick(); enabled();
+      assert.equal($("scene-hide").textContent,label);
+      assert.deepEqual(T.readScene(),unsavedScene,"hide/restore preserves the whole scene draft");
+      stops.forEach((stop,i) => assert.equal($("scene-stops").children[i],stop));
+      assert.equal(name().value,"Ungespeichert");
+      assert.equal(editorRevision,status.library_revision); assert.equal(favouriteRevision,status.library_revision);
+    }
+    assert.equal(index,9);
+    console.log(JSON.stringify({regression,requests:index-7})); return;
+  }
+  assert.equal(regression,undefined);
   T.renderLibrary(); enabled();
   const whiteFavourites = [...$("favourite-fields").children].slice(0,5).map(row => [
     row.children[1].children[0].value, row.children[2].children[1].children[0].value
@@ -112,12 +154,7 @@ const locked = () => { assert.equal($("scene-save").disabled,true); assert.equal
   T.openScene("rainbow"); $("scene-name").value="Regen"; name().value="Ungespeichert";
   await $("scene-form").onsubmit(event); enabled();
   await $("scene-reset").onclick(); enabled(); assert.equal($("scene-name").value,"Regenbogen");
-  $("scene-name").value="Ungespeicherte Szene"; $("scene-tempo").value=75; $("scene-bri").value=42;
-  $("scene-transition").value=20; $("scene-plays").value="pingpong"; $("scene-direction").value="reverse";
-  const stop = $("scene-stops").children[0];
-  stop.children[0].children[0].value="ct"; stop.children[1].children[0].value=2500;
-  stop.children[4].children[0].value=.01;
-  const unsavedScene = T.readScene();
+  const unsavedScene = editScene();
   assert.equal(unsavedScene.colours[0].ct,400); assert.equal(unsavedScene.colours[0].position,.01);
   await $("scene-hide").onclick(); enabled(); assert.equal($("scene-hide").textContent,"Wieder anzeigen");
   assert.deepEqual(T.readScene(),unsavedScene); assert.equal(editorRevision,status.library_revision);
@@ -129,7 +166,6 @@ const locked = () => { assert.equal($("scene-save").disabled,true); assert.equal
   // Foreign revisions keep both drafts locked, even after another own choice.
   assert.equal($("library-message").textContent,"Gespeichert.");
   $("scene-name").value="Lokal"; status=fixture.foreign; T.renderLibrary(); locked();
-  const lockMessage="Der Stand wurde geändert. Entwürfe prüfen oder Stand übernehmen.";
   assert.equal($("library-message").textContent,lockMessage);
   T.renderLibrary(); assert.equal($("library-message").textContent,lockMessage);
   await choose(4); locked();
@@ -159,9 +195,9 @@ const locked = () => { assert.equal($("scene-save").disabled,true); assert.equal
   assert.equal(T.validSceneDraft(still),true);
   assert.equal(T.validSceneDraft({...still,colours:[{ct:270,position:0},{ct:370}]}),false);
   // Run the real end-look options and running-status copy with the page driver.
-  assert.equal($("endl").children[0].children[1].textContent,"Lieblingsfarbe");
+  assert.equal($("endl").children[0].children[1].textContent,"Lieblingsfarben");
   status={...fixture.base,ends_at:123,settings:{...fixture.base.settings,end:"default"}};
-  T.renderEnd(); assert.equal($("st2").textContent,"Endet um 123 mit Lieblingsfarbe");
+  T.renderEnd(); assert.equal($("st2").textContent,"Endet um 123 mit Lieblingsfarben");
   status.settings.end="off";
   T.renderEnd(); assert.equal($("st2").textContent,"Endet um 123 mit Aus");
   status.ends_at=null; status.started_at=100;
