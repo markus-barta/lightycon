@@ -425,8 +425,10 @@ Verify the following assumptions before choosing either invocation:
   with the deployment's existing values. The transient unit does not inherit
   the original unit's environment, mounts, groups or other setup: reproduce any
   additional required setup before proceeding. `DynamicUser=yes` also implies
-  `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=yes`,
-  `RemoveIPC=yes` and `NoNewPrivileges=yes`; writes outside the state and runtime
+  `ProtectSystem=strict`, `ProtectHome=read-only`, a private temporary directory
+  (`PrivateTmp=`, "disconnected" on current systemd unless set otherwise),
+  `RemoveIPC=yes` and `NoNewPrivileges=yes`. Apart from that private `/tmp` and
+  `/var/tmp`, writes to other persistent paths outside the state and runtime
   directories fail unless the original unit's `ReadWritePaths=`/`BindPaths=` are
   reproduced.
 - The unchanged production config is `/path/to/private/v3-runtime.json` in these
