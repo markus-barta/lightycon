@@ -50,6 +50,27 @@ class IntegrationTests(fixture.Base):
         value.setdefault("expect", self.library.view()["library_revision"])
         return handle_request(self.api, boundary.request(path, dict(contract_version=3, **value), counter=self.counter))
 
+    def test_stop_then_library_write_with_high_precision_wall(self):
+        stopped_at = 1700000000.123456
+        self.fake.clock.wall = stopped_at
+        # Playback routes do not take the library helper's expect field.
+        for path, value in (("/api/start", {}), ("/api/stop", dict(look="off"))):
+            self.counter += 1
+            code, result = handle_request(self.api, boundary.request(path,
+                dict(contract_version=3, light="strip", **value), counter=self.counter))
+            self.assertEqual(code, 200, result)
+        code, result = self.post("/api/scenes/create", scene=fixture.inherited.still_scene())
+        self.assertEqual(code, 201, result)
+        expected = dict(at=stopped_at, reason="user", look="off")
+        self.assertEqual(self.disk()["light_states"]["strip"]["last_end"], expected)
+        self.restart()
+        self.assertFalse(self.library.invalid)
+        self.assertEqual(self.library.runtime()["strip"]["last_end"], expected)
+        playback = next(light["playback"] for light in self.get()[1]["lights"] if light["id"] == "strip")
+        self.assertEqual(playback["last_end"], dict(expected, at=round(stopped_at, 4)))
+        self.assertFalse(playback["running"])
+        self.assertTrue(any(scene["id"] == result["id"] for scene in self.get()[1]["programs"]))
+
     def test_scenes_targets_and_overlay_survive_fresh_controller_and_library(self):
         code, result = self.post("/api/scenes/create", scene=fixture.inherited.still_scene())
         self.assertEqual(code, 201)

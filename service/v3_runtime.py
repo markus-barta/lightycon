@@ -1506,7 +1506,11 @@ class PendantForeign:
 class Runtime:
     @_configuration("runtime-build", light="-", field="runtime")
     def __init__(self, config, *, producer, library_factory=None, clock=clock,
-                 allowed_hosts=("127.0.0.1", "localhost"), workers=4):
+                 allowed_hosts=None, workers=4):
+        # Production requests use the producer's boundary. An explicit host
+        # policy must agree with it; omission inherits that single authority.
+        allowed_hosts = frozenset(producer.ALLOWED_HOSTS if allowed_hosts is None else allowed_hosts)
+        _need(allowed_hosts == producer.ALLOWED_HOSTS, check="host-policy", field="allowed_hosts")
         self.config, self.producer, self.clock = config, producer, clock
         self.resources, self.adapters, self.ha_budget, self.events = [], [], None, SimpleQueue()
         self.connections = SharedConnections()

@@ -37,8 +37,10 @@ and `layout_overlays`, with `storage_version:3` and an independent 2 MiB limit.
 V1/v2 imports retain their 128 KiB read ceiling and perform no startup write.
 Unversioned v1.1 `{settings,last_end}` snapshots use the agreed v2 conversion,
 including `warm` to `default`, and retain the original finite timestamp precision.
-The recipe/geometry four-decimal rule does not apply to stored timestamps;
-public timestamp projection retains its existing rounding. Import failures log
+Stored timestamps keep their inherited precision; the recipe/geometry
+four-decimal rule does not apply. V3's own stop timestamps are also stored at
+full precision. Public output still applies the Time type's nearest-even
+rounding to at most four fractional digits. Import failures log
 only fixed labels: `stage=state field=settings.json check=import`.
 Startup sweeps only private, service-owned regular crash temporaries with the
 exact v2/v3 writer name patterns. It removes the temporary hardlink left by a
@@ -69,6 +71,9 @@ failure streak. Explicit library writes still attempt once. `close()` stops
 maintenance and attempts a final committed settings/end save or repair, bypassing
 backoff, within a shared two-second budget. Native blocked I/O may outlive that
 budget on its daemon writer; shutdown does not promise durability in that case.
+
+Release note: a v3 build from before `f881d03` is not a rollback target for this
+storage: its four-decimal timestamp validator can reject these snapshots.
 
 ### V2 rollback and roll-forward
 
@@ -124,6 +129,12 @@ German page and default fake expose the full v2 library. The frozen v1.1 fake
 remains separate. Local integration does not authorize a producer rollout.
 
 ## Controller boundary
+
+The production `Runtime` uses the producer's `ALLOWED_HOSTS` through its shared
+request boundary. Omitting `Runtime(allowed_hosts=...)` inherits that policy;
+an explicit value must contain exactly the same hosts (order does not matter),
+or construction fails before state I/O. It is an assertion of the producer's
+policy, not a second request filter.
 
 Create one `SnapshotStore(existing_state_directory)` and one `Library` per
 controller. Do not accept a directory or filename from an HTTP request. Supply:
