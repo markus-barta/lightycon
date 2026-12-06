@@ -98,6 +98,17 @@ class FakeHA:
         self._emitted = {}
         self.recovery_store = MemoryRecoveryStore()
         self.qualifying_reports = False
+        self.realistic_off = False
+        self.brightness_cap = 255
+        self._on_attributes = {e: deepcopy(s["attributes"]) for e, s in self._states.items()}
+
+    def _off_attributes(self, entity):
+        state = self._states[entity]
+        if self.realistic_off and entity in self._entities and state["state"] == "off":
+            attrs = state["attributes"]
+            if attrs.get("color_mode") is not None:
+                self._on_attributes[entity] = deepcopy(attrs)
+            attrs.update(color_mode=None, brightness=None, effect=None)
 
     def observe_recovery(self, *, epoch, binding, profile, after, deadline, is_current):
         if (not self.qualifying_reports or self.clock is None or not is_current()
@@ -121,6 +132,7 @@ class FakeHA:
 
     def availability(self, index, state):
         self._states[self._entities[index]]["state"] = state
+        self._off_attributes(self._entities[index])
 
     def _error(self, status=400):
         self.violations += 1
@@ -145,6 +157,7 @@ class FakeHA:
                 return HTTPReply(200, deepcopy(self.services))
             for index, entity in enumerate((*self._entities, *((self._guard,) if self._guard else ()))):
                 if path == "/api/states/" + entity:
+                    self._off_attributes(entity)
                     self.reads.append(("state", f"entity:{index}" if entity != self._guard else "guard"))
                     return HTTPReply(200, deepcopy(self._states[entity]))
             return self._error(404)
@@ -184,13 +197,20 @@ class FakeHA:
             context = dict(id=f"reference_{self._context_number}", parent_id=None, user_id="reference_user")
             for entity in selected:
                 state = self._states[entity]
+                if state["state"] == "off" and service == "turn_on":
+                    for key in ("color_mode", "brightness", "effect"):
+                        if state["attributes"].get(key) is None:
+                            state["attributes"][key] = deepcopy(self._on_attributes[entity].get(key))
+                if state["state"] == "on" and service == "turn_off":
+                    self._on_attributes[entity] = deepcopy(state["attributes"])
                 state["state"] = "on" if service == "turn_on" else "off"
                 state["context"] = context
                 for key in ("hs_color", "rgb_color", "color_temp_kelvin", "effect"):
                     if key in fields:
                         state["attributes"][key] = deepcopy(fields[key])
                 if "brightness_pct" in fields:
-                    state["attributes"]["brightness"] = round(fields["brightness_pct"] * 255 / 100)
+                    state["attributes"]["brightness"] = min(self.brightness_cap, round(fields["brightness_pct"] * 255 / 100))
+                self._off_attributes(entity)
                 changed.append(deepcopy(state))
                 if self.push_after_reply:
                     self._deferred.append((entity, deepcopy(state)))
