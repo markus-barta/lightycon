@@ -960,13 +960,18 @@ class APIv3:
         if not effect:
             self._queue_scene(light, at)
 
-    def context(self, light, deadline=None):
+    def context(self, light, deadline=None, *, pairing=False):
+        # Pairing can acquire an active route by validating its authority.
+        # It still fences a changed configured mode or playback generation.
         generation = self.generations[light]
+        adapter = self.registry.get(light).adapter
+        mode = adapter.config.mode
         route = self._truth(light).connection["active"]
         return DispatchContext(self.clock().mono + 2 if deadline is None else deadline,
-            lambda: self.generations[light] == generation and self._truth(light).connection["active"] == route)
+            lambda: self.generations[light] == generation and (
+                adapter.config.mode == mode if pairing else self._truth(light).connection["active"] == route))
 
-    def dispatch(self, light, command, *, deadline=None):
+    def dispatch(self, light, command, *, deadline=None, pairing=False):
         """Never hold the snapshot lock across a transport call or its waits.
 
         Adapters fence their own callbacks; the controller also refuses to
@@ -975,7 +980,7 @@ class APIv3:
         generation = self.generations[light]
         if light in self.restored_ha_unbound:
             raise AdapterError(self._truth(light).connection["blocked"] or "ha-unbound")
-        context = self.context(light, deadline)
+        context = self.context(light, deadline, pairing=pairing)
         self.dispatching.add(light)
         self.lock.release()
         try:
@@ -1463,7 +1468,8 @@ class APIv3:
         if path == "/api/pairing/start":
             self._keys(value, {"light"}, {"light"})
             self._check_deadline(deadline)
-            reply = self.dispatch(light, lambda context: entry.adapter.pairing_start(context=context), deadline=deadline).pairing
+            reply = self.dispatch(light, lambda context: entry.adapter.pairing_start(context=context),
+                                  deadline=deadline, pairing=True).pairing
             if reply is None:
                 raise AdapterError("internal")
             return reply.status, reply.body()
