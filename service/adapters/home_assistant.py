@@ -410,7 +410,8 @@ class HAHTTPTransport:
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(stream.fileno())
                 if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or stat.S_IMODE(info.st_mode) != 0o600 or not 1 <= info.st_size <= 16384):
+                        or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
+                        or info.st_nlink != 1 or not 1 <= info.st_size <= 16384):
                     raise ValueError()
                 raw = stream.read(16385)
             token = raw.decode("ascii").rstrip("\r\n")
