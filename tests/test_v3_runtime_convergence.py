@@ -41,8 +41,8 @@ class RuntimeConvergence(unittest.TestCase):
         head, body = raw.split(b"\r\n\r\n", 1)
         return int(head.split()[1]), json.loads(body)
 
-    def pendant_runtime(self):
-        f = Fixture(self, clock=self.clock)
+    def pendant_runtime(self, *, recovery_profile=True):
+        f = Fixture(self, clock=self.clock, recovery_profile=recovery_profile)
         recovery = self.files.root / "pendant-recovery.json"
         recovery.write_text("{}")
         recovery.chmod(0o600)
@@ -50,6 +50,8 @@ class RuntimeConvergence(unittest.TestCase):
         self.files.value["lights"][0].update(credential_file=str(f.authority), options=dict(
             pendant_topics=list(f.binding.topics), pendant_recovery_file=str(recovery),
             pendant_recovery_profile=asdict(profile())))
+        if not recovery_profile:
+            self.files.value["lights"][0]["options"].pop("pendant_recovery_profile")
         with patch.object(pendant, "build_runtime_adapter", wraps=pendant.build_runtime_adapter) as builder:
             runtime = self.runtime()
             self.assertEqual(builder.call_count, 1)
@@ -69,6 +71,72 @@ class RuntimeConvergence(unittest.TestCase):
         self.assertEqual(runtime.scheduler.errors, 0)
         self.assertEqual(adapter.truth().state, "ready")
         return runtime, adapter, f.mqtt
+
+    def paint_no_profile_frames(self, runtime, adapter, client, count):
+        for _ in range(count):
+            due = runtime.next_frame.get("pendant", self.clock().mono)
+            self.clock.advance(max(0, due - self.clock().mono))
+            if self.clock().mono - adapter._last_refresh >= 5:
+                result = adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
+                self.assertIsNone(result.error)
+            settings = asdict(runtime.api.play_settings("pendant"))
+            phase = runtime.api.phase("pendant", self.clock())
+            programs = {settings["program"]: runtime.api.recipe("pendant", settings["program"])}
+            expected = farbspiel.step_payloads(settings, phase, programs)
+            before = len(client.calls)
+            runtime.paint("pendant")
+            self.assertEqual(client.calls[before:], [(topic + "/set", expected[lamp], dict(qos=0, retain=False))
+                for lamp, topic in zip(("up", "down"), adapter._binding.topics)])
+            status = runtime.api.status()
+            self.assertTrue(status["running"])
+            self.assertEqual(status["now"]["sent"], adapter.pendant_snapshot()["sent"])
+            self.assertEqual(status["now"], status["lights"][0]["playback"]["now"])
+
+    def test_no_profile_continuous_animation_keeps_v2_payloads_and_native_fades(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        self.assertIsNone(adapter._profile)
+        self.assertEqual(self.post(runtime, "/api/settings", round=24, brightness=37, offset=117,
+                                   transition=43, direction="reverse", plays="pingpong")[0], 200)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        self.paint_no_profile_frames(runtime, adapter, mqtt.clients[-1], 48)
+        self.assertTrue(any(body["transition"] > .3 for _, body, _ in mqtt.clients[-1].calls))
+
+    def test_no_profile_continuous_hard_animation_includes_ct_and_full_state_every_frame(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        self.assertEqual(self.post(runtime, "/api/settings", program="nikolaus", round=12,
+                                   brightness=37, transition=0, offset=180)[0], 200)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        self.paint_no_profile_frames(runtime, adapter, mqtt.clients[-1], 48)
+        commands = [body for _, body, _ in mqtt.clients[-1].calls]
+        self.assertTrue(any("color_temp" in body for body in commands))
+        self.assertTrue(any("color" in body for body in commands))
+        self.assertTrue(all(body["state"] == "ON" and body["brightness"] == 94
+                            and body["transition"] == .3 for body in commands))
+
+    def test_no_profile_person_off_mid_animation_ends_foreign_without_another_frame(self):
+        self.assert_no_profile_foreign_stops_animation(dict(state="OFF"))
+
+    def test_no_profile_foreign_colour_mid_animation_ends_without_another_frame(self):
+        self.assert_no_profile_foreign_stops_animation(dict(state="ON", color=dict(hue=270, saturation=70)))
+
+    def assert_no_profile_foreign_stops_animation(self, command):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        client = mqtt.clients[-1]
+        self.paint_no_profile_frames(runtime, adapter, client, 4)
+        before = len(client.calls)
+        client.message(adapter._binding.topics[0] + "/set", command)
+        # The callback fences playback before even the next event-drain tick.
+        status = runtime.api.status()
+        self.assertFalse(status["running"])
+        self.assertEqual(status["last_end"], dict(at=round(self.clock().wall, 4), reason="foreign", look="none"))
+        self.assertIsNone(status["now"]["sent"])
+        runtime.paint("pendant")
+        runtime.process_events()
+        for _ in range(10):
+            self.clock.advance(1)
+            runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before)
 
     def test_default_library_commits_and_restores_all_configured_lights_idle(self):
         runtime = self.runtime()

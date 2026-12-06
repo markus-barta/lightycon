@@ -115,6 +115,55 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertEqual(f.adapter.snapshot().quarantine.epoch, epoch)
         self.assertIsNone(f.adapter.snapshot().reconciliation)
 
+    def test_no_profile_quarantine_cannot_be_cleared_by_cap_matching_report_or_new_write(self):
+        # A9 caps backoff, not A7's evidence requirement. Bounded no-profile
+        # recovery needs a contract amendment before these refusals may change.
+        f = Fixture(self, recovery_profile=False).ready()
+        f.uncertain()
+        f.drain()
+        self.assertIsNone(f.call("tick").error)  # replacement client, no replay
+        epoch = f.adapter.snapshot().quarantine.epoch
+        for elapsed in (599, 1, 86400):
+            f.clock.advance(elapsed)
+            if elapsed >= 5:
+                self.assertIsNone(f.call("refresh", "health").error)
+            f.observation("up", on=False)
+            f.observation("down", on=False)
+            before = len(f.client.calls)
+            self.assertEqual(f.call("reconcile", epoch=epoch).error, "ambiguous-command")
+            self.assertEqual(f.call("set_power", True, colour=dict(ct=370)).error, "ambiguous-command")
+            self.assertEqual(len(f.client.calls), before)
+            self.assertEqual(f.adapter.snapshot().quarantine.epoch, epoch)
+            self.assertTrue(f.store.value["quarantined"])
+
+    def test_no_profile_restart_preserves_unretired_journal_without_replay(self):
+        for persisted_classification in (False, True):
+            with self.subTest(persisted_classification=persisted_classification):
+                f = Fixture(self, recovery_profile=False).ready()
+                f.uncertain()
+                if persisted_classification:
+                    f.drain()
+                self.assertEqual(f.store.value["quarantined"], persisted_classification)
+                self.assertTrue(f.store.value["pending"])  # durable pre-send crash marker
+                pending = deepcopy(f.store.value["pending"])
+                f.adapter.close()
+                restarted = Fixture(self, recovery_profile=False, store=f.store).ready()
+                self.assertFalse(restarted.adapter._journal_failed)
+                self.assertEqual(restarted.adapter._pending, pending)
+                self.assertIsNotNone(restarted.adapter.snapshot().quarantine)
+                restarted.clock.advance(86400)
+                self.assertIsNone(restarted.call("tick").error)
+                self.assertIsNone(restarted.call("refresh", "health").error)
+                restarted.observation("up", on=False)
+                restarted.observation("down", on=False)
+                epoch = restarted.adapter.snapshot().quarantine.epoch
+                self.assertEqual(restarted.call("reconcile", epoch=epoch).error, "ambiguous-command")
+                self.assertEqual(restarted.call("set_power", True).error, "ambiguous-command")
+                self.assertEqual(restarted.client.calls, [])
+                self.assertEqual(restarted.store.value["pending"], pending)
+                self.assertTrue(restarted.store.value["quarantined"])
+                self.assertIsNone(restarted.adapter.snapshot().reconciliation)
+
     def test_failed_abort_proof_keeps_drain_and_quarantine(self):
         f, old = self.f, self.f.client
         old.socket().close = lambda: None

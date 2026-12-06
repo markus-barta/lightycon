@@ -425,6 +425,21 @@ Without the profile/evidence, quarantine stays in place. A matching epoch is
 retired durably before atomic clearance, marked `cleared_by_relaxation`; playback
 and frame stay stopped/null even when actual state differs from intent.
 
+**No-profile recovery: amendment candidate, not enabled.** Contract v3 §11 A7
+requires a full qualifying observation after the recovery window and preserves
+unresolved quarantine across a service restart. A9 caps only the backoff of an
+established normal window S; it neither supplies S for unknown Z2M queues nor
+turns cached/optimistic reports into device evidence. A new full-state user
+command is another write, not that observation. Therefore neither waiting 600
+seconds, a matching unproven MQTT report, a new Start nor restarting can clear a
+no-profile journal under the current agreement. Bounded no-profile recovery
+needs a reviewed contract amendment specifying its finite window, weaker
+evidence/explicit-intent clearance, late-write monitoring and restart rules.
+No such relaxation or journal reset is implemented here; this remains a
+limitation for deployments without an eligible profile. The no-profile
+availability gap needs contract review, not a claim that permanent quarantine
+satisfies A9.
+
 Before each control batch, a durable potentially-effective marker precedes any
 Paho call. Startup quarantines every unretired marker. Storage jobs are bounded
 by the supplied original context; one timed-out save is retained and cannot be
@@ -458,11 +473,19 @@ nor brightness. It uses the same durable marker, deadline, permit, supersession
 and uncertainty handling as other writes. An untouched lamp is represented by
 null in that private two-slot recovery marker; complete pair markers retain
 their existing shape. The adapter does not schedule corrections from opaque
-commands. Initial accepted animation asserts on and
+commands. With an eligible profile, initial accepted animation asserts on and
 brightness; later frames omit state and unchanged brightness.
 `colour_preserves_power=true` requires an installed-device fixture establishing
-that those colour-only writes preserve power. Without that profile, continued
-animation is refused. No observed divergence is repaired by reasserting output.
+that those colour-only writes preserve power. Without a profile, every animation
+frame instead retains the inherited v2 `state:ON`, brightness and HS/CT payload,
+including the original native-fade horizon or 0.3-second cut. Contract v3 §1 and
+§3 retain this pendant scheduler; v2 §4 specifies its full-state payloads. This
+pendant-specific baseline takes precedence over R4's general initial-assertion
+rule. It changes neither foreign detection nor the generation fences: a detected
+foreign command cancels playback and queued work without a look, and no later
+frame may overwrite it. No observed divergence is repaired by reasserting output.
+An undetected intervening change can still be overwritten, as in v2; a profile
+is required to establish colour-only writes and device-report provenance.
 
 `apply_colours` handles a complete pre-evaluated fixed pair with a 0.3-second
 cut. Native-fade integration uses `apply_step(settings, phase, programs=...)`,
@@ -1110,7 +1133,7 @@ The R3 correlation rules above apply to whichever filtered subscription is in ef
 
 ### R4. Playback ownership
 
-- **No re-assertion.** During a run, power and brightness (global and segment) are asserted only for the initial accepted intent or an explicitly accepted change. An observed divergence is never a reason to restore our value.
+- **No re-assertion.** During a run, power and brightness (global and segment) are asserted only for the initial accepted intent or an explicitly accepted change, except for the inherited pendant v2 full-state scheduler described above (contract §1/§3). An observed divergence is never a reason to restore our value.
 - **Response observations** establish only the fields the write preserves and the exact endpoint reports. Examples:
   - WLED `/json/state` lacks the realtime-owner info fields;
   - individual-colour writes freeze the segment themselves.

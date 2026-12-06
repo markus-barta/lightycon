@@ -1136,8 +1136,6 @@ class PendantAdapter:
             generation = self._operation_generation
             last = self._last_animation if animation else self._last_look
             owned, old_brightness = self._owned, self._owned_brightness
-        if animation and owned and self._profile is None:
-            raise AdapterError("unsupported")
         # One-second floor; looks can immediately follow animation. No backlog.
         wait_until = last + 1
         expires = time.monotonic() + max(0, context.deadline - self.clock().mono)
@@ -1165,9 +1163,10 @@ class PendantAdapter:
                 return self._finish_partial(components, ordinal, error.word, context, count=count)
             try:
                 command = dict(payload)
-                if animation and owned:
-                    # Subsequent colour frames never reassert power or an
-                    # unchanged brightness over a person's intervention (R4).
+                if animation and owned and self._profile is not None:
+                    # The reviewed profile permits colour-only continuations.
+                    # Without it, preserve the inherited v2 full-state payload;
+                    # the same generation checks still fence foreign changes.
                     command.pop("state", None)
                     if payload.get("brightness") == old_brightness:
                         command.pop("brightness", None)
