@@ -114,6 +114,11 @@ Set `FARBSPIEL_V3_CONFIG_FILE` to an absolute private JSON file and
 The config file is service-owned `0600` in a `0700` directory. Symlinked paths,
 hardlinked files, unsafe ownership/modes, duplicate/unknown JSON keys, inline
 credentials and conflicting physical outputs fail activation. No discovery runs.
+V3 startup refusals log one value-free diagnostic, for example
+`farbspiel: startup failed: configuration stage=option light=pendant field=pendant_recovery_file check=symlink`.
+Stage, field and check use fixed labels; `light` is the validated public config id,
+or `-` when no light is identified. Unknown keys name their containing schema
+field. Paths, device addresses, credentials and exception text are never logged.
 The [example](docs/v3-runtime.example.json) uses documentation addresses and
 placeholder paths; it is not commissioning evidence.
 

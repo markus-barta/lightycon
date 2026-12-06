@@ -6,9 +6,12 @@ tests may explicitly inject a non-durable library through library_factory.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, ROUND_HALF_EVEN
+import errno
 import fcntl
 import importlib
 import ipaddress
@@ -29,7 +32,7 @@ from . import api_v3
 from . import library_v3
 from .adapters.base import (AdapterConfig, AdapterError, AdapterSnapshot, Capabilities,
     ColourFrame, ConnectionTruth, DispatchContext, DispatchResult, Effects, Layout,
-    Moment, RouteObservation, Sample, connection_truth, revision)
+    Moment, RouteObservation, Sample, connection_truth, revision, valid_text)
 from .lights import DeviceRef, KINDS, LightConfig, LightRegistry
 
 SWITCH = "FARBSPIEL_V3_ENABLED"
@@ -38,6 +41,7 @@ STATE = "STATE_DIRECTORY"
 MAX_CONFIG_BYTES = 131072
 LOGGER = logging.getLogger(__name__)
 OPTIONAL_ADAPTERS = {"hue": "hue", "lametric-sky": "lametric_sky", "pendant": "pendant"}
+_CONFIGURATION_CONTEXT = ContextVar("v3_configuration", default=("runtime-build", "-", "runtime"))
 
 
 def enabled(environ=None):
@@ -50,13 +54,47 @@ def clock():
 
 class ConfigurationError(ValueError):
     """Fixed value-free diagnostic; never format a private input/exception."""
-    def __init__(self):
+    def __init__(self, *, check="value", field=None):
         super().__init__("invalid v3 configuration")
+        self.stage, self.light, current_field = _CONFIGURATION_CONTEXT.get()
+        self.field, self.check = current_field if field is None else field, check
+
+    def log_startup(self, log):
+        log("farbspiel: startup failed: configuration "
+            f"stage={self.stage} light={self.light} field={self.field} check={self.check}")
 
 
-def _need(condition):
+@contextmanager
+def _configuration(stage=None, *, light=None, field=None):
+    """Capture only code-owned labels and a validated public light identifier.
+
+    Convert exceptions before resetting the context; outer wrappers preserve
+    ConfigurationError rather than replacing its reason. Never inspect text.
+    """
+    previous = _CONFIGURATION_CONTEXT.get()
+    token = _CONFIGURATION_CONTEXT.set(tuple(new if new is not None else old
+        for new, old in zip((stage, light, field), previous)))
+    try:
+        yield
+    except ConfigurationError:
+        raise
+    except Exception as error:
+        check = ("missing" if isinstance(error, (FileNotFoundError, KeyError)) else
+                 "mode" if isinstance(error, PermissionError) else
+                 "symlink" if isinstance(error, OSError) and error.errno == errno.ELOOP else "value")
+        raise ConfigurationError(check=check) from None
+    finally:
+        _CONFIGURATION_CONTEXT.reset(token)
+
+
+def _public_light_id(row):
+    value = row.get("id") if isinstance(row, dict) else None
+    return value if isinstance(value, str) and re.fullmatch(r"[a-z0-9-]{1,24}", value) else "-"
+
+
+def _need(condition, *, check="value", field=None):
     if not condition:
-        raise ConfigurationError()
+        raise ConfigurationError(check=check, field=field)
 
 
 def _object(pairs):
@@ -77,8 +115,11 @@ def _json(raw):
 
 
 def _keys(value, required, optional=()):
-    _need(isinstance(value, dict) and set(required) <= value.keys()
-          and value.keys() <= set(required) | set(optional))
+    _need(isinstance(value, dict), check="type")
+    for key in sorted(required):
+        _need(key in value, check="missing", field=key)
+    # Unknown keys are private input, so report the containing schema field.
+    _need(value.keys() <= set(required) | set(optional))
 
 
 def _integer(value, low, high):
@@ -86,25 +127,30 @@ def _integer(value, low, high):
 
 
 def _path(value):
-    _need(isinstance(value, str) and value and "\0" not in value)
+    _need(isinstance(value, str), check="type")
+    _need(value and "\0" not in value)
     path = Path(value)
-    _need(path.is_absolute() and ".." not in path.parts and str(path) == value
-          and path.resolve() == path)
+    _need(path.is_absolute() and ".." not in path.parts and str(path) == value)
+    _need(path.resolve() == path, check="symlink")
     return path
 
 
 def _directory(path, *, readonly=False):
     info = path.lstat()
-    _need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
-          and stat.S_IMODE(info.st_mode) in ((0o500, 0o700) if readonly else (0o700,))
-          and path.resolve() == path)
+    _need(not stat.S_ISLNK(info.st_mode), check="symlink")
+    _need(stat.S_ISDIR(info.st_mode), check="type")
+    _need(info.st_uid == os.getuid(), check="owner")
+    _need(stat.S_IMODE(info.st_mode) in ((0o500, 0o700) if readonly else (0o700,)), check="mode")
+    _need(path.resolve() == path, check="symlink")
 
 
 def _metadata(info, limit, *, readonly=False):
-    _need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-          and stat.S_IMODE(info.st_mode) in ((0o400, 0o600) if readonly else (0o600,))
-          and info.st_nlink == 1
-          and 0 < info.st_size <= limit)
+    _need(not stat.S_ISLNK(info.st_mode), check="symlink")
+    _need(stat.S_ISREG(info.st_mode), check="type")
+    _need(info.st_uid == os.getuid(), check="owner")
+    _need(stat.S_IMODE(info.st_mode) in ((0o400, 0o600) if readonly else (0o600,)), check="mode")
+    _need(info.st_nlink == 1, check="links")
+    _need(0 < info.st_size <= limit, check="size")
 
 
 @dataclass(frozen=True, repr=False)
@@ -116,7 +162,7 @@ class PrivateFile:
         try:
             _metadata(self.path.lstat(), limit, readonly=readonly)
         except FileNotFoundError:
-            _need(missing)
+            _need(missing, check="missing")
 
     def read(self, *, missing=False, limit=16384):
         """Service-only read, with a second custody check on the opened inode."""
@@ -130,7 +176,7 @@ class PrivateFile:
         with os.fdopen(fd, "rb") as stream:
             _metadata(os.fstat(stream.fileno()), limit)
             raw = stream.read(limit + 1)
-        _need(0 < len(raw) <= limit)
+        _need(0 < len(raw) <= limit, check="size")
         return raw
 
 
@@ -143,17 +189,19 @@ class Endpoint:
     @classmethod
     def parse(cls, value, *, ha=False):
         _keys(value, ("address", "port"), ("tls",))
-        address = ipaddress.IPv4Address(value["address"])
-        # Numeric local or documentation addresses only; no DNS, public hosts,
-        # link-local discovery, multicast, unspecified or subnet broadcasts.
-        allowed = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
-                   "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
-        _need(isinstance(value["address"], str) and str(address) == value["address"]
-              and any(address in ipaddress.IPv4Network(net) for net in allowed)
-              and address.packed[-1] not in (0, 255)
-              and _integer(value["port"], 1, 65535) and type(value.get("tls", False)) is bool)
+        with _configuration(field="address"):
+            address = ipaddress.IPv4Address(value["address"])
+            # Numeric local or documentation addresses only; no DNS, public hosts,
+            # link-local discovery, multicast, unspecified or subnet broadcasts.
+            allowed = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8",
+                       "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+            _need(isinstance(value["address"], str) and str(address) == value["address"]
+                  and any(address in ipaddress.IPv4Network(net) for net in allowed)
+                  and address.packed[-1] not in (0, 255))
+        _need(_integer(value["port"], 1, 65535), field="port")
+        _need(type(value.get("tls", False)) is bool, check="type", field="tls")
         tls = value.get("tls", False)
-        _need((ha and (tls or address.is_loopback)) or (not ha and not tls))
+        _need((ha and (tls or address.is_loopback)) or (not ha and not tls), field="tls")
         return cls(str(address), value["port"], tls)
 
     def origin(self):
@@ -191,41 +239,47 @@ def _controller_owner(kind, endpoint):
     return kind + "-" + revision(asdict(endpoint))
 
 
+@_configuration("route", field="route")
 def _route(value, adapter, entities, endpoints):
     _keys(value, ("route",), ("endpoint", "credential_file", "ha"))
     mode = value["route"]
     _need(mode in ("direct", "ha"))
-    endpoint = Endpoint.parse(value["endpoint"], ha=mode == "ha") if "endpoint" in value else None
+    with _configuration(field="endpoint"):
+        endpoint = Endpoint.parse(value["endpoint"], ha=mode == "ha") if "endpoint" in value else None
     if endpoint is None and adapter.adapter == "pendant" and mode == "direct":
         endpoint = Endpoint("127.0.0.1", 1883)
-    _need(adapter.listed_only or endpoint is not None)
+    _need(adapter.listed_only or endpoint is not None, check="missing", field="endpoint")
     if endpoint and mode == "direct" and not adapter.listed_only:
         peer = (endpoint.address, endpoint.port)
-        _need(peer not in endpoints or adapter.adapter == endpoints[peer] == "hue")
+        _need(peer not in endpoints or adapter.adapter == endpoints[peer] == "hue", field="endpoint")
         endpoints[peer] = adapter.adapter
-    credential = PrivateFile(_path(value["credential_file"])) if "credential_file" in value else None
-    _need(credential is None or adapter.adapter != "wled" or mode == "ha")
-    if credential and not adapter.listed_only:
-        credential.check(missing=True, readonly=mode == "ha")
+    with _configuration("credential", field="credential_file"):
+        credential = PrivateFile(_path(value["credential_file"])) if "credential_file" in value else None
+        _need(credential is None or adapter.adapter != "wled" or mode == "ha")
+        if credential and not adapter.listed_only:
+            credential.check(missing=True, readonly=mode == "ha")
     binding, user, profile_name = None, None, None
     if "ha" in value:
         from .adapters.home_assistant import HABinding
         from .adapters.ha_profiles import reviewed_profile
         ha = value["ha"]
-        _keys(ha, ("entities", "reviewed", "profile", "user"))
+        with _configuration(field="ha"):
+            _keys(ha, ("entities", "reviewed", "profile", "user"))
         _need(isinstance(ha["entities"], list) and isinstance(ha["profile"], str)
-              and 1 <= len(ha["profile"]) <= 128 and type(ha["reviewed"]) is bool)
-        _need(isinstance(ha["user"], str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", ha["user"]))
+              and 1 <= len(ha["profile"]) <= 128 and type(ha["reviewed"]) is bool, field="ha")
+        _need(isinstance(ha["user"], str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", ha["user"]), field="user")
         user, profile_name = ha["user"], ha["profile"]
-        binding = HABinding(tuple(ha["entities"]), reviewed=ha["reviewed"],
-                            profile=reviewed_profile(profile_name))
+        with _configuration(field="ha"):
+            binding = HABinding(tuple(ha["entities"]), reviewed=ha["reviewed"],
+                                profile=reviewed_profile(profile_name))
         _need(binding.entities and (adapter.adapter != "pendant" or len(binding.entities) == 2)
-              and not entities.intersection(binding.entities))
+              and not entities.intersection(binding.entities), field="entities")
         entities.update(binding.entities)
     _need((mode == "ha") == (binding is not None))
     return RuntimeRoute(mode, endpoint, credential, binding, user, profile_name)
 
 
+@_configuration("option", field="options")
 def _pendant_options(options):
     if "pendant_topics" in options:
         topics = options["pendant_topics"]
@@ -234,41 +288,53 @@ def _pendant_options(options):
                       and not any(c in t for c in ("+", "#", "\0"))
                       and all(t.split("/")) for t in topics)
               and topics[0] != topics[1]
-              and not any(a.startswith(b + "/") for a, b in (topics, topics[::-1])))
+              and not any(a.startswith(b + "/") for a, b in (topics, topics[::-1])), field="pendant_topics")
     if "pendant_recovery_file" in options:
-        PrivateFile(_path(options["pendant_recovery_file"])).check(limit=1048576)
+        with _configuration(field="pendant_recovery_file"):
+            PrivateFile(_path(options["pendant_recovery_file"])).check(limit=1048576)
     if "pendant_recovery_profile" in options:
-        profile = options["pendant_recovery_profile"]
-        numbers = ("broker_queue", "admission_queue", "attempt_timeout", "retry_backoff", "deferred", "device_allowance",
-                   "report_delay", "hue_tolerance", "saturation_tolerance")
-        integers = ("brightness_tolerance", "mired_tolerance")
-        required = ("version", "attempts", "get_device_reads", "colour_preserves_power") + numbers + integers
-        _keys(profile, required, ("optimistic", "cache_state"))
-        _need(profile["version"] == "z2m-direct-v1" and _integer(profile["attempts"], 1, 10)
-              and profile["get_device_reads"] is True and profile["colour_preserves_power"] is True
-              and profile.get("optimistic", False) is False and profile.get("cache_state", False) is False)
-        for key in numbers:
-            high = 60 if key == "report_delay" else 5 if key.endswith("tolerance") else 3600
-            v = profile[key]
-            _need(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= high)
-        _need(profile["attempt_timeout"] > 0 and profile["device_allowance"] >= 5
-              and all(_integer(profile[k], 0, 5) for k in integers))
+        _pendant_profile(options["pendant_recovery_profile"])
 
 
+@_configuration("option", field="pendant_recovery_profile")
+def _pendant_profile(profile):
+    numbers = ("broker_queue", "admission_queue", "attempt_timeout", "retry_backoff", "deferred", "device_allowance",
+               "report_delay", "hue_tolerance", "saturation_tolerance")
+    integers = ("brightness_tolerance", "mired_tolerance")
+    required = ("version", "attempts", "get_device_reads", "colour_preserves_power") + numbers + integers
+    _keys(profile, required, ("optimistic", "cache_state"))
+    _need(profile["version"] == "z2m-direct-v1" and _integer(profile["attempts"], 1, 10)
+          and profile["get_device_reads"] is True and profile["colour_preserves_power"] is True
+          and profile.get("optimistic", False) is False and profile.get("cache_state", False) is False)
+    for key in numbers:
+        high = 60 if key == "report_delay" else 5 if key.endswith("tolerance") else 3600
+        v = profile[key]
+        _need(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= high)
+    _need(profile["attempt_timeout"] > 0 and profile["device_allowance"] >= 5
+          and all(_integer(profile[k], 0, 5) for k in integers))
+
+
+@_configuration("option", field="options")
 def _hue_options(options):
     keys = {"bridge_id", "bridge_mac", "binding", "recovery_directory"}
     if not keys.intersection(options):
         return
-    from .adapters.hue import HueBinding, HueElement
     _keys(options, keys)
     _need(isinstance(options["bridge_id"], str)
-          and re.fullmatch(r"[0-9a-f]{16}", options["bridge_id"])
-          and isinstance(options["bridge_mac"], str)
-          and re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", options["bridge_mac"]))
+          and re.fullmatch(r"[0-9a-f]{16}", options["bridge_id"]), field="bridge_id")
+    _need(isinstance(options["bridge_mac"], str)
+          and re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", options["bridge_mac"]), field="bridge_mac")
     compact = options["bridge_mac"].replace(":", "")
-    _need(options["bridge_id"] == compact[:6] + "fffe" + compact[6:])
-    _directory(_path(options["recovery_directory"]))
+    _need(options["bridge_id"] == compact[:6] + "fffe" + compact[6:], field="bridge_id")
+    with _configuration(field="recovery_directory"):
+        _directory(_path(options["recovery_directory"]))
     binding = options["binding"]
+    _hue_binding(binding)
+
+
+@_configuration("option", field="binding")
+def _hue_binding(binding):
+    from .adapters.hue import HueBinding, HueElement
     _keys(binding, ("area", "elements", "channels", "strip_order"))
     _need(all(isinstance(binding[k], list) for k in ("elements", "channels", "strip_order")))
     for element in binding["elements"]:
@@ -277,6 +343,7 @@ def _hue_options(options):
                tuple(tuple(c) for c in binding["channels"]), tuple(binding["strip_order"]))
 
 
+@_configuration("env", light="-", field=SWITCH)
 def load_config(environ=None):
     """Validate the entire private inventory before construction or state writes.
 
@@ -286,96 +353,124 @@ def load_config(environ=None):
     source = os.environ if environ is None else environ
     try:
         _need(enabled(source))
-        state = _path(source[STATE])
-        _directory(state)
-        # V2 and v3 storage must never share a directory.
-        _need(state != Path(source.get("FARBSPIEL_STATE_DIRECTORY", "/var/lib/farbspiel")))
-        config_file = PrivateFile(_path(source[CONFIG]))
-        value = _json(config_file.read(limit=MAX_CONFIG_BYTES))
-        _keys(value, ("lights",))
-        _need(isinstance(value["lights"], list) and 1 <= len(value["lights"]) <= 16)
+        with _configuration(field=STATE):
+            state_value = source[STATE]
+        with _configuration("state-dir", field=STATE):
+            state = _path(state_value)
+            _directory(state)
+            # V2 and v3 storage must never share a directory.
+            _need(state != Path(source.get("FARBSPIEL_STATE_DIRECTORY", "/var/lib/farbspiel")))
+        with _configuration(field=CONFIG):
+            config_value = source[CONFIG]
+        with _configuration("config-file", field=CONFIG):
+            config_file = PrivateFile(_path(config_value))
+            raw = config_file.read(limit=MAX_CONFIG_BYTES)
+        with _configuration("config-json", field="lights"):
+            value = _json(raw)
+            _keys(value, ("lights",))
+            _need(isinstance(value["lights"], list), check="type")
+            _need(1 <= len(value["lights"]) <= 16, check="size")
         lights, endpoints, entities = [], {}, set()
         for row in value["lights"]:
-            _keys(row, ("id", "name", "kind", "route", "devices", "physical_outputs", "listed_only"),
-                  ("endpoint", "credential_file", "house_enabled", "options", "ha", "routes"))
-            _need(row["kind"] in KINDS and row["route"] in ("direct", "ha"))
-            adapter = AdapterConfig(row["id"], row["kind"],
-                "home-assistant" if row["route"] == "ha" else "direct",
-                listed_only=row["listed_only"], house_enabled=row.get("house_enabled", False),
-                credential_owner=row["id"])
-            _need(isinstance(row["devices"], list) and isinstance(row["physical_outputs"], list))
-            refs = []
-            for ref in row["devices"]:
-                _need(isinstance(ref, dict) and len(ref) == 1
-                      and all(isinstance(k, str) and isinstance(v, str) for k, v in ref.items()))
-                refs.append(DeviceRef(*next(iter(ref.items()))))
-            public = LightConfig(adapter, row["name"], KINDS[row["kind"]], tuple(refs),
-                                 tuple(row["physical_outputs"]))
-            public.validate()
-            route_values = row.get("routes")
-            if route_values is None:
-                _need("routes" not in row)
-                route_values = [{k: row[k] for k in ("route", "endpoint", "credential_file", "ha") if k in row}]
-            else:
-                _need(not set(row) & {"endpoint", "credential_file", "ha"}
-                      and isinstance(route_values, list) and 1 <= len(route_values) <= 2)
-                order = [r.get("route") if isinstance(r, dict) else None for r in route_values]
-                _need(order in (["direct"], ["ha"], ["direct", "ha"]))
-            routes = tuple(_route(r, adapter, entities, endpoints) for r in route_values)
-            selected = next((r for r in routes if r.route == row["route"]), None)
-            _need(selected is not None)
-            if adapter.adapter == "hue":
-                bridge = next((r for r in routes if r.route == "direct"), None)
-                if bridge and bridge.endpoint:
-                    public = replace(public, adapter=replace(adapter,
-                        credential_owner=_controller_owner("hue", bridge.endpoint)))
-            options = row.get("options", {})
-            _keys(options, (), ("segments", "panels", "verified_canvas", "orientation_confirmed",
-                                "pendant_topics", "pendant_recovery_file", "pendant_recovery_profile",
-                                "bridge_id", "bridge_mac", "binding", "recovery_directory"))
-            for flag in ("verified_canvas", "orientation_confirmed"):
-                _need(type(options.get(flag, False)) is bool)
-            for key, kind, high in (("segments", "wled", 255), ("panels", "nanoleaf", 65535)):
-                if key in options:
-                    ids = options[key]
-                    _need(adapter.adapter == kind and isinstance(ids, list) and 1 <= len(ids) <= 256
-                          and all(_integer(i, 0, high) for i in ids) and len(set(ids)) == len(ids))
-            _need(not set(options) & {"verified_canvas", "orientation_confirmed"}
-                  or adapter.adapter == "nanoleaf")
-            pendant_keys = {"pendant_topics", "pendant_recovery_file", "pendant_recovery_profile"}
-            _need(not set(options) & pendant_keys or adapter.adapter == "pendant")
-            hue_keys = {"bridge_id", "bridge_mac", "binding", "recovery_directory"}
-            _need(not set(options) & hue_keys or adapter.adapter == "hue")
-            _pendant_options(options)
-            _hue_options(options)
-            if adapter.adapter == "hue" and options:
-                _need(public.devices[0].value == options["bridge_mac"])
-            lights.append(RuntimeLight(public, selected.endpoint, selected.credential, deepcopy(options),
-                                       selected.ha_binding, selected.ha_user, routes))
+            with _configuration("light", light=_public_light_id(row), field="light"):
+                _keys(row, ("id", "name", "kind", "route", "devices", "physical_outputs", "listed_only"),
+                      ("endpoint", "credential_file", "house_enabled", "options", "ha", "routes"))
+                _need(isinstance(row["kind"], str) and row["kind"] in KINDS, field="kind")
+                _need(row["route"] in ("direct", "ha"), field="route")
+                for flag in ("listed_only", "house_enabled"):
+                    _need(type(row.get(flag, False)) is bool, check="type", field=flag)
+                with _configuration(field="id"):
+                    adapter = AdapterConfig(row["id"], row["kind"],
+                        "home-assistant" if row["route"] == "ha" else "direct",
+                        listed_only=row["listed_only"], house_enabled=row.get("house_enabled", False),
+                        credential_owner=row["id"])
+                    _need((row["kind"] == "pendant") == (adapter.light == "pendant"))
+                _need(valid_text(row["name"], scalar_limit=64), field="name")
+                _need(isinstance(row["devices"], list), check="type", field="devices")
+                _need(isinstance(row["physical_outputs"], list), check="type", field="physical_outputs")
+                with _configuration(field="physical_outputs"):
+                    outputs = row["physical_outputs"]
+                    _need(outputs and len(set(outputs)) == len(outputs)
+                          and all(isinstance(output, str) and output for output in outputs))
+                refs = []
+                for ref in row["devices"]:
+                    _need(isinstance(ref, dict) and len(ref) == 1
+                          and all(isinstance(k, str) and isinstance(v, str) for k, v in ref.items()), field="devices")
+                    refs.append(DeviceRef(*next(iter(ref.items()))))
+                public = LightConfig(adapter, row["name"], KINDS[row["kind"]], tuple(refs),
+                                     tuple(row["physical_outputs"]))
+                with _configuration(field="devices"):
+                    public.validate()
+                route_values = row.get("routes")
+                if route_values is None:
+                    _need("routes" not in row, field="routes")
+                    route_values = [{k: row[k] for k in ("route", "endpoint", "credential_file", "ha") if k in row}]
+                else:
+                    _need(not set(row) & {"endpoint", "credential_file", "ha"}
+                          and isinstance(route_values, list) and 1 <= len(route_values) <= 2, field="routes")
+                    order = [r.get("route") if isinstance(r, dict) else None for r in route_values]
+                    _need(order in (["direct"], ["ha"], ["direct", "ha"]), field="routes")
+                routes = tuple(_route(r, adapter, entities, endpoints) for r in route_values)
+                selected = next((r for r in routes if r.route == row["route"]), None)
+                _need(selected is not None, field="route")
+                if adapter.adapter == "hue":
+                    bridge = next((r for r in routes if r.route == "direct"), None)
+                    if bridge and bridge.endpoint:
+                        public = replace(public, adapter=replace(adapter,
+                            credential_owner=_controller_owner("hue", bridge.endpoint)))
+                with _configuration("option", field="options"):
+                    options = row.get("options", {})
+                    _keys(options, (), ("segments", "panels", "verified_canvas", "orientation_confirmed",
+                                        "pendant_topics", "pendant_recovery_file", "pendant_recovery_profile",
+                                        "bridge_id", "bridge_mac", "binding", "recovery_directory"))
+                    for flag in ("verified_canvas", "orientation_confirmed"):
+                        _need(type(options.get(flag, False)) is bool, check="type", field=flag)
+                    for key, kind, high in (("segments", "wled", 255), ("panels", "nanoleaf", 65535)):
+                        if key in options:
+                            ids = options[key]
+                            _need(adapter.adapter == kind and isinstance(ids, list) and 1 <= len(ids) <= 256
+                                  and all(_integer(i, 0, high) for i in ids) and len(set(ids)) == len(ids), field=key)
+                    _need(not set(options) & {"verified_canvas", "orientation_confirmed"}
+                          or adapter.adapter == "nanoleaf")
+                    pendant_keys = {"pendant_topics", "pendant_recovery_file", "pendant_recovery_profile"}
+                    _need(not set(options) & pendant_keys or adapter.adapter == "pendant")
+                    hue_keys = {"bridge_id", "bridge_mac", "binding", "recovery_directory"}
+                    _need(not set(options) & hue_keys or adapter.adapter == "hue")
+                    _pendant_options(options)
+                    _hue_options(options)
+                    if adapter.adapter == "hue" and options:
+                        _need(public.devices[0].value == options["bridge_mac"], field="bridge_mac")
+                lights.append(RuntimeLight(public, selected.endpoint, selected.credential, deepcopy(options),
+                                           selected.ha_binding, selected.ha_user, routes))
         # A bridge has one authority source, regardless of which area happens
         # to request custody first. Omitted sources share the configured one.
         sources, bridges, identities, members = {}, {}, {}, set()
         for light in lights:
-            if light.public.adapter.adapter == "hue":
-                for route in light.routes:
-                    if route.route == "direct" and route.credential:
+            with _configuration("option", light=light.public.adapter.light, field="binding"):
+                if light.public.adapter.adapter == "hue":
+                    for route in light.routes:
+                        if route.route == "direct" and route.credential:
+                            owner = light.public.adapter.credential_owner
+                            _need(owner not in sources or sources[owner] == route.credential,
+                                  field="credential_file")
+                            sources[owner] = route.credential
+                    if light.options:
                         owner = light.public.adapter.credential_owner
-                        _need(owner not in sources or sources[owner] == route.credential)
-                        sources[owner] = route.credential
-                if light.options:
-                    owner = light.public.adapter.credential_owner
-                    identity = (light.options["bridge_id"].lower(), light.options["bridge_mac"])
-                    specification = identity + (light.options["recovery_directory"],)
-                    _need(owner not in bridges or bridges[owner] == specification)
-                    _need(identity[0] not in identities or identities[identity[0]] == owner)
-                    outputs = {(identity[0], e["light"]) for e in light.options["binding"]["elements"]}
-                    _need(not members.intersection(outputs))
-                    members.update(outputs)
-                    bridges[owner], identities[identity[0]] = specification, owner
+                        identity = (light.options["bridge_id"].lower(), light.options["bridge_mac"])
+                        specification = identity + (light.options["recovery_directory"],)
+                        _need(owner not in bridges or bridges[owner] == specification)
+                        _need(identity[0] not in identities or identities[identity[0]] == owner)
+                        outputs = {(identity[0], e["light"]) for e in light.options["binding"]["elements"]}
+                        _need(not members.intersection(outputs))
+                        members.update(outputs)
+                        bridges[owner], identities[identity[0]] = specification, owner
         # Reuse the public ownership/cardinality validator without constructing
         # a drivable adapter. No light is activated on a partial inventory.
-        LightRegistry(tuple(light.public for light in lights), lambda c: InertAdapter(c))
+        with _configuration("light", field="lights"):
+            LightRegistry(tuple(light.public for light in lights), lambda c: InertAdapter(c))
         return Configuration(tuple(lights), state)
+    except ConfigurationError:
+        raise
     except Exception:
         raise ConfigurationError() from None
 
@@ -925,21 +1020,26 @@ class AdapterFactory:
 
     def build(self, row):
         config = row.public.adapter
-        if config.listed_only:
-            return InertAdapter(config, clock=self.runtime.clock)
-        builder = self.builders.get("ha" if config.mode == "home-assistant" else config.adapter)
-        if builder is None:
-            return InertAdapter(config, clock=self.runtime.clock)
-        try:
-            self.check_other_routes(row)
-            adapter = builder(row)
-        except BindingMismatch:
-            # Retain all old evidence; only this light is blocked for review.
-            _need(config.light != "pendant")
-            return InertAdapter(config, clock=self.runtime.clock)
-        _need(config.light != "pendant" or type(adapter) is not InertAdapter)
-        self.runtime.adapters.append(adapter)
-        return adapter
+        with _configuration("runtime-build", light=config.light, field="adapter"):
+            if config.listed_only:
+                return InertAdapter(config, clock=self.runtime.clock)
+            builder = self.builders.get("ha" if config.mode == "home-assistant" else config.adapter)
+            if builder is None:
+                return InertAdapter(config, clock=self.runtime.clock)
+            try:
+                self.check_other_routes(row)
+                adapter = builder(row)
+            except BindingMismatch:
+                # Retain all old evidence; only this light is blocked for review.
+                _need(config.light != "pendant", check="adapter-refused")
+                return InertAdapter(config, clock=self.runtime.clock)
+            except AdapterError as error:
+                if error.word == "bad-request":
+                    raise ConfigurationError(check="adapter-refused") from None
+                raise
+            _need(config.light != "pendant" or type(adapter) is not InertAdapter, check="adapter-refused")
+            self.runtime.adapters.append(adapter)
+            return adapter
 
     def check_other_routes(self, row):
         directory = self.runtime.config.state_dir / "lights" / row.public.adapter.light
@@ -1178,7 +1278,7 @@ class Scheduler:
     worker, no executor backlog and no accumulated observation/frame burst.
     """
     def __init__(self, runtime, *, workers=4):
-        _need(_integer(workers, 1, 4))
+        _need(_integer(workers, 1, 4), field="workers")
         self.runtime, self.workers = runtime, workers
         self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="lightycon-v3")
         self.pending, self.due, self.last_attempt = {}, {}, {}
@@ -1404,6 +1504,7 @@ class PendantForeign:
 
 
 class Runtime:
+    @_configuration("runtime-build", light="-", field="runtime")
     def __init__(self, config, *, producer, library_factory=None, clock=clock,
                  allowed_hosts=("127.0.0.1", "localhost"), workers=4):
         self.config, self.producer, self.clock = config, producer, clock
@@ -1430,8 +1531,10 @@ class Runtime:
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             self.resources.append(lambda: os.close(fd))
             info = os.fstat(fd)
-            _need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                  and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+            _need(stat.S_ISREG(info.st_mode), check="type", field="runtime.lock")
+            _need(info.st_uid == os.getuid(), check="owner", field="runtime.lock")
+            _need(stat.S_IMODE(info.st_mode) == 0o600, check="mode", field="runtime.lock")
+            _need(info.st_nlink == 1, check="links", field="runtime.lock")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _sweep_pending(config.state_dir)
             self.library = self.library_factory(config.state_dir)
@@ -1444,13 +1547,16 @@ class Runtime:
                                       allowed_hosts=allowed_hosts, layouts=library_v3.Layouts())
             projection.close()
             factory = AdapterFactory(self)
-            _need(all(row.public.adapter.listed_only or row.public.adapter.adapter != "pendant"
-                      or row.public.adapter.mode == "home-assistant" or "pendant" in factory.builders
-                      for row in config.lights))
+            with _configuration(light="pendant", field="adapter"):
+                _need(all(row.public.adapter.listed_only or row.public.adapter.adapter != "pendant"
+                          or row.public.adapter.mode == "home-assistant" or "pendant" in factory.builders
+                          for row in config.lights), check="adapter-refused")
             rows = {row.public.adapter.light: row for row in config.lights}
             self.registry = LightRegistry(configs, lambda c: factory.build(rows[c.light]))
             pendant = self.registry.get("pendant")
-            _need(pendant.config.adapter.listed_only or type(pendant.adapter) is not InertAdapter)
+            with _configuration(light="pendant", field="adapter"):
+                _need(pendant.config.adapter.listed_only or type(pendant.adapter) is not InertAdapter,
+                      check="adapter-refused")
             self.hue_lights = {entry.config.adapter.light for entry in self.registry
                                if entry.config.adapter.credential_owner in self.hue_jobs}
             self.api = RuntimeAPI(self.registry, self.library, clock=clock, allowed_hosts=allowed_hosts,
@@ -1458,6 +1564,9 @@ class Runtime:
             self.adapter_generations = {entry.config.adapter.light: entry.adapter.snapshot().generation
                                         for entry in self.registry}
             self.scheduler = Scheduler(self, workers=workers)
+        except ConfigurationError:
+            self.close()
+            raise
         except Exception:
             self.close()
             raise ConfigurationError() from None
