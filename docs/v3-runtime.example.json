@@ -10,8 +10,25 @@
         {"mac": "02:00:00:00:00:02"}
       ],
       "physical_outputs": ["reference-upper", "reference-lower"],
-      "listed_only": true,
-      "house_enabled": false
+      "listed_only": false,
+      "house_enabled": false,
+      "credential_file": "/path/to/runtime/pendant-mqtt",
+      "options": {
+        "pendant_topics": ["z2m/example/light/pendant-up", "z2m/example/light/pendant-down"],
+        "pendant_recovery_file": "/path/to/private/pendant-recovery/journal.json"
+      }
+    },
+    {
+      "id": "sky",
+      "name": "Reference Sky",
+      "kind": "lametric-sky",
+      "route": "direct",
+      "devices": [{"mac": "02:00:00:00:00:08"}],
+      "physical_outputs": ["reference-sky"],
+      "listed_only": false,
+      "house_enabled": false,
+      "endpoint": {"address": "192.0.2.20", "port": 4343},
+      "credential_file": "/path/to/runtime/sky-authority"
     },
     {
       "id": "panels",
@@ -61,21 +78,36 @@
       "listed_only": true
     },
     {
-      "id": "panels-via-ha",
-      "name": "Reference HA panels",
+      "id": "canvas-via-ha",
+      "name": "Reference HA Canvas",
       "kind": "nanoleaf",
       "route": "ha",
       "devices": [{"mac": "02:00:00:00:00:07"}],
-      "physical_outputs": ["reference-ha-panels"],
+      "physical_outputs": ["reference-canvas"],
       "listed_only": false,
       "house_enabled": false,
-      "endpoint": {"address": "192.0.2.12", "port": 8123, "tls": true},
-      "credential_file": "/path/to/private/ha-authority",
-      "ha": {
-        "entities": ["light.reference_panels"],
-        "reviewed": true,
-        "profile": "nanoleaf",
-        "user": "reference_user"
+      "routes": [
+        {
+          "route": "direct",
+          "endpoint": {"address": "192.0.2.13", "port": 16021},
+          "credential_file": "/path/to/runtime/canvas-authority"
+        },
+        {
+          "route": "ha",
+          "endpoint": {"address": "192.0.2.12", "port": 8123, "tls": true},
+          "credential_file": "/path/to/private/ha-authority",
+          "ha": {
+            "entities": ["light.reference_canvas"],
+            "reviewed": true,
+            "profile": "nanoleaf",
+            "user": "reference_user"
+          }
+        }
+      ],
+      "options": {
+        "panels": [21, 22],
+        "verified_canvas": false,
+        "orientation_confirmed": false
       }
     }
   ]
