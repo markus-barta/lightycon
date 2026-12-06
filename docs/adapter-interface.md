@@ -488,13 +488,41 @@ brightness; later frames omit state and unchanged brightness.
 that those colour-only writes preserve power. Without a profile, every animation
 frame instead retains the inherited v2 `state:ON`, brightness and HS/CT payload,
 including the original native-fade horizon or 0.3-second cut. Contract v3 §1 and
-§3 retain this pendant scheduler; v2 §4 specifies its full-state payloads. This
-pendant-specific baseline takes precedence over R4's general initial-assertion
-rule. It changes neither foreign detection nor the generation fences: a detected
-foreign command cancels playback and queued work without a look, and no later
+the §4 Pendant row retain this pendant scheduler; v2 §4 specifies its full-state
+payloads. This baseline applies to pendant without an eligible recovery profile
+and takes precedence over R4's general initial-assertion rule. A detected foreign
+command cancels playback and queued work without a look; no later animation
 frame may overwrite it. No observed divergence is repaired by reasserting output.
 An undetected intervening change can still be overwritten, as in v2; a profile
 is required to establish colour-only writes and device-report provenance.
+
+Without a profile, v2's one-time OFF correction is also retained. If the first
+foreign command arrives within one second of the last frame/look handoff
+(including a frame handed during arrival), each lamp whose effective final
+summary is OFF receives exactly one `{"state":"OFF"}` after the 0.7-second
+last-command debounce. A later ON suppresses that lamp's OFF correction. The
+dedicated `correct_off(lamps, bare_on=..., context=...)` method shares the normal
+journal, permit, deadline, look floor and uncertainty gates; a mixed OFF/bare-ON
+pair is one dispatch. Corrections never clear A10 quarantine or resume playback.
+After Paho returns rc 0 on this path, its receipt wait is bounded by the original
+deadline, readiness and taint, rather than foreign generation changes. A known
+handoff fences the next lamp without quarantine; actual receipt uncertainty
+still quarantines. No-profile callbacks enqueue immutable summaries without
+taking `api.lock`, so the Paho network thread can complete receipts while paint
+holds the controller lock. `process_events` merges them under that lock before
+classifying a cancelled frame completion, preserving the foreign/none end. If a
+concurrent scheduler merges first, correction still accounts for the later
+handoff. Known handoff markers retire after controller cancellation within the
+original deadline; this bookkeeping cannot publish output.
+
+**OFF-report detection (contract v3 §11 A11).** Pendant without an eligible
+recovery profile treats a nonretained device state report of OFF for a configured
+owned lamp during a run as another foreign stop, with `look:none`. It publishes
+nothing in response and cancels any pending 0.7-second correction, including M1's
+one-time OFF, without recording a second end. ON and colour reports, including
+an ON replay from a Z2M startup cache (`cache_state=true`), leave the run alone.
+This is detection only: no wire change or new reason word. Eligible-profile
+recovery, correlation and divergence detection keep their existing behavior.
 
 `apply_colours` handles a complete pre-evaluated fixed pair with a 0.3-second
 cut. Native-fade integration uses `apply_step(settings, phase, programs=...)`,
@@ -507,7 +535,7 @@ For A10, `start=True` marks only the first frame of an explicit Start on either
 colour method; continuations leave it false. `owner_intent_truth(at=...)` is
 pure admission for that intent and never changes reader truth or clears state.
 `set_power` defaults to an explicit owner intent; background timer looks pass
-`owner_intent=False`. Bare-ON corrections never qualify.
+`owner_intent=False`. Bare-ON and OFF corrections never qualify.
 
 `build_runtime_adapter(row, *, clock=..., on_foreign=...)` consumes the private RuntimeLight shape:
 `row.public.adapter/devices`, `row.endpoint.address/port`, `row.credential.path`
@@ -1147,7 +1175,7 @@ The R3 correlation rules above apply to whichever filtered subscription is in ef
 
 ### R4. Playback ownership
 
-- **No re-assertion.** During a run, power and brightness (global and segment) are asserted only for the initial accepted intent or an explicitly accepted change, except for the inherited pendant v2 full-state scheduler described above (contract §1/§3). An observed divergence is never a reason to restore our value.
+- **No re-assertion.** During a run, power and brightness (global and segment) are asserted only for the initial accepted intent or an explicitly accepted change, except for pendant without an eligible recovery profile, which uses the inherited v2 full-state scheduler described above (contract §1 and the §4 Pendant row). An observed divergence is never a reason to restore our value.
 - **Response observations** establish only the fields the write preserves and the exact endpoint reports. Examples:
   - WLED `/json/state` lacks the realtime-owner info fields;
   - individual-colour writes freeze the segment themselves.

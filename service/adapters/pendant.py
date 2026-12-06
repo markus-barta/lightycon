@@ -251,6 +251,17 @@ class ForeignSummary:
             raise AdapterError("bad-request")
 
 
+@dataclass(frozen=True, slots=True)
+class OffReport:
+    """Private A11 detection, distinct from a person's debounced /set."""
+    lamp: str
+    arrived: float
+
+    def __post_init__(self):
+        if self.lamp not in ("up", "down") or not _number(self.arrived, 0, 1e20):
+            raise AdapterError("bad-request")
+
+
 def _foreign_summary(lamp, suffix, payload, arrived) -> ForeignSummary:
     # Share v2's state/colour normalization, including its 4096-byte bound and
     # opaque-command fence. Brightness alone does not select a colour.
@@ -339,8 +350,8 @@ class PendantAdapter:
         with self._lock:
             self._on_foreign = callback
 
-    def set_on_foreign_summary(self, callback: Callable[[ForeignSummary], None]):
-        """Wire the bounded /set notification alongside zero-argument cancellation."""
+    def set_on_foreign_summary(self, callback: Callable[[ForeignSummary | OffReport], None]):
+        """Wire bounded foreign detections alongside zero-argument cancellation."""
         if not callable(callback):
             raise AdapterError("bad-request")
         with self._lock:
@@ -366,7 +377,7 @@ class PendantAdapter:
         self._owned = False
         self._owned_brightness = None
 
-    def _foreign(self, summary: ForeignSummary | None = None):
+    def _foreign(self, summary: ForeignSummary | OffReport | None = None):
         with self._lock:
             self._cancel()
             callback = self._on_foreign
@@ -431,6 +442,11 @@ class PendantAdapter:
         with self._lock:
             return dict(mqtt="connected" if self._ready else "disconnected",
                         lamps=dict(self._lamps), sent=deepcopy(self._sent))
+
+    def recent_output(self, arrived):
+        """V2's one-second OFF fence, including a handoff during arrival."""
+        with self._lock:
+            return arrived - max(self._last_animation, self._last_look) < 1
 
     def pairing_status(self):
         return self.observe().direct_paired
@@ -853,6 +869,11 @@ class PendantAdapter:
                 if topic == base and not message.retain:
                     if len(payload) > 4096:
                         return
+                    if self._profile is None:
+                        value = _json(payload)
+                        if isinstance(value, dict) and value.get("state") == "OFF":
+                            self._foreign(OffReport(lamp, self.clock().mono))
+                        return
                     self._observe_state(lamp, self._report(payload))
                     return
         except Exception:
@@ -1151,12 +1172,13 @@ class PendantAdapter:
         if len(self._clearance) >= 128:
             raise AdapterError("deadline-exceeded")
 
-    @staticmethod
-    def _valid_payloads(payloads):
+    def _valid_payloads(self, payloads):
         if (not isinstance(payloads, (list, tuple)) or len(payloads) != 2
                 or all(value is None for value in payloads)):
             return False
         if all(value is None or
+               (self._profile is None and isinstance(value, dict)
+                    and set(value) == {"state"} and value["state"] == "OFF") or
                (isinstance(value, dict) and set(value) == {"color_temp", "transition"}
                     and type(value["color_temp"]) is int and value["color_temp"] == 427
                     and type(value["transition"]) is int and value["transition"] == 2)
@@ -1274,7 +1296,13 @@ class PendantAdapter:
                 if receipt.rc != 0:
                     return self._uncertain(components + ["uncertain"] + ["not-sent"] * (count - 1 - index), receipt, ordinal, context)
                 while not receipt.is_published():
-                    self._check(context, generation)
+                    if self._profile is not None:
+                        self._check(context, generation)
+                    elif self.clock().mono >= context.deadline or self._closed:
+                        raise AdapterError("deadline-exceeded")
+                    # Once rc=0 queued the command, foreign cancellation cannot
+                    # make its handoff uncertain. Finish this bounded receipt
+                    # wait, then fence the next lamp; v2 correction repairs it.
                     if not self._ready or self._tainted or time.monotonic() >= expires:
                         raise AdapterError("deadline-exceeded")
                     with self._lane:
@@ -1294,12 +1322,13 @@ class PendantAdapter:
         with self._lock:
             self._pending.pop(str(ordinal), None)
             self._records = (self._records + [DispatchRecord(ordinal, 0, "accepted")])[-64:]
-        saved = self._save(context)
+        saved = self._retire_handed(context)
         try:
             self._check(context, generation)
         except AdapterError:
             with self._lock:
-                self._cancel()
+                if self._profile is not None or generation == self._generation:
+                    self._cancel()
             return self._result(error="deadline-exceeded", cancelled=True, components=tuple(components))
         if not saved:
             with self._lock:
@@ -1331,11 +1360,20 @@ class PendantAdapter:
         with self._lock:
             self._pending.pop(str(ordinal), None)
             if components:
-                self._cancel()
+                if self._profile is not None or self._generation == self._operation_generation:
+                    self._cancel()
                 self._records = (self._records + [DispatchRecord(ordinal, 0, "known-partial")])[-64:]
-        self._save(context)
+        self._retire_handed(context)
         return self._result("known-partial" if components else "not-sent", error=word,
                             cancelled=bool(components), components=tuple(components + ["not-sent"] * (count - len(components))))
+
+    def _retire_handed(self, context):
+        # A foreign event can already have ended the controller generation.
+        # Retiring known handoffs is bookkeeping only, so it survives that
+        # cancellation under the ORIGINAL deadline. It cannot publish anything.
+        if self._profile is None and self._generation != self._operation_generation:
+            context = DispatchContext(context.deadline, lambda: True)
+        return self._save(context)
 
     def apply_colours(self, frame, *, start=False, context=None):
         def action():
@@ -1395,6 +1433,28 @@ class PendantAdapter:
                     or len(set(lamps)) != len(lamps)):
                 raise AdapterError("bad-request")
             payloads = [dict(color_temp=427, transition=2) if p in lamps else None
+                        for p in ("up", "down")]
+            return self._dispatch(payloads, None, context, animation=False)
+        return self._run(context, action, output=True, look=True)
+
+    def correct_off(self, lamps, *, bare_on=(), context=None):
+        """No-profile v2 correction: exactly one bare OFF per affected lamp.
+
+        A mixed OFF/ON summary shares one dispatch, so both lamps retain the
+        same debounce and look floor. Neither correction is owner intent.
+        """
+        def action():
+            self._allow()
+            if self._profile is not None:
+                raise AdapterError("unsupported")
+            off = (lamps,) if isinstance(lamps, str) else lamps
+            if (not isinstance(off, (tuple, list)) or not isinstance(bare_on, (tuple, list))
+                    or not off or len(off) + len(bare_on) > 2
+                    or any(p not in ("up", "down") for p in (*off, *bare_on))
+                    or len(set((*off, *bare_on))) != len(off) + len(bare_on)):
+                raise AdapterError("bad-request")
+            payloads = [dict(state="OFF") if p in off else
+                        dict(color_temp=427, transition=2) if p in bare_on else None
                         for p in ("up", "down")]
             return self._dispatch(payloads, None, context, animation=False)
         return self._run(context, action, output=True, look=True)

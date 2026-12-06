@@ -185,7 +185,9 @@ class RuntimeConvergence(unittest.TestCase):
         self.paint_no_profile_frames(runtime, adapter, client, 4)
         before = len(client.calls)
         client.message(adapter._binding.topics[0] + "/set", command)
-        # The callback fences playback before even the next event-drain tick.
+        # The callback fences the adapter immediately; the controller merges
+        # its queued summary without blocking the MQTT receipt thread.
+        runtime.process_events()
         status = runtime.api.status()
         self.assertFalse(status["running"])
         self.assertEqual(status["last_end"], dict(at=round(self.clock().wall, 4), reason="foreign", look="none"))
@@ -195,7 +197,9 @@ class RuntimeConvergence(unittest.TestCase):
         for _ in range(10):
             self.clock.advance(1)
             runtime.paint("pendant")
-        self.assertEqual(len(client.calls), before)
+        expected = [(adapter._binding.topics[0] + "/set", dict(state="OFF"),
+                     dict(qos=0, retain=False))] if command.get("state") == "OFF" else []
+        self.assertEqual(client.calls[before:], expected)
 
     def test_default_library_commits_and_restores_all_configured_lights_idle(self):
         runtime = self.runtime()

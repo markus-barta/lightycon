@@ -641,3 +641,7 @@ Constraints:
 - **Restart.** A restart inside the window keeps the quarantine and its remaining time. After the window, the quarantine stays armed for the next intent. Clock uncertainty never shortens the hold.
 - **Reader view.** `blocked=ambiguous-command` while held, then the normal state. No new field or word.
 
+**A11. No-profile pendant OFF-report detection.**
+- **Scope.** Pendant, no-profile only.
+- **Detection.** A device state report of OFF for an owned lamp during a run ends the run as `{reason:"foreign", look:"none"}`, and nothing is published afterwards.
+- **Detection only.** No wire change and no new reason word; this is one more trigger for the existing foreign stop.
