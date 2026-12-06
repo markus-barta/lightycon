@@ -2,7 +2,8 @@
 
 lightycon is the light controller of the house, formerly Farbspiel. The current
 service controls an upper/lower pendant pair through MQTT v5 and provides a local
-web page and HTTP API. It does not discover devices or start playback on restart.
+web page, named lightycon, and an HTTP API. It does not discover devices or start
+playback on restart.
 The existing Farbspiel filenames, HTTP headers, JSON keys and MQTT suffixes are
 retained for compatibility.
 
@@ -505,7 +506,10 @@ fsync. Pending candidates remain private. A failed durable save returns fixed
 `persistence_failed`, discards its in-memory effects and repairs a possibly
 replaced disk image before accepting further library commits.
 
-The German page includes an own-scene editor, built-in edit/reset/hide/restore,
+The German lightycon page labels the start button “Abspielen”, idle playback
+“Keine Wiedergabe”, the play mode “Wiedergabe”, moving scenes
+“Farbwechsel”, still scenes “Feste Farben” and the default end look
+“Lieblingsfarben”. It includes an own-scene editor, built-in edit/reset/hide/restore,
 and favourites with a separate choice button. After a confirmed write from this
 page, unchanged editor data advance to that revision without losing unsaved
 edits; the saved scene itself refreshes from the reply. Hiding or restoring a

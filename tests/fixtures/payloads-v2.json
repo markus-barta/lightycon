@@ -6,7 +6,7 @@
     "v2": "3dec335 + uncommitted r3 corrections; patch SHA256 in builder report",
     "v2_source_sha256": {
       "service/farbspiel.py": "82d6c6e1a0f279d72c3d96cf61a19c90302331c66f8fbbee0be14b2ff8709c74",
-      "service/farbspiel-page.html": "e12c95242db7ca910200eaff2a3fc56cf97e76e6271458f1172a70f8c3c3d02b",
+      "service/farbspiel-page.html": "1e0b4607624024e1e851034648e932d6c42a895a6092f91f41cdee33552194e8",
       "scripts/capture-v2-goldens.py": "663510ae9d4747aff4f3e9f6497f77610f1f9b87026eff2352ea63b8b7e458d1",
       "service/library.py": "80097787fda9983d3adc3271b6e9c75ce60ca7db2adf25e47e4e5cd976bda993"
     },
