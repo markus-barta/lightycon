@@ -372,8 +372,10 @@ runtime lock stops the check from driving lights while v3 holds it; the pre-chec
 protects v3's runtime directory and credential copy before the transient unit
 starts. Keep the unit stopped until the transient unit has exited and removed
 its runtime directory; prevent concurrent operator, timer or socket starts.
-The pre-check is not an interlock against a later start. Restart the original
-unit after reviewing the result, including any restoration failure.
+The pre-check is not an interlock against a later start. Afterwards, first review
+and record the result (including any restoration failure), then restart the
+original unit with `systemctl start "<v3-unit>"` and confirm
+`systemctl is-active "<v3-unit>"`.
 
 Before the quiet slot, check these **metadata only** on the deployment host as
 root, substituting placeholders. Keep deployment details local; do not dump
@@ -384,8 +386,8 @@ systemctl show "<v3-unit>" -p ActiveState -p MainPID \
   -p DynamicUser -p User -p Group -p UID -p GID \
   -p StateDirectory -p StateDirectoryMode \
   -p RuntimeDirectory -p RuntimeDirectoryMode -p RuntimeDirectoryPreserve
-id -u "<service-user>"
-id -g "<service-user>"
+id -u "<service-user>"   # needs nss-systemd for a dynamic user;
+id -g "<service-user>"   # otherwise rely on systemctl show -p UID -p GID
 stat -Lc 'owner=%u:%g mode=%a links=%h type=%F' \
   "/var/lib/<state-name>" "/var/lib/<state-name>/v3" \
   /path/to/private /path/to/private/v3-runtime.json
@@ -406,8 +408,14 @@ nsenter --target "<main-pid>" --mount -- stat -Lc 'owner=%u:%g mode=%a links=%h 
   /path/to/private /path/to/private/v3-runtime.json \
   /run/farbspiel-v3 /run/farbspiel-v3/ha-authority
 nsenter --target "<main-pid>" --mount -- readlink -e \
-  "/var/lib/<state-name>/v3" /path/to/private/v3-runtime.json
+  "/var/lib/<state-name>/v3" /path/to/private/v3-runtime.json \
+  "<configured pendant_recovery_file>" "<each configured recovery_directory>"
 ```
+
+Every configured private path must already be canonical: `readlink -e` must print
+it unchanged. Under `DynamicUser=yes`, write state paths as
+`/var/lib/private/<state-name>/...`, never through the `/var/lib/<state-name>`
+symlink; lightycon refuses symlinked paths at configuration time.
 
 Verify the following assumptions before choosing either invocation:
 
@@ -416,7 +424,11 @@ Verify the following assumptions before choosing either invocation:
   replace the checkout, PATH, config, state, account and credential placeholders
   with the deployment's existing values. The transient unit does not inherit
   the original unit's environment, mounts, groups or other setup: reproduce any
-  additional required setup before proceeding.
+  additional required setup before proceeding. `DynamicUser=yes` also implies
+  `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=yes`,
+  `RemoveIPC=yes` and `NoNewPrivileges=yes`; writes outside the state and runtime
+  directories fail unless the original unit's `ReadWritePaths=`/`BindPaths=` are
+  reproduced.
 - The unchanged production config is `/path/to/private/v3-runtime.json` in these
   examples, with `credential_file: /run/farbspiel-v3/ha-authority`. Its file must
   be service-owned `0600`, single-link, in a service-owned `0700` directory.
