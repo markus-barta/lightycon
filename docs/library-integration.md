@@ -35,6 +35,11 @@ replaces the first lock only; it does not replace transaction serialization.
 The v3 snapshot has exactly the nine v2 keys plus `light_states`, `scene_targets`
 and `layout_overlays`, with `storage_version:3` and an independent 2 MiB limit.
 V1/v2 imports retain their 128 KiB read ceiling and perform no startup write.
+Unversioned v1.1 `{settings,last_end}` snapshots use the agreed v2 conversion,
+including `warm` to `default`, and retain the original finite timestamp precision.
+The recipe/geometry four-decimal rule does not apply to stored timestamps;
+public timestamp projection retains its existing rounding. Import failures log
+only fixed labels: `stage=state field=settings.json check=import`.
 Startup sweeps only private, service-owned regular crash temporaries with the
 exact v2/v3 writer name patterns. It removes the temporary hardlink left by a
 v2 backup crash before checking the retained backup's single-link invariant.
@@ -190,6 +195,11 @@ The module emits only fixed diagnostics and returns no payload/path/exception on
 refusal. It never publishes or automatically starts playback.
 
 ## HTTP and shared validation
+
+Production v3 supplies the producer's existing `allowed_peer` and
+`allowed_request` checks to `APIv3`, using the configured networks and Host
+allowlist (including ports) for every API boundary. Standalone `APIv3` and the
+v3 fake retain their loopback-only policy.
 
 Keep the existing peer/Host/Origin/Sec-Fetch-Site boundary and exactly-one header
 checks. Recognize only the nine exact paths in `ROUTES`. New routes require one

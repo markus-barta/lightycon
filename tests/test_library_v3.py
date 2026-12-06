@@ -449,6 +449,50 @@ class StorageTests(Base):
 
 
 class MigrationTests(Base):
+    def test_v1_1_synthetic_import_preserves_settings_and_high_precision_last_end(self):
+        raw = (Path(__file__).parent / "fixtures/settings-v1_1.json").read_bytes()
+        original = json.loads(raw)
+        self.write(raw)
+        loaded = self.open()
+        self.assertFalse(loaded.invalid)
+        self.assertEqual(self.logs, [])
+        expected = dict(original["settings"], light="pendant", end="default",
+                        transition=100, plays="pingpong", direction="forward")
+        last_end = dict(original["last_end"], look="default")
+        self.assertEqual(loaded.runtime()["pendant"]["settings"], expected)
+        self.assertEqual(loaded.runtime()["pendant"]["last_end"], last_end)
+        self.assertEqual(loaded.state["library_revision"], 0)
+        self.assertEqual(list(self.directory.iterdir()), [self.directory / "settings.json"])
+        self.assertEqual((self.directory / "settings.json").read_bytes(), raw)
+        commit(loaded)
+        self.assertEqual((self.directory / "settings-v1.json").read_bytes(), raw)
+        self.assertEqual(self.disk()["last_end"], last_end)
+        self.assertEqual(self.open().runtime()["pendant"]["last_end"], last_end)
+
+    def test_invalid_import_has_a_fixed_value_free_diagnostic(self):
+        self.write(b'{"synthetic-private-key":"synthetic-private-value"}')
+        self.assertTrue(self.open().invalid)
+        self.assertEqual(self.logs, ["lightycon: saved state invalid; using safe defaults "
+                                   "stage=state field=settings.json check=import"])
+
+    def test_inherited_timestamp_precision_does_not_relax_type_range_or_shape(self):
+        raw = (Path(__file__).parent / "fixtures/settings-v1_1.json").read_bytes()
+        original = json.loads(raw)
+        invalid = [None, True, "1700000000", -1, lib.TIME_MAX + 1,
+                   float("inf"), float("nan")]
+        for at in invalid:
+            with self.subTest(at=at):
+                value = deepcopy(original)
+                value["last_end"]["at"] = at
+                self.write(value)
+                loaded = self.open()
+                self.assertTrue(loaded.invalid)
+                self.assertEqual(loaded.store.legacy, {})
+        value = deepcopy(original)
+        value["last_end"]["extra"] = "synthetic"
+        self.write(value)
+        self.assertTrue(self.open().invalid)
+
     def legacy(self):
         host = inherited.Host(self.directory)
         own = host.create()

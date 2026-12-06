@@ -47,18 +47,87 @@ class MemorySocket:
         pass
 
 
-def memory_request(module, server, method, path, value=None, *, body=None, operation=None):
+def memory_request(module, server, method, path, value=None, *, body=None, operation=None,
+                   peer="127.0.0.1", headers=None):
     if body is None:
         body = b"" if value is None else json.dumps(value, separators=(",", ":")).encode()
-    headers = "Host: 127.0.0.1\r\n"
+    headers = "".join(f"{key}: {value}\r\n" for key, value in
+                      ([("Host", "127.0.0.1")] if headers is None else headers))
     if method == "POST":
         headers += "X-Farbspiel: 1\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)) + "\r\n"
         if operation is not None:
             headers += "X-Farbspiel-Op: 0123456789abcdef." + str(operation) + "\r\n"
     request = MemorySocket((f"{method} {path} HTTP/1.1\r\n" + headers + "\r\n").encode() + body)
     with patch.object(module.Handler, "date_time_string", return_value="fixed-date"):
-        module.Handler(request, ("127.0.0.1", 12345), server)
+        module.Handler(request, (peer, 12345), server)
     return request.output.getvalue()
+
+
+class ProductionBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        files = support.Files()
+        self.addCleanup(files.close)
+        options = farbspiel.runtime_options({
+            "FARBSPIEL_ALLOWED_NETWORKS": "192.0.2.0/24,2001:db8:1::/48",
+            "FARBSPIEL_ALLOWED_HOSTS": "lights.example,192.0.2.10",
+            "FARBSPIEL_PORT": "18080"})
+        self.enterContext(patch.object(farbspiel, "NETWORKS", options["networks"]))
+        self.enterContext(patch.object(farbspiel, "ALLOWED_HOSTS", options["hosts"]))
+        self.runtime = v3.Runtime(files.config(), producer=farbspiel, allowed_hosts=options["hosts"])
+        self.addCleanup(self.runtime.close)
+        self.server = types.SimpleNamespace(v3_runtime=self.runtime)
+
+    def reply(self, *, method="GET", peer="192.0.2.20", headers=None):
+        headers = [("Host", "lights.example:18080")] if headers is None else headers
+        self.counter = getattr(self, "counter", 0) + 1
+        raw = memory_request(farbspiel, self.server, method,
+            "/api/status" if method == "GET" else "/api/settings",
+            None if method == "GET" else dict(contract_version=3, light="strip", round=72),
+            operation=self.counter, peer=peer, headers=headers)
+        response = http.client.HTTPResponse(MemorySocket(raw))
+        response.begin()
+        return response.status, json.loads(response.read())
+
+    def test_allowed_lan_peer_and_host_port_get_and_post_use_v2_policy(self):
+        for peer in ("192.0.2.20", "2001:db8:1::20"):
+            for host in ("lights.example", "lights.example:18080", "LIGHTS.EXAMPLE:18080",
+                         "192.0.2.10", "192.0.2.10:18080"):
+                for method in ("GET", "POST"):
+                    with self.subTest(peer=peer, host=host, method=method):
+                        code, value = self.reply(method=method, peer=peer, headers=[("Host", host),
+                            ("Origin", "http://" + host.lower()), ("Sec-Fetch-Site", "same-origin")])
+                        self.assertEqual(code, 200)
+                        self.assertEqual(value["contract_version"], 3)
+
+    def test_disallowed_peers_and_host_origin_fetch_rules_match_v2(self):
+        for peer in ("198.51.100.20", "127.0.0.1", "2001:db8:2::20", "invalid"):
+            for method in ("GET", "POST"):
+                with self.subTest(peer=peer, method=method):
+                    self.assertEqual(self.reply(method=method, peer=peer), (403, {"error": "bad-request"}))
+        invalid = [[], [("Host", "wrong.example:18080")], [("Host", "lights.example:18081")],
+            [("Host", "lights.example:18080")] * 2,
+            [("Host", "lights.example:18080"), ("Origin", "http://wrong.example:18080")],
+            [("Host", "lights.example:18080"), ("Origin", "http://lights.example:18080")] +
+                [("Origin", "http://lights.example:18080")],
+            [("Host", "lights.example:18080"), ("Sec-Fetch-Site", "cross-site")],
+            [("Host", "lights.example:18080"), ("Sec-Fetch-Site", "same-site")],
+            [("Host", "lights.example:18080"), ("Sec-Fetch-Site", "none"), ("Sec-Fetch-Site", "none")]]
+        for headers in invalid:
+            for method in ("GET", "POST"):
+                with self.subTest(headers=headers, method=method):
+                    self.assertEqual(self.reply(method=method, headers=headers), (403, {"error": "bad-request"}))
+        for fetch in ([], [("Sec-Fetch-Site", "none")], [("Sec-Fetch-Site", "same-origin")]):
+            self.assertEqual(self.reply(headers=[("Host", "lights.example:18080")] + fetch)[0], 200)
+
+    def test_fake_still_refuses_a_peer_allowed_by_the_production_networks(self):
+        from test_api_v3 import fake
+        runtime = fake.Runtime()
+        self.addCleanup(runtime.close)
+        raw = memory_request(fake, types.SimpleNamespace(runtime=runtime), "GET", "/api/status",
+                             peer="192.0.2.20")
+        response = http.client.HTTPResponse(MemorySocket(raw))
+        response.begin()
+        self.assertEqual((response.status, json.loads(response.read())), (403, {"error": "bad-request"}))
 
 
 class FrozenV2Tests(unittest.TestCase):
