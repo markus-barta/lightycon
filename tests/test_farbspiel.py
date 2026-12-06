@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 from copy import deepcopy
 from datetime import date, datetime, timezone
+from html.parser import HTMLParser
 import queue
 import socket
 import struct
@@ -2372,6 +2373,58 @@ class V2ContractTests(unittest.TestCase):
             self.assertFalse(d.running)
             self.assertEqual(logs.getvalue(),"farbspiel: saved state invalid; using defaults\n")
 
+    def test_page_product_and_playback_copy(self):
+        import re
+        source = (ROOT / "service/farbspiel-page.html").read_text()
+        class Copy(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.excluded = False
+                self.text = []
+                self.script = False
+                self.scripts = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag in ("script", "style"):
+                    self.excluded = True
+                if tag == "script":
+                    self.script = True
+                self.text.extend(value for key, value in attrs if value is not None
+                                 and key in ("aria-label", "aria-description", "title", "alt"))
+
+            def handle_endtag(self, tag):
+                if tag in ("script", "style"):
+                    self.excluded = False
+                if tag == "script":
+                    self.script = False
+
+            def handle_data(self, data):
+                if not self.excluded:
+                    self.text.append(data)
+                elif self.script:
+                    self.scripts.append(data)
+
+        copy = Copy()
+        copy.feed(source)
+        self.assertIn("<title>lightycon</title>", source)
+        self.assertIn("<h1>lightycon</h1>", source)
+        self.assertIn("<span>Abspielen</span>", source)
+        self.assertIn('<option value="moving">Farbwechsel</option>', source)
+        self.assertIn('<option value="still">Feste Farben</option>', source)
+        self.assertIn('say("st1", "Keine Wiedergabe");', source)
+        forbidden = r"\b(?:Farbspiel|Still|Lieblingslicht|Lieblingsfarbe|Mired)\b"
+        self.assertNotRegex(" ".join(copy.text), forbidden)
+        self.assertEqual(len(copy.scripts), 1)
+        # Match complete literals, including escaped quotes and template text.
+        # Single/double quotes cannot cross lines (e.g. quotes inside regexes).
+        literals = re.findall(r'''"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|`(?:\\.|[^`\\])*`''',
+                              copy.scripts[0])
+        compat = {"X-Farbspiel", "X-Farbspiel-Op", "farbspiel-theme", "farbspiel-preview-paused"}
+        for literal in literals:
+            value = literal[1:-1]
+            if value not in compat:
+                self.assertNotRegex(value, forbidden)
+
     def test_page_exact_v2_decoder_and_ideal_preview_vectors(self):
         import re
         source=(ROOT/"service/farbspiel-page.html").read_text()
@@ -2613,7 +2666,7 @@ class LibraryIntegrationTests(unittest.TestCase):
         self.assertIsNone(self.c.end_mono)
         self.assertIsNone(self.c.sent)
 
-    def test_page_library_editors_preserve_drafts_and_rebase_only_confirmed_own_writes(self):
+    def page_library_fixture(self):
         # Supply real controller replies, then require the page's actual DOM
         # handlers to produce the exact requests accepted by that controller.
         base, steps = self.c.status(), []
@@ -2644,11 +2697,21 @@ class LibraryIntegrationTests(unittest.TestCase):
         step("chosen", chosen="4")
         step("chosen", chosen="5")
         overtaken = self.write("chosen", chosen="6")[1]
-        result = subprocess.run(["node", str(ROOT / "tests/page-library-editor.cjs"), str(ROOT / "service/farbspiel-page.html")],
-                                input=json.dumps(dict(base=base, steps=steps, foreign=foreign, overtaken=overtaken)),
-                                text=True, capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), dict(requests=12, ct_roundtrips=348))
+        return dict(base=base, steps=steps, foreign=foreign, overtaken=overtaken)
+
+    def test_page_library_editors_preserve_drafts_and_rebase_only_confirmed_own_writes(self):
+        fixture = json.dumps(self.page_library_fixture())
+        for mode, expected in (
+            ([], dict(requests=12, ct_roundtrips=348)),
+            (["foreign-lock"], dict(regression="foreign-lock", requests=1)),
+            (["visibility-draft"], dict(regression="visibility-draft", requests=2)),
+        ):
+            with self.subTest(mode=mode):
+                result = subprocess.run(["node", str(ROOT / "tests/page-library-editor.cjs"),
+                                         str(ROOT / "service/farbspiel-page.html"), *mode],
+                                        input=fixture, text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), expected)
 
     def test_effective_own_recipe_runs_and_factory_remains_immutable(self):
         factory = deepcopy(f.PROGRAMS)

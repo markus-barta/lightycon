@@ -2,7 +2,8 @@
 
 lightycon is the light controller of the house, formerly Farbspiel. The current
 service controls an upper/lower pendant pair through MQTT v5 and provides a local
-web page and HTTP API. It does not discover devices or start playback on restart.
+web page, named lightycon, and an HTTP API. It does not discover devices or start
+playback on restart.
 The existing Farbspiel filenames, HTTP headers, JSON keys and MQTT suffixes are
 retained for compatibility.
 
@@ -154,6 +155,8 @@ Without that implementation, it must refuse selection/fallback without effects.
 
 Authority enters through `credential_file`, never JSON material. Existing files
 must be service-owned regular `0600` files with one link, in a `0700` directory.
+HA routes also accept `0400` files and `0500` parent directories; the one-shot
+check below describes systemd delivery and ownership requirements.
 Missing authority stays unpaired/needs-secret. Hue and Nanoleaf button jobs save
 new authority privately under the shared bridge or light state directory using
 file-fsync/replace/directory-fsync. Refused or late saves restore the prior
@@ -328,6 +331,136 @@ through `library_factory(state_dir)`; those responses say `false`. The closed
 contract JSON has no extra field. V2 storage is never opened by the v3 process. The v3
 API's existing loopback peer restriction remains in force independently of the
 producer's listener/Host/network allowlists.
+
+## Operations
+
+### One-shot HA route check
+
+Stop v3 first and run as its service user with the existing private config and
+state directory. This command **changes one light**, takes the runtime lock, and
+reuses its HA adapter, transport, budgets and durable recovery journal:
+
+```sh
+python3 scripts/ha-route-check.py --config /path/to/private/v3-runtime.json \
+  --state-directory /path/to/private/v3-state --light reference-light --hold 3
+```
+
+The endpoint and reviewed binding come from the selected or available `ha` route.
+The token is read once from its `credential_file` or, when that setting is
+omitted, from `$CREDENTIALS_DIRECTORY/ha-authority`; `--credential-name`
+selects another credential name. HA credentials must be service-owned `0400` or
+`0600`, in a `0500` or `0700` directory, without symlinks or hard links. Existing config
+and state custody requirements apply. A `LoadCredential` directory exists only while
+its unit runs; a stopped v3 unit's credential path cannot be reused.
+
+For production, run this only while v3 is stopped. The shared runtime lock
+stops the check from driving lights while v3 holds it; the pre-check below
+protects v3's runtime directory and credential copy before the transient unit
+starts. Keep the production config unchanged, including
+`credential_file: /run/farbspiel-v3/ha-authority`. From a privileged shell,
+substitute the existing v3 unit name for `<v3-unit>`, service user and group,
+protected credential source, executable search path, checkout, production config
+and state paths. This
+reproduces the unit's `RuntimeDirectory=farbspiel-v3` and service-user
+`ExecStartPre` credential copy before executing the check:
+
+```sh
+sh -c '
+  systemctl cat "<v3-unit>" >/dev/null || exit 2
+  case "$(systemctl is-active "<v3-unit>")" in
+    inactive|failed) ;;
+    *) echo "stop v3 first" >&2; exit 2 ;;
+  esac
+  systemd-run --uid=lightycon --gid=lightycon --unit=lightycon-ha-route-check --collect \
+    -p LoadCredential=ha-authority:/path/to/protected/ha-authority \
+    -p RuntimeDirectory=farbspiel-v3 -p RuntimeDirectoryMode=0700 \
+    -p Environment=PATH=/run/current-system/sw/bin:/usr/bin:/bin \
+    -p TimeoutStopSec=8min --pipe --wait /bin/sh -eu -c "$1"
+' lightycon-ha-route-check '
+  install -m 0600 "$CREDENTIALS_DIRECTORY/ha-authority" "$RUNTIME_DIRECTORY/ha-authority"
+  exec python3 /opt/lightycon/scripts/ha-route-check.py \
+    --config /path/to/private/v3-runtime.json \
+    --state-directory /path/to/private/v3-state --light reference-light --hold 3
+'
+```
+
+The outer `sh -c` keeps refusal exits inside a child shell, including when pasted
+into fish or an interactive shell. It requires an existing unit in `inactive`
+or `failed` state; active, transitional and unknown states stop before
+`systemd-run`. Its final argument supplies the service-user credential-copy script.
+
+On filesystems with ACLs, systemd may deliver a root-owned credential readable
+by the service uid through an ACL. Both custody checks deliberately refuse that
+inode. The command above copies it **as the service user** into its own `0700`
+runtime directory at `/run/farbspiel-v3`, producing a service-owned `0600`,
+single-link `ha-authority` file at the production config's existing path. It does
+not change the source's owner or permissions. Systemd removes the copied file
+and runtime directory when this check's unit stops. `--pipe --wait` returns the
+check's output and status; the stop timeout allows guarded restoration to finish.
+See [systemd credentials and runtime directories](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
+and [systemd-run](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html).
+
+`--hold` defaults to 3 seconds; allowed range: greater than 0 through 10. The check
+records a private snapshot, changes brightness (or turns an on/off-only light off),
+confirms the look in that field with a fresh read, holds, compares again, restores
+the snapshot, and confirms restoration. Devices may round brightness, including
+255 to 254; the actual post-look read is the comparison baseline for each entity.
+If the light is initially off, real HA reports null brightness, color mode and
+effect: the check turns it on without guessing those settings, then turns it off
+again. Off states compare on power alone; hidden settings are not observable.
+Unrestorable on-state snapshots are refused before writing. Ctrl-C, SIGTERM and
+SIGHUP still run guarded cleanup; hold sleep steps are at most 0.1 seconds.
+
+The requested hold is only part of the changed interval. The five-second per-entity
+polling gaps, controller admission and network readback add time. In the healthy
+single-entity fake, a three-second hold leaves the light changed for about ten
+seconds and verifies restoration about 4.5 seconds later. Each operation has a
+30-second network/admission deadline. A conservative successful-cleanup budget is
+**hold + 302 seconds** from the first look write to the last restore write: up to
+30 seconds for the rest of the apply batch, 120 for two post-look reads (each
+with one retry; the second read only if unchanged), 60 for pre-restore health
+(one retry), 60 for the fresh pre-restore read (one retry), 30 for the restore
+batch, and up to four 0.5-second retry backoffs. This is 305 seconds at the
+default hold, or 312 at the maximum; final verification can add another 121
+(two observations, each with one retry and a 0.5-second retry backoff).
+Local filesystem stalls and process scheduling are outside those deadlines.
+If the device stays unreachable, a write remains quarantined, or another actor
+changes it, restoration is not guaranteed and the changed interval has no finite
+bound. Failed post-write readbacks, pre-restore checks and restore readbacks each
+get one retry after a 0.5-second backoff. Both attempts are reported, preserving the adapter's
+error word with the retry marker in a separate field. Two failed post-write
+readbacks leave no safe baseline: exit `1`, report the failure, and do not
+restore. An unchanged post-look read or a mismatched restore read gets one more
+observation, with the same bounded retry. Writes are never retried automatically.
+
+Restore eligibility requires an accepted write, readback showing the look's own
+power change or brightness movement while still on and within 3 of its target
+on HA's 1–255 scale, and a fresh pre-restore read equal to that readback.
+This accepts 255 read back as 254 without claiming arbitrary dimming or
+brightening as ours. If both post-look observations were unchanged from the
+snapshot and the fresh pre-restore controls equal the full expected look exactly,
+the check restores that entity too. Every control field the look sets must match; a
+power-only look sets only power. This late confirmation does not allow
+brightness tolerance or discard an observed foreign change. Other unconfirmed
+changes remain untouched. Entities already at their snapshots need no write;
+other unchanged entities are still restored, including after a known-partial
+apply. Fresh changes from a confirmed post-look baseline prevent restoration
+of that entity: `changed-by-someone-else`. A changed colour alone does not confirm
+a brightness look and is left untouched (exit `1`);
+an off readback contradicts a brightness look and is left untouched (exit `3`).
+An unconfirmed look still restores other eligible entities. When restoration is
+not confirmed, the result message says the lamp may still show the look. HA
+offers no atomic compare/write here; identical-value foreign writes cannot be detected.
+Readback proves HA's reported state; observe physical visibility yourself.
+Uncertain writes retain quarantine. Hue requires an independent fresh guard;
+the standalone factory supplies none, so Hue is refused. Sky is always refused
+(contract v3 §11 A8).
+
+One JSON line reports the public light ID, kind, route, step outcomes, timings
+and verdict, without tokens, endpoints, entities or HA users. Exit codes: `0`
+passed/restored, `1` failed, `2` refused, `3` foreign change, `129`/`130`/`143`
+SIGHUP/SIGINT/SIGTERM with restoration. Inspect failed or unconfirmed restoration before
+restarting v3.
 
 ## Test
 
@@ -530,7 +663,10 @@ fsync. Pending candidates remain private. A failed durable save returns fixed
 `persistence_failed`, discards its in-memory effects and repairs a possibly
 replaced disk image before accepting further library commits.
 
-The German page includes an own-scene editor, built-in edit/reset/hide/restore,
+The German lightycon page labels the start button “Abspielen”, idle playback
+“Keine Wiedergabe”, the play mode “Wiedergabe”, moving scenes
+“Farbwechsel”, still scenes “Feste Farben” and the default end look
+“Lieblingsfarben”. It includes an own-scene editor, built-in edit/reset/hide/restore,
 and favourites with a separate choice button. After a confirmed write from this
 page, unchanged editor data advance to that revision without losing unsaved
 edits; the saved scene itself refreshes from the reply. Hiding or restoring a

@@ -93,15 +93,17 @@ def _path(value):
     return path
 
 
-def _directory(path):
+def _directory(path, *, readonly=False):
     info = path.lstat()
     _need(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
-          and stat.S_IMODE(info.st_mode) == 0o700 and path.resolve() == path)
+          and stat.S_IMODE(info.st_mode) in ((0o500, 0o700) if readonly else (0o700,))
+          and path.resolve() == path)
 
 
-def _metadata(info, limit):
+def _metadata(info, limit, *, readonly=False):
     _need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-          and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+          and stat.S_IMODE(info.st_mode) in ((0o400, 0o600) if readonly else (0o600,))
+          and info.st_nlink == 1
           and 0 < info.st_size <= limit)
 
 
@@ -109,10 +111,10 @@ def _metadata(info, limit):
 class PrivateFile:
     path: Path
 
-    def check(self, *, missing=False, limit=16384):
-        _directory(self.path.parent)
+    def check(self, *, missing=False, limit=16384, readonly=False):
+        _directory(self.path.parent, readonly=readonly)
         try:
-            _metadata(self.path.lstat(), limit)
+            _metadata(self.path.lstat(), limit, readonly=readonly)
         except FileNotFoundError:
             _need(missing)
 
@@ -204,7 +206,7 @@ def _route(value, adapter, entities, endpoints):
     credential = PrivateFile(_path(value["credential_file"])) if "credential_file" in value else None
     _need(credential is None or adapter.adapter != "wled" or mode == "ha")
     if credential and not adapter.listed_only:
-        credential.check(missing=True)
+        credential.check(missing=True, readonly=mode == "ha")
     binding, user, profile_name = None, None, None
     if "ha" in value:
         from .adapters.home_assistant import HABinding
@@ -567,7 +569,19 @@ class CredentialCustody:
                             _atomic(self.destination, previous)
                             restored = True
                         except Exception:
-                            pass  # Failed rollback must also discard the candidate.
+                            # Replace may have restored the old key before a
+                            # later failure. Preserve only those exact bytes.
+                            try:
+                                restored = PrivateFile(self.destination).read(missing=True) == previous
+                                if restored:
+                                    directory = os.open(self.destination.parent,
+                                                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                                    try:
+                                        os.fsync(directory)
+                                    finally:
+                                        os.close(directory)
+                            except Exception:
+                                pass
                     if not restored:
                         PrivateFile(self.destination).check(missing=True)
                         self.destination.unlink(missing_ok=True)
@@ -1131,7 +1145,7 @@ class AdapterFactory:
             passive_allowed=True, end_playback=lambda generation, end: self.runtime.foreign(
                 row.public.adapter.light, adapter_generation=generation))
 
-    def ha(self, row):
+    def ha(self, row, *, transport_factory=None):
         from .adapters.ha_recovery import empty_journal
         from .adapters.home_assistant import (HABudget, HAHTTPTransport, HomeAssistantAdapter,
                                              HomeAssistantClient)
@@ -1144,7 +1158,7 @@ class AdapterFactory:
         if self.runtime.ha_budget is None:
             self.runtime.ha_budget = HABudget(clock=self.runtime.clock)
         client = HomeAssistantClient(row.ha_binding,
-            HAHTTPTransport(token_file=row.credential.path, endpoint=row.endpoint.origin()),
+            (transport_factory or HAHTTPTransport)(token_file=row.credential.path, endpoint=row.endpoint.origin()),
             light=row.public.adapter.light, clock=self.runtime.clock, budget=self.runtime.ha_budget,
             controller=revision([row.endpoint.address, row.endpoint.port]),
             controller_spacing=1 if row.public.adapter.adapter == "lametric-sky" else .5,

@@ -6,7 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
-    <title>Farbspiel</title>
+    <title>lightycon</title>
     <style>
       /* OPS-805: same colour tokens as the Nachtlicht page (OPS-496). */
       [data-theme="dark"] {
@@ -553,7 +553,7 @@
     <main class="wrap">
       <header class="head">
         <div>
-          <h1>Farbspiel</h1>
+          <h1>lightycon</h1>
           <div class="place">Ensis im Esszimmer</div>
         </div>
         <button class="ib" id="theme" type="button" aria-label="Helle oder dunkle Ansicht">
@@ -597,7 +597,7 @@
           <p class="state" aria-live="polite"><b id="st1">Wird geladen</b><span id="st2"></span></p>
           <div class="modes" role="group" aria-label="Licht">
             <button class="tile" id="b-start" type="button" aria-pressed="false" disabled>
-              <svg class="ic" aria-hidden="true"><use href="#i-play" /></svg><span>Farbspiel</span>
+              <svg class="ic" aria-hidden="true"><use href="#i-play" /></svg><span>Abspielen</span>
             </button>
             <button class="tile" id="b-warm" type="button" disabled>
               <svg class="ic" aria-hidden="true"><use href="#i-sun" /></svg><span>Licht an</span>
@@ -662,7 +662,7 @@
           <div class="library-fields"><label>Szene<select id="scene-select"><option value="new">Neue eigene Szene</option></select></label></div>
           <form id="scene-form">
             <label>Name<input id="scene-name" required maxlength="64" /></label>
-            <label>Art<select id="scene-kind"><option value="moving">Farbspiel</option><option value="still">Feste Farben</option></select></label>
+            <label>Art<select id="scene-kind"><option value="moving">Farbwechsel</option><option value="still">Feste Farben</option></select></label>
             <div class="library-row">
               <label>Tempo (Sekunden)<input id="scene-tempo" type="number" min="2" max="3600" step="1" required /></label>
               <label>Helligkeit (%)<input id="scene-bri" type="number" min="1" max="100" step="1" required /></label>
@@ -700,7 +700,7 @@
           foreign: "durch einen anderen Lichtbefehl beendet",
           shutdown: "beim Beenden des Dienstes gestoppt",
         };
-        const LOOK = { default: "Lieblingsfarbe", off: "Aus" };
+        const LOOK = { default: "Lieblingsfarben", off: "Aus" };
         const ROUND_MIN = 2;
         const ROUND_MAX = 3600;
 
@@ -947,7 +947,7 @@
           { value: 0, text: "ohne Ende" },
         ]);
         options($("endl"), "end", [
-          { value: "default", text: "Lieblingsfarbe" },
+          { value: "default", text: "Lieblingsfarben" },
           { value: "off", text: "Aus" },
         ]);
         options($("plays"), "plays", [{value:"loop",text:"Im Kreis"},{value:"pingpong",text:"Hin und zurück"}]);
@@ -1511,7 +1511,7 @@
                 : "Seit " + clock(status.started_at) + ", ohne Ende",
             );
           } else {
-            say("st1", "Kein Farbspiel");
+            say("st1", "Keine Wiedergabe");
             const last = status.last_end;
             say(
               "st2",
