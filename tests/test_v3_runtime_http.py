@@ -88,6 +88,27 @@ class ProductionBoundaryTests(unittest.TestCase):
         response.begin()
         return response.status, json.loads(response.read())
 
+    def test_runtime_boundary_checks_peer_host_origin_and_fetch_without_handler(self):
+        host = [("Host", "lights.example:18080")]
+        cases = [("192.0.2.20", host, True), ("2001:db8:1::20", host, True),
+            ("192.0.2.20", [("host", "LIGHTS.EXAMPLE:18080"),
+                ("ORIGIN", "http://lights.example:18080"), ("sec-fetch-site", "same-origin")], True)]
+        cases += [(peer, host, False) for peer in
+                  ("198.51.100.20", "127.0.0.1", "2001:db8:2::20", "invalid")]
+        cases += [("192.0.2.20", headers, False) for headers in (
+            [], [("Host", "wrong.example:18080")], [("Host", "lights.example:18081")], host * 2,
+            host + [("Origin", "http://wrong.example:18080")],
+            host + [("Origin", "https://lights.example:18080")],
+            host + [("Sec-Fetch-Site", "cross-site")],
+            host + [("Sec-Fetch-Site", "same-site")])]
+        for peer, headers, allowed in cases:
+            with self.subTest(peer=peer, headers=headers):
+                result = self.runtime.api._boundary(dict(peer=peer, headers=headers))
+                if allowed:
+                    self.assertTrue(result)
+                else:
+                    self.assertIs(result, False)
+
     def test_allowed_lan_peer_and_host_port_get_and_post_use_v2_policy(self):
         for peer in ("192.0.2.20", "2001:db8:1::20"):
             for host in ("lights.example", "lights.example:18080", "LIGHTS.EXAMPLE:18080",
@@ -458,11 +479,11 @@ class LoopbackTests(unittest.TestCase):
         self.addCleanup(host.server_close)
         authority = "127.0.0.1:" + str(host.server_port)
         self.files.write()
-        runtime = v3.from_environment(producer=farbspiel, environ=self.files.environ,
-                                      allowed_hosts=(authority, "127.0.0.1"))
-        self.addCleanup(runtime.close)
-        host.v3_runtime, host.page, host.csp, host.scene = runtime, b"fixture", "default-src 'none'", None
         with patch.object(farbspiel, "ALLOWED_HOSTS", frozenset((authority, "127.0.0.1"))):
+            runtime = v3.from_environment(producer=farbspiel, environ=self.files.environ,
+                                          allowed_hosts=(authority, "127.0.0.1"))
+            self.addCleanup(runtime.close)
+            host.v3_runtime, host.page, host.csp, host.scene = runtime, b"fixture", "default-src 'none'", None
             thread = threading.Thread(target=host.serve_forever, kwargs=dict(poll_interval=.01), daemon=True)
             thread.start()
             try:
