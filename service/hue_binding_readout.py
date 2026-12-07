@@ -69,8 +69,9 @@ def candidates(resources):
 
 
 def output_directory(path):
-    target = v3._path(path)
-    v3._directory(target.parent)
+    with v3._configuration("output", light="-", field="output"):
+        target = v3._path(path)
+        v3._directory(target.parent)
     if target.exists() or target.is_symlink():
         raise Refused("output-exists")
     return target
