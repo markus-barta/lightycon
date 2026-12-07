@@ -267,6 +267,7 @@ class Commissioning(Fixture, unittest.TestCase):
         self.model.fail_restore = True
         output, code = self.run_check()
         self.assertEqual((code, output["evidence"]["restore"]), (1, "failed"))
+        self.assertEqual(output["steps"][-1]["message"], "restore-failed")
 
     def test_acknowledged_restore_requires_readback_confirmation(self):
         original = self.model.request
@@ -446,6 +447,8 @@ class Commissioning(Fixture, unittest.TestCase):
             dict(effects=dict(status="candle")), dict(effects=dict(effect="prism")),
             dict(effects_v2=dict(status=dict(effect="sparkle"))),
             dict(effects_v2=dict(action=dict(effect="fire"))),
+            dict(timed_effects=dict(status="sunrise")), dict(timed_effects=dict(effect="sunset")),
+            dict(signaling=dict(signal="on_off")), dict(signaling=dict(status=dict(signal="alternating"))),
             dict(dynamics=dict(status="dynamic_palette")), dict(dynamics=dict(status="scene")),
             dict(dynamics=dict(status="none", speed_valid=True)), dict(active_scene="synthetic-private-scene")]
         for phase in ("own-release", "identify"):
@@ -466,6 +469,8 @@ class Commissioning(Fixture, unittest.TestCase):
         self.model.resources["light"][0].update(gradient=dict(points=[], points_capable=4),
             effects=dict(status="no_effect", effect_values=["candle"]),
             effects_v2=dict(status=dict(effect="no_effect")),
+            timed_effects=dict(status="no_effect", effect_values=["sunrise"]),
+            signaling=dict(status=dict(signal="no_signal"), signal_values=["on_off"]),
             dynamics=dict(status="none", speed=0, speed_valid=False))
         output, code = self.run_check()
         self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
@@ -687,8 +692,7 @@ class Commissioning(Fixture, unittest.TestCase):
         resources = {kind: {r["id"]: r for r in rows} for kind, rows in self.model.resources.items()}
         candidate = hue_binding_readout.candidate(resources, self.model.binding.area, self.model.area())
         self.assertTrue(all(e["path_role"] == "outer" for e in candidate["elements"]))
-        # Candidate order/roles are precisely what this attended phase reviews;
-        # the configured reviewed binding still supplies the runtime guards.
+        # Candidate order/roles are precisely what this attended phase reviews.
         candidate["strip_order"].reverse()
         self.identify(binding=candidate)
         output, code = self.run_check()
@@ -698,6 +702,217 @@ class Commissioning(Fixture, unittest.TestCase):
         for at, frame in self.library.sessions[0].frames:
             lit_order.extend(wire for wire, r, g, b in struct.iter_unpack("!BHHH", frame[52:]) if r or g or b)
         self.assertEqual(lit_order, [wire_for[channel] for channel in candidate["strip_order"]])
+
+    def test_bridge_only_raw_identify_leaves_row_state_byte_identical(self):
+        resources = {kind: {r["id"]: r for r in rows} for kind, rows in self.model.resources.items()}
+        candidate = hue_binding_readout.candidate(resources, self.model.binding.area, self.model.area())
+        self.assertTrue(all((e["kind"], e["path_role"]) == ("other", "outer") for e in candidate["elements"]))
+        self.identify(binding=candidate)
+        self.row["options"].pop("binding")
+        self.files.write()
+        row_state = self.files.state / "lights" / "area"
+        row_state.mkdir(parents=True, mode=0o700)
+        (row_state / "binding.json").write_bytes(b'{"synthetic":"bridge-only-fingerprint"}\n')
+        (self.recovery / "retained.json").write_bytes(b'{"synthetic":"prior-recovery"}\n')
+        def contents(root):
+            return {str(p.relative_to(root)): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                for p in root.rglob("*")}
+        before = contents(row_state), contents(self.recovery)
+        modes, step = [], check.Check.step
+        def observe(probe, name, *args, **kwargs):
+            if name == "snapshot":
+                modes.append((self.files.state / "tools" / "hue-identify").stat().st_mode & 0o777)
+            return step(probe, name, *args, **kwargs)
+        with patch.object(check.Check, "step", observe), \
+                patch.object(hue, "build_layout", side_effect=AssertionError("TV layout forbidden")), \
+                patch.object(hue.HueAdapter, "apply_colours", side_effect=AssertionError("scene path forbidden")):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertEqual(modes, [0o700])
+        self.assertEqual(before, (contents(row_state), contents(self.recovery)))
+        self.assertFalse((self.files.state / "tools" / "hue-identify").exists())
+        self.assertEqual(self.model.actions, ["start"])
+        self.assertEqual(self.outcome(output, "element"), ["shown"] * 3)
+        self.assertEqual(self.outcome(output, "channel"), ["shown"] * len(candidate["strip_order"]))
+        self.assertTrue(self.library.sessions[0].closed)
+
+    def test_bridge_only_other_phases_still_refuse_and_candidate_must_be_unique(self):
+        path = self.identify()
+        binding = self.row["options"].pop("binding")
+        self.files.write()
+        for phase in ("own-release", "foreign-active"):
+            self.args.phase, self.args.operator_confirmed_sync_on = phase, True
+            output, code = self.run_check()
+            self.assertEqual((code, output["steps"][-1]["message"]), (2, "not-bound"))
+        self.args.phase = "identify"
+        path.write_text(json.dumps(dict(bindings=[binding, dict(binding, area=ref("entertainment_configuration", 99)["rid"])])))
+        output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (2, "candidate-area-mismatch"))
+        self.assertEqual(self.model.http, [])
+
+    def test_bridge_only_candidate_overlap_refuses_before_writes(self):
+        self.identify()
+        binding = self.row["options"].pop("binding")
+        other = light("another-area", "hue", index=3)
+        other["devices"] = deepcopy(self.row["devices"])
+        other["endpoint"] = deepcopy(self.row["endpoint"])
+        other["options"] = dict(self.row["options"], binding=binding)
+        self.files.value["lights"].append(other)
+        self.files.write()
+        output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (2, "binding-overlap"), output)
+        self.assertEqual(self.model.http, [])
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.actions, [])
+
+    def test_bridge_only_candidate_live_light_and_device_mismatch_refuse(self):
+        path = self.identify()
+        binding = self.row["options"].pop("binding")
+        self.files.write()
+        for field in ("light", "device"):
+            with self.subTest(field=field):
+                wrong = deepcopy(binding)
+                wrong["elements"][0][field] = ref(field, 99)["rid"]
+                path.write_text(json.dumps(dict(bindings=[wrong])))
+                output, code = self.run_check()
+                self.assertEqual((code, output["steps"][-1]["message"]), (2, "binding-mismatch"), output)
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.actions, [])
+        self.assertEqual(self.library.sessions, [])
+
+    def test_bridge_only_identify_requires_stored_authority(self):
+        self.identify()
+        self.row["options"].pop("binding")
+        self.files.write()
+        with patch.object(v3.CredentialCustody, "load", return_value=None):
+            output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (2, "not-paired"))
+        self.assertEqual(self.model.http, [])
+        self.assertEqual(self.model.commands, [])
+
+    def test_live_renderer_and_device_chain_mismatch_refuses_before_writes(self):
+        self.identify()
+        resources = deepcopy(self.model.resources)
+        for kind, field, target in (("entertainment", "renderer_reference", "light"),
+                ("entertainment", "owner", "device"), ("light", "owner", "device")):
+            with self.subTest(kind=kind, field=field):
+                self.model.resources = deepcopy(resources)
+                self.model.resources[kind][0][field] = ref(target, 99)
+                output, code = self.run_check()
+                self.assertEqual((code, output["steps"][-1]["message"]), (2, "binding-mismatch"), output)
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.actions, [])
+        self.assertEqual(self.library.sessions, [])
+
+    def test_identify_element_hold_polls_at_half_second_intervals(self):
+        self.identify(seconds=1.5)
+        reads, idle = [], check.Check.require_idle
+        def observe(probe):
+            if len(self.model.commands) == 3:
+                reads.append(self.model.clock().mono)
+            return idle(probe)
+        with patch.object(check.Check, "require_idle", observe):
+            output, code = self.run_check()
+        self.assertEqual(code, 0, output)
+        # Ignore the next item's pre-command guards; transport pacing can add
+        # time to each hold read, but cannot shorten the half-second interval.
+        self.assertGreaterEqual(len(reads), 3)
+        self.assertTrue(all(.5 <= b - a <= .75 for a, b in zip(reads[:2], reads[1:3])))
+
+    def test_identify_retains_own_failure_journal_without_row_recovery_writes(self):
+        self.identify()
+        self.row["options"].pop("binding")
+        self.files.write()
+        request = self.model.request
+        def takeover(method, path, *args, **kwargs):
+            result = request(method, path, *args, **kwargs)
+            if method == "PUT" and "/light/" in path:
+                self.model.external()
+            return result
+        with patch.object(self.model, "request", takeover):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (1, "failed"))
+        journal = self.files.state / "tools" / "hue-identify"
+        self.assertEqual(journal.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(list(journal.glob("*.json")))
+        self.assertEqual(list(self.recovery.iterdir()), [])
+        self.assertFalse((self.files.state / "lights").exists())
+
+    def test_identify_refuses_recovery_namespace_collision(self):
+        self.identify()
+        self.row["options"]["recovery_directory"] = str(self.files.state / "tools" / "hue-identify")
+        directory = Path(self.row["options"]["recovery_directory"])
+        directory.parent.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700)
+        self.files.write()
+        output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (2, "identify-recovery-conflict"))
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(self.model.commands, [])
+
+    def test_post_stream_nonstatic_state_can_be_repaired_before_static_confirmation(self):
+        member = self.model.resources["light"][0]
+        end, request = self.model.end, self.model.request
+        fields = [dict(gradient=dict(points=[dict(color=dict(xy=dict(x=.4, y=.3)))])),
+            dict(effects=dict(status="candle")), dict(dynamics=dict(status="dynamic_palette")),
+            dict(timed_effects=dict(status="sunrise")), dict(signaling=dict(status=dict(signal="on_off")))]
+        for phase in ("own-release", "identify"):
+            if phase == "identify":
+                self.identify()
+            for native in fields:
+                with self.subTest(phase=phase, native=list(native)):
+                    self.model.ends.clear()
+                    self.model.commands.clear()
+                    def end_nonstatic(lost):
+                        end(lost)
+                        member.update(deepcopy(native))
+                    def repair(method, path, body=None, **kwargs):
+                        result = request(method, path, body, **kwargs)
+                        if method == "PUT" and path.endswith("/" + member["id"]):
+                            for key in native:
+                                member.pop(key, None)  # model native static colour restoring this member
+                        return result
+                    with patch.object(self.model, "end", end_nonstatic), patch.object(self.model, "request", repair):
+                        output, code = self.run_check()
+                    self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+                    self.assertEqual(member["dimming"]["brightness"], 60)
+                    self.assertTrue(any(c.element == 0 and c.fields["dynamics"]["duration"] == 2000
+                        for c in self.model.commands))
+
+    def test_nonstatic_final_readback_fails_after_attempting_restore(self):
+        self.identify()
+        request = self.model.request
+        inserted = []
+        def keep_gradient(method, path, body=None, **kwargs):
+            result = request(method, path, body, **kwargs)
+            if self.model.ends and not inserted:
+                inserted.append(True)
+                self.model.resources["light"][0]["gradient"] = dict(points=[dict(color=dict(xy=dict(x=.4, y=.3)))])
+            return result
+        with patch.object(self.model, "request", keep_gradient):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (1, "failed"))
+        self.assertEqual(output["steps"][-1]["message"], "restore-failed")
+        self.assertEqual(self.model.resources["light"][0]["dimming"]["brightness"], 60)
+        self.assertEqual(len([c for c in self.model.commands if c.fields["dynamics"]["duration"] == 2000]), 3)
+
+    def test_matching_controls_with_nonstatic_state_still_need_restore(self):
+        self.model.end_state = "restored"
+        member = self.model.resources["light"][0]
+        end, request = self.model.end, self.model.request
+        def gradient(lost):
+            end(lost)
+            member["gradient"] = dict(points=[dict(color=dict(xy=dict(x=.4, y=.3)))])
+        def repair(method, path, body=None, **kwargs):
+            result = request(method, path, body, **kwargs)
+            if method == "PUT" and path.endswith("/" + member["id"]):
+                member.pop("gradient", None)
+            return result
+        with patch.object(self.model, "end", gradient), patch.object(self.model, "request", repair):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertEqual([c.element for c in self.model.commands], [0])
+        self.assertEqual(self.outcome(output, "restore"), ["confirmed"])
 
     def test_identify_active_mid_element_stops_immediately_and_restores_when_idle(self):
         self.identify()

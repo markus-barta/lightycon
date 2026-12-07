@@ -12,11 +12,13 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
+import re
 import struct
 import sys
 import threading
 
-from . import v3_runtime as v3
+from . import hue_binding_readout, v3_runtime as v3
 from .adapters import hue, hue_dtls, hue_stream
 from .adapters.base import AdapterError, ColourFrame, DispatchContext, PlaySettings, Sample
 from .ha_route_check import Parser, Refused, configuration_message, stopped_runtime, termination
@@ -85,6 +87,62 @@ def restore_members(adapter, commands, *, context=None):
             raise AdapterError("sync-unknown")
         adapter._expected_writes = len(commands)
         adapter._dispatch_lights(commands, context.deadline, hue._LookToken(adapter._look_epoch))
+
+
+@hue._mutation()
+def identify_frame(adapter, channels, *, start, context=None):
+    """Tool-only streaming without a reviewed TV path; retain fenced receipts."""
+    with adapter._operation(context.deadline):
+        adapter._allow()
+        bridge, area, token = adapter.bridge, adapter.binding.area, adapter._generation
+        stream = bridge._stream
+        adapter._expected_writes = 1 + int(start)
+        bridge.authoritative(adapter, context.deadline, token)
+        if start:
+            adapter._pace_claim(context.deadline)
+            adapter._stream_write("claim", context.deadline, token,
+                lambda timeout: stream.claim_if_idle(area, timeout=timeout))
+        elif bridge._leases.get(area) is not adapter:
+            raise AdapterError("sync-unknown")
+        # A fresh authoritative read and the normal guard precede EVERY frame,
+        # including the first after claim and a continuing item's first frame.
+        bridge.authoritative(adapter, context.deadline, token)
+        if bridge._guard(adapter, adapter.clock()) != (True, False) or not adapter._current(token):
+            raise AdapterError("sync-unknown")
+        adapter._stream_write("stream", context.deadline, token,
+            lambda timeout: stream.send(area, channels, brightness=10, timeout=timeout))
+
+
+def identify_recovery(state, rows):
+    """Use only the tool's journal namespace, preserving failed-run evidence."""
+    target = state / "tools" / "hue-identify"
+    for row in rows:
+        configured = (row.options or {}).get("recovery_directory")
+        if configured:
+            path = Path(configured)
+            if target == path or target in path.parents or path in target.parents:
+                raise Refused("identify-recovery-conflict")
+    directory = state / "tools"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    v3._directory(directory)
+    directory = directory / "hue-identify"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    v3._directory(directory)
+    return directory
+
+
+def clear_identify_recovery(directory):
+    # Called only after a passed run and successful bridge close (locks freed).
+    # Refuse unexpected entries rather than removing anything we do not own.
+    v3._directory(directory)
+    entries = list(directory.iterdir())
+    for path in entries:
+        if not re.fullmatch(r"(?:[a-f0-9]{64}\.(?:json|lock)|output-[a-f0-9]{64}\.lock)", path.name):
+            raise Refused("cleanup-failed")
+        v3._custody(path.lstat())
+    for path in entries:
+        path.unlink()
+    directory.rmdir()
 
 
 @contextmanager
@@ -207,13 +265,19 @@ class Check:
             raise Refused("owner-not-preserved" if readable and not preserved else "start-unconfirmed")
         self.step("foreign-owner", "refused" if http == "rejected" else "owner-preserved", started)
 
-    def read_members(self):
+    def read_members(self, *, require_static=False):
         self.result(self.adapter.refresh("current", context=self.context(cleanup=True)), cleanup=True)
         # The public current projection deliberately omits gradients/effects.
         # Inspect authoritative native rows before allowing a restorable claim.
         lights = self.adapter.bridge._read("light", self.clock().mono + 3)
+        self.nonstatic = set()
         for element in self.adapter.binding.elements:
-            self.static(lights.get(element.light, {}))
+            try:
+                self.static(lights.get(element.light, {}))
+            except Refused:
+                if require_static:
+                    raise
+                self.nonstatic.add(element.light)
         self.adapter._record_support(lights)
         states = self.adapter.observed_state
         if states is None or any(type(s.get("on")) is not bool for s in states):
@@ -222,7 +286,7 @@ class Check:
 
     @staticmethod
     def static(light):
-        for field in ("gradient", "effects", "effects_v2", "dynamics"):
+        for field in ("gradient", "effects", "effects_v2", "dynamics", "timed_effects", "signaling"):
             value = light.get(field, {})
             if not isinstance(value, dict):
                 raise Refused("snapshot-not-restorable")
@@ -237,6 +301,14 @@ class Check:
                         raise Refused("snapshot-not-restorable")
             if field == "dynamics" and (value.get("status", "none") != "none" or value.get("speed_valid") is True):
                 raise Refused("snapshot-not-restorable")
+            if field == "timed_effects" and any(value.get(k, "no_effect") != "no_effect" for k in ("status", "effect")):
+                raise Refused("snapshot-not-restorable")
+            if field == "signaling":
+                status = value.get("status", "no_signal")
+                if isinstance(status, dict):
+                    status = status.get("signal", "no_signal")
+                if status != "no_signal" or value.get("signal", "no_signal") != "no_signal":
+                    raise Refused("snapshot-not-restorable")
         if light.get("scene") or light.get("active_scene"):
             raise Refused("snapshot-not-restorable")
 
@@ -356,13 +428,13 @@ class Check:
                 raise Refused("area-active")
             self.result(self.adapter.refresh("health", context=self.context(cleanup=True)), cleanup=True)
             current = self.read_members()
-            if current == snapshot:
+            if current == snapshot and not self.nonstatic:
                 self.step("restore", "skipped", started)
                 self.output["evidence"]["restore"] = "confirmed"
                 return
             for index, (element, state) in enumerate(zip(self.adapter.binding.elements, snapshot)):
                 actual = self.read_members()[index]
-                if actual == state:
+                if actual == state and element.light not in self.nonstatic:
                     continue
                 # The normal Hue look lane permits dimming/colour only with on.
                 # Restore stored controls first, then return originally-off
@@ -379,7 +451,7 @@ class Check:
                     self.command(element, dict(on=dict(on=False), dynamics=dict(duration=2000)), cleanup=True)
                     self.wait(2)
             # Acknowledgement is insufficient. Verify the native active controls.
-            confirmed = self.read_members() == snapshot and self.areas()["status"] == "inactive"
+            confirmed = self.read_members(require_static=True) == snapshot and self.areas()["status"] == "inactive"
             if not confirmed:
                 raise Refused("restore-failed")
         except Exception:
@@ -393,7 +465,7 @@ class Check:
     def own(self):
         self.require_idle()
         self.result(self.adapter.refresh("layout", context=self.context()))
-        snapshot = self.read_members()
+        snapshot = self.read_members(require_static=True)
         self.step("snapshot", "captured", count=len(snapshot), on_count=sum(s["on"] for s in snapshot))
         polled, restored = False, False
         try:
@@ -412,7 +484,8 @@ class Check:
                 finally:
                     polled = True
                 after = self.read_members()
-                changed = [a != b for a, b in zip(snapshot, after)]
+                changed = [a != b or e.light in self.nonstatic
+                    for e, a, b in zip(self.adapter.binding.elements, snapshot, after)]
                 state = "restored" if not any(changed) else "off" if all(not s["on"] for s in after) else "changed"
                 behavior = "reverts-to-pre-stream" if after == baseline else "changed"
                 neutral = hue._xy(dict(hue=0, sat=0))
@@ -423,7 +496,7 @@ class Check:
                           changed=changed, baseline_changed=[a != b for a, b in zip(baseline, after)],
                           behavior=behavior, attempt=attempt)
                 self.output["evidence"]["end_state"] = state
-                restored = after == snapshot
+                restored = not any(changed)
         finally:
             self.finish(snapshot, polled, restored=restored)
 
@@ -448,8 +521,8 @@ class Check:
 
     def identify(self, seconds):
         self.require_idle()
-        self.result(self.adapter.refresh("layout", context=self.context()))
-        snapshot = self.read_members()
+        self.result(self.adapter.refresh("health", context=self.context()))
+        snapshot = self.read_members(require_static=True)
         self.step("snapshot", "captured", count=len(snapshot), on_count=sum(s["on"] for s in snapshot))
         polled = False
         try:
@@ -476,7 +549,7 @@ class Check:
                 started = self.clock().mono
                 while self.clock().mono < started + seconds:
                     self.require_idle()
-                    self.wait(min(.1, max(0, started + seconds - self.clock().mono)))
+                    self.wait(min(.5, max(0, started + seconds - self.clock().mono)))
                 self.step("element", "shown", started, ordinal=ordinal)
             self.prepare_start(10)
             wire_for = {local: wire for wire, local in self.candidate.channels}
@@ -488,7 +561,7 @@ class Check:
                 if ordinal == 1:
                     self.require_idle()
                 self.stream._library.channel = wire_for[channel]
-                started = self.stream_for(seconds, brightness=10, start=ordinal == 1)
+                started = self.identify_stream_for(seconds, start=ordinal == 1)
                 self.step("channel", "shown", started, ordinal=ordinal)
             started = self.clock().mono
             self.stream.release_if_owned(self.adapter.binding.area, timeout=1)
@@ -500,15 +573,55 @@ class Check:
         finally:
             self.finish(snapshot, polled)
 
+    def identify_stream_for(self, seconds, *, start):
+        channels = tuple((wire, dict(hue=0, sat=0)) for wire, _ in self.candidate.channels)
+        setup = self.clock().mono
+        def send(context, *, claim=False):
+            result = identify_frame(self.adapter, channels, start=claim, context=context)
+            self.changed |= result.outcome != "not-sent"
+            self.result(result)
+        send(self.context(), claim=start)
+        started, frames = self.clock().mono, 1
+        if start:
+            self.step("start", "accepted", setup)
+        self.wait(.05)
+        while self.clock().mono < started + seconds:
+            at = self.clock().mono
+            if self.interrupted():
+                raise Refused("interrupted")
+            if started + seconds - at < .8:
+                break
+            send(DispatchContext(min(at + 3, started + seconds), lambda: not self.interrupted()))
+            frames += 1
+            self.wait(max(0, min(.05, started + seconds - self.clock().mono)))
+        self.wait(max(0, started + seconds - self.clock().mono))
+        if self.interrupted():
+            raise Refused("interrupted")
+        self.step("stream", "sent", started, frames=frames)
+        return started
 
-def candidate_binding(path, area):
+    def verify_candidate(self):
+        area = self.areas()
+        bridge = self.adapter.bridge
+        resources = {kind: bridge._read(kind, self.clock().mono + 3)
+            for kind in ("entertainment", "light", "device")}
+        try:
+            live = v3._hue_binding(hue_binding_readout.candidate(resources, self.candidate.area, area))
+        except Exception:
+            raise Refused("binding-mismatch") from None
+        if ({(e.service, e.light, e.device) for e in live.elements}
+                != {(e.service, e.light, e.device) for e in self.candidate.elements}):
+            raise Refused("binding-mismatch")
+
+
+def candidate_binding(path, area=None):
     try:
         with v3._configuration("candidate-file", light="-", field="candidate"):
             raw = v3.PrivateFile(v3._path(path)).read(limit=v3.MAX_CONFIG_BYTES)
         value = v3._json(raw)
         if not isinstance(value, dict) or value.keys() != {"bindings"} or not isinstance(value["bindings"], list):
             raise Refused("candidate-invalid")
-        matches = [b for b in value["bindings"] if isinstance(b, dict) and b.get("area") == area]
+        matches = [b for b in value["bindings"] if isinstance(b, dict) and (area is None or b.get("area") == area)]
         if len(matches) != 1:
             raise Refused("candidate-area-mismatch")
         binding = v3._hue_binding(matches[0])
@@ -526,6 +639,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
     stop = stop or threading.Event()
     check = Check(clock, wait or stop.wait, stop)
     started = clock().mono
+    authority = None
     try:
         if args.phase == "all":
             raise Refused("phase-all-needs-operator-transition")
@@ -551,17 +665,23 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             raise Refused("hue-not-configured")
         if row.public.adapter.listed_only:
             raise Refused("listed-only")
-        if "binding" not in row.options:
+        if "binding" not in row.options and args.phase != "identify":
             raise Refused("not-bound")
-        binding = v3._hue_binding(row.options["binding"])
+        binding = v3._hue_binding(row.options["binding"]) if "binding" in row.options else None
         if args.phase == "identify":
-            check.candidate = candidate_binding(args.candidate, binding.area)
-            if len(check.candidate.channels) != len(binding.channels):
+            check.candidate = candidate_binding(args.candidate, binding.area if binding else None)
+            if binding and len(check.candidate.channels) != len(binding.channels):
                 raise Refused("channel-count-mismatch")
-            if ({(e.service, e.light, e.device) for e in check.candidate.elements}
+            if binding and ({(e.service, e.light, e.device) for e in check.candidate.elements}
                     != {(e.service, e.light, e.device) for e in binding.elements}
                     or set(dict(check.candidate.channels)) != set(dict(binding.channels))):
                 raise Refused("binding-mismatch")
+            binding = check.candidate
+            members = {e.light for e in binding.elements}
+            for other in config.lights:
+                if other is not row and other.public.adapter.adapter == "hue" and "binding" in (other.options or {}):
+                    if members.intersection(e.light for e in v3._hue_binding(other.options["binding"]).elements):
+                        raise Refused("binding-overlap")
         if len(binding.channels) > 20:
             raise Refused("too-many-channels")
         route = next((r for r in row.routes if r.route == "direct"), None)
@@ -590,8 +710,9 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             transport = transport_factory(f"https://{route.endpoint.address}:{route.endpoint.port}",
                 bridge_id=row.options["bridge_id"], bridge_mac=row.options["bridge_mac"],
                 load_credentials=lambda: authority)
+            recovery_directory = None if args.phase == "identify" else row.options["recovery_directory"]
             bridge = hue.HueBridge(transport, owner=owner, clock=clock,
-                recovery=hue.HueRecoveryJournal(row.options["recovery_directory"]),
+                recovery=hue.HueRecoveryJournal(recovery_directory) if recovery_directory is not None else None,
                 **({"wait": wait} if wait else {}))
             try:
                 # Local capability for this attended experiment only. Never set
@@ -608,7 +729,15 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
                 elif args.phase == "own-release":
                     check.own()
                 else:
+                    check.verify_candidate()
+                    # Do not let a refused, unverified candidate seed even the
+                    # tool's recovery fingerprint. No adapter operation precedes
+                    # this point; all later writes use the private tool journal.
+                    recovery_directory = identify_recovery(config.state_dir, config.lights)
+                    bridge._recovery = hue.HueRecoveryJournal(recovery_directory)
                     check.identify(args.seconds)
+                if check.output["evidence"].get("restore") == "failed":
+                    raise Refused("restore-failed")
                 if check.output["verdict"] != "failed":
                     check.output["verdict"] = "passed"
             finally:
@@ -620,6 +749,8 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
                         check.output["verdict"] = "failed"
                 finally:
                     authority.clear()
+            if args.phase == "identify" and check.output["verdict"] == "passed":
+                clear_identify_recovery(recovery_directory)
     except Exception as error:
         verdict = "failed" if check.changed or check.output["verdict"] == "failed" else "refused"
         check.output["verdict"] = verdict
@@ -629,11 +760,15 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             "binding-mismatch", "ownership-unknown", "stolen", "owner-not-preserved", "start-unconfirmed",
             "area-active", "snapshot-not-restorable", "interrupted", "release-timeout", "foreign-active",
             "phase-all-needs-operator-transition", "start-not-sent", "channel-count-mismatch",
-            "candidate-invalid", "candidate-area-mismatch"}
+            "candidate-invalid", "candidate-area-mismatch", "binding-overlap", "restore-failed", "cleanup-failed",
+            "identify-recovery-conflict"}
         word = error.args[0] if type(error) is Refused else error.word if isinstance(error, AdapterError) else None
         message = (configuration_message(error, "operation-failed") if isinstance(error, v3.ConfigurationError)
                    else word if type(word) is str and word in allowed else "operation-failed")
         check.step("result", verdict, message=message)
+    finally:
+        if authority is not None:
+            authority.clear()
     check.output["timings"]["total_seconds"] = round(clock().mono - started, 6)
     code = (128 + stop.signal if getattr(stop, "signal", 0) else
             0 if check.output["verdict"] == "passed" else 2 if check.output["verdict"] == "refused" else 1)

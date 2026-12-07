@@ -469,6 +469,10 @@ Then perform the readout:
    and `reasons`. Review the candidate before sealing: changing a sealed
    physical binding requires the documented rebind or retirement repair below.
    Display names may change after legacy recovery bindings have migrated.
+   Before sealing, run the attended `identify` procedure below on this paired
+   bridge-only row to map the raw proposal's whole lights and channels. Keep
+   `options.binding` absent until that review is complete; sealing a guess
+   creates a bound fingerprint that later needs the rebind repair.
 5. Seal the selected, reviewed binding into that row's `options.binding` through
    the owning deployment's private configuration and review path, then deploy
    and restart. Keep the endpoint, bridge identity, recovery directory, device
@@ -1072,7 +1076,7 @@ There is no Stop override flag.
 
 Next turn **TV sync off**, confirm the area has become inactive, and set every
 member to a plain static look first (preferably all members on in one colour).
-Gradient points, active effects and dynamic/scene status refuse before any
+Gradient points, active effects (including timed effects), active signaling and dynamic/scene status refuse before any
 write with `snapshot-not-restorable`. Then run:
 
 ```sh
@@ -1097,13 +1101,16 @@ the run gives the clearest baseline.
 
 It restores changed members' saved controls through the normal guarded look
 lane, with a fresh bounded operation per member command and a two-second fade,
-then confirms by readback. Members already matching the snapshot are skipped;
+then confirms by static readback. Non-static state acquired during streaming
+does not block these repair writes; a still non-static final readback fails
+with `restore-failed`. Members already matching the static snapshot are skipped;
 an end state of `restored` needs no restore writes. Originally-off members have
 their saved brightness/colour restored while on, then fade back off. A foreign streamer, unknown ownership,
 release timeout or an unconfirmed restore fails the check; it never forces a
 look over an active area. Ambiguous/unrestorable snapshots refuse before Start.
 
-For the private binding review, keep **TV sync off** and the area inactive.
+For the private binding review, run **before sealing**, on the paired
+bridge-only row with **no `options.binding`**. Keep **TV sync off** and the area inactive.
 Prepare the same plain static look, then use the private candidate from
 `hue-binding-readout.py`:
 
@@ -1115,13 +1122,24 @@ python3 scripts/hue-stream-commissioning-check.py \
 ```
 
 The candidate must be a service-owned 0600 regular file, with one link, in an
-owned 0700 directory and no symlinks. The tool selects the candidate for the
-configured area and requires its channel count and membership to match the live
-configuration and configured binding, with at most 20 channels. It retains the
-configured binding for the adapter's safety checks; provisional candidate roles
-and candidate channel order need no TV-path approval to be identified. It reads
-the candidate without changing or sealing it. Candidate labels and IDs never
-enter the JSON result.
+owned 0700 directory and no symlinks. For a bridge-only row, provide exactly one
+binding in its `bindings` list (select the intended area privately if readout
+returned several). Before any light write or Start, the tool checks the live
+area, channel IDs, services and every service/light/device ownership chain. It
+refuses any light already present in another configured bound row. At most 20
+channels are allowed. The validated candidate is the temporary session binding;
+its provisional `other`/`outer` roles and channel order need no TV-path approval.
+An already configured binding still requires matching area, channel count and
+physical membership. Other commissioning phases still require a configured
+binding. The candidate is read without changing or sealing it, and its labels
+and IDs never enter the JSON result.
+
+Identify journals only under the service-owned 0700
+`<state>/tools/hue-identify/` directory. It never writes the row's
+`lights/<id>/binding.json`, row state or configured recovery directory. A clean
+end removes the tool's journal contents; a failed run retains them for private
+inspection. A configured recovery directory overlapping this tool namespace
+refuses. Do not remove retained failure evidence to bypass recovery guards.
 
 Stay with the lights and privately map the emitted ordinals to physical
 positions. Pass A follows candidate element order: all other member lights go
@@ -1131,8 +1149,9 @@ Fresh guards precede each command, and inactivity is checked throughout each
 hold and before the next item. Pass B uses one local streaming session and the
 existing claim/DTLS codec: each channel in candidate `strip_order` is neutral
 10% in turn, with every other channel black, at no more than 20 Hz. The tool
-prepares all members on before streaming; the ordinary stream owner guards
-apply throughout pass B. It closes with `close_notify`, waits at most 30 seconds
+prepares all members on before streaming; an authoritative ownership read and
+the ordinary stream owner guard precede every frame. Neither pass depends on
+the production TV layout planner. It closes with `close_notify`, waits at most 30 seconds
 for inactive, then restores as found and confirms by readback. An interrupt or
 foreign takeover stops the pass and attempts guarded restoration; an active
 foreign owner blocks restore writes. Never continue the binding review after a
