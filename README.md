@@ -1243,7 +1243,11 @@ metadata are ignored. Device stream `standby` is assumed to mean idle and is
 normalised to internal `stopped`; `receiving` is unchanged and unknown statuses
 are refused. This does not change lightycon's API status words. Its `on_off`
 capability means verified **minimum brightness**, not screen power-off: stop our
-stream, set manual minimum, then read back. Start restores the saved brightness
+stream, set manual minimum, then read back. Reported brightness is validated
+against `brightness_range` when present, allowing off/dimmed values such as 0
+below the writable minimum. `brightness_limit` remains the output bounds; when
+only one of these bounds is reported, it serves both purposes. Display `on` and
+`type` metadata are tolerated and ignored. Start restores the saved brightness
 mode and value only if observations still show our minimum; an owner change
 cancels restoration. Physical pixel order and approximate-off behavior require
 commissioning evidence before activation. Native effects remain unsupported.

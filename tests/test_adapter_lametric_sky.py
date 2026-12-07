@@ -29,7 +29,7 @@ from service.adapters.lametric_sky import (
     AbortEvidence, DispatchOutcome, Exchange, HTTPSTransport, LaMetricSkyAdapter,
     OwnerKeyFile, PrivateState, Reply, SKY_SETTLE_SECONDS, SkyBudget, START_BODY,
     BACKOFF_RESET_SECONDS, MAX_MONITORS, MAX_PRIVATE_STATE_BYTES, MAX_RECOVERY_JOURNAL, _BoundedFile,
-    _stream, _valid_target, lmsp_packet, recovery_window, rgb888, warning_code,
+    _display, _stream, _valid_target, lmsp_packet, recovery_window, rgb888, warning_code,
 )
 from service.adapters.memory import ManualClock
 from test_adapter_interface import AdapterConformance, ErrorAssertions
@@ -246,6 +246,66 @@ class CustodyTests(SkyFixture, unittest.TestCase):
 
 
 class ProtocolTests(SkyFixture, unittest.TestCase):
+    def test_display_reporting_range_preserves_writable_limits(self):
+        for brightness in (0, 1, 2, 67, 100):
+            with self.subTest(brightness=brightness):
+                display = {"brightness": brightness, "brightness_mode": "manual",
+                           "on": False, "type": "full_rgb",
+                           "brightness_limit": {"min": 2, "max": 100},
+                           "brightness_range": {"min": 0, "max": 100}}
+                self.assertEqual(_display(display), {"brightness": brightness, "brightness_mode": "manual",
+                                                    "minimum": 2, "maximum": 100})
+
+    def test_firmware_off_display_retains_on_off_and_writes_limit_minimum(self):
+        self.clock = ManualClock()
+        adapter = self.make_adapter(self.clock)
+        self.fake.display.update(brightness=0, brightness_mode="manual", on=False, type="full_rgb",
+                                 brightness_limit={"min": 2, "max": 100},
+                                 brightness_range={"min": 0, "max": 100})
+        for surface in ("health", "layout"):
+            self.assertIsNone(sky_call(adapter, 'refresh', surface).error)
+        self.assertEqual(adapter.truth().state, "ready")
+        self.assertEqual(adapter.read_layout().status, "ready")
+        self.assertEqual(adapter._display, {"brightness": 0, "brightness_mode": "manual",
+                                           "minimum": 2, "maximum": 100})
+        self.assertTrue(adapter.capabilities().on_off)
+        self.assertFalse(adapter.observe().external_sync)
+        self.assertIsNone(adapter._state.data["owned"])
+        self.assertFalse(any(c.operation.startswith("write-") for c in self.fake.commands))
+        sky_call(adapter, 'set_power', False)
+        self.assertEqual(self.fake.display["brightness"], 2)
+        self.assertEqual(adapter._state.data["saved"], {"brightness": 0, "brightness_mode": "manual"})
+        self.assertTrue(adapter.capabilities().on_off)
+        self.assertEqual([c.operation for c in self.fake.commands][-2:], ["write-display", "read-display"])
+
+    def test_display_rejects_brightness_outside_reporting_range(self):
+        for brightness, reporting_range in ((81, {"min": 0, "max": 80}),
+                                            (4, {"min": 5, "max": 100})):
+            with self.subTest(brightness=brightness):
+                self.assertRefused("unsupported", lambda: _display({
+                    "brightness": brightness, "brightness_mode": "manual",
+                    "brightness_limit": {"min": 2, "max": 100}, "brightness_range": reporting_range}))
+
+    def test_display_rejects_malformed_reporting_range_or_writable_limits(self):
+        for field in ("brightness_range", "brightness_limit"):
+            for bounds in (None, [], {}, {"min": False, "max": 100}, {"min": 0.5, "max": 100},
+                           {"min": -1, "max": 100}, {"min": 2, "max": 1}, {"min": 0, "max": 101}):
+                with self.subTest(field=field, bounds=bounds):
+                    display = {"brightness": 67, "brightness_mode": "manual",
+                               "brightness_limit": {"min": 2, "max": 100},
+                               "brightness_range": {"min": 0, "max": 100}}
+                    display[field] = bounds
+                    self.assertRefused("unsupported", lambda: _display(display))
+
+    def test_display_falls_back_to_the_only_available_bounds(self):
+        for field in ("brightness_limit", "brightness_range"):
+            with self.subTest(field=field):
+                display = {"brightness": 2, "brightness_mode": "manual", field: {"min": 2, "max": 100}}
+                self.assertEqual(_display(display), {"brightness": 2, "brightness_mode": "manual",
+                                                    "minimum": 2, "maximum": 100})
+                display["brightness"] = 0
+                self.assertRefused("unsupported", lambda: _display(display))
+
     def test_firmware_standby_shape_is_ready_with_256_pixel_points(self):
         adapter = self.ready()
         self.fake.stream = stream_fixture()

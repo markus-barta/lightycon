@@ -890,8 +890,12 @@ def _display(value):
     try:
         limits = value["brightness_limit"] if "brightness_limit" in value else value["brightness_range"]
         low, high = limits["min"], limits["max"]
+        # Reporting may include off/dimmed values below the writable minimum.
+        reporting_range = value["brightness_range"] if "brightness_range" in value else limits
+        report_low, report_high = reporting_range["min"], reporting_range["max"]
         if (not _integer(low, 0, 100) or not _integer(high, low, 100)
-                or not _integer(value["brightness"], low, high)
+                or not _integer(report_low, 0, 100) or not _integer(report_high, report_low, 100)
+                or not _integer(value["brightness"], report_low, report_high)
                 or value["brightness_mode"] not in ("auto", "manual")):
             raise ValueError()
         return {"brightness": value["brightness"], "brightness_mode": value["brightness_mode"],
