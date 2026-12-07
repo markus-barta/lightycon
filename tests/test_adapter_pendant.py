@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import asdict, replace
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from service.adapters import pendant
 from service.adapters.base import (
     AdapterConfig, AdapterError, ColourFrame, DispatchContext, DispatchResult,
     PlaySettings, Sample, revision,
@@ -517,6 +519,10 @@ class PendantTests(unittest.TestCase):
                 previous_inode = path.stat().st_ino
                 f.adapter._store = store = PendantRecoveryFile(path)
                 os_clock = ManualClock(mono=50000)
+                # Advance pendant-local reads without freezing shared timeouts.
+                storage_ticks = count(0, .001)
+                storage_time = SimpleNamespace(time=lambda: os_clock().wall,
+                    monotonic=lambda: os_clock().mono + next(storage_ticks))
                 current = True
                 fsync = os.fsync
                 def expire(fd):
@@ -530,7 +536,7 @@ class PendantTests(unittest.TestCase):
                         current = False
                 context = DispatchContext(f.clock().mono + 3, lambda: current)
                 expected = f.adapter._journal()
-                with patch("service.adapters.pendant.time.monotonic", lambda: os_clock().mono), \
+                with patch.object(pendant, "time", storage_time), \
                         patch("service.adapters.pendant.os.fsync", expire):
                     saved = f.adapter._save(context)
                     self.assertTrue(f.adapter._store_job["done"].wait(1))

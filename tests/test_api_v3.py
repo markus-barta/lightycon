@@ -713,7 +713,7 @@ class CoreTests(unittest.TestCase):
             else:
                 self.assertIsNone(playback.get("ends_at"))
 
-        for wall in (1800704628.49265, 1800704628.49255, 1800704628.12346):
+        for wall in (1800704628.49265, 1800704628.49255, 1800704628.12345, 1800704628.12346):
             for duration in (1, 1440, 0):
                 with self.subTest(wall=wall, duration=duration):
                     runtime = fake.Runtime()
@@ -769,6 +769,10 @@ class CoreTests(unittest.TestCase):
                     runtime.clock.advance(7)
                     # Ensure a real edit for every case, including duration=0.
                     post("/api/settings", light="pendant", duration=2)
+                    edited = status("running duration changed to 2")["pendant"]
+                    self.assertTrue(edited["running"])
+                    self.assertEqual(edited["settings"]["duration"], 2)
+                    self.assertEqual(edited["started_at"], started["started_at"])
                     post("/api/settings", light="pendant", duration=duration)
                     edited = status("running duration edit")["pendant"]
                     self.assertTrue(edited["running"])
