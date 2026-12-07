@@ -1249,7 +1249,7 @@ class AdapterFactory:
         return WledAdapter(row.public.adapter, transport=transport,
                            segment_ids=tuple(row.options.get("segments", [0])), journal=journal)
 
-    def nanoleaf(self, row):
+    def nanoleaf(self, row, *, transport_factory=None, wait=time.sleep):
         from .adapters.nanoleaf import NanoleafAdapter, SocketHTTPTransport
         journal = self.journal(row)
         directory = self.directory(row)[0] / "credentials"
@@ -1258,7 +1258,8 @@ class AdapterFactory:
         custody = CredentialCustody(row.credential, directory / "authority", row.public.adapter.light,
                                     self.runtime.clock)
         return NanoleafAdapter(row.public.adapter,
-            transport=SocketHTTPTransport(row.endpoint.address, row.endpoint.port), clock=self.runtime.clock,
+            transport=(transport_factory or SocketHTTPTransport)(row.endpoint.address, row.endpoint.port),
+            clock=self.runtime.clock, wait=wait,
             load_credential=custody.load, store=custody, recovery_store=journal,
             reviewed_panels=tuple(row.options.get("panels", ())),
             verified_canvas=row.options.get("verified_canvas", False),

@@ -479,6 +479,73 @@ producer's listener/Host/network allowlists.
 
 ## Operations
 
+### One-shot Nanoleaf orientation check
+
+Only a person looking at the wall can confirm the DIRECT Canvas rotation.
+The check uses spatial playback's own converted geometry, including when
+`options.orientation_confirmed` is false. It never sets that option or enables
+spatial playback. It requires a paired, directly selected Nanoleaf light,
+`verified_canvas: true` and an exact reviewed emitting `panels` membership.
+HA-routed, listed-only and unsupported lights refuse before any display write.
+
+1. Stop the v3 service unit in an announced quiet slot. This pauses control of
+   every light, including the pendant. Keep it stopped until the check exits;
+   prevent concurrent operator, timer or socket starts. Follow the service
+   identity, config, state and credential custody guidance in the HA check
+   section below, including its DynamicUser precautions.
+2. Run as the service identity with the existing private configuration and state:
+
+   ```sh
+   python3 scripts/nanoleaf-orientation-check.py \
+     --config /path/to/private/v3-runtime.json \
+     --state-directory /path/to/private/v3-state --light reference-light --hold 20
+   ```
+
+   The shared runtime lock refuses concurrent v3 control. Stored direct
+   authority takes precedence over the configured credential file, exactly as
+   in the runtime; the check never pairs, discovers or chooses another route.
+   Credentials must remain accessible to the stopped service's identity. A
+   stopped unit's vanished `LoadCredential` path cannot be reused.
+3. After the tool exits, start the v3 unit and check that it is active and the
+   prior power, brightness and effect baseline is back. Review any failure or
+   `changed-by-someone-else` result before resuming automation.
+4. Ask the person who watched the pattern: **"top red, left green?"** Record
+   yes/no from what they saw during the hold. A tool verdict of `passed` means
+   the display/restore sequence passed; it does not confirm the wall direction.
+5. On yes after a successful check, set `options.orientation_confirmed: true`
+   in the private configuration and deploy through the normal review gates.
+   On no, open a ticket and leave the direction unconfirmed.
+
+The hold defaults to 20 seconds and accepts values greater than 0 through 60.
+Panel centers with normalized `y <= 1/3` are red. Of the rest, centers with
+`x <= 1/3` are green; all others are dim white (RGB 24/24/24), at 70% master
+brightness. The bounds include emitting footprints, exactly as in spatial
+playback. Red wins the overlap. The emitting control square counts as an
+ordinary panel; accessories do not emit. Layouts without distinct red and green
+bands refuse because they cannot answer both parts of the question.
+
+For an exact restore, first select a listed native effect and retain a nonzero
+brightness, even if power is off. Prior `*Static*`, `*Solid*`, other reserved or
+unlisted effects and zero brightness refuse before any write: the closed adapter
+surface cannot reconstruct their exact prior state. The tool records power,
+brightness and current effect, applies one verified temporary static display,
+reads back, holds, then compares again immediately before restoration. It
+restores only if that state still belongs to the check, and confirms the prior
+state with a bounded readback retry. A detected foreign change leaves the light
+alone. State/effect reads do not expose individual pixels: an external change
+that leaves power, brightness and the `*Static*` selector identical is not
+detectable through this API. Uncertain writes retain the runtime's quarantine;
+the tool never retries them or bypasses recovery.
+
+Stdout contains one JSON line: public light id, rotation class
+`0/90/180/270/other`, counts for red/green/white, fixed step outcomes, verdict and
+the `restored` boolean. It contains no panel ids, device identities, effect names,
+addresses, credentials or snapshot values. Exit codes: `0` passed, `3`
+changed-by-someone-else, `2` refused, `128 + signal` interrupted-restored, `1`
+failed. SIGINT, SIGTERM and SIGHUP end the hold and allow restoration to finish;
+repeated signals never cancel restoration. If `restored` is false after a
+display attempt, inspect the wall and resolve the result before continuing.
+
 ### One-shot HA route check
 
 Stop the service unit containing v3 first. **This pauses all light control,
