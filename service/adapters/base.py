@@ -304,6 +304,11 @@ class AdapterConfig:
     # Private, nonsecret configured identity; never a public projection/path.
     credential_owner: str = field(default="reference", repr=False)
 
+    def physical_identity(self):
+        """Stable configured identity/route, excluding all policy/display flags."""
+        return dict(light=self.light, adapter=self.adapter, mode=self.mode,
+                    credential_owner=self.credential_owner)
+
     def __post_init__(self):
         if (self.adapter not in ("pendant", "hue", "nanoleaf", "lametric-sky", "wled")
                 or self.mode not in ("direct", "home-assistant")

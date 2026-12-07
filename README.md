@@ -333,15 +333,22 @@ across areas and retained if any area is removed. Journals preserve uncertain wo
 backoff across restarts. Fingerprints cover physical device refs/output bindings,
 kind, declared routes and endpoints, HA entities/profile/user, segments,
 panels and pendant topics. Names, house participation, commissioning flags and
-explicit default options do not change this physical fingerprint. Canvas's
-own recovery journal still fingerprints `house_enabled`: changing it currently
-quarantines that adapter on restart and requires separate review.
+explicit default options do not change this physical fingerprint. Adapter-owned
+recovery bindings likewise exclude non-physical flags and display names. Exact
+pre-upgrade bindings computed from the current configuration remain readable,
+including pending work, quarantine, clearance and incident history; the next
+save records the physical binding. Sky updates its separate binding file while
+retaining recovery and pin bytes. Legacy hashes cannot prove equivalence after
+a simultaneous display/config edit: first load and save under the unchanged
+configuration, then make that edit. Physical binding mismatches still refuse.
 The first explicit Nanoleaf `panels` membership may replace the empty membership
 when every other fingerprint field is identical, the manifest has no legacy
 binding and every listed direct/HA ledger is null or idle. Any existing direct
-recovery journal must also match the exact empty-membership adapter binding,
-including house participation and fallback. The first-panels deploy must change
-only `options.panels`. Runtime startup atomically updates only `binding.json`,
+recovery journal must also match the exact empty-membership adapter binding.
+For a pre-upgrade journal this includes the current house participation and
+fallback flags; new physical bindings exclude those flags. The first-panels
+deploy must preserve every other physical field. Runtime startup atomically
+updates only `binding.json`,
 retaining the journal manifest and paired authority. The adapter adopts its idle
 empty-membership journal, preserving counters, suspicions and events; its next
 persist records the new binding.
@@ -422,9 +429,9 @@ Then perform the readout:
    area identities.
    Only when no area is representable does it refuse with `unsupported-area`
    and write no candidate file; that refusal summary also includes `skipped`
-   and `reasons`. Review the candidate before sealing: the first
-   sealed binding cannot be edited later, even to change an element's name,
-   without the documented rebind or retirement repair below.
+   and `reasons`. Review the candidate before sealing: changing a sealed
+   physical binding requires the documented rebind or retirement repair below.
+   Display names may change after legacy recovery bindings have migrated.
 5. Seal the selected, reviewed binding into that row's `options.binding` through
    the owning deployment's private configuration and review path, then deploy
    and restart. Keep the endpoint, bridge identity, recovery directory, device

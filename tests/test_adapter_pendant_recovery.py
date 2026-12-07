@@ -1,7 +1,7 @@
 """Pendant crash/recovery, cancellation and ownership properties."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 import sys
@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from service.adapters.base import AdapterError, ColourFrame, DispatchContext, PlaySettings, Sample
+from service.adapters.base import AdapterError, ColourFrame, DispatchContext, PlaySettings, Sample, revision
 from service.adapters.pendant import PendantAdapter
 from service.adapters.memory import ManualClock
 from test_adapter_pendant import Fixture, Receipt, profile
@@ -24,6 +24,22 @@ class PendantRecoveryTests(unittest.TestCase):
     def clear_off_uncertainty(self):
         self.f.uncertain()
         self.assertIsNone(self.f.recover().error)
+
+    def test_existing_formula_pending_journal_survives_nonphysical_config_flags(self):
+        f = self.f
+        f.uncertain()
+        saved = deepcopy(f.store.value)
+        self.assertEqual(saved["binding"], revision([f.binding.host, f.binding.port,
+            [d.public() for d in f.binding.devices], f.binding.topics, asdict(f.adapter._profile)]))
+        restored = PendantAdapter(replace(f.adapter.config, house_enabled=True, listed_only=True),
+            f.binding, clock=f.clock, mqtt_module=f.mqtt, recovery_store=f.store, recovery_profile=f.adapter._profile)
+        self.addCleanup(restored.close)
+        restored._load()
+        self.assertFalse(restored._journal_untrusted)
+        self.assertEqual(restored._pending, saved["pending"])
+        self.assertTrue(restored._pending)
+        self.assertIsNotNone(restored.snapshot().quarantine)
+        self.assertEqual(f.store.value, saved)
 
     def test_suspected_late_write_ends_running_foreign_none_no_look_and_recovers_again(self):
         f = self.f

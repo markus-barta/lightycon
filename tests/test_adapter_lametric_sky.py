@@ -937,6 +937,19 @@ class RecoveryTests(SkyFixture, unittest.TestCase):
         self.assertIsNone(restored.read_frame()["frame"])
         self.assertFalse(sky_call(restored, 'maintenance'))
 
+    def test_pending_private_state_survives_nonphysical_config_flags(self):
+        adapter = self.ready()
+        self.fake.fault, self.fake.fault_operation = "after-send", "write-start"
+        self.assertRefused("ambiguous-command", self.mutation)
+        saved = deepcopy(adapter._state.data)
+        restored = LaMetricSkyAdapter(replace(adapter.config, house_enabled=True, listed_only=True, fallback=True),
+            key_file=self.key, state_directory=self.state_path, transport=self.fake, clock=self.clock,
+            budget=SkyBudget(self.clock, self.clock.advance))
+        self.assertTrue(restored._state.trusted)
+        self.assertEqual(restored._state.data, saved)
+        self.assertTrue(saved["pending"])
+        self.assertIsNotNone(restored.snapshot().quarantine)
+
     def test_late_accepted_cancelled_reply_never_publishes_or_auto_clears(self):
         adapter = self.ready()
         self.clock.advance(1)

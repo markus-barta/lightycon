@@ -27,6 +27,18 @@ from test_v3_runtime import Clock, Files, light
 from test_v3_runtime_http import memory_request
 
 
+class HueLinkWindowFake(HueBridgeFake):
+    """Keep the rehearsal's link-button window independent of the Pair job."""
+
+    @property
+    def button(self):
+        return self.clock().mono < self._button_until
+
+    @button.setter
+    def button(self, pressed):
+        self._button_until = self.clock().mono + 30 if pressed else float("-inf")
+
+
 class PairingDayTests(unittest.TestCase):
     def setUp(self):
         self.files, self.clock = Files(), Clock()
@@ -38,7 +50,7 @@ class PairingDayTests(unittest.TestCase):
         logger = logging.getLogger("service")
         logger.addHandler(handler)
         self.addCleanup(logger.removeHandler, handler)
-        self.hue = HueBridgeFake(self.clock, authorized=False)
+        self.hue = HueLinkWindowFake(self.clock, authorized=False)
         self.canvas = NanoleafFake(self.clock, authorized=False)
         self.sky = SkyFake(self.clock)
         self.mqtt_fixture = Fixture(self, clock=self.clock)
@@ -240,6 +252,119 @@ class PairingDayTests(unittest.TestCase):
 
     def test_canvas_button_custody_restart_idempotence_and_look(self):
         self.button_lifecycle("canvas")
+
+    def test_hue_button_first_pair_after_five_seconds(self):
+        self.button_first_success("area", 5)
+
+    def test_hue_button_first_pair_after_fifteen_seconds(self):
+        self.button_first_success("area", 15)
+
+    def test_hue_button_first_pair_after_twenty_seconds(self):
+        self.button_first_success("area", 20)
+
+    def test_canvas_button_first_pair_after_five_seconds(self):
+        self.button_first_success("canvas", 5)
+
+    def test_canvas_button_first_pair_after_fifteen_seconds(self):
+        self.button_first_success("canvas", 15)
+
+    def test_canvas_button_first_pair_after_twenty_seconds(self):
+        self.button_first_success("canvas", 20)
+
+    def button_order_runtime(self, lid):
+        self.clock.now = 0
+        if lid == "area":
+            row = next(row for row in self.files.value["lights"] if row["id"] == lid)
+            del row["options"]["binding"]
+        runtime = self.runtime()
+        self.assertIs(type(runtime.registry.get(lid).adapter),
+                      hue.HueBridgeOnlyAdapter if lid == "area" else nanoleaf.NanoleafAdapter)
+        return runtime
+
+    def press_button(self, lid):
+        if lid == "area":
+            self.hue.button = True
+        else:
+            self.canvas.button()
+
+    def pairing_deadline(self, runtime, lid):
+        adapter = runtime.registry.get(lid).adapter
+        job = adapter.bridge._job if lid == "area" else adapter._job
+        return None if job is None else job.deadline if lid == "area" else job[0]
+
+    def pairing_attempts(self, lid):
+        return (sum(call.kind == "pair" for call in self.hue.calls) if lid == "area" else
+                self.canvas.auth_requests)
+
+    def assert_saved_pairing(self, runtime, lid, deadline):
+        self.assertTrue(self.status(runtime, lid)["paired"])
+        self.assertLess(self.clock().mono, deadline)
+        self.assertIsNone(self.pairing_deadline(runtime, lid))
+        path = self.authority_path(runtime, lid)
+        self.assert_private(path)
+        if lid == "area":
+            self.assertTrue(json.loads(path.read_bytes()) == dict(
+                application_key=self.hue._synthetic_app, client_key=self.hue._synthetic_client),
+                "custody must save both issued Hue keys")
+        else:
+            self.assertTrue(path.read_bytes() == self.canvas._credential,
+                            "custody must save the issued Canvas token")
+        self.assertEqual(self.command_count(lid), 0)
+        self.assertEqual(runtime.scheduler.errors, 0)
+        self.assert_public_surfaces(runtime)
+
+    def button_first_success(self, lid, delay):
+        runtime = self.button_order_runtime(lid)
+        self.press_button(lid)  # t=0; the device window ends at t=30.
+        self.clock.advance(delay)
+        self.assertEqual(self.pair(runtime, lid), (202, dict(contract_version=3, paired=False)))
+        deadline = delay + 30  # The job window begins at the first 202.
+        self.assertEqual(self.pairing_deadline(runtime, lid), deadline)
+        self.assertFalse(self.status(runtime, lid)["paired"])
+        self.assertFalse(self.authority_path(runtime, lid).exists())
+        self.assertEqual(self.pairing_attempts(lid), 0)
+        self.clock.advance(2)
+        runtime.scheduler.work(lid)
+        self.assertEqual(self.pairing_attempts(lid), 1)
+        self.assert_saved_pairing(runtime, lid, deadline)
+
+    def test_hue_expired_button_first_window_and_fresh_button_retry(self):
+        self.button_first_expired("area")
+
+    def test_canvas_expired_button_first_window_and_fresh_button_retry(self):
+        self.button_first_expired("canvas")
+
+    def button_first_expired(self, lid):
+        runtime = self.button_order_runtime(lid)
+        self.press_button(lid)
+        self.clock.advance(35)
+        self.assertEqual(self.pair(runtime, lid), (202, dict(contract_version=3, paired=False)))
+        self.assertEqual(self.pairing_deadline(runtime, lid), 65)
+        for second in range(35, 65):
+            with self.subTest(second=second):
+                self.clock.now = second
+                runtime.scheduler.work(lid)
+                self.assertEqual(self.pairing_attempts(lid), (second - 35) // 2 + 1)
+                self.assertEqual(self.pairing_deadline(runtime, lid), 65)
+                self.assertFalse(self.status(runtime, lid)["paired"])
+                self.assertFalse(self.authority_path(runtime, lid).exists())
+        self.clock.now = 65
+        runtime.scheduler.work(lid)
+        self.assertIsNone(self.pairing_deadline(runtime, lid))
+        self.assertFalse(self.status(runtime, lid)["paired"])
+        self.assertFalse(self.authority_path(runtime, lid).exists())
+        self.assertEqual(self.pairing_attempts(lid), 15)
+        self.clock.advance(2)
+        runtime.scheduler.work(lid)
+        self.assertEqual(self.pairing_attempts(lid), 15)
+        self.press_button(lid)
+        self.assertEqual(self.pair(runtime, lid), (202, dict(contract_version=3, paired=False)))
+        deadline = self.clock().mono + 30
+        self.assertEqual(self.pairing_deadline(runtime, lid), deadline)
+        self.clock.advance(2)
+        runtime.scheduler.work(lid)
+        self.assertEqual(self.pairing_attempts(lid), 16)
+        self.assert_saved_pairing(runtime, lid, deadline)
 
     def button_lifecycle(self, lid):
         runtime = self.runtime()

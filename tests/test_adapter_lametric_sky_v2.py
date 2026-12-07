@@ -1,7 +1,8 @@
 """Direct SKY v2 receipts, detached recovery accounting and private runtime seam."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -470,12 +471,81 @@ class RuntimeSeamTests(SkyFixture, unittest.TestCase):
         for name in ("sky-runtime.lock", "sky-binding.json"):
             self.assertEqual((Path(row.options["state_directory"]) / name).stat().st_mode & 0o777, 0o600)
         self.assertRefused("bad-request", lambda: build_runtime_adapter(row))
+
         adapter.close()
         second = build_runtime_adapter(row)
         self.addCleanup(second.close)
         second.close()
         row.endpoint.address = "192.0.2.1"
         self.assertRefused("bad-request", lambda: build_runtime_adapter(row))
+
+    def test_exact_legacy_binding_migrates_with_pending_state_then_allows_display_edits(self):
+        row = self.row()
+        self.fake.fault, self.fake.fault_operation = "after-send", "write-start"
+        self.assertRefused("ambiguous-command", self.mutation)
+        pending = deepcopy(self.adapter._state.data)
+        self.assertTrue(pending["pending"])
+        pending["recovery"] = dict(k=2, last_suspicion=self.clock().wall, epoch=3,
+            journal=[dict(code="suspected-late-write", light="sky", k=2, epoch=3)])
+        pending["monitor"] = [dict(target=dict(status="stopped"), dispatch="0" * 32, baseline=False, consumed=True)]
+        adapter = build_runtime_adapter(row)
+        adapter._state.update(**pending)
+        adapter._pin.update(pin="0" * 64)  # Synthetic pin, never a device authority.
+        adapter.close()
+        directory = Path(row.options["state_directory"])
+        binding_file = directory / "sky-binding.json"
+        state_file = directory / "sky-state.json"
+        pin_file = directory / "sky-pin.json"
+        pin_before = pin_file.read_bytes()
+        legacy = revision(dict(identity=asdict(row.public), credential=str(row.credential.path),
+            address=row.endpoint.address, port=row.endpoint.port))
+        binding_file.write_text(json.dumps(dict(binding=legacy)))
+        before = state_file.read_bytes()
+        with patch("socket.socket", side_effect=AssertionError("fakes only")), \
+             patch("service.adapters.lametric_sky.OwnerKeyFile.read", side_effect=AssertionError("no key load")):
+            restored = build_runtime_adapter(row)
+            self.assertEqual(restored._state.data, pending)
+            self.assertIsNotNone(restored.snapshot().quarantine)
+            self.assertEqual(state_file.read_bytes(), before)
+            self.assertEqual(pin_file.read_bytes(), pin_before)
+            physical = binding_file.read_bytes()
+            self.assertNotEqual(json.loads(physical)["binding"], legacy)
+            restored.close()
+            row.public = replace(row.public, name="Renamed Sky", adapter=replace(row.public.adapter,
+                house_enabled=True, fallback=True))
+            row.credential.path = row.credential.path.with_name("relocated-key-test-only")
+            renamed = build_runtime_adapter(row)
+            self.assertEqual(renamed._state.data, pending)
+            self.assertEqual(state_file.read_bytes(), before)
+            self.assertEqual(pin_file.read_bytes(), pin_before)
+            self.assertEqual(binding_file.read_bytes(), physical)
+            renamed.close()
+
+    def test_physical_changes_refuse_current_and_legacy_binding_without_rewriting(self):
+        for legacy in (False, True):
+            for change in ("device", "output", "owner", "address", "port"):
+                with self.subTest(legacy=legacy, change=change):
+                    row = self.row()
+                    adapter = build_runtime_adapter(row)
+                    adapter.close()
+                    path = Path(row.options["state_directory"]) / "sky-binding.json"
+                    if legacy:
+                        path.write_text(json.dumps(dict(binding=revision(dict(identity=asdict(row.public),
+                            credential=str(row.credential.path), address=row.endpoint.address, port=row.endpoint.port)))))
+                    before = path.read_bytes()
+                    if change == "device":
+                        row.public = replace(row.public, devices=(DeviceRef("mac", "02:00:00:00:00:09"),))
+                    elif change == "output":
+                        row.public = replace(row.public, physical_outputs=("different-canvas",))
+                    elif change == "owner":
+                        row.public = replace(row.public, adapter=replace(row.public.adapter, credential_owner="different"))
+                    elif change == "address":
+                        row.endpoint.address = "192.0.2.1"
+                    else:
+                        row.endpoint.port += 1
+                    with patch("socket.socket", side_effect=AssertionError("fakes only")):
+                        self.assertRefused("bad-request", lambda: build_runtime_adapter(row))
+                    self.assertEqual(path.read_bytes(), before)
 
     def test_missing_state_or_inline_authority_and_listed_only_fail_before_construction(self):
         row = self.row()

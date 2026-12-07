@@ -1,7 +1,7 @@
 """Deterministic recovery lifecycle and private direct transport boundaries."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from service.adapters.base import AdapterConfig, AdapterError, ColourFrame, PlaySettings, Sample
+from service.adapters.base import AdapterConfig, AdapterError, ColourFrame, PlaySettings, Sample, revision
 from service.adapters.memory import ManualClock
 from service.adapters.wled import WledAdapter, WledMissingMap, WledPending, WledThrottle, WledTransport
 from service.adapters.wled_io import RecoveryJournal, WledHttpBinding, _HttpAttempt
@@ -327,6 +327,18 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         self.fake.clock.advance(.001)
         self.assertTrue(fixture_call(self.adapter, 'reconcile'))
         self.assertFalse(self.adapter.observe().ambiguous)
+
+    def test_existing_formula_pending_journal_survives_nonphysical_config_flags(self):
+        self.uncertain()
+        saved = self.journal.load()
+        transport = WledTransport(self.binding, clock=self.fake.clock, wait=self.fake.clock.advance)
+        self.assertEqual(saved["binding"], revision(dict(light="strip", segments=(0,), controller=transport.binding_id,
+            http_peer=revision(dict(profile=transport.relaxation_profile, address=str(self.binding.address), port=self.binding.port)))))
+        restored = WledAdapter(replace(self.adapter.config, house_enabled=True, listed_only=True, fallback=True),
+            transport=transport, journal=self.journal)
+        self.assertEqual(asdict(restored._journal_pending), saved["pending"])
+        self.assertIsNotNone(restored.snapshot().quarantine)
+        self.assertEqual(self.journal.load(), saved)
 
     def test_in_process_rebuild_preserves_draining_attempt_and_waits_S_after_its_abort(self):
         pending = self.uncertain()

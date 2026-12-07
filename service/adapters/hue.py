@@ -915,6 +915,13 @@ class HueBinding:
     channels: tuple[tuple[int, int], ...]
     strip_order: tuple[int, ...]
 
+    def physical(self):
+        """Recovery identity: output/route mapping, independent of labels."""
+        return dict(area=self.area,
+            elements=[dict(id=e.id, kind=e.kind, path_role=e.path_role,
+                           service=e.service, light=e.light, device=e.device) for e in self.elements],
+            channels=self.channels, strip_order=self.strip_order)
+
     def __post_init__(self):
         if (not _rid(self.area) or not isinstance(self.elements, tuple)
                 or not isinstance(self.channels, tuple) or not isinstance(self.strip_order, tuple)
@@ -1995,7 +2002,8 @@ class HueAdapter(Adapter):
                 if record is None:
                     return
                 if (not isinstance(record, dict) or record.get("version") != 1
-                        or record.get("binding") != revision(asdict(self.binding))
+                        or record.get("binding") not in (revision(self.binding.physical()),
+                                                        revision(asdict(self.binding)))
                         or record.get("outputs") != self._output_keys
                         or not _integer(record.get("epoch"), 0, 2**63 - 1)
                         or not _integer(record.get("serial"), 0, 2**63 - 1)
@@ -2091,7 +2099,7 @@ class HueAdapter(Adapter):
                     raise AdapterError("persistence-failed")
                 return
             with self.bridge._lock:
-                record = dict(version=1, binding=revision(asdict(self.binding)), epoch=self._quarantine_epoch,
+                record = dict(version=1, binding=revision(self.binding.physical()), epoch=self._quarantine_epoch,
                               outputs=self._output_keys,
                               serial=self._write_serial, pending=deepcopy(self._pending_work),
                               quarantined=self._quarantine is not None,
