@@ -451,7 +451,7 @@ area/element/channel counts, `skipped` and `reasons`, or a fixed refusal word in
 For `ConfigurationError`, `error` keeps the `operation-failed` prefix and appends
 `stage=<stage> light=<id-or-> field=<field> check=<check>`, using the same
 code-owned labels and validated public light ID as startup diagnostics, with
-`credential` and `output` as tool-only stages. The ID names the failing inventory
+`output` as a tool-only stage. The ID names the failing inventory
 row, including a non-target light, or `-` when no validated ID is available.
 The `output` check also uses `-` because it runs before the target row is selected.
 Paths, configuration/credential values and underlying exception text are never
@@ -539,8 +539,8 @@ the Hue binding readout above. Never publish or commit the candidate file.
 
 For `ConfigurationError`, stdout's `error` keeps the `operation-failed` prefix
 and appends `stage=<stage> light=<id-or-> field=<field> check=<check>`. These are
-startup diagnostics' code-owned labels, with `credential` and `output` as tool-only
-stages, and the validated public light ID of the failing row (which may be a
+startup diagnostics' code-owned labels, with `output` as a tool-only stage,
+and the validated public light ID of the failing row (which may be a
 non-target light), or `-` before an ID is validated. The `output` check also uses
 `-` because it runs before the target row is selected.
 No paths, configuration/credential values or underlying exception text appear;
@@ -632,7 +632,7 @@ separate final off write. The tool restores only if that state still belongs to
 the check, and confirms the prior state with a bounded readback retry. A detected
 foreign change leaves the light alone. State/effect reads do not expose
 individual pixels: an external change that leaves power and brightness unchanged
-and the effect readback at *Static* or *Dynamic* is not detectable through this
+and the effect readback at `*Static*` or `*Dynamic*` is not detectable through this
 API. Uncertain writes retain the runtime's quarantine;
 the tool never retries them or bypasses recovery.
 
