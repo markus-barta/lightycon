@@ -733,6 +733,8 @@
         let saving = false;
         let switching = false;
         let polling = false;
+        let v3 = false;
+        let pollTimer = 0, paintTimer = 0;
         let dragging = null;
         let sendTimer = 0;
         let mode = ""; // "live", "preview" (no play runs) or "" (not known)
@@ -1124,7 +1126,24 @@
           return decoded;
         }
 
+        function stopForV3() {
+          v3 = true;
+          status = null;
+          wanted = null;
+          dirty.clear();
+          clearTimeout(sendTimer);
+          clearTimeout(again);
+          clearTimeout(paintTimer);
+          clearInterval(pollTimer);
+          if (scene) scene.dispose();
+          scene = null;
+          const notice = element("p", "Dieser Lichtdienst verwendet Vertrag v3. Die Lampen werden im Haus-Dashboard gesteuert.");
+          notice.setAttribute("role", "status");
+          document.querySelector("main").replaceChildren(element("h1", "lightycon"), notice);
+        }
+
         async function call(path, body, confirmed) {
+          if (v3) return false;
           const mine = ++seq;
           const sent = performance.now();
           const abort = new AbortController();
@@ -1150,6 +1169,14 @@
             });
             const raw = await reply.text();
             if (new TextEncoder().encode(raw).length > (path === "/api/scenes/create" ? 131200 : 131072)) throw new Error("invalid_status");
+            if (reply.ok && path === "/api/status" && body === undefined) {
+              // Only recognize the version. No other v3 field is used by this page.
+              const answer = JSON.parse(raw);
+              if (answer !== null && typeof answer === "object" && !Array.isArray(answer) && answer.contract_version === 3) {
+                stopForV3();
+                return false;
+              }
+            }
             data = parseStatus(raw);
             if (!reply.ok) throw new Error(data && data.error ? String(data.error) : "internal");
             if (path === "/api/scenes/create") {
@@ -1460,6 +1487,7 @@
           return status.mqtt === "connected" && !isOver() ? "live" : "";
         }
         function render() {
+          if (v3) return;
           const live = isLive();
           const broker = live && status.mqtt === "connected" && status.lights[0].state === "ready";
           const late = status !== null && !live && performance.now() - resumed > LIMIT_MS;
@@ -1613,10 +1641,12 @@
           tried = true;
           try {
             const { createLampScene } = await import("/scene.js");
+            if (v3) return;
             scene = createLampScene($("stage"), {
               label: "Vorschau der Lampe",
               onLost: () => {
                 scene = null;
+                if (v3) return;
                 $("stage").classList.remove("solid");
               },
             });
@@ -1624,6 +1654,7 @@
             paint();
           } catch (error) {
             scene = null;
+            if (v3) return;
             $("stage").classList.remove("solid");
           }
         }
@@ -1632,6 +1663,7 @@
         // prefers-reduced-motion the colours move in slow steps.
         let drawn = -Infinity;
         (function loop() {
+          if (v3) return;
           if (!document.hidden && status) {
             if (mode !== modeNow()) render();
             else if (mode === "live" || (mode === "preview" && !resting)) {
@@ -1641,7 +1673,7 @@
               }
             }
           }
-          setTimeout(loop, 80);
+          paintTimer = setTimeout(loop, 80);
         })();
 
         function bind(id, key, read) {
@@ -1715,16 +1747,17 @@
         });
 
         async function poll() {
-          if (polling || document.hidden || saving || switching) return;
+          if (v3 || polling || document.hidden || saving || switching) return;
           polling = true;
           await call("/api/status");
           polling = false;
         }
-        setInterval(() => {
+        pollTimer = setInterval(() => {
           render();
           poll();
         }, 2000);
         document.addEventListener("visibilitychange", () => {
+          if (v3) return;
           walkedAt = null;
           if (document.hidden) return;
           resumed = performance.now();

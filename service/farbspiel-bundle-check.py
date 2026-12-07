@@ -1,10 +1,20 @@
-"""Tripwire for unexpected esbuild output, not a JavaScript sandbox (OPS-814)."""
+"""Check bundled scene output or extract the page's single inline script."""
+import argparse
 import json
 from pathlib import Path
 import re
+import sys
+
+
+def page_script(page):
+    scripts = re.findall(rb"<script\b[^>]*>(.*?)</script\b[^>]*>", page, re.S | re.I)
+    if len(scripts) != 1 or re.search(rb"<script\b[^>]*\bsrc\s*=", page, re.I):
+        raise ValueError("expected exactly one inline script")
+    return scripts[0]
 
 
 def check_bundle(bundle, metadata):
+    # Tripwire for unexpected esbuild output, not a JavaScript sandbox (OPS-814).
     if not 0 < len(bundle) <= 1536 * 1024:
         raise ValueError("scene bundle size")
     outputs = list(metadata["outputs"].values())
@@ -34,4 +44,10 @@ def check_bundle(bundle, metadata):
 
 
 if __name__ == "__main__":
-    check_bundle(Path("bundle.js").read_bytes(), json.loads(Path("meta.json").read_text()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--page", type=Path, help="extract an inline page script for node --check")
+    args = parser.parse_args()
+    if args.page is not None:
+        sys.stdout.buffer.write(page_script(args.page.read_bytes()))
+    else:
+        check_bundle(Path("bundle.js").read_bytes(), json.loads(Path("meta.json").read_text()))
