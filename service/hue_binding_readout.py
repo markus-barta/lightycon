@@ -19,7 +19,7 @@ import uuid
 from . import v3_runtime as v3
 from .adapters import hue
 from .adapters.base import canonical_bytes
-from .ha_route_check import Parser, Refused, stopped_runtime
+from .ha_route_check import Parser, Refused, configuration_message, stopped_runtime
 
 
 def candidate(resources, identity, area):
@@ -189,6 +189,8 @@ def execute(args, *, environ=None, clock=v3.clock, wait=None, transport_factory=
                                                         for b in bindings], skipped=skipped, reasons=reasons), 0
             finally:
                 bridge.close()
+    except v3.ConfigurationError as error:
+        return dict(error=configuration_message(error, "operation-failed")), 2
     except Exception as error:
         # Never stringify a transport/storage/config exception or private row.
         word = (error.args[0] if type(error) is Refused else error.word if isinstance(error, hue.AdapterError)

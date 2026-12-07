@@ -18,7 +18,8 @@ from types import SimpleNamespace
 
 from . import v3_runtime as v3
 from .adapters import nanoleaf as nl
-from .ha_route_check import Check as RouteCheck, Parser, Refused, stopped_runtime, termination
+from .ha_route_check import (Check as RouteCheck, Parser, Refused, configuration_message,
+                             stopped_runtime, termination)
 
 
 RGB = {"red": (255, 0, 0), "green": (0, 255, 0), "white": (24, 24, 24)}
@@ -85,6 +86,8 @@ def dispatch(adapter, commands, *, deadline, operation, layout_revision=None):
 
 class Check(RouteCheck):
     """Share HA check's bounded steps, read retries and signal-safe hold."""
+    configuration_prefix = "operation-failed"
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.output = dict(light=None, rotation=None, panels=dict.fromkeys(RGB, 0),
@@ -230,7 +233,9 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None, transpo
         if check.output["verdict"] != "changed-by-someone-else" and (
                 check.output["verdict"] != "refused" or any(s["step"] == "apply" for s in check.output["steps"])):
             check.output["verdict"] = "failed"
-        message = error.args[0] if type(error) is Refused else "operation-failed"
+        message = (error.args[0] if type(error) is Refused else
+                   configuration_message(error, check.configuration_prefix) if isinstance(error, v3.ConfigurationError)
+                   else "operation-failed")
         check.output["steps"].append(dict(step="result", outcome=check.output["verdict"], message=message))
     check.output["restored"] = check.restored
     verdict = check.output["verdict"]

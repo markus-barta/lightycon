@@ -448,6 +448,12 @@ The readout never pairs or writes bridge state, reads only the stored authority
 (no deployment-credential fallback), and prints a value-free JSON summary with
 area/element/channel counts, `skipped` and `reasons`, or a fixed refusal word in
 `error`. An `unsupported-area` refusal also includes `skipped` and `reasons`.
+For `ConfigurationError`, `error` keeps the `operation-failed` prefix and appends
+`stage=<stage> light=<id-or-> field=<field> check=<check>`, using the same
+code-owned labels and validated public light ID as startup diagnostics. The ID
+names the failing inventory row, including a non-target light, or `-` when no
+validated ID is available. Paths, configuration/credential values and underlying
+exception text are never included. The refusal still exits `2`.
 Adapter warnings are silenced for the CLI. It writes and fsyncs a private `0600`
 temporary file in the owned `0700` output directory,
 then atomically renames it to the new single-link output file without replacing
@@ -528,6 +534,13 @@ fixed refusal word in `error`. Shape support does not verify installed firmware
 or approve membership. Output custody, exclusive atomic publication, fsync,
 no-replace race protection and private pending-file handling are the same as
 the Hue binding readout above. Never publish or commit the candidate file.
+
+For `ConfigurationError`, stdout's `error` keeps the `operation-failed` prefix
+and appends `stage=<stage> light=<id-or-> field=<field> check=<check>`. These are
+startup diagnostics' code-owned labels and validated public light ID of the
+failing row (which may be a non-target light), or `-` before an ID is validated.
+No paths, configuration/credential values or underlying exception text appear;
+the refusal still exits `2`.
 
 Privately review the emitting membership, then change only `options.panels` in
 the deployed config for the first-panels deploy. Keep every other setting
@@ -627,6 +640,14 @@ changed-by-someone-else, `2` refused, `128 + signal` interrupted-restored, `1`
 failed. SIGINT, SIGTERM and SIGHUP end the hold and allow restoration to finish;
 repeated signals never cancel restoration. If `restored` is false after a
 display attempt, inspect the wall and resolve the result before continuing.
+
+For `ConfigurationError`, the failed step's `message` and the final result
+step's `message` keep the `operation-failed` prefix and append
+`stage=<stage> light=<id-or-> field=<field> check=<check>`. The labels match
+startup diagnostics: code-owned stage/field/check and the failing row's validated
+public light ID, including non-target lights, or `-` before an ID is validated.
+Paths, configuration/credential values and underlying exception text stay
+private. Configuration refusal still exits `2`.
 
 ### One-shot HA route check
 
@@ -896,6 +917,16 @@ passed/restored, `1` failed, `2` refused, `3` foreign change, `129`/`130`/`143`
 SIGHUP/SIGINT/SIGTERM with restoration. A signal before the first write gives
 `refused` (exit `2`) with `interrupted-before-write`. Inspect failed or unconfirmed
 restoration before restarting v3.
+
+For `ConfigurationError`, the failed step's `message` and the final result
+step's `message` keep the `invalid v3 configuration` prefix and append
+`stage=<stage> light=<id-or-> field=<field> check=<check>`. The labels match
+startup diagnostics: code-owned stage/field/check and the failing row's validated
+public light ID, including non-target lights, or `-` before an ID is validated.
+For example, a missing config reports `invalid v3 configuration stage=config-file
+light=- field=FARBSPIEL_V3_CONFIG_FILE check=missing`. Paths,
+configuration/credential values and underlying exception text stay private.
+Configuration refusal still exits `2`.
 
 ## Test
 
