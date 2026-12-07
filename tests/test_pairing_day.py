@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import os
+import re
 import stat
 import threading
 from types import SimpleNamespace
@@ -203,11 +204,19 @@ class PairingDayTests(unittest.TestCase):
             self.assertFalse(marker in public, "authority reached a public surface")
         self.assertFalse(str(self.files.root).encode() in public, "private path reached a public surface")
         # Only custody files can contain synthetic authority, never snapshots,
-        # recovery journals, bindings, or failed-save scratch files.
+        # recovery journals or bindings. No failed-save scratch may remain.
         credential_paths = {self.authority_path(runtime, lid) for lid in ("area", "canvas", "sky", "pendant")}
         for path in self.files.state.rglob("*"):
-            if path.is_file() and path not in credential_paths:
-                raw = path.read_bytes()
+            # Atomic settings replacements can remove their scratch file
+            # between enumeration and read. Check the final files here; the
+            # separate assertion below still requires no leftover scratch.
+            if not path.name.startswith(".pending-") and path.is_file() and path not in credential_paths:
+                try:
+                    raw = path.read_bytes()
+                except FileNotFoundError:
+                    if not re.fullmatch(r"\.settings-v3-(?:backup-)?[a-f0-9]{32}", path.name):
+                        raise  # a missing final file is still a failure
+                    continue
                 for marker in markers:
                     self.assertFalse(marker in raw, "authority reached non-credential state")
         self.assertEqual(list(self.files.state.rglob(".pending-*")), [])

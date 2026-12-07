@@ -478,6 +478,10 @@ Then perform the readout:
    and `reasons`. Review the candidate before sealing: changing a sealed
    physical binding requires the documented rebind or retirement repair below.
    Display names may change after legacy recovery bindings have migrated.
+   Before sealing, run the attended `identify` procedure below on this paired
+   bridge-only row to map the raw proposal's whole lights and channels. Keep
+   `options.binding` absent until that review is complete; sealing a guess
+   creates a bound fingerprint that later needs the rebind repair.
 5. Seal the selected, reviewed binding into that row's `options.binding` through
    the owning deployment's private configuration and review path, then deploy
    and restart. Keep the endpoint, bridge identity, recovery directory, device
@@ -1041,6 +1045,159 @@ end state is understood, set the private service process flag
 `LIGHTYCON_HUE_STREAM_COMMISSIONED=1` and restart. Default is closed; other values
 do not open it. This flag is separate from the public API. The full ordering
 procedure is in [the adapter interface](docs/adapter-interface.md).
+
+### Attended Hue stream commissioning
+
+Run `scripts/hue-stream-commissioning-check.py` as the stopped service's user,
+with its existing private v3 config, `STATE_DIRECTORY` (or `--state-directory`),
+paired Hue authority and reviewed area binding. Use an owned 0700 state directory
+and recovery directory, and the same 0600 config and authority custody as the
+runtime. The tool holds the runtime lock through cleanup; leave the service
+stopped for every phase. It never pairs or imports credentials. Hue authority
+comes only from the service's stored controller authority, as with
+`hue-binding-readout.py`; a deployment credential or `CREDENTIALS_DIRECTORY`
+entry cannot substitute for completed bridge pairing. Ensure matching OpenSSL 3
+libraries are available (the overrides below also apply to this tool).
+
+Stay with the TV and lights throughout. First turn **TV sync on** using the
+Sync Box controls, then run the foreign-owner check:
+
+```sh
+python3 scripts/hue-stream-commissioning-check.py \
+  --config /absolute/private/config.json --light hue-area \
+  --state-directory /absolute/private/state \
+  --phase foreign-active --operator-confirmed-sync-on
+```
+
+Substitute the configured public Hue light ID for `hue-area`. The confirmation
+flag records the person's action; the tool also requires an authoritative
+foreign-active observation. It sends exactly one active-area Start, opens no
+DTLS connection and sends no frames, then observes the original owner for up to
+three seconds, polling at most one second apart. `owner-preserved` and `refused`
+(a rejected Start with the original owner preserved) pass this phase. `stolen`
+fails the phase and immediately uses the adapter's local-only release, then
+polls read-only for up to 30 seconds; `stolen_to_inactive_seconds` records a
+confirmed release, or its step reports timeout. The tool never sends CLIP Stop,
+including after a steal. The Sync Box stops syncing in the stolen case and must
+be restarted by hand. Note privately whether its TV output visibly paused
+during the foreign-active check, even when the original owner was preserved.
+There is no Stop override flag.
+
+Next turn **TV sync off**, confirm the area has become inactive, and set every
+member to a plain static look first (preferably all members on in one colour).
+Gradient points, active effects (including timed effects), active signaling and dynamic/scene status refuse before any
+write with `snapshot-not-restorable`. Then run:
+
+```sh
+python3 scripts/hue-stream-commissioning-check.py \
+  --config /absolute/private/config.json --light hue-area \
+  --state-directory /absolute/private/state --phase own-release
+```
+
+This phase snapshots member on/brightness/native-colour controls privately,
+starts a neutral 5% stream at no more than 20 Hz for at most three seconds,
+closes with `close_notify`, and waits up to 30 seconds for authoritative inactive.
+It then starts another approximately one-second stream and disposes that local
+session without `close_notify` to measure the lost-session timeout. Setup uses
+the adapter's ordinary bounded receipts. It records both measured durations,
+end-state counts and per-member changed booleans. Each attempt also reads a
+`pre-start-baseline` after the tool's power-on preparation. The end-state step
+compares against both that baseline and the original snapshot, distinguishing
+`reverts-to-pre-stream`, a native readback matching the neutral 5% last frame
+(`keeps-last-frame`), and other changes. Record the visible behavior too; native
+readback cannot prove what streamed pixels looked like. All members on before
+the run gives the clearest baseline.
+
+It restores changed members' saved controls through the normal guarded look
+lane, with a fresh bounded operation per member command and a two-second fade,
+then confirms by static readback. Non-static state acquired during streaming
+does not block these repair writes; a still non-static final readback fails
+with `restore-failed`. Members already matching the static snapshot are skipped;
+an end state of `restored` needs no restore writes. Originally-off members have
+their saved brightness/colour restored while on, then fade back off. A foreign streamer, unknown ownership,
+release timeout or an unconfirmed restore fails the check; it never forces a
+look over an active area. Ambiguous/unrestorable snapshots refuse before Start.
+
+For the private binding review, run **before sealing**, on the paired
+bridge-only row with **no `options.binding`**. Keep **TV sync off** and the area inactive.
+Prepare the same plain static look, then use the private candidate from
+`hue-binding-readout.py`:
+
+```sh
+python3 scripts/hue-stream-commissioning-check.py \
+  --config /absolute/private/config.json --light hue-area \
+  --state-directory /absolute/private/state --phase identify \
+  --candidate /absolute/private/review/binding-candidates.json --seconds 4
+```
+
+The candidate must be a service-owned 0600 regular file, with one link, in an
+owned 0700 directory and no symlinks. For a bridge-only row, provide exactly one
+binding in its `bindings` list (select the intended area privately if readout
+returned several). Before any light write or Start, the tool checks the live
+area, channel IDs, services and every service/light/device ownership chain. It
+refuses any light already present in another configured bound row. At most 20
+channels are allowed. The validated candidate is the temporary session binding;
+its provisional `other`/`outer` roles and channel order need no TV-path approval.
+An already configured binding still requires matching area, channel count and
+physical membership. Other commissioning phases still require a configured
+binding. Identify on an already bound row refuses with `row-recovery-pending`
+if that row's own recovery journal has pending or quarantined work (or cannot
+be safely read). Resolve the row's recovery before identifying it.
+The candidate is read without changing or sealing it, and its labels
+and IDs never enter the JSON result.
+
+Identify journals only under the service-owned 0700
+`<state>/tools/hue-identify/` directory. It never writes the row's
+`lights/<id>/binding.json`, row state or configured recovery directory. A clean
+end removes only this run's record and lock files, preserving another area's
+evidence; the tool directory is removed only when empty. A failed run retains
+its evidence for private inspection. After checking the area by hand and
+resolving the failure, rerun the **original candidate** until it passes and
+clears its evidence, then run the new candidate. Retrying with a changed
+candidate while its retained evidence cannot be recovered refuses with
+`identify-evidence-pending`. A configured recovery directory overlapping this
+tool namespace refuses. Do not remove retained failure evidence to bypass
+recovery guards.
+
+Stay with the lights and privately map the emitted ordinals to physical
+positions. Pass A follows candidate element order: all other member lights go
+off before the selected whole light comes on in neutral colour at 10%.
+Each item stays lit for `--seconds` (default 4, greater than 0 and at most 10).
+Fresh guards precede each command, and inactivity is checked throughout each
+hold and before the next item. Pass B uses one local streaming session and the
+existing claim/DTLS codec: each channel in candidate `strip_order` is neutral
+10% in turn, with every other channel black, at no more than 20 Hz. The tool
+prepares all members on before streaming; an authoritative ownership read and
+the ordinary stream owner guard precede every frame. Neither pass depends on
+the production TV layout planner. It closes with `close_notify`, waits at most 30 seconds
+for inactive, then restores as found and confirms by readback. An interrupt or
+foreign takeover stops the pass and attempts guarded restoration; an active
+foreign owner blocks restore writes. Never continue the binding review after a
+failed or unconfirmed restore until the area has been checked by hand.
+
+The item steps use only `element`/`channel`, an `ordinal`, outcome and elapsed
+`seconds`. Ordinals start at one separately in each pass; channel ordinals
+follow `strip_order`, not wire channel IDs. Keep this physical mapping and the
+candidate private. Identify supports the binding review; the two stream
+commissioning phases still need their own evidence.
+
+Each invocation emits one value-free JSON line with `steps`, `timings`,
+`evidence` and `verdict`; exit codes are 0 passed, 1 failed, 2 refused, or
+128 plus the signal on interruption after cleanup. Keep both phase results and
+record the physical bridge/firmware version and observed member-light behavior
+in private commissioning evidence. Use separate attended invocations for the
+TV-sync transition. `--phase all` refuses before I/O with
+`phase-all-needs-operator-transition`. An interrupt records `interrupted`;
+failed restoration remains visible in the restore step while preserving the
+128-plus-signal exit code. A cleanup failure adds `cleanup-failed` without
+replacing the original failure word.
+
+Successful physical evidence from **both phases**, including the release
+durations, understood end state and confirmed restoration, is required before
+setting `LIGHTYCON_HUE_STREAM_COMMISSIONED=1` for the service and restarting it.
+The checker opens only its local experiment instance; it never sets that flag
+or changes production runtime policy. Fake bridges and loopback DTLS tests do
+not commission a physical bridge or firmware.
 
 The codec needs matching OpenSSL 3 libraries. Optional `LIGHTYCON_LIBSSL` and
 `LIGHTYCON_LIBCRYPTO` overrides must be absolute library paths; symlinks are
