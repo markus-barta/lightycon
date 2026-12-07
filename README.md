@@ -125,6 +125,18 @@ or `-` when no light is identified. Unknown keys name their containing schema
 field. Paths, device addresses, credentials and exception text are never logged.
 A held runtime lock reports `field=runtime.lock check=busy`. Configuration
 tracebacks omit chained private input errors.
+Scheduler diagnostics name the public light id, fixed surface and validated
+error word, for example
+`v3-scheduler-refused light=sky surface=health error=needs-secret`.
+`v3-scheduler-error` uses the same fields, with `error=internal` for unexpected
+exceptions; unknown words/surfaces become `other`. Each code logs at most once
+per minute per light, even if its surface or error changes. For refusals,
+`surface=` names the first refusing surface in each minute window. If diagnostic
+construction or logging fails, the scheduler attempts the bare fixed code once;
+even failure of that fallback cannot escape into the scheduler. The Hue event
+pump logs `v3-scheduler-error light=- surface=events error=internal`, at most once
+per minute per bridge. Private exception text and transport details are never
+logged.
 The [example](docs/v3-runtime.example.json) uses documentation addresses and
 placeholder paths; it is not commissioning evidence.
 
@@ -305,9 +317,11 @@ corrections. Eligible lamps share one `correct_bare_on(lamps)` dispatch, with
 to the pair, as for ordinary paired MQTT output. Publications remain serialized
 through their individual handoff receipts. Corrections are never retried or
 replayed after refusal.
-Scheduler refusals and exceptions emit only `v3-scheduler-refused` and
-`v3-scheduler-error`, at most once per minute per light/code. Actual tick results
-still control retry timing; a deadline refusal does not establish freshness.
+Per-light scheduler refusals and exceptions use `v3-scheduler-refused` and
+`v3-scheduler-error` with the fields and bare-code fallback described above,
+at most once per minute per light/code. The Hue event pump has its own per-bridge
+minute budget. Actual tick results still control retry timing; a deadline refusal
+does not establish freshness.
 
 State layout is `runtime.lock`, then `lights/<id>/binding.json` and
 `lights/<id>/routes/<direct|ha>/<name>.json` with a matching `.lock`;

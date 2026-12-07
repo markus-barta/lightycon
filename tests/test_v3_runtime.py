@@ -8,12 +8,13 @@ from pathlib import Path
 import stat
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from service import farbspiel
 from service import v3_runtime as v3
-from service.adapters.base import (AdapterSnapshot, DispatchResult, Moment, QuarantineState,
+from service.adapters.base import (ADAPTER_ERRORS, ERROR_STATUS, AdapterError, AdapterSnapshot, DispatchResult, Moment, QuarantineState,
                                     ReconciliationSnapshot, RouteObservation, Support,
                                     capabilities, connection_truth)
 
@@ -401,6 +402,24 @@ class ObservedAdapter(v3.InertAdapter):
         self.closed = True
 
 
+class HueJobsTests(unittest.TestCase):
+    def test_event_pump_errors_use_fixed_fields_and_one_minute_budget(self):
+        connection = Mock()
+        bridge = SimpleNamespace(_transport=SimpleNamespace(_connection=connection),
+            pump_events=Mock(side_effect=RuntimeError("synthetic-private-diagnostic")))
+        jobs = v3.HueJobs(bridge)
+        with patch.object(jobs.stop, "is_set", side_effect=[False] * 4 + [True]), \
+                patch.object(jobs.stop, "wait") as wait, \
+                patch.object(v3.time, "monotonic", side_effect=[0, 1, 59.999, 60]), \
+                self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            jobs._run()
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "v3-scheduler-error light=- surface=events error=internal"] * 2)
+        self.assertEqual(bridge.pump_events.call_args_list, [call(limit=1)] * 4)
+        self.assertEqual(wait.call_args_list, [call(.1)] * 4)
+        connection.assert_not_called()
+
+
 class SchedulerTests(unittest.TestCase):
     def setUp(self):
         self.files, self.clock = Files(), Clock()
@@ -450,6 +469,136 @@ class SchedulerTests(unittest.TestCase):
         for _ in range(4):
             self.runtime.scheduler.work("strip")
         self.assertEqual(self.adapter.observe().direct_health, 5)
+
+    def test_scheduler_refusal_reports_each_dispatch_error_word(self):
+        scheduler = self.runtime.scheduler
+        for error in sorted(ADAPTER_ERRORS):
+            with self.subTest(error=error):
+                scheduler.log_after.clear()
+                scheduler.due.clear()
+                scheduler.last_attempt.clear()
+                scheduler.retry_after.clear()
+                with patch.object(self.adapter, "refresh", return_value=DispatchResult("not-sent", error=error)), \
+                        self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+                    scheduler.work("strip")
+                self.assertEqual([r.getMessage() for r in logs.records], [
+                    f"v3-scheduler-refused light=strip surface=health error={error}"])
+        self.assertEqual(scheduler.errors, 0)
+
+    def test_scheduler_revalidates_dispatch_error_without_injected_text(self):
+        # A normal DispatchResult rejects these. Simulate a broken adapter
+        # bypassing that boundary. Only words in the logger's closed service
+        # vocabulary survive, including the two exception-only error words.
+        for error, expected in (("needs-secret\nsynthetic-private-diagnostic", "other"),
+                                ("other", "other"), ("stale", "stale"),
+                                ("persistence-failed", "persistence-failed"),
+                                (["needs-secret"], "other")):
+            with self.subTest(error=error):
+                result = DispatchResult("not-sent", error="needs-secret")
+                object.__setattr__(result, "error", error)
+                self.runtime.scheduler.log_after.clear()
+                self.clock.advance(60)
+                with patch.object(self.adapter, "refresh", return_value=result), \
+                        patch.object(self.runtime.scheduler, "_surface", return_value="health"), \
+                        self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+                    self.runtime.scheduler.work("strip")
+                self.assertEqual([r.getMessage() for r in logs.records], [
+                    f"v3-scheduler-refused light=strip surface=health error={expected}"])
+        self.assertEqual(self.runtime.scheduler.errors, 0)
+
+    def test_scheduler_note_budget_is_per_light_and_code_even_if_reason_changes(self):
+        scheduler = self.runtime.scheduler
+        with self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            scheduler._note("strip", "v3-scheduler-refused", 0, surface="health", error="needs-secret")
+            scheduler._note("strip", "v3-scheduler-refused", 1, surface="layout", error="unsupported")
+            scheduler._note("strip", "v3-scheduler-refused", 59.999, surface="current", error="internal")
+            scheduler._note("pendant", "v3-scheduler-refused", 1, surface="tick", error="mqtt-disconnected")
+            scheduler._note("strip", "v3-scheduler-error", 1, surface="current", error="internal")
+            scheduler._note("strip", "v3-scheduler-refused", 60, surface="health", error="unsupported")
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "v3-scheduler-refused light=strip surface=health error=needs-secret",
+            "v3-scheduler-refused light=pendant surface=tick error=mqtt-disconnected",
+            "v3-scheduler-error light=strip surface=current error=internal",
+            "v3-scheduler-refused light=strip surface=health error=unsupported"])
+        self.assertEqual(len(scheduler.log_after), 3)
+
+    def test_scheduler_error_reports_only_validated_adapter_word(self):
+        for error in sorted(ERROR_STATUS):
+            with self.subTest(error=error):
+                self.runtime.scheduler.log_after.clear()
+                with patch.object(self.adapter, "refresh", side_effect=AdapterError(error)), \
+                        patch.object(self.runtime.scheduler, "_surface", return_value="health"), \
+                        self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+                    self.runtime.scheduler.work("strip")
+                self.assertEqual([r.getMessage() for r in logs.records], [
+                    f"v3-scheduler-error light=strip surface=health error={error}"])
+        self.assertEqual(self.runtime.scheduler.errors, len(ERROR_STATUS))
+
+    def test_scheduler_adapter_error_without_word_does_not_escape_work(self):
+        error = AdapterError.__new__(AdapterError)
+        with patch.object(self.adapter, "refresh", side_effect=error), \
+                self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            self.runtime.scheduler.work("strip")
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "v3-scheduler-error light=strip surface=health error=other"])
+        self.assertEqual(self.runtime.scheduler.errors, 1)
+        self.assertEqual(self.runtime.scheduler.due[("strip", "health")], 5)
+        self.runtime.scheduler.work("strip")
+        self.assertEqual(self.runtime.scheduler.errors, 1)
+        self.assertIn(("current", 0), self.adapter.calls)
+
+    def test_scheduler_adapter_error_with_broken_word_does_not_escape_work(self):
+        class BrokenWord(AdapterError):
+            @property
+            def word(self):
+                raise RuntimeError("synthetic-private-diagnostic")
+
+        error = BrokenWord.__new__(BrokenWord)
+        with patch.object(self.adapter, "refresh", side_effect=error), \
+                self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            self.runtime.scheduler.work("strip")
+        self.assertEqual([r.getMessage() for r in logs.records], ["v3-scheduler-error"])
+        self.assertEqual(self.runtime.scheduler.errors, 1)
+        self.assertEqual(self.runtime.scheduler.due[("strip", "health")], 5)
+        self.runtime.scheduler.work("strip")
+        self.assertEqual(self.runtime.scheduler.errors, 1)
+        self.assertIn(("current", 0), self.adapter.calls)
+
+    def test_scheduler_note_internal_failure_falls_back_once_per_window(self):
+        with patch.object(v3, "_public_light_id", side_effect=RuntimeError("synthetic-private-diagnostic")), \
+                self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            for now in (0, 1, 59.999, 60):
+                self.runtime.scheduler._note("strip", "v3-scheduler-refused", now,
+                    surface="health", error="needs-secret")
+        self.assertEqual([r.getMessage() for r in logs.records], ["v3-scheduler-refused"] * 2)
+
+    def test_scheduler_note_logger_failure_never_escapes_or_retries_in_window(self):
+        for failure in ([RuntimeError("synthetic-private-diagnostic"), None],
+                        RuntimeError("synthetic-private-diagnostic")):
+            with self.subTest(failure=type(failure).__name__):
+                self.runtime.scheduler.log_after.clear()
+                with patch.object(v3.LOGGER, "warning", side_effect=failure) as warning:
+                    for now in (0, 1, 59.999):
+                        self.runtime.scheduler._note("strip", "v3-scheduler-refused", now,
+                            surface="health", error="needs-secret")
+                self.assertEqual(warning.call_args_list, [
+                    call("v3-scheduler-refused light=strip surface=health error=needs-secret"),
+                    call("v3-scheduler-refused")])
+
+    def test_scheduler_selection_exception_has_safe_context(self):
+        with patch.object(self.adapter, "snapshot", side_effect=RuntimeError("synthetic-private-diagnostic")), \
+                self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            self.runtime.scheduler.work("strip")
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "v3-scheduler-error light=strip surface=other error=internal"])
+        self.assertEqual(self.runtime.scheduler.errors, 1)
+
+    def test_scheduler_note_revalidates_public_id_and_fixed_surface(self):
+        with self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            self.runtime.scheduler._note("strip\nsynthetic-private-diagnostic", "v3-scheduler-refused", 0,
+                surface="health\nsynthetic-private-diagnostic", error="needs-secret")
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "v3-scheduler-refused light=- surface=other error=needs-secret"])
 
     def test_reconcile_stopped_offline_epoch_and_relaxation_without_qualifies(self):
         self.adapter.quarantine = QuarantineState(7, "direct", ("output:0",), (1,), "opaque")
