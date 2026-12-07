@@ -700,6 +700,83 @@ class CoreTests(unittest.TestCase):
         value = json.loads(encode_response({"at": 1000.00005, "checked_at": 1000.00015}))
         self.assertEqual(value, {"at": 1000, "checked_at": 1000.0002})
 
+    def test_public_status_start_and_duration_invariant_for_reader(self):
+        # The reader rejects the entire status if one playback violates this
+        # bound. Exercise decimal ties through GET and wire encoding, rather
+        # than comparing the controller's unrounded internal timestamps.
+        def invariant(playback):
+            self.assertEqual(playback["started_at"] is not None, playback["running"])
+            duration = playback.get("settings", {}).get("duration")
+            if playback["running"] and duration:
+                self.assertIsNotNone(playback.get("ends_at"))
+                self.assertLessEqual(abs(playback["ends_at"] - playback["started_at"] - duration * 60), .00011)
+            else:
+                self.assertIsNone(playback.get("ends_at"))
+
+        for wall in (1800704628.49265, 1800704628.49255, 1800704628.12346):
+            for duration in (1, 1440, 0):
+                with self.subTest(wall=wall, duration=duration):
+                    runtime = fake.Runtime()
+                    self.addCleanup(runtime.close)
+                    self.addCleanup(runtime.api.close)
+                    runtime.clock.wall = wall
+                    counter = 0
+
+                    def post(path, **value):
+                        nonlocal counter
+                        counter += 1
+                        code, reply = runtime.api.handle(request(path, dict(contract_version=3, **value), counter=counter))
+                        self.assertEqual(code, 200, reply)
+                        return reply
+
+                    def get(path="/api/status"):
+                        code, reply = runtime.api.handle(request(path))
+                        self.assertEqual(code, 200, reply)
+                        return json.loads(encode_response(reply))
+
+                    def status(stage):
+                        reply = get()
+                        with self.subTest(stage=stage, surface="alias"):
+                            invariant(reply)
+                        for light in reply["lights"]:
+                            with self.subTest(stage=stage, light=light["id"]):
+                                invariant(light["playback"])
+                        return {light["id"]: light["playback"] for light in reply["lights"]}
+
+                    self.assertFalse(status("idle")["pendant"]["running"])
+                    invariant(get("/api/house/status"))
+                    post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
+                    for light in ("pendant", "strip"):
+                        post("/api/settings", light=light, duration=duration)
+                    post("/api/house/start", program="rainbow")
+                    members = status("house start")
+                    house = get("/api/house/status")
+                    invariant(house)  # HouseStatus has no duration or ends_at.
+                    self.assertTrue(house["running"])
+                    self.assertEqual({member["light"] for member in house["members"]}, {"pendant", "strip"})
+                    for light in ("pendant", "strip"):
+                        self.assertTrue(members[light]["running"])
+                        self.assertEqual(members[light]["settings"]["duration"], duration)
+                        self.assertEqual(members[light]["started_at"], house["started_at"])
+                    post("/api/house/stop", look="off")
+                    stopped = status("house stop")
+                    self.assertTrue(all(not stopped[light]["running"] for light in ("pendant", "strip")))
+
+                    post("/api/start", light="pendant")
+                    started = status("individual start")["pendant"]
+                    self.assertTrue(started["running"])
+                    self.assertEqual(started["settings"]["duration"], duration)
+                    runtime.clock.advance(7)
+                    # Ensure a real edit for every case, including duration=0.
+                    post("/api/settings", light="pendant", duration=2)
+                    post("/api/settings", light="pendant", duration=duration)
+                    edited = status("running duration edit")["pendant"]
+                    self.assertTrue(edited["running"])
+                    self.assertEqual(edited["settings"]["duration"], duration)
+                    self.assertEqual(edited["started_at"], started["started_at"])
+                    post("/api/stop", light="pendant", look="off")
+                    self.assertFalse(status("individual stop")["pendant"]["running"])
+
     def test_refused_effect_begin_preserves_runtime_and_house_for_every_word(self):
         self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "effect", "effect": "wled:0"})
         self.post("/api/house/start", program="rainbow")
