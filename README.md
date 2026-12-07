@@ -145,6 +145,15 @@ The service leaves unreadable files in place without rewriting or deleting
 them, including during maintenance and shutdown. Retain those bytes for the
 operator; restart with a compatible build or restore an explicitly reviewed,
 matching backup. Never discard recovery evidence just to make a light start.
+This also applies to unknown fields in a supported private journal or binding
+format, including nested recovery records: the entire file becomes read-only
+and the owning light stays quarantined or inert. Known legacy shapes still
+migrate (including Sky bindings, Hue bindings, HA schema 1, old physical
+fingerprints and first Nanoleaf panel membership). Device payloads explicitly
+stored as opaque evidence retain their fields. Hue shutdown attempts every
+admitted adapter's final save and releases every recovery lock even when a
+save fails; it reports only an error count. Busy or rejected evidence is never
+saved at shutdown, while admitted transient write failures get a final retry.
 Global configuration, state-directory checks, the service's single-instance
 lock, runtime binding-manifest custody, runtime route-journal custody/locks,
 and the Sky binding/runtime-lock custody still refuse service startup.
