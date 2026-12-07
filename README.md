@@ -1131,15 +1131,24 @@ channels are allowed. The validated candidate is the temporary session binding;
 its provisional `other`/`outer` roles and channel order need no TV-path approval.
 An already configured binding still requires matching area, channel count and
 physical membership. Other commissioning phases still require a configured
-binding. The candidate is read without changing or sealing it, and its labels
+binding. Identify on an already bound row refuses with `row-recovery-pending`
+if that row's own recovery journal has pending or quarantined work (or cannot
+be safely read). Resolve the row's recovery before identifying it.
+The candidate is read without changing or sealing it, and its labels
 and IDs never enter the JSON result.
 
 Identify journals only under the service-owned 0700
 `<state>/tools/hue-identify/` directory. It never writes the row's
 `lights/<id>/binding.json`, row state or configured recovery directory. A clean
-end removes the tool's journal contents; a failed run retains them for private
-inspection. A configured recovery directory overlapping this tool namespace
-refuses. Do not remove retained failure evidence to bypass recovery guards.
+end removes only this run's record and lock files, preserving another area's
+evidence; the tool directory is removed only when empty. A failed run retains
+its evidence for private inspection. After checking the area by hand and
+resolving the failure, rerun the **original candidate** until it passes and
+clears its evidence, then run the new candidate. Retrying with a changed
+candidate while its retained evidence cannot be recovered refuses with
+`identify-evidence-pending`. A configured recovery directory overlapping this
+tool namespace refuses. Do not remove retained failure evidence to bypass
+recovery guards.
 
 Stay with the lights and privately map the emitted ordinals to physical
 positions. Pass A follows candidate element order: all other member lights go

@@ -13,7 +13,6 @@ import logging
 import math
 import os
 from pathlib import Path
-import re
 import struct
 import sys
 import threading
@@ -131,18 +130,52 @@ def identify_recovery(state, rows):
     return directory
 
 
-def clear_identify_recovery(directory):
+def require_row_recovered(row):
+    """Inspect a bound row's own journal without creating locks or saving it."""
+    binding = v3._hue_binding(row.options["binding"])
+    key = hue.revision(sorted(e.light for e in binding.elements))
+    journal = hue.HueRecoveryJournal(row.options["recovery_directory"])
+    try:
+        with journal._directory() as directory:
+            try:
+                os.stat(key + ".pending", dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError()
+            try:
+                record = journal._read_record(directory, key + ".json")
+            except FileNotFoundError:
+                return
+            if (not isinstance(record, dict) or record.get("version") != 1
+                    or not isinstance(record.get("pending"), dict)
+                    or type(record.get("quarantined", False)) is not bool
+                    or record["pending"] or record.get("quarantined")):
+                raise ValueError()
+    except Exception:
+        raise Refused("row-recovery-pending") from None
+
+
+def clear_identify_recovery(directory, adapter):
     # Called only after a passed run and successful bridge close (locks freed).
-    # Refuse unexpected entries rather than removing anything we do not own.
+    # Other areas may have retained evidence here. Only this run's physical
+    # output record and its exact lock names belong to this cleanup.
     v3._directory(directory)
-    entries = list(directory.iterdir())
-    for path in entries:
-        if not re.fullmatch(r"(?:[a-f0-9]{64}\.(?:json|lock)|output-[a-f0-9]{64}\.lock)", path.name):
-            raise Refused("cleanup-failed")
-        v3._custody(path.lstat())
+    names = {adapter._recovery_key + suffix for suffix in (".json", ".lock")}
+    names.update("output-" + key + ".lock" for key in adapter._output_keys)
+    entries = []
+    for name in sorted(names):
+        path = directory / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        v3._custody(info)
+        entries.append(path)
     for path in entries:
         path.unlink()
-    directory.rmdir()
+    if not any(directory.iterdir()):
+        directory.rmdir()
 
 
 @contextmanager
@@ -689,6 +722,8 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             raise Refused("direct-bridge-required")
         with stopped_runtime(config):
             check.step("runtime-lock", "held")
+            if args.phase == "identify" and "binding" in row.options:
+                require_row_recovered(row)
             owner = v3._controller_owner("hue", route.endpoint)
             root = config.state_dir / "controllers"
             directory = root / owner
@@ -735,6 +770,9 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
                     # this point; all later writes use the private tool journal.
                     recovery_directory = identify_recovery(config.state_dir, config.lights)
                     bridge._recovery = hue.HueRecoveryJournal(recovery_directory)
+                    adapter._load_recovery()
+                    if adapter._recovery_bad:
+                        raise Refused("identify-evidence-pending")
                     check.identify(args.seconds)
                 if check.output["evidence"].get("restore") == "failed":
                     raise Refused("restore-failed")
@@ -750,7 +788,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
                 finally:
                     authority.clear()
             if args.phase == "identify" and check.output["verdict"] == "passed":
-                clear_identify_recovery(recovery_directory)
+                clear_identify_recovery(recovery_directory, adapter)
     except Exception as error:
         verdict = "failed" if check.changed or check.output["verdict"] == "failed" else "refused"
         check.output["verdict"] = verdict
@@ -761,7 +799,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             "area-active", "snapshot-not-restorable", "interrupted", "release-timeout", "foreign-active",
             "phase-all-needs-operator-transition", "start-not-sent", "channel-count-mismatch",
             "candidate-invalid", "candidate-area-mismatch", "binding-overlap", "restore-failed", "cleanup-failed",
-            "identify-recovery-conflict"}
+            "identify-recovery-conflict", "identify-evidence-pending", "row-recovery-pending"}
         word = error.args[0] if type(error) is Refused else error.word if isinstance(error, AdapterError) else None
         message = (configuration_message(error, "operation-failed") if isinstance(error, v3.ConfigurationError)
                    else word if type(word) is str and word in allowed else "operation-failed")

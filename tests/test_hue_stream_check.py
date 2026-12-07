@@ -688,6 +688,31 @@ class Commissioning(Fixture, unittest.TestCase):
                     self.assertTrue(session.closed)
                     self.assertLessEqual(session.frames[-1][0], self.model.ends[-1][1])
 
+    def test_identify_pass_b_reads_authoritative_area_for_every_frame(self):
+        self.identify(seconds=2)
+        reads, frame = [], check.identify_frame
+        def area_reads():
+            return sum(method == "GET" and path == ROOT for method, path, *_ in self.model.http)
+        def frame_count():
+            return sum(len(session.frames) for session in self.library.sessions)
+        def observe(*args, **kwargs):
+            before, frames = area_reads(), frame_count()
+            result = frame(*args, **kwargs)
+            reads.append((kwargs["start"], area_reads() - before, frame_count() - frames))
+            return result
+        with patch.object(check, "identify_frame", observe):
+            output, code = self.run_check()
+        self.assertEqual(code, 0, output)
+        streams = [s for s in output["steps"] if s["step"] == "stream"]
+        self.assertTrue(all(s["frames"] > 1 for s in streams))
+        self.assertEqual(len(reads), sum(s["frames"] for s in streams))
+        self.assertEqual(sum(start for start, _, _ in reads), 1)
+        self.assertTrue(all(written == 1 for _, _, written in reads))
+        self.assertGreaterEqual(reads[0][1], 4)  # two guards plus idle/claimed readbacks
+        # Count actual authoritative GETs within each frame operation, including
+        # continuing items' first frames. Removing either fresh read must fail.
+        self.assertEqual([count for _, count, _ in reads[1:]], [2] * (len(reads) - 1))
+
     def test_identify_accepts_unreviewed_readout_roles_and_channel_order(self):
         resources = {kind: {r["id"]: r for r in rows} for kind, rows in self.model.resources.items()}
         candidate = hue_binding_readout.candidate(resources, self.model.binding.area, self.model.area())
@@ -837,6 +862,107 @@ class Commissioning(Fixture, unittest.TestCase):
         self.assertTrue(list(journal.glob("*.json")))
         self.assertEqual(list(self.recovery.iterdir()), [])
         self.assertFalse((self.files.state / "lights").exists())
+
+    def test_identify_pass_cleans_only_own_record_and_locks(self):
+        self.identify()
+        tool = self.files.state / "tools" / "hue-identify"
+        tool.parent.mkdir(mode=0o700)
+        tool.mkdir(mode=0o700)
+        other_key, other_output = "ab" * 32, "cd" * 32
+        evidence = {
+            other_key + ".json": json.dumps(dict(version=1, binding="other-area", epoch=0,
+                outputs=[other_output], serial=1, pending={"1": dict(kind="stream", fields={}, element=None)},
+                quarantined=True, monitors=[])).encode(),
+            other_key + ".lock": b"",
+            "output-" + other_output + ".lock": b"",
+            "retained-evidence": b"synthetic-private-inspection\n",
+        }
+        for name, raw in evidence.items():
+            path = tool / name
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        before = {p.name: (p.stat().st_mode, p.read_bytes()) for p in tool.iterdir()}
+        output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertEqual({p.name: (p.stat().st_mode, p.read_bytes()) for p in tool.iterdir()}, before)
+
+    def test_identify_changed_candidate_refuses_until_original_retry_clears_evidence(self):
+        path = self.identify()
+        original = deepcopy(self.row["options"].pop("binding"))
+        self.files.write()
+        request = self.model.request
+        def takeover(method, path, *args, **kwargs):
+            result = request(method, path, *args, **kwargs)
+            if method == "PUT" and "/light/" in path:
+                self.model.external()
+            return result
+        with patch.object(self.model, "request", takeover):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (1, "failed"))
+        tool = self.files.state / "tools" / "hue-identify"
+        records = {p.name: p.read_bytes() for p in tool.glob("*.json")}
+        self.assertTrue(records)
+        self.model.idle()
+        changed = deepcopy(original)
+        changed["strip_order"] = list(reversed(changed["strip_order"]))
+        path.write_text(json.dumps(dict(bindings=[changed])))
+        before = len(self.model.commands), len(self.model.actions)
+        output, code = self.run_check()
+        self.assertEqual((code, output["verdict"], output["steps"][-1]["message"]),
+                         (2, "refused", "identify-evidence-pending"), output)
+        self.assertEqual((len(self.model.commands), len(self.model.actions)), before)
+        self.assertEqual({p.name: p.read_bytes() for p in tool.glob("*.json")}, records)
+        path.write_text(json.dumps(dict(bindings=[original])))
+        output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertFalse(tool.exists())
+        path.write_text(json.dumps(dict(bindings=[changed])))
+        output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertFalse(tool.exists())
+
+    def test_identify_bound_row_refuses_own_pending_or_quarantined_recovery(self):
+        self.identify()
+        binding = self.model.binding
+        key = hue.revision(sorted(e.light for e in binding.elements))
+        journal = self.recovery / (key + ".json")
+        record = dict(version=1, binding=hue.revision(binding.physical()), epoch=0,
+            outputs=sorted(hue.revision(e.light) for e in binding.elements), serial=1,
+            pending={}, quarantined=False, monitors=[])
+        for pending, quarantined in (({"1": dict(kind="stream", fields={}, element=None)}, False), ({}, True)):
+            with self.subTest(pending=bool(pending), quarantined=quarantined):
+                journal.write_text(json.dumps(dict(record, pending=pending, quarantined=quarantined)))
+                journal.chmod(0o600)
+                before = {p.name: (p.stat().st_mode, p.read_bytes()) for p in self.recovery.iterdir()}
+                output, code = self.run_check()
+                self.assertEqual((code, output["verdict"], output["steps"][-1]["message"]),
+                                 (2, "refused", "row-recovery-pending"), output)
+                self.assertEqual({p.name: (p.stat().st_mode, p.read_bytes()) for p in self.recovery.iterdir()}, before)
+                self.assertEqual(self.model.http, [])
+                self.assertFalse((self.files.state / "tools").exists())
+        # A clean final journal remains byte-identical and does not block identify.
+        journal.write_text(json.dumps(record))
+        before = journal.read_bytes()
+        output, code = self.run_check()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(list(self.recovery.iterdir()), [journal])
+
+    def test_identify_bound_row_refuses_unreadable_or_torn_recovery(self):
+        self.identify()
+        key = hue.revision(sorted(e.light for e in self.model.binding.elements))
+        for suffix, raw in ((".json", b"not-json"), (".pending", b"{}")):
+            with self.subTest(suffix=suffix):
+                path = self.recovery / (key + suffix)
+                path.write_bytes(raw)
+                path.chmod(0o600)
+                output, code = self.run_check()
+                self.assertEqual((code, output["steps"][-1]["message"]), (2, "row-recovery-pending"), output)
+                self.assertEqual(path.read_bytes(), raw)
+                path.unlink()
+        self.assertEqual(self.model.http, [])
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.actions, [])
 
     def test_identify_refuses_recovery_namespace_collision(self):
         self.identify()
