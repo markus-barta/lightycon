@@ -666,6 +666,11 @@ to run the real-Paho queue, production-import and loopback-broker suites;
 without Paho those suites report skips. Other versions and proxy-capable
 installations refuse the direct pendant with status `unsupported` and one
 value-free `pendant.unsupported-mqtt-library` warning per adapter start.
+Missing, custody-refused or invalid pendant credentials emit one value-free
+`pendant.not-paired check=missing|custody|parse` warning per adapter start.
+Polling retries do not repeat it, and privately repaired credentials can retry.
+Status uses the existing `unpaired` state and `connection.blocked=not-paired`;
+the MQTT field remains `disconnected` until the broker validates the connection.
 
 Hue streaming never sends CLIP Stop. Stop/end/cancel closes DTLS once and keeps
 the latest default/off look pending until an authoritative read or ordered event

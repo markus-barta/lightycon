@@ -348,6 +348,12 @@ never read by an agent. Recovery files have the same custody, plus atomic
 same-directory file-fsync/replace/directory-fsync writes. An explicit empty
 private journal is the commissioning initializer; missing, corrupt or
 binding-incompatible existing state fails closed, without automatic repair.
+Credential startup refusal emits one `pendant.not-paired check=missing|custody|parse`
+warning per adapter start. These are fixed check classes, with no exception text
+or private values; polling retries do not repeat it. Credential repair remains
+retryable. Refusal clears any earlier pairing authority and health, so status
+uses the existing `state=unpaired` and `connection.blocked=not-paired` under the
+ordinary guard precedence; the MQTT field keeps its connected/disconnected enum.
 
 The classification boundary is deliberately conservative:
 

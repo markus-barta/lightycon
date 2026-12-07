@@ -316,6 +316,7 @@ class PendantAdapter:
         self._suback = Event()
         self._ready = False
         self._mqtt_unsupported = False
+        self._credential_warning = False
         self._validation_refused = False
         self._closed = False
         self._socket_closed = True
@@ -1028,10 +1029,30 @@ class PendantAdapter:
             return
         # Real credential values live only in these locals and Paho's private
         # auth state. Exceptions/repr/snapshots never carry the material.
+        check = None
         try:
-            from ..farbspiel import credentials
-            auth = credentials(_private_read(self._binding.credential_file, 16384).decode("utf-8"), self._binding.host)
+            raw = _private_read(self._binding.credential_file, 16384)
+        except FileNotFoundError:
+            check = "missing"
         except Exception:
+            check = "custody"
+        if check is None:
+            try:
+                from ..farbspiel import credentials
+                auth = credentials(raw.decode("utf-8"), self._binding.host, log_invalid=False)
+            except Exception:
+                check = "parse"
+        if check is not None:
+            with self._lock:
+                self._obs = replace(self._obs, direct_paired=False, direct_health=None,
+                                    checked_at=self.clock().wall)
+                warn = not self._credential_warning
+                self._credential_warning = True
+            # One fixed warning per adapter start, while still allowing a
+            # privately repaired credential to validate on a later retry.
+            if warn:
+                logging.getLogger(__name__).warning("pendant.not-paired check=%s", check)
+            # Outside the handlers: no private exception remains chained.
             raise AdapterError("not-paired") from None
         try:
             mqtt = self._mqtt_module

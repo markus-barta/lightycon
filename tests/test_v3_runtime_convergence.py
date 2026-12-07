@@ -1,6 +1,7 @@
 """Merged owning-module seams over isolated stores and existing device fakes."""
 
 from copy import deepcopy
+from contextlib import closing
 from dataclasses import asdict
 import inspect
 from itertools import count
@@ -94,6 +95,37 @@ class RuntimeConvergence(unittest.TestCase):
         self.assertEqual(entry["playback"]["mqtt"], "disconnected")
         self.assertEqual(mqtt.clients, [])
         self.assertEqual(runtime.scheduler.errors, 0)
+
+    def test_pendant_credential_startup_refusals_have_public_not_paired_status(self):
+        for check in ("missing", "custody", "parse"):
+            with self.subTest(check=check):
+                runtime, adapter, mqtt = self.pendant_runtime(start=False)
+                with closing(runtime):
+                    authority = adapter._binding.credential_file
+                    if check == "missing":
+                        # The runtime validated the synthetic file before startup.
+                        authority.rename(authority.with_name("synthetic-private-saved"))
+                    elif check == "custody":
+                        authority.chmod(0o644)
+                    else:
+                        authority.write_text("MQTT_USER=synthetic-private-user\n")
+                    with self.assertLogs("service.adapters.pendant", level="WARNING") as logs:
+                        for _ in range(3):
+                            runtime.scheduler.work("pendant")
+                            self.clock.advance(5)
+                    self.assertEqual([r.getMessage() for r in logs.records],
+                                     ["pendant.not-paired check=" + check])
+                    status = runtime.api.status()
+                    entry = status["lights"][0]
+                    self.assertEqual((entry["state"], entry["connection"]["blocked"]), ("unpaired", "not-paired"))
+                    self.assertFalse(entry["paired"])
+                    self.assertFalse(entry["reachable"])
+                    self.assertEqual((status["mqtt"], entry["playback"]["mqtt"]), ("disconnected", "disconnected"))
+                    self.assertEqual(mqtt.clients, [])
+                    self.assertEqual(runtime.scheduler.errors, 0)
+                    public = repr((logs.records, status, adapter, adapter._binding, adapter.snapshot()))
+                    for forbidden in (str(authority.parent), "synthetic-private", "synthetic-fixture", "127.0.0.1"):
+                        self.assertNotIn(forbidden, public)
 
     def paint_no_profile_frames(self, runtime, adapter, client, count):
         for _ in range(count):
