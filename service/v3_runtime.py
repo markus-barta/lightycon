@@ -1391,6 +1391,11 @@ class Scheduler:
             # Restart custody validation is cached outside this I/O-free choice.
             paired = adapter.bridge.direct_paired or self.hue_authority.get(adapter.bridge, (None, False))[1]
             candidates = ["health"] if paired else ["pairing"]
+            with adapter.bridge._lock:
+                if paired and adapter.bridge._job is not None:
+                    # A cached local key may have been revoked by the bridge.
+                    # Keep an explicit replacement job eligible until polled.
+                    candidates.append("pairing")
         else:
             quarantine = adapter.snapshot().quarantine
             candidates = (["reconcile"] if quarantine else []) + ["health", "current", "layout", "effect-list"]

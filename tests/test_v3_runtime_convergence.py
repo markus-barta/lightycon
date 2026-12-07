@@ -955,7 +955,8 @@ class RuntimeConvergence(unittest.TestCase):
         class Connection:
             def _request_abort(inner):
                 release.set()
-        def events(transport, *, timeout=2):
+        def events(transport, *, timeout=2, application_key=None):
+            self.assertEqual(application_key, "synthetic-fixture")
             transport._connection(timeout)
             entered.set()
             if not release.wait(2):
