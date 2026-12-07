@@ -22,6 +22,9 @@ class ModuleAdapter(ObservedAdapter):
     def set_on_foreign_summary(self, callback):
         self.summary_callback = callback
 
+    def acknowledge_foreign_detection(self, sequence):
+        self.acknowledged_sequence = sequence
+
     def tick(self, *, context):
         self.context = context
         return DispatchResult("accepted")
@@ -69,10 +72,11 @@ class RuntimeSeams(unittest.TestCase):
         return runtime, built[0]
 
     def refusal(self, mutate):
-        with self.assertRaises(v3.ConfigurationError):
+        with self.assertRaises(v3.ConfigurationError) as caught:
             self.pendant(mutate)
         self.assertFalse((self.files.state / "lights/pendant").exists())
         self.assertTrue(self.built[-1].closed)
+        return caught.exception
 
     def test_refuses_missing_foreign_setter(self):
         self.refusal(lambda a: setattr(a, "set_on_foreign", None))
@@ -112,9 +116,17 @@ class RuntimeSeams(unittest.TestCase):
         self.refusal(lambda a: delattr(a, "clock"))
 
     def test_refuses_missing_native_pendant_methods(self):
-        for method in ("apply_step", "pendant_snapshot", "correct_bare_on"):
+        for method in ("apply_step", "pendant_snapshot", "correct_bare_on", "acknowledge_foreign_detection"):
             with self.subTest(method=method):
                 self.refusal(lambda a: setattr(a, method, None))
+
+    def test_refuses_foreign_acknowledgement_with_wrong_signature_value_free(self):
+        for method in (lambda: None, lambda *, sequence: None, lambda sequence, required: None):
+            with self.subTest(method=method):
+                error = self.refusal(lambda a: setattr(a, "acknowledge_foreign_detection", method))
+                self.assertEqual(str(error), "invalid v3 configuration field=adapter check=adapter-refused")
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
 
     def test_admitted_tick_receives_absolute_context_and_wired_foreign_callback(self):
         runtime, adapter = self.pendant(lambda a: None)

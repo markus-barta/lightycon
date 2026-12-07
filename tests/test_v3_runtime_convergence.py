@@ -24,9 +24,6 @@ from test_v3_runtime_r6 import ModuleAdapter
 class RuntimeConvergence(unittest.TestCase):
     def setUp(self):
         self.files, self.clock = Files(), Clock()
-        # The real private recovery file uses the OS monotonic origin. Keep
-        # deterministic advances while preserving that production time basis.
-        self.clock.now = time.monotonic()
         self.counter = 0
         self.addCleanup(self.files.close)
 
@@ -93,6 +90,22 @@ class RuntimeConvergence(unittest.TestCase):
             self.assertEqual(status["now"]["sent"], adapter.pendant_snapshot()["sent"])
             self.assertEqual(status["now"], status["lights"][0]["playback"]["now"])
 
+    def test_pendant_recovery_file_uses_storage_clock_with_arbitrary_adapter_origin(self):
+        self.clock = ManualClock(wall=1800000000, mono=37)
+        # Deliberately separate the storage clock from the adapter's origin.
+        with patch.object(pendant.time, "monotonic", return_value=50000):
+            runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+            self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+            runtime.paint("pendant")
+            self.assertEqual(len(mqtt.clients[-1].calls), 2)
+            self.assertFalse(adapter._journal_failed)
+            journal = adapter._store.load()
+            self.assertEqual(journal["version"], 1)
+            self.assertEqual(journal["pending"], {})
+            self.assertFalse(journal["quarantined"])
+            self.assertIsNone(journal["no_profile_hold"])
+            runtime.close()
+
     def test_no_profile_continuous_animation_keeps_v2_payloads_and_native_fades(self):
         runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
         self.assertIsNone(adapter._profile)
@@ -105,8 +118,7 @@ class RuntimeConvergence(unittest.TestCase):
     def test_no_profile_a10_http_start_waits_for_window_then_publishes_only_new_intent_once(self):
         # Whole-second origins keep the exact 600 s boundary independent of
         # host uptime and float precision changes as monotonic time advances.
-        # The real recovery file still needs an OS-based monotonic deadline.
-        self.clock = ManualClock(wall=1800000000, mono=int(time.monotonic()) + 1)
+        self.clock = ManualClock(wall=1800000000, mono=37)
         runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
         self.assertEqual(self.post(runtime, "/api/start")[0], 200)
         receipt = Receipt(published=False)
@@ -186,7 +198,7 @@ class RuntimeConvergence(unittest.TestCase):
         self.assert_no_profile_foreign_stops_animation(dict(state="ON", color=dict(hue=270, saturation=70)))
 
     def assert_no_profile_foreign_stops_animation(self, command):
-        self.clock = ManualClock(wall=1800000000, mono=time.monotonic())
+        self.clock = ManualClock(wall=1800000000, mono=37)
         runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
         self.assertEqual(self.post(runtime, "/api/start")[0], 200)
         client = mqtt.clients[-1]
@@ -238,7 +250,7 @@ class RuntimeConvergence(unittest.TestCase):
 
     def test_fractional_foreign_and_shutdown_end_times_remain_durable(self):
         # Decimal halfway values can lie above or below the binary midpoint.
-        # Control wall time independently of the recovery file's OS deadline.
+        # Control wall time independently of the adapter's monotonic clock.
         cases = ((1800704628.49265, 1800704628.4926),
                  (1800704628.49255, 1800704628.4926),
                  (1800000000.1234567, 1800000000.1235))
@@ -248,7 +260,7 @@ class RuntimeConvergence(unittest.TestCase):
                     self.files = Files()
                     self.addCleanup(self.files.close)
                     self.assertFalse((self.files.state / "settings.json").exists())
-                    self.clock = ManualClock(wall=wall, mono=time.monotonic())
+                    self.clock = ManualClock(wall=wall, mono=37)
                     runtime, adapter, mqtt = self.pendant_runtime()
                     try:
                         self.assertEqual(self.post(runtime, "/api/start")[0], 200)
@@ -274,7 +286,7 @@ class RuntimeConvergence(unittest.TestCase):
             with self.subTest(wall=wall):
                 self.files = Files()
                 self.addCleanup(self.files.close)
-                self.clock = ManualClock(wall=wall, mono=time.monotonic())
+                self.clock = ManualClock(wall=wall, mono=37)
                 runtime, _, _ = self.pendant_runtime()
                 try:
                     self.assertEqual(self.post(runtime, "/api/start")[0], 200)
@@ -296,7 +308,7 @@ class RuntimeConvergence(unittest.TestCase):
             with self.subTest(wall=wall):
                 self.files = Files()
                 self.addCleanup(self.files.close)
-                self.clock = ManualClock(wall=wall, mono=time.monotonic())
+                self.clock = ManualClock(wall=wall, mono=37)
                 runtime, _, _ = self.pendant_runtime()
                 try:
                     self.assertEqual(self.post(runtime, "/api/lights/participation",
