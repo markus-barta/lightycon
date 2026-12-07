@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import asdict, replace
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from service.adapters import pendant
 from service.adapters.base import (
     AdapterConfig, AdapterError, ColourFrame, DispatchContext, DispatchResult,
     PlaySettings, Sample, revision,
@@ -507,15 +509,20 @@ class PendantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.load()
 
-    def test_recovery_file_job_expiry_or_cancellation_preserves_previous_journal(self):
-        for expiry in ("adapter", "storage", "cancel"):
+    def test_recovery_file_job_replaces_journal_only_without_expiry_or_cancellation(self):
+        for expiry in ("none", "adapter", "storage", "cancel"):
             with self.subTest(expiry=expiry):
                 f = Fixture(self, clock=ManualClock(wall=1800000000, mono=37))
                 path = f.directory / "recovery"
                 path.write_text("{}")
                 path.chmod(0o600)
+                previous_inode = path.stat().st_ino
                 f.adapter._store = store = PendantRecoveryFile(path)
                 os_clock = ManualClock(mono=50000)
+                # Advance pendant-local reads without freezing shared timeouts.
+                storage_ticks = count(0, .001)
+                storage_time = SimpleNamespace(time=lambda: os_clock().wall,
+                    monotonic=lambda: os_clock().mono + next(storage_ticks))
                 current = True
                 fsync = os.fsync
                 def expire(fd):
@@ -525,14 +532,22 @@ class PendantTests(unittest.TestCase):
                         f.clock.advance(3)
                     elif expiry == "storage":
                         os_clock.advance(3)
-                    else:
+                    elif expiry == "cancel":
                         current = False
                 context = DispatchContext(f.clock().mono + 3, lambda: current)
-                with patch("service.adapters.pendant.time.monotonic", lambda: os_clock().mono), \
+                expected = f.adapter._journal()
+                with patch.object(pendant, "time", storage_time), \
                         patch("service.adapters.pendant.os.fsync", expire):
-                    self.assertFalse(f.adapter._save(context))
+                    saved = f.adapter._save(context)
                     self.assertTrue(f.adapter._store_job["done"].wait(1))
-                self.assertEqual(store.load(), {})
+                if expiry == "none":
+                    self.assertTrue(saved)
+                    self.assertEqual(store.load(), expected)
+                    self.assertNotEqual(path.stat().st_ino, previous_inode)
+                else:
+                    self.assertFalse(saved)
+                    self.assertEqual(store.load(), {})
+                    self.assertEqual(path.stat().st_ino, previous_inode)
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_builder_matches_runtime_row_shape_is_inert_and_strict(self):

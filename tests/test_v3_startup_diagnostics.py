@@ -144,6 +144,31 @@ class StartupDiagnosticsTests(unittest.TestCase):
         sweep.assert_not_called()
         self.assertEqual(target.read_bytes(), b"synthetic-private-value")
 
+    def test_busy_is_only_would_block_on_runtime_lock(self):
+        cases = ((errno.EAGAIN, "busy"), (errno.EWOULDBLOCK, "busy"),
+                 (errno.EINPROGRESS, "invalid"), (errno.EALREADY, "invalid"),
+                 (None, "invalid"), (errno.EACCES, "access"), (errno.ELOOP, "symlink"))
+        for field in ("runtime.lock", "credential_file", "pendant_recovery_file"):
+            for number, lock_check in cases:
+                for error_type in (OSError, BlockingIOError):
+                    with self.subTest(field=field, errno=number, error_type=error_type.__name__):
+                        error = error_type(number, "synthetic-private-value")
+                        with self.assertRaises(v3.ConfigurationError) as caught:
+                            with v3._configuration(field=field):
+                                raise error
+                        expected = lock_check if field == "runtime.lock" or lock_check != "busy" else "invalid"
+                        # Explicit BlockingIOError(EACCES) is not PermissionError.
+                        if error_type is BlockingIOError and number == errno.EACCES:
+                            expected = "invalid"
+                        self.assertEqual((caught.exception.field, caught.exception.check), (field, expected))
+
+    def test_runtime_lock_inprogress_reports_invalid_before_state_work(self):
+        with patch.object(v3.fcntl, "flock", side_effect=BlockingIOError(
+                errno.EINPROGRESS, "synthetic-private-value")), \
+                patch.object(v3, "_sweep_pending") as sweep:
+            self.refusal("runtime-build", "-", "runtime.lock", "invalid")
+        sweep.assert_not_called()
+
     def test_permission_errors_report_access_without_guessing_the_cause(self):
         self.files.write()
         original = Path.lstat
