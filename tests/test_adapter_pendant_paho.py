@@ -48,11 +48,12 @@ class Wire(Sock):
         pass
 
 
-@unittest.skipUnless(mqtt is not None, "paho-mqtt not importable; install paho-mqtt==2.1.0 for real queue tests")
+@unittest.skipUnless(mqtt is not None, "paho-mqtt not importable; install paho-mqtt==2.1.0 or ==2.2.0 for real queue tests")
 class RealPahoQueueTests(unittest.TestCase):
     def setUp(self):
-        if package.__version__ != "2.1.0":
-            self.skipTest("real queue profile requires paho-mqtt==2.1.0")
+        # Both reviewed profiles have the same QoS-0 queue/loss/receipt semantics.
+        if package.__version__ not in {"2.1.0", "2.2.0"}:
+            self.skipTest("real queue profile requires paho-mqtt==2.1.0 or ==2.2.0")
 
     def client(self):
         client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv5)
@@ -236,11 +237,12 @@ class RealPahoQueueTests(unittest.TestCase):
         self.assertIsNone(f.adapter._client)
 
 
-@unittest.skipUnless(mqtt is not None, "paho-mqtt not importable; install paho-mqtt==2.1.0 for real MQTT loopback tests")
+@unittest.skipUnless(mqtt is not None, "paho-mqtt not importable; install paho-mqtt==2.1.0 or ==2.2.0 for real MQTT loopback tests")
 class RealPahoTests(unittest.TestCase):
     def setUp(self):
-        if package.__version__ != "2.1.0":
-            self.skipTest("real MQTT loopback profile requires paho-mqtt==2.1.0")
+        # Both reviewed profiles preserve socket/callback order and loop retirement.
+        if package.__version__ not in {"2.1.0", "2.2.0"}:
+            self.skipTest("real MQTT loopback profile requires paho-mqtt==2.1.0 or ==2.2.0")
         try:
             self.broker = Broker()
         except OSError as error:
@@ -365,6 +367,66 @@ class RealPahoTests(unittest.TestCase):
         self.assertEqual(self.f.foreign, 0)
         self.assertEqual(len(self.broker.subscribes), 2)
         self.assertTrue(all(json.loads(p)["state"] == "ON" for _, t, p in self.broker.publishes if t.endswith("/set")))
+
+
+@unittest.skipUnless(mqtt is not None, "paho-mqtt not importable")
+class ProductionPahoProfileTests(unittest.TestCase):
+    def test_production_import_connects_subscribes_and_retires_on_loopback(self):
+        # Do not inject mqtt_module: that seam bypasses the production version
+        # and proxy guards. This must also run when the installed version is new.
+        for recovery_profile in (False, True):
+            with self.subTest(recovery_profile=recovery_profile):
+                try:
+                    broker = Broker()
+                except OSError as error:
+                    if error.errno in (1, 13):
+                        self.skipTest("sandbox denies loopback MQTT bind")
+                    raise
+                self.addCleanup(broker.close)
+                f = Fixture(self, clock=Clock(), recovery_profile=recovery_profile)
+                f.adapter._binding = replace(f.binding, port=broker.port)
+                f.adapter._mqtt_module = None
+                callbacks = []
+                for name in ("_on_socket_open", "_on_connect", "_on_subscribe", "_on_disconnect"):
+                    original = getattr(f.adapter, name)
+                    def callback(*args, _name=name, _original=original):
+                        callbacks.append(_name)
+                        return _original(*args)
+                    setattr(f.adapter, name, callback)
+                self.assertIsNone(f.call("refresh", "health").error)
+                until = time.monotonic() + 3
+                while not f.adapter._ready and time.monotonic() < until:
+                    time.sleep(.005)
+                self.assertTrue(f.adapter._ready, "production Paho did not reach SUBACK on loopback")
+                self.assertEqual(callbacks[:3], ["_on_socket_open", "_on_connect", "_on_subscribe"])
+                self.assertEqual(f.adapter.truth().state, "ready")
+                self.assertEqual(f.adapter.pendant_snapshot()["mqtt"], "connected")
+                self.assertEqual(broker.connects, 1)
+                self.assertEqual(len(broker.subscribes[0]), 6)
+                self.assertTrue(all(options == 4 for _, options in broker.subscribes[0]))  # QoS 0 + noLocal
+                client = f.adapter._client
+                self.assertTrue(client.suppress_exceptions)
+                self.assertIsNone(client._logger)
+                self.assertIsNone(client.on_log)
+                self.assertEqual(client.max_queued_messages, 2)
+                self.assertTrue(client._reconnect_on_failure)
+                self.assertEqual((client._reconnect_min_delay, client._reconnect_max_delay), (1, 2))
+                self.assertEqual(client.socket().getsockopt(socket.SOL_SOCKET, socket.SO_LINGER, 8),
+                                 struct.pack("ii", 1, 0))
+                self.assertIsNone(f.call("set_power", False).error)
+                f.adapter.close()
+                self.assertTrue(broker.disconnected.wait(2))
+                self.assertIn("_on_disconnect", callbacks)
+                self.assertIsNone(client._thread)
+                self.assertIsNone(client.socket())
+                self.assertIsNone(f.adapter._client)
+
+    def test_no_socks_bypasses_proxy_discovery(self):
+        self.assertIsNone(mqtt.socks)
+        client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv5)
+        with patch.object(mqtt.urllib.request, "getproxies", side_effect=AssertionError("proxy discovery")), patch.object(
+                mqtt.urllib.request, "proxy_bypass", side_effect=AssertionError("proxy bypass lookup")):
+            self.assertIsNone(client._get_proxy())
 
 
 if __name__ == "__main__":

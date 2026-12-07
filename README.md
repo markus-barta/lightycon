@@ -660,8 +660,17 @@ that order, reloads authority after restart, applies looks, exercises failure
 and retry, then evaluates house frames and Stop with saved opt-out, per-run
 exclude and listed-only controllers. Hue house frames use the fake's explicit
 reviewed stream implementation; the production stream/firmware gates above
-remain open. Install the CI-pinned `paho-mqtt==2.1.0` to also run the separate
-real-Paho queue and loopback-broker suites; otherwise those suites report skips.
+remain open. CI runs the complete gate with each reviewed dependency,
+`paho-mqtt==2.1.0` and `paho-mqtt==2.2.0`, without PySocks. Install either version
+to run the real-Paho queue, production-import and loopback-broker suites;
+without Paho those suites report skips. Other versions and proxy-capable
+installations refuse the direct pendant with status `unsupported` and one
+value-free `pendant.unsupported-mqtt-library` warning per adapter start.
+Missing, custody-refused or invalid pendant credentials emit one value-free
+`pendant.not-paired check=missing|custody|parse` warning per adapter start.
+Polling retries do not repeat it, and privately repaired credentials can retry.
+Status uses the existing `unpaired` state and `connection.blocked=not-paired`;
+the MQTT field remains `disconnected` until the broker validates the connection.
 
 Hue streaming never sends CLIP Stop. Stop/end/cancel closes DTLS once and keeps
 the latest default/off look pending until an authoritative read or ordered event

@@ -525,16 +525,30 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertEqual(f.client.calls, [])
 
     def test_production_dependency_profile_rejects_proxies_and_unreviewed_paho(self):
-        for version, socks in (("2.1.0", object()), ("3.0.0", None)):
+        for version, socks in (("2.1.0", object()), ("2.2.0", object()), ("3.0.0", None),
+                               ("unreviewed-library-value", None)):
             f = Fixture(self)
             f.adapter._mqtt_module = None
             f.mqtt.socks = socks
             package = SimpleNamespace(__version__=version, client=f.mqtt)
             root = SimpleNamespace(mqtt=package)
-            with patch.dict(sys.modules, {"paho": root, "paho.mqtt": package, "paho.mqtt.client": f.mqtt}):
-                result = f.call("refresh", "health")
+            with patch.dict(sys.modules, {"paho": root, "paho.mqtt": package, "paho.mqtt.client": f.mqtt}), self.assertLogs(
+                    "service.adapters.pendant", level="WARNING") as logs:
+                for _ in range(3):  # scheduler retries must not flood the journal
+                    result = f.call("refresh", "health")
+                    self.assertEqual((result.outcome, result.error), ("not-sent", "unsupported"))
+            category = "reviewed" if version in {"2.1.0", "2.2.0"} else "other"
+            self.assertEqual([record.getMessage() for record in logs.records],
+                             ["pendant.unsupported-mqtt-library version-class=" + category])
             self.assertEqual((result.outcome, result.error), ("not-sent", "unsupported"))
             self.assertEqual(f.mqtt.clients, [])
+            self.assertEqual((f.adapter.truth().state, f.adapter.truth().connection["blocked"]),
+                             ("unsupported", "unsupported"))
+            self.assertFalse(f.adapter.truth().paired)
+            self.assertFalse(f.adapter.truth().reachable)
+            self.assertFalse(f.adapter.observe().supported)
+            self.assertEqual(f.adapter.owner_intent_truth(), f.adapter.truth())
+            self.assertEqual(f.call("set_power", False).error, "unsupported")
 
     def test_is_connected_alone_never_renews_successful_broker_health(self):
         f = self.f

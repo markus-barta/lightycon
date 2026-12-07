@@ -507,7 +507,8 @@ def credential_value(value):
     return parts[0]
 
 
-def credentials(text, broker_host=None):
+def credentials(text, broker_host=None, *, log_invalid=True):
+    """Parse authority; adapters may own the sole value-free refusal diagnostic."""
     values = {}
     try:
         for line in text.splitlines():
@@ -530,7 +531,8 @@ def credentials(text, broker_host=None):
             raise ValueError()
         return host, values["MQTT_USER"], values["MQTT_PASS"]
     except Exception:
-        log("farbspiel: credential configuration invalid")
+        if log_invalid:
+            log("farbspiel: credential configuration invalid")
         raise ValueError("farbspiel: credential configuration invalid") from None
 
 
