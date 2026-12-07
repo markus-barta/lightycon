@@ -51,15 +51,23 @@ class FakeWire:
         return -1 if self.closed else 99
 
 
+def stream_fixture(*, width=32, height=8, status="standby"):
+    """Synthetic firmware shape, including unused triangle/features metadata."""
+    return {"canvas": {"pixel": {"size": {"width": width, "height": height}},
+                       "triangle": {"size": {"width": 45, "height": 22}}},
+            "features": [], "port": 9999, "protocol": "lmsp", "status": status, "version": "1.0"}
+
+
 class SkyFake:
-    def __init__(self, clock):
+    def __init__(self, clock, *, idle_status="standby"):
+        assert idle_status in ("standby", "stopped")
+        self.idle_status = idle_status
         self.clock = clock
         self.fingerprint = hashlib.sha256(b"TEST ONLY SYNTHETIC SKY CERTIFICATE").hexdigest()
         self.model = "sa5"
         self.display = {"brightness": 67, "brightness_mode": "manual",
                         "brightness_range": {"min": 1, "max": 100}}
-        self.stream = {"protocol": "lmsp", "version": "1.0", "port": 9999, "status": "stopped",
-                       "canvas": {"pixel": {"size": {"width": 2, "height": 2}}}}
+        self.stream = stream_fixture(width=2, height=2, status=idle_status)
         self.session = "00112233445566778899aabbccddeeff"
         self.commands = []
         self.packets = []
@@ -109,8 +117,8 @@ class SkyFake:
             value = {"success": {"path": path, "data": {"canvas": {"fill_type": "scale", "render_mode": "pixel"},
                      "port": self.stream["port"], "session_id": self.session, "status": "receiving"}}}
         elif operation == "write-stop":
-            self.stream["status"] = "stopped"
-            value = {"success": {"path": path, "data": {"status": "stopped"}}}
+            self.stream["status"] = self.idle_status
+            value = {"success": {"path": path, "data": {"status": self.idle_status}}}
         else:
             assert body.keys() == {"brightness", "brightness_mode"}
             if self.display_writes_effective:
