@@ -2,8 +2,10 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import errno
 import os
 from pathlib import Path
+import traceback
 import unittest
 from unittest.mock import patch
 
@@ -83,7 +85,7 @@ class StartupDiagnosticsTests(unittest.TestCase):
 
     def test_bad_json(self):
         self.files.write(raw=b'{"synthetic-private-token":"synthetic-private-value",')
-        self.refusal("config-json", "-", "lights", "value", write=False)
+        self.refusal("config-json", "-", "lights", "invalid", write=False)
 
     def test_unknown_keys_never_become_field_names(self):
         for target, stage, light, field in ((self.files.value, "config-json", "-", "lights"),
@@ -92,7 +94,7 @@ class StartupDiagnosticsTests(unittest.TestCase):
             with self.subTest(stage=stage):
                 target["synthetic-private-token"] = "synthetic-private-value"
                 try:
-                    self.refusal(stage, light, field, "value")
+                    self.refusal(stage, light, field, "invalid")
                 finally:
                     target.pop("synthetic-private-token")
 
@@ -109,7 +111,7 @@ class StartupDiagnosticsTests(unittest.TestCase):
         self.files.value["lights"][0]["listed_only"] = False
         with patch.object(pendant, "build_runtime_adapter", side_effect=ValueError(
                 "synthetic-private-token /synthetic-private-path 192.0.2.1 light.synthetic-private-entity")):
-            self.refusal("runtime-build", "pendant", "adapter", "value")
+            self.refusal("runtime-build", "pendant", "adapter", "invalid")
 
     def test_builtin_builder_refusal_has_its_public_light_id(self):
         with patch.object(v3.AdapterFactory, "wled", side_effect=v3.AdapterError("bad-request")) as builder:
@@ -122,14 +124,124 @@ class StartupDiagnosticsTests(unittest.TestCase):
         lock.chmod(0o644)
         self.refusal("runtime-build", "-", "runtime.lock", "mode")
 
+    def test_held_runtime_lock_reports_busy_before_state_work(self):
+        lock = self.files.state / "runtime.lock"
+        lock.touch(mode=0o600)
+        with lock.open("r+") as held:
+            v3.fcntl.flock(held.fileno(), v3.fcntl.LOCK_EX | v3.fcntl.LOCK_NB)
+            with patch.object(v3, "_sweep_pending") as sweep:
+                self.refusal("runtime-build", "-", "runtime.lock", "busy")
+            sweep.assert_not_called()
+        self.assertEqual(list(self.files.state.iterdir()), [lock])
+
+    def test_symlinked_runtime_lock_names_its_check_without_touching_target(self):
+        target = self.files.root / "synthetic-private-lock-target"
+        target.write_bytes(b"synthetic-private-value")
+        target.chmod(0o600)
+        (self.files.state / "runtime.lock").symlink_to(target)
+        with patch.object(v3, "_sweep_pending") as sweep:
+            self.refusal("runtime-build", "-", "runtime.lock", "symlink")
+        sweep.assert_not_called()
+        self.assertEqual(target.read_bytes(), b"synthetic-private-value")
+
+    def test_permission_errors_report_access_without_guessing_the_cause(self):
+        self.files.write()
+        original = Path.lstat
+        for path, stage, field in ((self.files.state, "state-dir", v3.STATE),
+                                  (self.files.path, "config-file", v3.CONFIG)):
+            def denied(candidate, *args, **kwargs):
+                if candidate == path:
+                    raise PermissionError(errno.EACCES, "synthetic-private-search-denied", str(path))
+                return original(candidate, *args, **kwargs)
+            with self.subTest(stage=stage), patch.object(Path, "lstat", denied):
+                self.refusal(stage, "-", field, "access", write=False)
+
+    def test_runtime_lock_permission_error_reports_access(self):
+        original = v3.os.open
+        def denied(path, *args, **kwargs):
+            if path == self.files.state / "runtime.lock":
+                raise PermissionError(errno.EACCES, "synthetic-private-owner-denied", str(path))
+            return original(path, *args, **kwargs)
+        with patch.object(v3.os, "open", denied):
+            self.refusal("runtime-build", "-", "runtime.lock", "access")
+
+    def test_configuration_error_message_explains_an_offline_traceback(self):
+        self.files.write(raw=b'{"synthetic-private-token":"synthetic-private-value",')
+        with self.assertRaises(v3.ConfigurationError) as caught:
+            v3.load_config(self.files.environ)
+        error = caught.exception
+        self.assertEqual(str(error), "invalid v3 configuration field=lights check=invalid")
+        self.assertEqual("".join(traceback.format_exception_only(type(error), error)),
+                         "service.v3_runtime.ConfigurationError: "
+                         "invalid v3 configuration field=lights check=invalid\n")
+        self.assertNotIn("synthetic-private", repr(error))
+        self.assertTrue(error.__suppress_context__)
+
+    def assert_private_traceback(self, action, field, check):
+        # Format in the handler: assertRaises clears the captured traceback.
+        try:
+            action()
+        except v3.ConfigurationError as error:
+            output = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            self.assertNotIn(str(self.files.root), output)
+            self.assertNotIn("synthetic-private", output)
+            self.assertEqual((error.field, error.check), (field, check))
+            self.assertIsNone(error.__cause__)
+            self.assertIsNone(error.__context__)
+            self.assertTrue(error.__suppress_context__)
+        else:
+            self.fail("configuration was accepted")
+
+    def test_missing_config_full_traceback_is_value_free(self):
+        source = dict(self.files.environ, **{v3.CONFIG: str(self.files.root / "synthetic-private-config")})
+        self.assert_private_traceback(lambda: v3.load_config(source), v3.CONFIG, "missing")
+
+    def test_missing_recovery_full_traceback_is_value_free(self):
+        self.files.value["lights"][0]["options"]["pendant_recovery_file"] = str(
+            self.files.root / "synthetic-private-missing")
+        self.files.write()
+        self.assert_private_traceback(lambda: v3.load_config(self.files.environ), "pendant_recovery_file", "missing")
+
+    def test_bad_json_full_traceback_is_value_free(self):
+        self.files.write(raw=b'{"synthetic-private-token":"synthetic-private-value",')
+        self.assert_private_traceback(lambda: v3.load_config(self.files.environ), "lights", "invalid")
+
+    def test_binding_mismatch_full_traceback_is_value_free(self):
+        self.files.value["lights"][0]["listed_only"] = False
+        config = self.files.config()
+        with patch.object(v3.AdapterFactory, "check_other_routes", side_effect=v3.BindingMismatch(
+                str(self.files.root / "synthetic-private-binding"))):
+            self.assert_private_traceback(lambda: v3.Runtime(config, producer=farbspiel), "adapter", "adapter-refused")
+
+    def test_configuration_boundary_clears_explicit_and_implicit_chains(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                def refuse():
+                    with v3._configuration(field="adapter"):
+                        try:
+                            raise ValueError(str(self.files.root / "synthetic-private-cause"))
+                        except ValueError as cause:
+                            if explicit:
+                                raise v3.ConfigurationError() from cause
+                            v3._need(False)
+                self.assert_private_traceback(refuse, "adapter", "invalid")
+
+    def test_configuration_error_message_preserves_explicit_labels(self):
+        self.recovery.chmod(0o644)
+        self.files.write()
+        with self.assertRaises(v3.ConfigurationError) as caught:
+            v3.load_config(self.files.environ)
+        self.assertEqual(str(caught.exception), "invalid v3 configuration "
+                         "field=pendant_recovery_file check=mode")
+
     def test_invalid_id_is_never_logged(self):
         self.files.value["lights"][0]["id"] = "synthetic-private-token\n/192.0.2.1"
-        self.refusal("light", "-", "id", "value")
+        self.refusal("light", "-", "id", "invalid")
 
     def test_row_validation_names_the_refused_field(self):
         row = self.files.value["lights"][0]
-        for field, value, check in (("name", "synthetic-private-value\n", "value"),
-                ("devices", [], "value"), ("physical_outputs", [], "value"),
+        for field, value, check in (("name", "synthetic-private-value\n", "invalid"),
+                ("devices", [], "invalid"), ("physical_outputs", [], "invalid"),
                 ("listed_only", "synthetic-private-value", "type")):
             with self.subTest(field=field):
                 original = row[field]
@@ -155,7 +267,7 @@ class StartupDiagnosticsTests(unittest.TestCase):
     def test_route_and_credential_context(self):
         row = self.files.value["lights"][0]
         row["endpoint"]["port"] = 0
-        self.refusal("route", "pendant", "port", "value")
+        self.refusal("route", "pendant", "port", "invalid")
         row["endpoint"]["port"] = 1883
         row["listed_only"] = False
         row["credential_file"] = str(self.recovery)
@@ -175,7 +287,7 @@ class StartupDiagnosticsTests(unittest.TestCase):
         self.refusal("option", "pendant", "pendant_recovery_file", "mode")
         self.recovery.chmod(0o600)
         self.files.write(raw=b'{"synthetic-private-token":')
-        self.refusal("config-json", "-", "lights", "value", write=False)
+        self.refusal("config-json", "-", "lights", "invalid", write=False)
 
 
 if __name__ == "__main__":

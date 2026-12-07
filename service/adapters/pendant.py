@@ -384,11 +384,12 @@ class PendantAdapter:
                 or generation is not None and generation != self._generation or self._closed):
             raise AdapterError("deadline-exceeded")
 
-    def _cancel(self):
+    def _cancel(self, *, keep_ownership=False):
         self._generation += 1
         self._receipt = self._sent = None
-        self._owned = False
-        self._owned_brightness = None
+        if not keep_ownership or self._profile is not None:
+            self._owned = False
+            self._owned_brightness = None
 
     def _foreign(self, summary: ForeignSummary | OffReport | None = None):
         with self._lock:
@@ -479,20 +480,30 @@ class PendantAdapter:
             self.config = replace(self.config, mode=mode, fallback=fallback)
             return self._result()
 
-    def clear_frame(self):
+    def clear_frame(self, *, keep_ownership=False):
         with self._lock:
             if self.config.listed_only:
                 return self._result("not-sent", error="listed-only")
             self._receipt = self._sent = None
-            self._owned = False
+            if not keep_ownership or self._profile is not None:
+                self._owned = False
             return self._result()
 
-    def cancel(self):
+    def cancel(self, *, keep_ownership=False):
         with self._lock:
             if self.config.listed_only:
                 return self._result("not-sent", error="listed-only")
-            self._cancel()
+            self._cancel(keep_ownership=keep_ownership)
             return self._result(cancelled=True)
+
+    def frame_handoff(self, *, cancel=False):
+        """Invalidate a continuing run's frame without an A11 ownership gap.
+
+        Only existing no-profile ownership survives. Stops, foreign changes,
+        failures and new Starts retain the ordinary cancellation boundary.
+        """
+        method = self.cancel if cancel else self.clear_frame
+        return method(keep_ownership=True) if self._profile is None else method()
 
     def publish_frame(self, frame, *, context=None):
         with self._lock:

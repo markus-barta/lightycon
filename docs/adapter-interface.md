@@ -537,6 +537,10 @@ No-profile detections are queued with a run epoch that changes only on a new
 Start or a stop, including the equivalent house lifecycle boundaries. Settings,
 layout, recipe and replan generation bumps do not discard a person's queued
 OFF. A newer run or stop fences the older detection and its correction.
+During those continuing-run frame handoffs, existing no-profile lamp ownership
+survives the service's own cancel or frame clear until replacement. The engine
+merges queued detections before admitting that replacement; ordinary cancellation
+still clears ownership, and a handoff never acquires an unowned lamp.
 
 `apply_colours` handles a complete pre-evaluated fixed pair with a 0.3-second
 cut. Native-fade integration uses `apply_step(settings, phase, programs=...)`,

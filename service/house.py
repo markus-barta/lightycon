@@ -921,7 +921,11 @@ class House:
                     intent = Intent(light, playback.generation + 1, self.run, "replan", route, at, phase,
                                     deepcopy(playback.settings), target, layout_revision=layout_revision)
                     playback.phase, playback.phase_at = phase, at.mono
-                    playback.generation += 1
+                    advance = getattr(playback, "replan_generation", None)
+                    if callable(advance):
+                        advance()
+                    else:
+                        playback.generation += 1
                     playback.sent = None
                     self.members[light] = ("running", None, playback.generation)
                     self.intents.append(intent)
