@@ -285,10 +285,14 @@ temperature, opaque commands and OFF receive no correction. Commands
 received while idle cannot open a correction window.
 For the direct pendant without a recovery profile, an owned lamp's OFF report
 also ends playback as foreign/none. The adapter latches that detection under
-the same lock used to admit frames, so an ordinary or replacement frame cannot
-overtake the controller's queued stop. Continuing frame handoffs preserve this
-fence; ordinary cancellation or a new explicit Start clears it. A report alone
-publishes no correction. Reports following the service's own OFF retain their
+the same lock used to admit frames, as it does for a person's `/set` during
+owned playback, so an ordinary or replacement frame cannot overtake the
+controller's queued stop. Continuing frame handoffs preserve this fence. The
+controller acknowledges each detection by sequence on every merge outcome,
+including idle or stale events; an older acknowledgement cannot clear a newer
+detection. Idle commands do not latch the fence, and ordinary cancellation or
+a fresh Start clears it. A report alone publishes no correction. Reports
+following the service's own OFF retain their
 per-lamp echo window, bounded to at most three seconds (§11 A11).
 New control, cancellation, connectivity loss, uncertainty and shutdown fence old
 corrections. Eligible lamps share one `correct_bare_on(lamps)` dispatch, with

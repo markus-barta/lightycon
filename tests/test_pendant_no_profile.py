@@ -156,6 +156,131 @@ class NoProfilePendant(unittest.TestCase):
         client.message(adapter._binding.topics[lamp], dict(state=state, brightness=94,
             color_mode="color_temp", color_temp=370))
 
+    def stopped_idle(self):
+        runtime, adapter, client = self.playing()
+        self.assertEqual(self.post(runtime, "/api/stop", look="off")[0], 200)
+        runtime.paint("pendant")
+        runtime.process_events()
+        self.assertFalse(runtime.api.status()["running"])
+        self.assertFalse(adapter._owned)
+        self.clock.advance(5)  # outside the service's own-OFF echo window
+        return runtime, adapter, client
+
+    def try_frames(self, runtime, client, count):
+        # Reuse the gate's P1/Q1/Q3/R1 timing, including Q1's long retry window.
+        before = len(client.calls)
+        for _ in range(count):
+            due = runtime.next_frame.get("pendant", self.clock().mono)
+            self.clock.advance(max(1, due - self.clock().mono))
+            runtime.paint("pendant")
+            runtime.process_events()
+        sent = [call for call in client.calls[before:] if call[0].endswith("/set")]
+        self.assertTrue(runtime.api.status()["running"])
+        self.assertTrue(sent, "controller running, no frame admitted")
+        return sent
+
+    def test_idle_commands_then_start_resume_frames(self):
+        # P1, Q1 and Q3: idle ON, OFF and opaque /set/brightness, both lamps.
+        for value, suffix, paints in ((dict(state="ON"), "", 5),
+                                      (dict(state="OFF"), "", 120),
+                                      (dict(brightness=10), "/brightness", 10)):
+            for lamp in (0, 1):
+                with self.subTest(value=value, suffix=suffix, lamp=lamp):
+                    runtime, adapter, client = self.stopped_idle()
+                    before = len(client.calls)
+                    self.command(adapter, client, value, lamp, suffix)
+                    runtime.process_events()
+                    self.assertIsNone(runtime.pendant_foreign)
+                    self.assertEqual(len(client.calls), before)
+                    self.clock.advance(5)
+                    self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                    self.try_frames(runtime, client, paints)
+                    self.assertFalse(adapter._foreign_frame_pending)
+                    self.paint_no_profile_frames(runtime, adapter, client, 3)
+
+    def test_idle_set_then_house_start_resumes_frames(self):
+        for lamp in (0, 1):
+            with self.subTest(lamp=lamp):
+                runtime, adapter, client = self.stopped_idle()
+                self.assertEqual(self.post(runtime, "/api/lights/participation",
+                                           light="pendant", enabled=True)[0], 200)
+                self.command(adapter, client, dict(state="ON"), lamp)
+                runtime.process_events()
+                self.assertFalse(adapter._foreign_frame_pending)
+                self.clock.advance(5)
+                program = runtime.api.playbacks["pendant"]["settings"]["program"]
+                self.assertEqual(self.post(runtime, "/api/house/start", program=program)[0], 200)
+                self.assertTrue(runtime.api.house._owned("pendant"))
+                self.try_frames(runtime, client, 20)
+                self.assertFalse(adapter._foreign_frame_pending)
+                self.paint_no_profile_frames(runtime, adapter, client, 3)
+
+    def test_set_inside_begin_after_clear_frame_resumes_frames(self):
+        # R1: old-epoch /set after clear_frame, before begin increments run_epochs.
+        for idle in (False, True):
+            for lamp in (0, 1):
+                with self.subTest(idle=idle, lamp=lamp):
+                    runtime, adapter, client = self.stopped_idle() if idle else self.playing()
+                    self.clock.advance(2)
+                    clear, injected = adapter.clear_frame, []
+                    epoch = runtime.api.run_epochs["pendant"]
+                    last_end = deepcopy(runtime.api.status()["last_end"])
+
+                    def clear_then_set(**kwargs):
+                        result = clear(**kwargs)
+                        if not injected:
+                            injected.append(True)
+                            self.assertEqual(runtime.api.run_epochs["pendant"], epoch)
+                            self.command(adapter, client, dict(state="ON"), lamp)
+                        return result
+
+                    with patch.object(adapter, "clear_frame", clear_then_set):
+                        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                    self.assertEqual(injected, [True])
+                    self.assertGreater(runtime.api.run_epochs["pendant"], epoch)
+                    runtime.process_events()
+                    self.try_frames(runtime, client, 30)
+                    self.assertEqual(runtime.api.status()["last_end"], last_end)
+                    self.assertFalse(adapter._foreign_frame_pending)
+                    self.paint_no_profile_frames(runtime, adapter, client, 3)
+
+    def test_acknowledgement_does_not_clear_a_newer_owned_detection(self):
+        f = Fixture(self, recovery_profile=False).ready()
+        summaries = []
+        f.adapter.set_on_foreign_summary(summaries.append)
+        self.assertIsNone(f.call("apply_step", PlaySettings(), 0).error)
+        self.command(f.adapter, f.client, dict(state="ON"))
+        self.command(f.adapter, f.client, dict(state="OFF"), lamp=1)
+        first, second = (summary.detection_sequence for summary in summaries)
+        self.assertGreater(second, first)
+        self.assertEqual(f.adapter._foreign_frame_pending, second)
+        f.adapter.acknowledge_foreign_detection(first)
+        f.adapter.acknowledge_foreign_detection(0)  # a passive report has no detection
+        self.assertEqual(f.adapter._foreign_frame_pending, second)
+        for cancel in (False, True):
+            f.adapter.frame_handoff(cancel=cancel)
+            self.assertEqual(f.adapter._foreign_frame_pending, second)
+            self.assertEqual(f.call("apply_step", PlaySettings(), 0).error, "deadline-exceeded")
+        before = len(f.client.calls)
+        f.adapter.acknowledge_foreign_detection(second)
+        self.assertFalse(f.adapter._foreign_frame_pending)
+        f.clock.advance(2)  # retain the adapter's ordinary animation floor
+        self.assertIsNone(f.call("apply_step", PlaySettings(), 0).error)
+        self.assertEqual(len(f.client.calls), before + 2)
+
+    def test_controller_acknowledges_idle_and_owned_detections(self):
+        for idle in (False, True):
+            with self.subTest(idle=idle):
+                runtime, adapter, client = self.stopped_idle() if idle else self.playing()
+                self.command(adapter, client, dict(state="ON"))
+                self.assertEqual(bool(adapter._foreign_frame_pending), not idle)
+                with patch.object(adapter, "acknowledge_foreign_detection",
+                                  wraps=adapter.acknowledge_foreign_detection) as acknowledged:
+                    runtime.process_events()
+                acknowledged.assert_called_once_with(adapter._foreign_sequence)
+                self.assertFalse(adapter._foreign_frame_pending)
+                self.assertFalse(runtime.api.status()["running"])
+
     def off_report_before_frame_admission(self, *, replacement):
         for lamp in (0, 1):
             with self.subTest(lamp=lamp):

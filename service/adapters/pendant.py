@@ -244,6 +244,7 @@ class ForeignSummary:
     state: str | None
     colour: bool
     arrived: float
+    detection_sequence: int = field(default=0, compare=False, repr=False)
 
     def __post_init__(self):
         if (self.lamp not in ("up", "down") or self.state not in (None, "ON", "OFF", "TOGGLE")
@@ -256,6 +257,7 @@ class OffReport:
     """Private A11 detection, distinct from a person's debounced /set."""
     lamp: str
     arrived: float
+    detection_sequence: int = field(default=0, compare=False, repr=False)
 
     def __post_init__(self):
         if self.lamp not in ("up", "down") or not _number(self.arrived, 0, 1e20):
@@ -322,7 +324,7 @@ class PendantAdapter:
         self._quarantine = self._reconciliation = None
         self._layout = self._receipt = self._sent = None
         self._owned = False
-        self._foreign_frame_pending = False
+        self._foreign_sequence = self._foreign_frame_pending = 0
         self._owned_brightness = None
         self._pending = {}
         self._no_profile_hold = None
@@ -390,14 +392,20 @@ class PendantAdapter:
         self._receipt = self._sent = None
         if not keep_ownership or self._profile is not None:
             self._owned = False
-            self._foreign_frame_pending = False
+            self._foreign_frame_pending = 0
             self._owned_brightness = None
 
     def _foreign(self, summary: ForeignSummary | OffReport | None = None):
         with self._lock:
+            # Keep fencing a burst after its first detection drops ownership.
+            # Idle detections still get an acknowledgement token, never a fence.
+            owned = self._owned or bool(self._foreign_frame_pending)
             self._cancel()
-            if self._profile is None:
-                self._foreign_frame_pending = True
+            if self._profile is None and summary is not None:
+                self._foreign_sequence += 1
+                summary = replace(summary, detection_sequence=self._foreign_sequence)
+                if owned:
+                    self._foreign_frame_pending = self._foreign_sequence
             callback = self._on_foreign
             notify = self._on_foreign_summary
         if summary is not None:
@@ -411,6 +419,12 @@ class PendantAdapter:
             pass
         with self._lane:
             self._lane.notify_all()
+
+    def acknowledge_foreign_detection(self, sequence):
+        """Release only the merged detection; a newer notification keeps its fence."""
+        with self._lock:
+            if sequence == self._foreign_frame_pending:
+                self._foreign_frame_pending = 0
 
     def observe(self):
         with self._lock:
@@ -491,6 +505,7 @@ class PendantAdapter:
             self._receipt = self._sent = None
             if not keep_ownership or self._profile is not None:
                 self._owned = False
+                self._foreign_frame_pending = 0
             return self._result()
 
     def cancel(self, *, keep_ownership=False):
