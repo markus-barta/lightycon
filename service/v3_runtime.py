@@ -76,12 +76,18 @@ def _configuration(stage=None, *, light=None, field=None):
         for new, old in zip((stage, light, field), previous)))
     try:
         yield
-    except ConfigurationError:
+    except ConfigurationError as error:
+        # Refusals raised inside another handler can retain private inputs.
+        error.__cause__ = None
+        error.__context__ = None
+        error.__suppress_context__ = True
         raise
     except Exception as error:
         check = ("missing" if isinstance(error, (FileNotFoundError, KeyError)) else
                  "access" if isinstance(error, PermissionError) else
-                 "symlink" if isinstance(error, OSError) and error.errno == errno.ELOOP else "invalid")
+                 "symlink" if isinstance(error, OSError) and error.errno == errno.ELOOP else
+                 "busy" if (isinstance(error, BlockingIOError) or isinstance(error, OSError)
+                            and error.errno in (errno.EAGAIN, errno.EWOULDBLOCK)) else "invalid")
         raise ConfigurationError(check=check) from None
     finally:
         _CONFIGURATION_CONTEXT.reset(token)

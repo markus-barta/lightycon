@@ -124,6 +124,16 @@ class StartupDiagnosticsTests(unittest.TestCase):
         lock.chmod(0o644)
         self.refusal("runtime-build", "-", "runtime.lock", "mode")
 
+    def test_held_runtime_lock_reports_busy_before_state_work(self):
+        lock = self.files.state / "runtime.lock"
+        lock.touch(mode=0o600)
+        with lock.open("r+") as held:
+            v3.fcntl.flock(held.fileno(), v3.fcntl.LOCK_EX | v3.fcntl.LOCK_NB)
+            with patch.object(v3, "_sweep_pending") as sweep:
+                self.refusal("runtime-build", "-", "runtime.lock", "busy")
+            sweep.assert_not_called()
+        self.assertEqual(list(self.files.state.iterdir()), [lock])
+
     def test_symlinked_runtime_lock_names_its_check_without_touching_target(self):
         target = self.files.root / "synthetic-private-lock-target"
         target.write_bytes(b"synthetic-private-value")
@@ -166,6 +176,55 @@ class StartupDiagnosticsTests(unittest.TestCase):
                          "invalid v3 configuration field=lights check=invalid\n")
         self.assertNotIn("synthetic-private", repr(error))
         self.assertTrue(error.__suppress_context__)
+
+    def assert_private_traceback(self, action, field, check):
+        # Format in the handler: assertRaises clears the captured traceback.
+        try:
+            action()
+        except v3.ConfigurationError as error:
+            output = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            self.assertNotIn(str(self.files.root), output)
+            self.assertNotIn("synthetic-private", output)
+            self.assertEqual((error.field, error.check), (field, check))
+            self.assertIsNone(error.__cause__)
+            self.assertIsNone(error.__context__)
+            self.assertTrue(error.__suppress_context__)
+        else:
+            self.fail("configuration was accepted")
+
+    def test_missing_config_full_traceback_is_value_free(self):
+        source = dict(self.files.environ, **{v3.CONFIG: str(self.files.root / "synthetic-private-config")})
+        self.assert_private_traceback(lambda: v3.load_config(source), v3.CONFIG, "missing")
+
+    def test_missing_recovery_full_traceback_is_value_free(self):
+        self.files.value["lights"][0]["options"]["pendant_recovery_file"] = str(
+            self.files.root / "synthetic-private-missing")
+        self.files.write()
+        self.assert_private_traceback(lambda: v3.load_config(self.files.environ), "pendant_recovery_file", "missing")
+
+    def test_bad_json_full_traceback_is_value_free(self):
+        self.files.write(raw=b'{"synthetic-private-token":"synthetic-private-value",')
+        self.assert_private_traceback(lambda: v3.load_config(self.files.environ), "lights", "invalid")
+
+    def test_binding_mismatch_full_traceback_is_value_free(self):
+        self.files.value["lights"][0]["listed_only"] = False
+        config = self.files.config()
+        with patch.object(v3.AdapterFactory, "check_other_routes", side_effect=v3.BindingMismatch(
+                str(self.files.root / "synthetic-private-binding"))):
+            self.assert_private_traceback(lambda: v3.Runtime(config, producer=farbspiel), "adapter", "adapter-refused")
+
+    def test_configuration_boundary_clears_explicit_and_implicit_chains(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                def refuse():
+                    with v3._configuration(field="adapter"):
+                        try:
+                            raise ValueError(str(self.files.root / "synthetic-private-cause"))
+                        except ValueError as cause:
+                            if explicit:
+                                raise v3.ConfigurationError() from cause
+                            v3._need(False)
+                self.assert_private_traceback(refuse, "adapter", "invalid")
 
     def test_configuration_error_message_preserves_explicit_labels(self):
         self.recovery.chmod(0o644)

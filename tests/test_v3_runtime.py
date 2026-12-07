@@ -93,13 +93,15 @@ class ConfigurationTests(unittest.TestCase):
     def test_explicit_allowed_hosts_must_equal_producer_policy_before_state_io(self):
         config = self.files.config()
         hosts = frozenset(("lights.example", "lights.example:18080"))
-        with patch.object(farbspiel, "ALLOWED_HOSTS", hosts):
-            for candidate in (("127.0.0.1",), ("127.0.0.1", "localhost"), (), ("lights.example",),
-                              tuple(hosts) + ("wrong.example",)):
-                with self.subTest(hosts=candidate), self.assertRaises(v3.ConfigurationError) as caught:
-                    v3.Runtime(config, producer=farbspiel, allowed_hosts=candidate)
-                self.assertEqual((caught.exception.field, caught.exception.check), ("allowed_hosts", "host-policy"))
-                self.assertEqual(list(self.files.state.iterdir()), [])
+        for producer_hosts in (hosts, tuple(sorted(hosts)), list(sorted(hosts))):
+            with patch.object(farbspiel, "ALLOWED_HOSTS", producer_hosts):
+                for candidate in (("127.0.0.1",), ("127.0.0.1", "localhost"), (), ("lights.example",),
+                                  tuple(hosts) + ("wrong.example",)):
+                    with self.subTest(producer_type=type(producer_hosts).__name__, hosts=candidate), \
+                            self.assertRaises(v3.ConfigurationError) as caught:
+                        v3.Runtime(config, producer=farbspiel, allowed_hosts=candidate)
+                    self.assertEqual((caught.exception.field, caught.exception.check), ("allowed_hosts", "host-policy"))
+                    self.assertEqual(list(self.files.state.iterdir()), [])
 
     def test_allowed_hosts_can_match_or_inherit_producer_policy(self):
         hosts = frozenset(("lights.example", "lights.example:18080"))
