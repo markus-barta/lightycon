@@ -2391,7 +2391,7 @@ class _RuntimeBinding(PrivateState):
     """Reuse private atomic custody; never adopt an unbound recovery directory."""
     filename = "sky-binding.json"
 
-    def __init__(self, directory, binding):
+    def __init__(self, directory, binding, *, legacy_binding=None):
         self._directory = os.fspath(directory)
         self._lock = threading.RLock()
         self.trusted, self.needs_repair = True, False
@@ -2400,7 +2400,12 @@ class _RuntimeBinding(PrivateState):
         try:
             raw = _private_read(self.filename, 256, missing=True, dir_fd=descriptor)
             if raw is not None:
-                if _decode_json(raw) != self.data:
+                saved = _decode_json(raw)
+                if saved == self.data:
+                    pass
+                elif legacy_binding is not None and saved == {"binding": legacy_binding}:
+                    self.update()  # Exact current-config legacy binding only; never touch recovery/pin.
+                else:
                     raise ValueError()
             else:
                 for name in (PrivateState.filename, PrivatePin.filename):
@@ -2451,8 +2456,12 @@ def build_runtime_adapter(row):
         if not os.path.isabs(directory) or not os.path.isabs(credential):
             raise AdapterError("bad-request")
         transport = HTTPSTransport(row.endpoint.address, port=row.endpoint.port)
-        binding = revision(dict(identity=asdict(row.public), credential=credential,
+        binding = revision(dict(identity=dict(adapter=config.physical_identity(), kind=row.public.kind,
+                                devices=[d.public() for d in row.public.devices],
+                                physical_outputs=sorted(row.public.physical_outputs)),
                                 address=row.endpoint.address, port=row.endpoint.port))
+        legacy_binding = revision(dict(identity=asdict(row.public), credential=credential,
+                                       address=row.endpoint.address, port=row.endpoint.port))
         root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             info = os.fstat(root)
@@ -2467,7 +2476,7 @@ def build_runtime_adapter(row):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(root)
-        _RuntimeBinding(directory, binding)
+        _RuntimeBinding(directory, binding, legacy_binding=legacy_binding)
         adapter = LaMetricSkyAdapter(config, key_file=credential, state_directory=directory,
                                     transport=transport, end_foreign=end_foreign,
                                     reset_pin=options.get("reset_pin", False), clock=runtime_clock)

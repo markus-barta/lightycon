@@ -204,7 +204,7 @@ class BridgeOnlyTests(HueFixture, unittest.TestCase):
                 self.assertEqual(path.read_bytes(), before)
                 runtime.close()
 
-    def test_editing_an_element_name_after_first_seal_preserves_rebind_refusal(self):
+    def test_editing_an_element_name_after_first_seal_preserves_binding_and_authority(self):
         runtime = self.runtime()
         authority = self.pair(runtime).bridge._store.destination
         before_authority = authority.read_bytes()
@@ -217,7 +217,10 @@ class BridgeOnlyTests(HueFixture, unittest.TestCase):
         self.row["options"]["binding"]["elements"][0]["name"] = "Reviewed new name"
         runtime = v3.Runtime(self.files.config(), producer=farbspiel, clock=self.clock)
         self.addCleanup(runtime.close)
-        self.assertIs(type(runtime.registry.get("area").adapter), v3.InertAdapter)
+        adapter = runtime.registry.get("area").adapter
+        self.assertIs(type(adapter), hue.HueAdapter)
+        self.assertFalse(adapter.observe().ambiguous)
+        self.assertEqual(adapter.binding.elements[0].name, "Reviewed new name")
         self.assertEqual(manifest.read_bytes(), sealed)
         self.assertEqual(authority.read_bytes(), before_authority)
         self.assertEqual(self.model.commands, [])

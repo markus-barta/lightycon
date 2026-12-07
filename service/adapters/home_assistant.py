@@ -2434,7 +2434,7 @@ class HomeAssistantAdapter:
             if (isinstance(colour, dict) and colour.keys() == {"hue", "sat"}
                     and _number(colour["hue"], 0, 720) and round(colour["hue"], 4) == colour["hue"]
                     and _number(colour["sat"], 0, 100) and round(colour["sat"], 4) == colour["sat"]):
-                colour = dict(hue=round(colour["hue"], 1) % 360, sat=colour["sat"])
+                colour = dict(hue=round(round(colour["hue"], 1) % 360, 1), sat=colour["sat"])
             elif not _valid_colour(colour):
                 raise AdapterError("bad-request")
         self._cancel_local()  # Valid Stop/explicit looks cancel before guards or permits

@@ -348,7 +348,7 @@ def _hue_binding(binding):
     _need(all(isinstance(binding[k], list) for k in ("elements", "channels", "strip_order")))
     for element in binding["elements"]:
         _keys(element, ("id", "name", "kind", "path_role", "service", "light", "device"))
-    HueBinding(binding["area"], tuple(HueElement(**e) for e in binding["elements"]),
+    return HueBinding(binding["area"], tuple(HueElement(**e) for e in binding["elements"]),
                tuple(tuple(c) for c in binding["channels"]), tuple(binding["strip_order"]))
 
 
@@ -1101,7 +1101,7 @@ class AdapterFactory:
                     and value["epoch"] is None and value["work"] == [] and value["monitor"] is None)
         return False  # An opaque owning-module ledger needs its own recovery.
 
-    def _binding(self, row):
+    def _binding(self, row, *, legacy=False):
         value = dict(kind=row.public.adapter.adapter, devices=[r.public() for r in row.public.devices],
             outputs=sorted(row.public.physical_outputs),
             routes=[dict(route=r.route, endpoint=asdict(r.endpoint) if r.endpoint else None,
@@ -1113,17 +1113,21 @@ class AdapterFactory:
         for key in ("bridge_id", "bridge_mac", "binding", "recovery_directory", "pendant_recovery_file"):
             if key in row.options:
                 value[key] = row.options[key]
+        if row.public.adapter.adapter == "hue" and "binding" in value and not legacy:
+            value["binding"] = _hue_binding(row.options["binding"]).physical()
         return value
 
     def _legacy_route(self, row, stored):
         for route in row.routes:
             mode = "home-assistant" if route.route == "ha" else "direct"
-            if stored == dict(binding=revision(dict(self._binding(row), mode=mode))):
+            if any(stored == dict(binding=revision(dict(self._binding(row, legacy=legacy), mode=mode)))
+                   for legacy in (False, True)):
                 return route.route
         return None
 
     def _first_panels(self, row, stored):
         """Only runtime startup may accept an idle empty-membership binding."""
+        from .adapters.nanoleaf import recovery_bindings
         if (not self.accept_first_panels or row.public.adapter.adapter != "nanoleaf"
                 or "panels" not in row.options or not isinstance(stored, dict)
                 or set(stored) != {"version", "binding", "journals", "legacy"}
@@ -1146,7 +1150,7 @@ class AdapterFactory:
             # Match the owning adapter's adoption check before committing the
             # manifest; an idle journal for another config cannot be adopted.
             if (name == "direct/recovery" and value is not None
-                    and value["binding"] != revision([asdict(row.public.adapter), "direct", []])):
+                    and value["binding"] not in recovery_bindings(row.public.adapter, ())):
                 return False
         return True
 
@@ -1168,11 +1172,14 @@ class AdapterFactory:
             stored = _json(PrivateFile(binding_path).read())
             legacy = self._legacy_route(row, stored)
             if legacy is not None:
-                # Preserve the old fingerprint and ledger location. The
-                # journal manifest records first use before creating storage,
-                # so losing an entire used route directory fails closed too.
-                _atomic(binding_path, dict(binding, legacy=dict(route=legacy, binding=stored["binding"])))
-            elif not isinstance(stored, dict) or stored.get("binding") != binding["binding"]:
+                # Preserve the ledger location; normalize an exact old formula
+                # to its physical fingerprint. The journal manifest records
+                # first use, so losing a used route directory fails closed too.
+                mode = "home-assistant" if legacy == "ha" else "direct"
+                _atomic(binding_path, dict(binding, legacy=dict(route=legacy,
+                    binding=revision(dict(self._binding(row), mode=mode)))))
+            elif (not isinstance(stored, dict) or stored.get("binding") not in
+                  (binding["binding"], revision(self._binding(row, legacy=True)))):
                 # A bridge-only row cannot dispatch output or create a recovery
                 # journal. Its first reviewed binding starts fresh, but only
                 # when every other physical/route field is unchanged and no
@@ -1199,6 +1206,15 @@ class AdapterFactory:
                     _keys(stored["legacy"], ("route", "binding"))
                     _need(self._legacy_route(row, dict(binding=stored["legacy"]["binding"]))
                           == stored["legacy"]["route"] and stored["legacy"]["route"] in ("direct", "ha"))
+                # Only the exact old formula for CURRENT config may migrate.
+                # Keep every ledger and its safety state in its original place.
+                migrated = dict(stored, binding=binding["binding"])
+                if stored["legacy"] is not None:
+                    route = stored["legacy"]["route"]
+                    mode = "home-assistant" if route == "ha" else "direct"
+                    migrated["legacy"] = dict(route=route, binding=revision(dict(self._binding(row), mode=mode)))
+                if migrated != stored:
+                    _atomic(binding_path, migrated)
         return directory, fresh
 
     def journal(self, row, *, initial=None, name="recovery"):

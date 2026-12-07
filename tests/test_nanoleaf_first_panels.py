@@ -1,7 +1,7 @@
 """First Canvas membership commissioning; strict fakes and private temp state."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from types import SimpleNamespace
 import unittest
@@ -68,7 +68,7 @@ class PanelFixture:
                     close()
                 self.runtime = None
 
-    def prepared(self, *, null=False):
+    def prepared(self, *, null=False, legacy=False):
         factory, row = self.factory()
         adapter = factory.build(row)
         self.assertIsNone(adapter.pairing_start(context=self.context()).error)
@@ -85,6 +85,10 @@ class PanelFixture:
         v3._atomic(self.manifest, dict(stored, journals=["direct/recovery", "ha/recovery"]))
         if null:
             v3._atomic(self.direct, None)
+        elif legacy:
+            value = json.loads(self.direct.read_bytes())
+            value["binding"] = v3.revision([asdict(adapter.config), "direct", []])
+            v3._atomic(self.direct, value)
         self.fake.auth_requests = 0
         self.fake.requests.clear()
         return json.loads(self.direct.read_bytes())
@@ -243,7 +247,7 @@ class FirstPanelsTests(PanelFixture, unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
 
     def test_first_membership_with_house_enabled_flip_refuses_without_writing(self):
-        self.prepared()
+        self.prepared(legacy=True)
         before = self.snapshot()
         self.membership()
         self.row["house_enabled"] = True
@@ -257,7 +261,7 @@ class FirstPanelsTests(PanelFixture, unittest.TestCase):
         self.assertEqual(self.fake.auth_requests, 0)
 
     def test_first_membership_with_fallback_flip_refuses_without_writing(self):
-        self.prepared()
+        self.prepared(legacy=True)
         before = self.snapshot()
         self.membership()
         factory, row = self.factory()
@@ -271,6 +275,30 @@ class FirstPanelsTests(PanelFixture, unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.fake.requests, [])
         self.assertEqual(self.fake.auth_requests, 0)
+
+    def test_first_membership_adopts_exact_legacy_empty_membership_journal(self):
+        old = self.prepared(legacy=True)
+        self.membership()
+        factory, row = self.factory()
+        adapter = factory.build(row)
+        self.assertIsInstance(adapter, nl.NanoleafAdapter)
+        self.assertIsNone(adapter.quarantine_status())
+        self.assertEqual(adapter._recovery_events, old["events"])
+        self.assertEqual(json.loads(self.direct.read_bytes()), old)
+        self.close()
+        self.assertEqual(json.loads(self.direct.read_bytes()), dict(old, binding=adapter._recovery_binding()))
+
+    def test_first_membership_physical_binding_ignores_nonphysical_flags(self):
+        old = self.prepared()
+        self.membership()
+        self.row["house_enabled"] = True
+        factory, row = self.factory()
+        row = replace(row, public=replace(row.public, adapter=replace(row.public.adapter, fallback=True)))
+        adapter = factory.build(row)
+        self.assertIsInstance(adapter, nl.NanoleafAdapter)
+        self.assertIsNone(adapter.quarantine_status())
+        self.assertEqual(adapter._recovery_events, old["events"])
+        self.assertEqual(json.loads(self.direct.read_bytes()), old)
 
     def test_crash_after_manifest_write_adopts_old_journal_then_persists_new_binding(self):
         old = self.prepared()
@@ -340,7 +368,7 @@ class FirstPanelsTests(PanelFixture, unittest.TestCase):
                 self.assertIsNotNone(adapter.quarantine_status())
                 self.close()
 
-    def test_house_participation_change_keeps_manifest_but_quarantines_canvas_on_restart(self):
+    def test_house_participation_change_keeps_manifest_and_canvas_safety_state_on_restart(self):
         self.prepared()
         self.membership()
         factory, row = self.factory()
@@ -352,7 +380,11 @@ class FirstPanelsTests(PanelFixture, unittest.TestCase):
         factory, row = self.factory()
         adapter = factory.build(row)
         self.assertIsInstance(adapter, nl.NanoleafAdapter)
-        self.assertIsNotNone(adapter.quarantine_status())
+        self.assertIsNone(adapter.quarantine_status())
+        saved = json.loads(before[2])
+        self.assertEqual((adapter._ordinal, adapter._epoch_number, adapter._close_through), (7, 3, 7))
+        self.assertEqual((adapter._suspicions, adapter._last_suspicion), (2, saved["last_suspicion"]))
+        self.assertEqual(adapter._recovery_events, saved["events"])
         self.assertEqual((self.manifest.read_bytes(), self.authority.read_bytes(), self.direct.read_bytes()), before)
         self.assertEqual(self.fake.auth_requests, 0)
 
