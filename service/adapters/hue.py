@@ -525,6 +525,10 @@ class HueHTTPS:
                     or not re.fullmatch(r"[0-9a-fA-F]{32}", value["client_key"])):
                 return None
             return value["application_key"]
+        except AdapterError as error:
+            if error.word == "deadline-exceeded":
+                raise  # custody is busy, not evidence that authority is absent
+            return None
         except Exception:
             return None
 
@@ -642,7 +646,7 @@ class HueHTTPS:
                  send_deadline=None, closed_clock=system_clock, send_fence=lambda: True):
         connection, response, socket_guard, completed = None, None, None, False
         try:
-            key = application_key if application_key is not None else self._key()
+            key = None if path == "/api" else application_key if application_key is not None else self._key()
             if path != "/api" and key is None:
                 raise AdapterError("not-paired")  # local refusal, before send
             headers = {"Accept": "application/json"}
@@ -773,7 +777,7 @@ class HueHTTPS:
         except Exception:
             return False
 
-    def events(self, *, timeout=2, idle_timeout=60):
+    def events(self, *, timeout=2, idle_timeout=60, application_key=None):
         """Long-lived SSE connection with bounded headers and heartbeat idle time.
 
         A scheduler may reconnect under its own bounded schedule. No Last-Event-ID
@@ -781,7 +785,7 @@ class HueHTTPS:
         """
         connection, response, socket_guard, completed = None, None, None, False
         try:
-            key = self._key()
+            key = application_key if application_key is not None else self._key()
             if key is None:
                 raise ValueError()
             connection = self._connection(timeout)
@@ -1368,7 +1372,9 @@ class HueBridge:
     def _revoke_authority(self):
         with self._lock:
             self._paired = False
-            self._job = None
+            # A fresh button job replaces revoked authority. Background reads
+            # still using the old key must not cancel that independent attempt;
+            # poll_pairing owns its validation, failure and absolute deadline.
             self._cancel_all()
 
     def _slot(self, kind, deadline):
@@ -1755,7 +1761,22 @@ class HueBridge:
             raise AdapterError("bad-request")
         try:
             if self._event_reader is None:
-                self._event_reader = iter(self._transport.events(timeout=2))
+                options = {}
+                if isinstance(self._transport, HueHTTPS):
+                    # Serialize only the key read, never the long-lived SSE
+                    # socket. A busy durable save/lane is a reconnect retry,
+                    # not event loss or evidence of revoked authority.
+                    try:
+                        with self._lane(self.clock().mono + 2):
+                            key = self._transport._key()
+                    except AdapterError as error:
+                        if error.word in ("device-unreachable", "deadline-exceeded"):
+                            return
+                        raise
+                    if key is None:
+                        raise AdapterError("not-paired")
+                    options["application_key"] = key
+                self._event_reader = iter(self._transport.events(timeout=2, **options))
             for _ in range(limit):
                 event_id, envelope = next(self._event_reader)
                 self.ingest_event(event_id, envelope)
@@ -3548,8 +3569,14 @@ def build_runtime_adapter(row):
             try:
                 material = custody.load()
                 return _decode(material) if material is not None else None
-            except AdapterError:
-                return None  # a pending/failed save never supplies authority
+            except AdapterError as error:
+                if error.word == "device-unreachable":
+                    # Custody's non-blocking lock is occupied. Treat it like
+                    # a busy request lane: retry without invalidating guards.
+                    raise AdapterError("deadline-exceeded") from None
+                if error.word == "not-paired":
+                    return None  # absent/invalid authority, unlike a busy lock
+                raise
         transport = HueHTTPS(endpoint, bridge_id=options["bridge_id"], bridge_mac=options["bridge_mac"],
                              load_credentials=load_credentials)
         key = (options["bridge_id"], endpoint, path, directory)
