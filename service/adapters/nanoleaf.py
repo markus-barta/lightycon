@@ -43,7 +43,7 @@ from .base import (
     EffectCurrent, EffectRef, Effects,
     EffectsCache, Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_RAW_BYTES, Moment,
     PairingReply, PlaySettings, RouteObservation, Sample, Support, capabilities,
-    connection_truth, public_times, require_fits, revision, valid_text,
+    connection_truth, public_time, public_times, require_fits, revision, valid_text,
 )
 
 # Reviewed Nanoleaf admission allowance, inside the caller's original budget.
@@ -1279,7 +1279,7 @@ class NanoleafAdapter(Adapter):
         self.invalidate()
         self._credential = None
         self._obs = replace(self._obs, direct_paired=False, direct_health=None,
-                            checked_at=_rounded(self.clock().wall))
+                            checked_at=public_time(self.clock().wall))
         self._layout = self._effects = None
         self._selectors = {}
         self._spatial_safe = False
@@ -1665,7 +1665,7 @@ class NanoleafAdapter(Adapter):
                 if self._effects:
                     self._effects = self._current(self._effects, effect, now)
                 self._obs = replace(self._obs, direct_paired=True,
-                                    direct_health=now.mono, checked_at=_rounded(now.wall))
+                                    direct_health=now.mono, checked_at=public_time(now.wall))
                 self._attempted.update(health=now.mono, current=now.mono)
                 observed = self._observation_target(normalized, effect, samples)
                 self._reconciliation = ReconciliationSnapshot(
@@ -1815,7 +1815,7 @@ class NanoleafAdapter(Adapter):
                         if not isinstance(error, _DeferredRequest):
                             self.invalidate()
                             self._obs = replace(self._obs, direct_health=None)
-                        self._obs = replace(self._obs, checked_at=_rounded(self.clock().wall))
+                        self._obs = replace(self._obs, checked_at=public_time(self.clock().wall))
                     elif surface == 'current' and self._effects:
                         self._effects = replace(self._effects, failed=True)
         except Exception:
@@ -1824,7 +1824,7 @@ class NanoleafAdapter(Adapter):
     def _foreign_end(self):
         if self._run_brightness is not None:
             generation = self._generation
-            end = dict(at=_rounded(self.clock().wall), reason='foreign', look='none')
+            end = dict(at=public_time(self.clock().wall), reason='foreign', look='none')
             def finish():
                 try:
                     self._end_playback(generation, end)
@@ -1839,7 +1839,7 @@ class NanoleafAdapter(Adapter):
             self._foreign_end()
         self._state, self._state_observed = state[:2], now
         self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
-                            checked_at=_rounded(now.wall), supported=True)
+                            checked_at=public_time(now.wall), supported=True)
 
     def _commit_effect_ownership(self, effect):
         if (self._run_brightness is not None and self._run_effect is not None
@@ -1880,7 +1880,7 @@ class NanoleafAdapter(Adapter):
                                   deadline=deadline, current=current,
                                   started=lambda: self._attempted.update({surface: self.clock().mono}))
             now = self.clock()
-            now = Moment(_rounded(now.wall), now.mono)
+            now = Moment(public_time(now.wall), now.mono)
             if surface == "health":
                 state = self._validate_state(value)
                 with self._lock:
@@ -1931,7 +1931,7 @@ class NanoleafAdapter(Adapter):
                     return self._result('not-sent', error=error.word)
                 if isinstance(error, _DeferredRequest):
                     if surface == "health":
-                        self._obs = replace(self._obs, checked_at=_rounded(self.clock().wall))
+                        self._obs = replace(self._obs, checked_at=public_time(self.clock().wall))
                     elif surface == "layout" and self._layout:
                         self._layout = replace(self._layout, failed=True)
                     elif self._effects:
@@ -1939,7 +1939,7 @@ class NanoleafAdapter(Adapter):
                     return self._result('not-sent', error=error.word)
                 if surface == "health":
                     self.invalidate()
-                    self._obs = replace(self._obs, direct_health=None, checked_at=_rounded(self.clock().wall),
+                    self._obs = replace(self._obs, direct_health=None, checked_at=public_time(self.clock().wall),
                                         supported=False if error.word == "unsupported" else self._obs.supported)
                 elif error.word in ("size-limit", "bad-request"):
                     if surface == "layout":
@@ -2306,7 +2306,7 @@ class NanoleafAdapter(Adapter):
                     self._state = (state["on"]["value"], state["brightness"]["value"])
                     self._state_observed = now
                     self._obs = replace(self._obs, direct_paired=True, direct_health=now.mono,
-                                        checked_at=_rounded(now.wall))
+                                        checked_at=public_time(now.wall))
             self._job = None
         except _LocalSkip:
             # Retry a busy/backed-off lane only before minting authority;

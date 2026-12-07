@@ -31,7 +31,7 @@ import time
 from . import library as v2
 from .api_v3 import (MAX_REVISION, TIME_MAX, RECIPE_KEYS, favourites_valid,
                      identifier, integer, number, own_id, recipe_valid, scene_valid)
-from .adapters.base import AdapterError, EffectRef
+from .adapters.base import AdapterError, EffectRef, public_times
 from .layout_overlay import ControllerLayouts
 
 
@@ -595,7 +595,7 @@ class Library:
             clear = stop or bool(current.get("sent") and current["sent"].get("program") in unavailable)
             if stop:
                 if current.get("running"):
-                    last = dict(at=round(self.clock() if at is None else at, 4), reason="user", look="none")
+                    last = public_times(dict(at=self.clock() if at is None else at, reason="user", look="none"))
                 selected_replacement = replacement
                 if selected not in known and selected_replacement is None:
                     selected_replacement = next(iter(view["hidden_programs"]), None)

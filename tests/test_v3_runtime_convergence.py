@@ -13,6 +13,7 @@ from unittest.mock import patch
 from service import farbspiel, library_v3, v3_runtime as v3
 from service.adapters import hue, pendant
 from service.adapters.base import DispatchContext
+from service.adapters.memory import ManualClock
 from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake
 from test_adapter_pendant import Fixture, Receipt, profile
 from test_v3_runtime import Clock, Files, light
@@ -102,6 +103,10 @@ class RuntimeConvergence(unittest.TestCase):
         self.assertTrue(any(body["transition"] > .3 for _, body, _ in mqtt.clients[-1].calls))
 
     def test_no_profile_a10_http_start_waits_for_window_then_publishes_only_new_intent_once(self):
+        # Whole-second origins keep the exact 600 s boundary independent of
+        # host uptime and float precision changes as monotonic time advances.
+        # The real recovery file still needs an OS-based monotonic deadline.
+        self.clock = ManualClock(wall=1800000000, mono=int(time.monotonic()) + 1)
         runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
         self.assertEqual(self.post(runtime, "/api/start")[0], 200)
         receipt = Receipt(published=False)
@@ -111,7 +116,7 @@ class RuntimeConvergence(unittest.TestCase):
         receipt.hook = expire_once
         mqtt.clients[-1].script = [receipt]
         runtime.paint("pendant")
-        started = self.clock().mono
+        started = self.clock()
         self.assertIsNotNone(adapter.snapshot().quarantine)
         self.assertFalse(runtime.api.status()["running"])
         self.clock.advance(33)
@@ -119,11 +124,13 @@ class RuntimeConvergence(unittest.TestCase):
             self.assertIsNone(adapter.tick(context=DispatchContext(self.clock().mono + 3, lambda: True)).error)
         client = mqtt.clients[-1]
         self.assertEqual(client.calls, [])
-        self.clock.advance(599 - (self.clock().mono - started))
+        self.clock.advance(599 - (self.clock().mono - started.mono))
+        self.assertEqual((self.clock().wall - started.wall, self.clock().mono - started.mono), (599, 599))
         adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
         code, body = self.post(runtime, "/api/start")
         self.assertEqual((code, body["error"]), (503, "ambiguous-command"))
         self.clock.advance(1)
+        self.assertEqual((self.clock().wall - started.wall, self.clock().mono - started.mono), (600, 600))
         runtime.engine["pendant"] = dict(timer_look="default", colour=dict(ct=370),
                                          generation=runtime.api.generations["pendant"])
         runtime.paint("pendant")
@@ -179,18 +186,20 @@ class RuntimeConvergence(unittest.TestCase):
         self.assert_no_profile_foreign_stops_animation(dict(state="ON", color=dict(hue=270, saturation=70)))
 
     def assert_no_profile_foreign_stops_animation(self, command):
+        self.clock = ManualClock(wall=1800000000, mono=time.monotonic())
         runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
         self.assertEqual(self.post(runtime, "/api/start")[0], 200)
         client = mqtt.clients[-1]
         self.paint_no_profile_frames(runtime, adapter, client, 4)
         before = len(client.calls)
+        self.clock.wall = 1800000003.12345  # deterministic decimal tie at takeover
         client.message(adapter._binding.topics[0] + "/set", command)
         # The callback fences the adapter immediately; the controller merges
         # its queued summary without blocking the MQTT receipt thread.
         runtime.process_events()
         status = runtime.api.status()
         self.assertFalse(status["running"])
-        self.assertEqual(status["last_end"], dict(at=round(self.clock().wall, 4), reason="foreign", look="none"))
+        self.assertEqual(status["last_end"], dict(at=1800000003.1234, reason="foreign", look="none"))
         self.assertIsNone(status["now"]["sent"])
         runtime.paint("pendant")
         runtime.process_events()
@@ -228,17 +237,87 @@ class RuntimeConvergence(unittest.TestCase):
         self.assertIn(b"X-Lightycon-Library-Durable: true\r\n", raw)
 
     def test_fractional_foreign_and_shutdown_end_times_remain_durable(self):
-        runtime, adapter, mqtt = self.pendant_runtime()
-        self.clock.advance(.123456789)
-        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
-        runtime.paint("pendant")
-        mqtt.clients[-1].message(adapter._binding.topics[0] + "/set", b"OFF")
-        runtime.process_events()
-        public = runtime.api.status()["last_end"]
-        runtime.close()
-        snapshot = json.loads((self.files.state / "settings.json").read_text())
-        self.assertEqual(snapshot["last_end"], public)
-        self.assertFalse(runtime.library.failure_streak)
+        # Decimal halfway values can lie above or below the binary midpoint.
+        # Control wall time independently of the recovery file's OS deadline.
+        cases = ((1800704628.49265, 1800704628.4926),
+                 (1800704628.49255, 1800704628.4926),
+                 (1800000000.1234567, 1800000000.1235))
+        for reason in ("foreign", "shutdown"):
+            for wall, expected in cases:
+                with self.subTest(reason=reason, wall=wall):
+                    self.files = Files()
+                    self.addCleanup(self.files.close)
+                    self.assertFalse((self.files.state / "settings.json").exists())
+                    self.clock = ManualClock(wall=wall, mono=time.monotonic())
+                    runtime, adapter, mqtt = self.pendant_runtime()
+                    try:
+                        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                        runtime.paint("pendant")
+                        if reason == "foreign":
+                            mqtt.clients[-1].message(adapter._binding.topics[0] + "/set", b"OFF")
+                            runtime.process_events()
+                        else:
+                            runtime.close()
+                        public = runtime.api.status()["last_end"]
+                        self.assertEqual(public, dict(at=expected, reason=reason, look="none"))
+                        self.assertEqual(runtime.api.playbacks["pendant"]["last_end"]["at"], wall)
+                        runtime.close()
+                        snapshot = json.loads((self.files.state / "settings.json").read_text())
+                        self.assertEqual(snapshot["last_end"], public)
+                        self.assertFalse(runtime.library.failure_streak)
+                    finally:
+                        runtime.close()
+
+    def test_library_selection_stop_rounds_decimal_ties_in_status_and_snapshot(self):
+        for wall, expected in ((1800704628.49265, 1800704628.4926),
+                               (1800704628.49255, 1800704628.4926)):
+            with self.subTest(wall=wall):
+                self.files = Files()
+                self.addCleanup(self.files.close)
+                self.clock = ManualClock(wall=wall, mono=time.monotonic())
+                runtime, _, _ = self.pendant_runtime()
+                try:
+                    self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                    code, status = self.post(runtime, "/api/scenes/hide", id="rainbow", expect=0)
+                    self.assertEqual(code, 200, status)
+                    expected_end = dict(at=expected, reason="user", look="none")
+                    self.assertFalse(status["running"])
+                    self.assertEqual(status["last_end"], expected_end)
+                    self.assertEqual(runtime.api.status()["last_end"], expected_end)
+                    snapshot = json.loads((self.files.state / "settings.json").read_text())
+                    self.assertEqual(snapshot["last_end"], expected_end)
+                    self.assertFalse(runtime.library.failure_streak)
+                finally:
+                    runtime.close()
+
+    def test_house_and_member_publish_identical_started_at_at_decimal_ties(self):
+        for wall, expected in ((1800704628.49265, 1800704628.4926),
+                               (1800704628.49255, 1800704628.4926)):
+            with self.subTest(wall=wall):
+                self.files = Files()
+                self.addCleanup(self.files.close)
+                self.clock = ManualClock(wall=wall, mono=time.monotonic())
+                runtime, _, _ = self.pendant_runtime()
+                try:
+                    self.assertEqual(self.post(runtime, "/api/lights/participation",
+                                               light="pendant", enabled=True)[0], 200)
+                    code, reply = self.post(runtime, "/api/house/start", program="rainbow")
+                    self.assertEqual(code, 200, reply)
+                    self.assertTrue(reply["status"]["running"])
+                    self.assertEqual(reply["status"]["started_at"], expected)
+                    raw = memory_request(farbspiel, SimpleNamespace(v3_runtime=runtime),
+                                         "GET", "/api/house/status")
+                    house_status = json.loads(raw.split(b"\r\n\r\n", 1)[1])
+                    status = runtime.api.status()
+                    member = status["lights"][0]["playback"]
+                    self.assertTrue(member["running"])
+                    self.assertEqual(house_status["started_at"], expected)
+                    self.assertEqual(house_status["started_at"], member["started_at"])
+                    self.assertEqual(status["started_at"], expected)
+                    self.assertEqual(runtime.api.house.started_at, wall)
+                    self.assertEqual(runtime.api.playbacks["pendant"]["started_at"], wall)
+                finally:
+                    runtime.close()
 
     def test_due_timer_is_captured_before_library_repair_without_io_and_look_is_fenced(self):
         runtime, adapter, mqtt = self.pendant_runtime()

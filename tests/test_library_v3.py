@@ -81,6 +81,27 @@ class Base(unittest.TestCase):
 
 
 class StorageTests(Base):
+    def test_rebase_stop_uses_decimal_ties_for_explicit_and_clock_times(self):
+        for wall, expected in ((1800704628.49265, 1800704628.4926),
+                               (1800704628.49255, 1800704628.4926)):
+            for explicit in (False, True):
+                with self.subTest(wall=wall, explicit=explicit):
+                    self.library.clock = lambda: wall
+                    staged = deepcopy(self.library.state)
+                    staged["hidden_builtins"].append("rainbow")
+                    runtime = {lid: dict(settings=deepcopy(prefs["settings"]),
+                                         last_end=None, running=True, sent=None)
+                               for lid, prefs in self.library.runtime().items()
+                               if lid in ("pendant", "area")}
+                    state, effects = self.library._rebase(staged, runtime,
+                                                         at=wall if explicit else None)
+                    expected_end = dict(at=expected, reason="user", look="none")
+                    self.assertEqual(state["last_end"], expected_end)
+                    self.assertEqual(state["light_states"]["area"]["last_end"], expected_end)
+                    for effect in effects.values():
+                        self.assertTrue(effect["stop"])
+                        self.assertEqual(effect["last_end"], expected_end)
+
     def test_exact_snapshot_runtime_only_pending_and_all_preferences(self):
         self.assertEqual(list(self.directory.iterdir()), [])
         candidate = self.library.view()
