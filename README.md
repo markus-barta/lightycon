@@ -136,7 +136,7 @@ to work. The journal records a fixed value-free line such as
 `binding-mismatch` and `recovery-unreadable` identify retained binding and
 recovery refusals. `recovery-busy` identifies a held Hue recovery lock, and
 `recovery-write-failed` identifies a failed HA recovery migration write; these
-block control without marking valid content unreadable or freezing its store.
+conditions block control and are reported separately from unreadable content.
 These are journal log labels only. Public status uses the existing contract v3 states and
 reasons: an inert light is `unsupported`, and rejected recovery stays blocked
 under its adapter's existing quarantine rules.
@@ -152,8 +152,12 @@ Credential provisioning checks also remain startup requirements. In contrast,
 unsafe or inaccessible Hue recovery journals remain local quarantine failures;
 Sky state failures quarantine that light. Unreadable Sky pin content makes that
 light inert; unsafe or inaccessible pin storage retains its `needs-secret`
-state. Unrelated backup files and stray symlinks are ignored by the per-light
-custody preflight. Unknown or corrupt per-light content, including JSON nested
+state. For the pendant's configured recovery file, a symlink, hardlink,
+directory, FIFO, 0644 mode or wrong owner stops the service; corrupt content
+or EACCES quarantines the pendant. Unrelated backup files and stray symlinks
+are ignored by the per-light custody preflight. A stray non-0700 subdirectory
+or an unsafe `.pending-*` file in a light directory still stops the service,
+as before. Unknown or corrupt per-light content, including JSON nested
 more than 64 containers deep, is contained locally. A pendant binding mismatch
 makes the pendant inert and reports its `/api/status` state as `unsupported`.
 File and request limits remain enforced.

@@ -367,6 +367,66 @@ class PartialCorruption(unittest.TestCase):
         self.assertEqual(runtime.shutdown_errors, 0)
         self.assertEqual(self.hue_journal.read_bytes(), before)
 
+    def test_hue_shutdown_retries_a_transient_recovery_save_failure(self):
+        self.seed("hue")
+        runtime = self.runtime()
+        adapter = runtime.registry.get(self.lid).adapter
+        adapter._load_recovery()
+        journal = adapter.bridge._recovery
+        adapter._suspicion_k, adapter._last_suspicion_wall = 2, 1234.0
+        with patch.object(journal, "save", side_effect=OSError(28, "transient")):
+            with self.assertRaises(hue.AdapterError) as error:
+                adapter._save_recovery()
+        self.assertEqual(error.exception.word, "persistence-failed")
+        self.assertTrue(adapter._recovery_bad)
+        self.assertFalse(journal.rejected(adapter._recovery_key))
+        self.assertIsNotNone(adapter.snapshot().quarantine)
+        before = json.loads(self.hue_journal.read_bytes())
+        self.assertEqual(before["backoff"]["k"], 0)
+        self.assertFalse(before["quarantined"])
+
+        runtime.close()
+        self.assertEqual(runtime.shutdown_errors, 0)
+        saved = json.loads(self.hue_journal.read_bytes())
+        self.assertEqual(saved["backoff"], dict(k=2, last_suspicion=1234.0))
+        self.assertTrue(saved["quarantined"])
+        replacement = self.runtime().registry.get(self.lid).adapter
+        replacement._load_recovery()
+        self.assertEqual(replacement._suspicion_k, 2)
+        self.assertIsNotNone(replacement.snapshot().quarantine)
+
+    def test_hue_busy_key_cannot_save_after_the_other_owner_exits(self):
+        self.seed("hue")
+        record = json.loads(self.hue_journal.read_bytes())
+        record.update(quarantined=True, epoch=3, backoff=dict(k=4, last_suspicion=1000.0))
+        self.write(self.hue_journal, record)
+        before = self.hue_journal.read_bytes()
+        fd = os.open(self.hue_journal.with_suffix(".lock"), os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        runtime = self.runtime()
+        adapter = runtime.registry.get(self.lid).adapter
+        journal, key = adapter.bridge._recovery, adapter._recovery_key
+        with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
+            adapter._load_recovery()
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         [f"v3-private-state-refused light={self.lid} reason=recovery-busy"])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+        with self.assertNoLogs("service.adapters.hue", level="WARNING"):
+            with self.assertRaises((BlockingIOError, ValueError)):
+                journal.save(key, dict(record, epoch=1, backoff=dict(k=0, last_suspicion=None)))
+            with self.assertRaises(hue.AdapterError) as error:
+                adapter._save_recovery()
+        self.assertEqual(error.exception.word, "persistence-failed")
+        self.assertFalse(journal.rejected(key))
+        self.assertIsNotNone(adapter.snapshot().quarantine)
+        self.assertEqual(self.hue_journal.read_bytes(), before)
+        runtime.close()
+        self.assertEqual(runtime.shutdown_errors, 0)
+        self.assertEqual(self.hue_journal.read_bytes(), before)
+        self.assertFalse(self.hue_journal.with_suffix(".pending").exists())
+
     def test_hue_fifo_swap_is_nonblocking_and_local(self):
         self.seed("hue")
         runtime = self.runtime()  # Swap after the runtime's custody preflight.

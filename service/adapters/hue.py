@@ -355,6 +355,7 @@ class HueRecoveryJournal:
         self._locks = {}
         self._mutex = threading.Lock()
         self._rejected = set()
+        self._blocked = set()
 
     def reject(self, key, light):
         with self._mutex:
@@ -418,7 +419,14 @@ class HueRecoveryJournal:
 
     def load(self, key, *, outputs=()):
         with self._directory() as directory:
-            self._claim(key, directory, outputs)
+            try:
+                self._claim(key, directory, outputs)
+            except BlockingIOError:
+                # Another owner prevented reading its evidence. Releasing that
+                # owner's lock alone cannot admit this process's empty ledger.
+                with self._mutex:
+                    self._blocked.add(key)
+                raise
             if outputs:
                 names = [name for name in os.listdir(directory) if re.fullmatch(r"[a-f0-9]{64}\.json", name)]
                 if len(names) > 1024:
@@ -440,12 +448,15 @@ class HueRecoveryJournal:
             else:
                 raise ValueError()  # a torn replacement is untrusted recovery state
             try:
-                return self._read_record(directory, key + ".json")
+                record = self._read_record(directory, key + ".json")
             except FileNotFoundError:
-                return None
+                record = None
+            with self._mutex:
+                self._blocked.discard(key)  # only a successful read admits saves
+            return record
 
     def save(self, key, record):
-        if key in self._rejected:
+        if key in self._rejected or key in self._blocked:
             raise ValueError()
         raw = canonical_bytes(record)
         if len(raw) > MAX_RAW_BYTES or not re.fullmatch(r"[a-f0-9]{64}", key):
@@ -1233,10 +1244,12 @@ class HueBridge:
                 raise AdapterError("deadline-exceeded")
             self._cancel_all()
             for adapter in self._adapters:
+                adapter._load_recovery()
                 rejected = getattr(self._recovery, "rejected", None)
-                if adapter._recovery_bad or callable(rejected) and rejected(adapter._recovery_key):
-                    # No output was admitted after a recovery refusal, including
-                    # busy storage. Release resources without saving a ledger.
+                if (adapter._recovery_busy or adapter._recovery_unreadable
+                        or callable(rejected) and rejected(adapter._recovery_key)):
+                    # Preserve unread evidence, but keep the last save retry for
+                    # an admitted ledger after a transient write failure.
                     continue
                 adapter._save_recovery()
             if self._event_reader is not None:
@@ -1978,6 +1991,8 @@ class HueAdapter(Adapter):
         self._saved_recovery = None
         self._saved_journal = None
         self._recovery_bad = False
+        self._recovery_busy = False
+        self._recovery_unreadable = False
         self._suspicion_k = 0
         self._last_suspicion_wall = self._last_suspicion_mono = None
         self._backoff_started = None
@@ -2094,12 +2109,14 @@ class HueAdapter(Adapter):
             except BlockingIOError:
                 logging.getLogger(__name__).warning(
                     "v3-private-state-refused light=%s reason=recovery-busy", self.config.light)
+                self._recovery_busy = True
                 self._recovery_bad = True
                 self._restore_quarantine()
             except Exception:
                 reject = getattr(self.bridge._recovery, "reject", None)
                 if callable(reject):
                     reject(self._recovery_key, self.config.light)
+                self._recovery_unreadable = True
                 self._recovery_bad = True
                 self._restore_quarantine()
             finally:
