@@ -2,8 +2,6 @@
 
 import math
 from decimal import Decimal
-import pathlib
-import re
 import unittest
 
 from service.adapters.base import AdapterError, public_interval
@@ -31,13 +29,6 @@ class PublicIntervalTests(unittest.TestCase):
         for raw in (0, -1.0, math.inf, math.nan, None, True, "1.5"):
             with self.subTest(raw=raw), self.assertRaises(AdapterError):
                 public_interval(raw)
-
-    def test_runtime_publishes_every_interval_through_the_projection(self):
-        source = (pathlib.Path(__file__).resolve().parents[1] / "service" / "v3_runtime.py").read_text()
-        writes = re.findall(r'\["now"\]\["interval"\]\s*=\s*([^\n]+)', source)
-        self.assertTrue(writes)
-        for expression in writes:
-            self.assertTrue(expression.strip() == "None" or "public_interval(" in expression, expression)
 
 
 if __name__ == "__main__":

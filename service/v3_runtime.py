@@ -1922,7 +1922,9 @@ class Runtime:
             if "ct" in value:
                 value = dict(ct=round(value["ct"]))
             else:
-                value = dict(hue=round(value["hue"], 1) % 360, sat=round(value["sat"], 4))
+                # Modulo can reintroduce binary tails (411.4 % 360). Keep the
+                # published sample at the contract's one-decimal precision.
+                value = dict(hue=round(round(value["hue"], 1) % 360, 1), sat=round(value["sat"], 4))
             samples.append(Sample(point["id"], value))
         return ColourFrame(phase, self.api.play_settings(lid), tuple(samples),
                            layout.revision if route == "direct" else None)
