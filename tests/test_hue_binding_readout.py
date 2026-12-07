@@ -263,6 +263,112 @@ class BridgeOnlyTests(HueFixture, unittest.TestCase):
             self.assertNotIn(value, diagnostic)
 
 
+class BridgeOnlySchedulerTests(HueFixture, unittest.TestCase):
+    def drive(self, runtime, *, seconds=361):
+        # Exercise the real surface choice, dispatch, deadlines and diagnostics;
+        # only transport and time are fake. No scheduler methods are replaced.
+        with patch.object(v3.LOGGER, "warning") as warning:
+            for _ in range(seconds):
+                runtime.scheduler.work("area")
+                self.clock.advance(1)
+        surfaces = {surface for lid, surface in runtime.scheduler.last_attempt if lid == "area"}
+        return surfaces, [call.args[0] for call in warning.call_args_list]
+
+    def test_unpaired_bridge_only_is_silent_for_several_minutes(self):
+        runtime = self.runtime()
+        adapter = runtime.registry.get("area").adapter
+        job = runtime.hue_jobs[adapter.config.credential_owner]
+        with patch.object(adapter.bridge, "poll_pairing", wraps=adapter.bridge.poll_pairing) as pairing, \
+                patch.object(adapter, "refresh", wraps=adapter.refresh) as refresh, \
+                patch.object(job, "guard", wraps=job.guard) as guard:
+            surfaces, logs = self.drive(runtime)
+        self.assertEqual(surfaces, {"pairing"})
+        self.assertEqual(pairing.call_count, 181)
+        refresh.assert_not_called()
+        guard.assert_not_called()
+        self.assertEqual(logs, [])
+        self.assertEqual(runtime.scheduler.errors, 0)
+        self.assertEqual(self.requests, [])
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.frames, [])
+
+    def test_invalid_stored_authority_stays_silent_and_pairing_only(self):
+        runtime = self.runtime()
+        authority = runtime.registry.get("area").adapter.bridge._store.destination
+        for material, mode in ((b"{}", 0o600),
+                               (json.dumps(dict(application_key=self.model._synthetic_app,
+                                                client_key=self.model._synthetic_client)).encode(), 0o644)):
+            with self.subTest(mode=mode):
+                authority.write_bytes(material)
+                authority.chmod(mode)
+                surfaces, logs = self.drive(runtime)
+                self.assertEqual(surfaces, {"pairing"})
+                self.assertEqual(logs, [])
+                self.assertEqual(runtime.scheduler.errors, 0)
+                self.assertEqual(self.requests, [])
+
+    def test_scheduler_pairing_transitions_to_health_only_and_survives_restart(self):
+        runtime = self.runtime()
+        adapter = runtime.registry.get("area").adapter
+        self.assertEqual(self.post(runtime, "/api/pairing/start")[0], 202)
+        self.model.button = True
+        surfaces, logs = self.drive(runtime, seconds=1)
+        self.assertEqual(surfaces, {"pairing"})
+        self.assertEqual(logs, [])
+        self.assertTrue(adapter.pairing_status())
+        self.assertTrue(adapter.bridge._store.destination.exists())
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                if restarted:
+                    runtime.close()
+                    runtime = self.runtime()
+                    adapter = runtime.registry.get("area").adapter
+                    self.assertFalse(adapter.pairing_status())  # no network validation at construction
+                runtime.scheduler.last_attempt.clear()
+                self.requests.clear()
+                surfaces, logs = self.drive(runtime)
+                self.assertEqual(surfaces, {"health"})
+                self.assertEqual(logs, [])
+                self.assertEqual(runtime.scheduler.errors, 0)
+                self.assertTrue(adapter.pairing_status())
+                self.assertTrue(self.requests)
+                self.assertEqual(set(self.requests), {("GET", "/clip/v2/resource/entertainment_configuration")})
+                self.assertEqual(self.model.commands, [])
+                self.assertEqual(self.model.frames, [])
+                self.assertEqual(adapter.bridge._leases, {})
+
+    def test_expected_bridge_health_failures_are_refused_with_the_correct_word(self):
+        runtime = self.runtime()
+        self.pair(runtime)
+        for failure, word in (("offline", "device-unreachable"), ("unauthorized", "not-paired")):
+            with self.subTest(failure=failure):
+                self.model.offline = self.model.unauthorized = False
+                setattr(self.model, failure, True)
+                runtime.scheduler.log_after.clear()
+                surfaces, logs = self.drive(runtime)
+                self.assertEqual(surfaces, {"health"})
+                self.assertGreater(len(logs), 1)
+                self.assertEqual(set(logs), {
+                    f"v3-scheduler-refused light=area surface=health error={word}"})
+                self.assertEqual(runtime.scheduler.errors, 0)
+
+    def test_bound_area_keeps_its_exact_surface_set_before_and_after_pairing(self):
+        self.row["options"]["binding"] = json.loads(json.dumps(asdict(self.model.binding)))
+        runtime = self.runtime()
+        adapter = runtime.registry.get("area").adapter
+        self.assertIs(type(adapter), hue.HueAdapter)
+        expected = {"health", "current", "layout", "effect-list", "hue-guard", "pairing"}
+        for paired in (False, True):
+            with self.subTest(paired=paired):
+                if paired:
+                    self.pair(runtime)
+                    runtime.scheduler.last_attempt.clear()
+                surfaces, _ = self.drive(runtime)
+                self.assertEqual(surfaces, expected)
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.frames, [])
+
+
 class ReadoutTests(HueFixture, unittest.TestCase):
     def prepared(self):
         from service import hue_binding_readout as readout

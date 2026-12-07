@@ -1307,6 +1307,11 @@ class Scheduler:
         self.cursor = 0
         self.ids = tuple(entry.config.adapter.light for entry in runtime.registry
                          if type(entry.adapter) is not InertAdapter)
+        self.hue_bridge_only = set()
+        if getattr(runtime, "hue_lights", ()):
+            self.hue_bridge_only = {row.public.adapter.light for row in runtime.config.lights
+                                    if row.public.adapter.light in runtime.hue_lights
+                                    and "binding" not in row.options}
         self.stop_event, self.thread = threading.Event(), None
         self.errors = 0
         self.log_after = {}
@@ -1347,19 +1352,25 @@ class Scheduler:
         if managed:
             return "tick" if now >= max(self.due.get((lid, "tick"), 0),
                                        self.retry_after.get((lid, "tick"), 0)) else None
-        quarantine = adapter.snapshot().quarantine
-        candidates = (["reconcile"] if quarantine else []) + ["health", "current", "layout", "effect-list"]
-        if callable(getattr(adapter, "tick", None)):
-            candidates.insert(0, "tick")
-        if callable(getattr(adapter, "refresh_guard", None)):
-            candidates.insert(0, "guard")
-        if callable(getattr(adapter, "poll_events", None)):
-            candidates.append("events")
-        if lid in getattr(self.runtime, "hue_lights", ()):
-            candidates.append("pairing")
-            job = self.runtime.hue_jobs[adapter.config.credential_owner]
-            if now >= job.guard_due:
-                candidates.insert(0, "hue-guard")
+        if lid in self.hue_bridge_only:
+            # No output membership means no guard, current or static reads.
+            # Validate stored authority rather than the in-memory paired flag:
+            # it starts false after restart, even with a durable paired key.
+            candidates = ["health"] if adapter.bridge._transport._key() is not None else ["pairing"]
+        else:
+            quarantine = adapter.snapshot().quarantine
+            candidates = (["reconcile"] if quarantine else []) + ["health", "current", "layout", "effect-list"]
+            if callable(getattr(adapter, "tick", None)):
+                candidates.insert(0, "tick")
+            if callable(getattr(adapter, "refresh_guard", None)):
+                candidates.insert(0, "guard")
+            if callable(getattr(adapter, "poll_events", None)):
+                candidates.append("events")
+            if lid in getattr(self.runtime, "hue_lights", ()):
+                candidates.append("pairing")
+                job = self.runtime.hue_jobs[adapter.config.credential_owner]
+                if now >= job.guard_due:
+                    candidates.insert(0, "hue-guard")
         eligible = []
         for surface in candidates:
             floor = 5 if surface in ("health", "current", "reconcile") else 0

@@ -360,8 +360,12 @@ validated durable pairing it reports `paired:true`, `direct_paired:true`,
 `state:unsupported`, `connection.blocked:unsupported`. All output capabilities
 stay false, layout/effects are `unsupported/not-supported`, and no output is
 enrolled. Start and default/off looks are refused; unrelated bound lights keep
-working. These are existing contract v3 §2 words, with no wire changes. Bridge
-health can be refreshed, but reachability never authorizes output without review.
+working. These are existing contract v3 §2 words, with no wire changes. Until
+stored authority validates, the scheduler runs only pairing polls and this row
+logs nothing. After pairing, only bridge health runs with the validated key;
+expected health failures log `v3-scheduler-refused` with the error word, never
+`v3-scheduler-error`. Current, layout, effect-list and hue-guard stay unscheduled.
+Reachability never authorizes output without review.
 
 1. Deploy that private bridge-only row through the deployment's normal review
    path. Request `/api/pairing/start` for its public light ID, then press the
@@ -369,11 +373,12 @@ health can be refreshed, but reachability never authorizes output without review
    requests retain the first request's 30-second window. Polling, authenticated
    validation and durable key custody are the same as for a bound area. Wait
    for `paired:true`; the key remains service-owned and is never operator output.
-2. Stop the v3 service. As its service identity, with access to the same private
-   config and state directory, run the read-only tool below. Use an existing
-   service-owned `0700` output directory and a new filename. The tool takes the
-   runtime lock and refuses a running service. `--state-directory` can be omitted
-   when the service's `STATE_DIRECTORY` is already set.
+2. Run `hue-binding-readout` only with the v3 service unit stopped: the shared
+   runtime lock refuses otherwise. As its service identity, with access to the
+   same private config and state directory, run the read-only tool below. Use an
+   existing service-owned `0700` output directory and a new filename.
+   `--state-directory` can be omitted when the service's `STATE_DIRECTORY` is
+   already set.
 
    ```sh
    sudo -u lightycon -- python3 scripts/hue-binding-readout.py \
