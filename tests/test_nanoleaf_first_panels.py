@@ -242,6 +242,36 @@ class FirstPanelsTests(PanelFixture, unittest.TestCase):
             factory.directory(row)
         self.assertEqual(self.snapshot(), before)
 
+    def test_first_membership_with_house_enabled_flip_refuses_without_writing(self):
+        self.prepared()
+        before = self.snapshot()
+        self.membership()
+        self.row["house_enabled"] = True
+        factory, row = self.factory()
+        with self.assertRaises(v3.BindingMismatch):
+            factory.directory(row)
+        self.assertIs(type(factory.build(row)), v3.InertAdapter)
+        self.close()
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.requests, [])
+        self.assertEqual(self.fake.auth_requests, 0)
+
+    def test_first_membership_with_fallback_flip_refuses_without_writing(self):
+        self.prepared()
+        before = self.snapshot()
+        self.membership()
+        factory, row = self.factory()
+        # Fallback is an AdapterConfig flag, not a runtime JSON field.
+        row = replace(row, public=replace(row.public,
+            adapter=replace(row.public.adapter, fallback=True)))
+        with self.assertRaises(v3.BindingMismatch):
+            factory.directory(row)
+        self.assertIs(type(factory.build(row)), v3.InertAdapter)
+        self.close()
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.requests, [])
+        self.assertEqual(self.fake.auth_requests, 0)
+
     def test_crash_after_manifest_write_adopts_old_journal_then_persists_new_binding(self):
         old = self.prepared()
         self.membership()

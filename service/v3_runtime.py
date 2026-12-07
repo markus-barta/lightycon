@@ -1143,6 +1143,11 @@ class AdapterFactory:
                 return False
             if not self._idle_recovery(row, name.split("/")[0], value):
                 return False
+            # Match the owning adapter's adoption check before committing the
+            # manifest; an idle journal for another config cannot be adopted.
+            if (name == "direct/recovery" and value is not None
+                    and value["binding"] != revision([asdict(row.public.adapter), "direct", []])):
+                return False
         return True
 
     def directory(self, row):

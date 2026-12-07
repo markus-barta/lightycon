@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -156,6 +157,26 @@ class RouteCheckTests(unittest.TestCase):
             output, code = self.run_check(f)
             self.assertEqual((output["verdict"], code, output["route"]), ("passed", 0, "ha"), output)
             self.assertEqual(len(f[3].calls), 2)
+
+    def test_first_panels_transition_refused_without_manifest_write(self):
+        with self.fixture() as f:
+            files, row, clock, core, server, args, transport = f
+            runtime = SimpleNamespace(config=files.config(), clock=clock)
+            check.v3.AdapterFactory(runtime).directory(runtime.config.lights[1])
+            directory = files.state / "lights/probe"
+            before = {str(p.relative_to(directory)): p.read_bytes()
+                      for p in directory.rglob("*") if p.is_file()}
+            row["options"] = dict(panels=[11, 12])
+            with patch.object(check.v3, "AdapterFactory", wraps=check.v3.AdapterFactory) as factory:
+                output, code = self.run_check(f)
+            factory.assert_called_once()
+            self.assertEqual(factory.call_args.kwargs, dict(accept_first_panels=False))
+            self.assertEqual((output["verdict"], code), ("refused", 2), output)
+            after = {str(p.relative_to(directory)): p.read_bytes()
+                     for p in directory.rglob("*") if p.is_file()}
+            self.assertEqual(after, before)
+            self.assertEqual(core.calls, [])
+            self.assertEqual(core.reads, [])
 
     def test_hue_requires_verified_non_streaming_guard(self):
         for streaming in (None, True, False):

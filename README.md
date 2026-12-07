@@ -338,10 +338,13 @@ own recovery journal still fingerprints `house_enabled`: changing it currently
 quarantines that adapter on restart and requires separate review.
 The first explicit Nanoleaf `panels` membership may replace the empty membership
 when every other fingerprint field is identical, the manifest has no legacy
-binding and every listed direct/HA ledger is null or idle. Runtime startup
-atomically updates only `binding.json`, retaining the journal manifest and paired
-authority. The adapter adopts its idle empty-membership journal, preserving
-counters, suspicions and events; its next persist records the new binding.
+binding and every listed direct/HA ledger is null or idle. Any existing direct
+recovery journal must also match the exact empty-membership adapter binding,
+including house participation and fallback. The first-panels deploy must change
+only `options.panels`. Runtime startup atomically updates only `binding.json`,
+retaining the journal manifest and paired authority. The adapter adopts its idle
+empty-membership journal, preserving counters, suspicions and events; its next
+persist records the new binding.
 Operator tools refuse this transition. Later membership changes, removal,
 additional fingerprint changes and non-idle recovery still refuse.
 Changing the initial route
@@ -519,13 +522,15 @@ or approve membership. Output custody, exclusive atomic publication, fsync,
 no-replace race protection and private pending-file handling are the same as
 the Hue binding readout above. Never publish or commit the candidate file.
 
-Privately review the emitting membership, then add it as `options.panels` in
-the deployed config, leaving `verified_canvas` and `orientation_confirmed`
-false. Start the runtime once to accept this first membership with idle ledgers
-on both routes, preserving the paired token and recovery history. Stop it again
-before the orientation check below. Tools never accept first membership on the
-runtime's behalf: a candidate that adds panels before runtime acceptance refuses
-without rewriting `binding.json`. Changed/removed memberships and non-idle
+Privately review the emitting membership, then change only `options.panels` in
+the deployed config for the first-panels deploy. Keep every other setting
+unchanged, including house participation and fallback; leave `verified_canvas`
+and `orientation_confirmed` false. Start the runtime once to accept this first
+membership with idle ledgers on both routes, preserving the paired token and
+recovery history. Stop it again before the orientation check below. Tools never
+accept first membership on the runtime's behalf: a candidate that adds panels
+before runtime acceptance refuses without rewriting `binding.json`.
+Changed/removed memberships and non-idle
 ledgers require the reviewed genuine-rebind procedure above, never a ledger
 deletion or an automatic re-pair.
 
