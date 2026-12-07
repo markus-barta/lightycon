@@ -13,6 +13,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import threading
@@ -131,12 +132,32 @@ def identify_recovery(state, rows):
 
 
 def require_row_recovered(row):
-    """Inspect a bound row's own journal without creating locks or saving it."""
+    """Inspect current and regrouped recovery without locks or saves."""
     binding = v3._hue_binding(row.options["binding"])
     key = hue.revision(sorted(e.light for e in binding.elements))
+    outputs = {hue.revision(e.light) for e in binding.elements}
     journal = hue.HueRecoveryJournal(row.options["recovery_directory"])
     try:
         with journal._directory() as directory:
+            names = [name for name in os.listdir(directory)
+                if re.fullmatch(r"[a-f0-9]{64}\.(?:json|pending)", name)]
+            if len(names) > 1024:
+                raise ValueError()
+            for name in names:
+                # A torn replacement cannot safely establish its output set.
+                if name.endswith(".pending"):
+                    raise ValueError()
+                if name == key + ".json":
+                    continue
+                old = journal._read_record(directory, name)
+                if not isinstance(old, dict) or not isinstance(old.get("outputs"), list):
+                    raise ValueError()
+                # Match HueRecoveryJournal.load: regrouping cannot erase work
+                # on shared physical outputs, including monitors and backoff.
+                if (outputs.intersection(old["outputs"])
+                        and (old.get("pending") or old.get("quarantined") or old.get("monitors")
+                             or old.get("backoff", {}).get("k"))):
+                    raise ValueError()
             try:
                 os.stat(key + ".pending", dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
