@@ -664,11 +664,15 @@ remain open. CI runs the complete gate with each reviewed dependency,
 `paho-mqtt==2.1.0` and `paho-mqtt==2.2.0`, without PySocks. Install either version
 to run the real-Paho queue, production-import and loopback-broker suites;
 without Paho those suites report skips. Other versions and proxy-capable
-installations refuse the direct pendant with status `unsupported` and one
-value-free `pendant.unsupported-mqtt-library` warning per adapter start.
+installations refuse the direct pendant with one value-free
+`pendant.unsupported-mqtt-library` warning per adapter start. Status follows
+the contract's ordered table: `unpaired` / `not-paired` before broker authority
+is validated, `unsupported` / `unsupported` if authority is already valid;
+higher-priority guards still take precedence.
 Missing, custody-refused or invalid pendant credentials emit one value-free
-`pendant.not-paired check=missing|custody|parse` warning per adapter start.
-Polling retries do not repeat it, and privately repaired credentials can retry.
+`pendant.not-paired check=missing|custody|parse` warning per failure episode.
+Polling retries do not repeat it; a successful credential parse re-arms it for
+later failures, even if the subsequent connection attempt fails.
 Status uses the existing `unpaired` state and `connection.blocked=not-paired`;
 the MQTT field remains `disconnected` until the broker validates the connection.
 

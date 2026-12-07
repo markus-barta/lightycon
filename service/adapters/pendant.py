@@ -440,16 +440,7 @@ class PendantAdapter:
 
     def truth(self, *, at=None):
         with self._lock:
-            return self._dependency_truth(self.observe(), at or self.clock())
-
-    def _dependency_truth(self, obs, at):
-        truth = connection_truth(self.config, obs, at)
-        # A local library refusal happens before broker validation. Expose it
-        # without inventing pairing authority; preserve higher-priority guards.
-        if self._mqtt_unsupported and truth.connection["blocked"] == "not-paired":
-            return replace(truth, state="unsupported", reachable=False,
-                           connection=dict(truth.connection, blocked="unsupported"))
-        return truth
+            return connection_truth(self.config, self.observe(), at or self.clock())
 
     def owner_intent_truth(self, *, at=None):
         """Pure A10 admission only. The full-state dispatch performs clearance."""
@@ -458,7 +449,7 @@ class PendantAdapter:
             obs = self.observe()
             if self._no_profile_recoverable(at):
                 obs = replace(obs, ambiguous=False)
-            return self._dependency_truth(obs, at)
+            return connection_truth(self.config, obs, at)
 
     def capabilities(self, *, at=None):
         return capabilities(self.config, self.truth(at=at), Support(), False, False)
@@ -1048,12 +1039,14 @@ class PendantAdapter:
                                     checked_at=self.clock().wall)
                 warn = not self._credential_warning
                 self._credential_warning = True
-            # One fixed warning per adapter start, while still allowing a
-            # privately repaired credential to validate on a later retry.
+            # One fixed warning per failure episode; retries stay quiet until
+            # a privately repaired credential parses successfully.
             if warn:
                 logging.getLogger(__name__).warning("pendant.not-paired check=%s", check)
             # Outside the handlers: no private exception remains chained.
             raise AdapterError("not-paired") from None
+        with self._lock:
+            self._credential_warning = False
         try:
             mqtt = self._mqtt_module
             if mqtt is None:

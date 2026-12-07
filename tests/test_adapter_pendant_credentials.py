@@ -139,6 +139,26 @@ class PendantCredentialTests(unittest.TestCase):
         self.assertEqual(f.adapter.truth().state, "ready")
         self.assertIsNone(f.adapter.truth().connection["blocked"])
 
+    def test_credential_warning_rearms_after_successful_parse_before_client_creation(self):
+        f = Fixture(self)
+        for _ in range(2):
+            f.authority.chmod(0o644)
+            self.refusal(f, "custody")
+            # A different refusal within the same failure episode stays quiet.
+            f.authority.chmod(0o600)
+            with patch.object(farbspiel, "credentials", side_effect=ValueError()), \
+                    self.assertNoLogs("service.adapters.pendant", level="WARNING"):
+                for _ in range(3):
+                    self.assertEqual(f.call("refresh", "health").error, "not-paired")
+            # Successful parsing re-arms the warning even if the next step
+            # fails, so this does not depend on a successful broker connection.
+            with patch.object(f.mqtt, "Client", side_effect=OSError()), \
+                    self.assertNoLogs("service.adapters.pendant", level="WARNING"):
+                self.assertEqual(f.call("refresh", "health").error, "device-unreachable")
+            self.assertEqual(f.mqtt.clients, [])
+        f.authority.chmod(0o644)
+        self.refusal(f, "custody")
+
     def test_refused_restart_clears_previous_pairing_authority(self):
         f = Fixture(self).ready()
         self.assertTrue(f.adapter.truth().paired)
