@@ -814,5 +814,60 @@ class HueR4Regressions(ErrorAssertions, unittest.TestCase):
         self.assertIsNone(self.adapter.read_frame()["frame"])
 
 
+class HueShutdownTests(unittest.TestCase):
+    def test_failed_middle_save_does_not_skip_later_saves_or_any_locks(self):
+        self.check_shutdown_failures({1})
+
+    def test_shutdown_counts_each_failed_save_without_values(self):
+        self.check_shutdown_failures({0, 1})
+
+    def check_shutdown_failures(self, failures):
+        with tempfile.TemporaryDirectory(prefix="hue-shutdown-test-") as directory, \
+                patch("socket.socket", side_effect=AssertionError("fakes only")):
+            os.chmod(directory, 0o700)
+            journal, model = HueRecoveryJournal(directory), HueBridgeFake()
+            bridge = HueBridge(model, clock=model.clock, wait=model.clock.advance, recovery=journal)
+            notified, adapters = [], []
+            for index, element in enumerate(model.binding.elements):
+                binding = replace(model.binding, area=resource_id(10 + index), elements=(replace(element, id=0),))
+                adapter = HueAdapter(AdapterConfig("area-" + str(index), "hue"), bridge=bridge, binding=binding,
+                    on_cancel=lambda outcome, index=index: notified.append(index))
+                adapter._load_recovery()
+                adapter._save_recovery()
+                adapter._suspicion_k, adapter._last_suspicion_wall = index + 1, 1234.0
+                adapters.append(adapter)
+            keys = [a._recovery_key for a in adapters]
+            before = [(Path(directory) / (key + ".json")).read_bytes() for key in keys]
+            save, attempted = journal.save, []
+            def fail_selected(key, record):
+                index = keys.index(key)
+                attempted.append(index)
+                if index in failures:
+                    raise OSError("private exception must never be logged")
+                return save(key, record)
+            with patch.object(journal, "save", side_effect=fail_selected), \
+                    self.assertLogs("service.adapters.hue", level="WARNING") as logs:
+                with self.assertRaises(AdapterError) as error:
+                    bridge.close()
+            self.assertEqual(error.exception.word, "persistence-failed")
+            self.assertEqual(attempted, [0, 1, 2])
+            self.assertEqual(bridge.shutdown_errors, len(failures))
+            self.assertEqual([r.getMessage() for r in logs.records],
+                             ["hue-shutdown-errors count=" + str(len(failures))])
+            self.assertTrue(bridge._closed)
+            self.assertEqual(notified, [0, 1, 2])
+            self.assertEqual(journal._locks, {})
+            # Reacquire every record and physical-output lock in this process.
+            replacement = HueRecoveryJournal(directory)
+            for index, adapter in enumerate(adapters):
+                record = replacement.load(keys[index], outputs=adapter._output_keys)
+                replacement.close(keys[index])
+                if index in failures:
+                    self.assertEqual((Path(directory) / (keys[index] + ".json")).read_bytes(), before[index])
+                else:
+                    self.assertEqual(record["backoff"]["k"], index + 1)
+            bridge.close()  # retirement remains idempotent after a reported error
+
+
 if __name__ == "__main__":
     unittest.main()
