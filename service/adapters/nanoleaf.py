@@ -871,6 +871,8 @@ class NanoleafAdapter(Adapter):
             keys = {'version', 'binding', 'ordinal', 'epoch_number', 'clearance', 'epoch', 'work', 'monitor'}
             if value['version'] == 2:
                 keys |= {'process', 'closed_through', 'suspicions', 'last_suspicion', 'events'}
+            else:
+                keys.add('disabled')
             if value.keys() - keys:
                 raise ValueError()
             self._ordinal = max(self._ordinal, value['ordinal'])
@@ -988,9 +990,9 @@ class NanoleafAdapter(Adapter):
     def _persist(self):
         if self._recovery_store is None:
             raise AdapterError('unsupported')
-        if self._recovery_unreadable:
-            raise AdapterError('ambiguous-command')
         try:
+            if self._recovery_unreadable:
+                raise ValueError()
             with self._persistence_lock:
                 with self._lock:
                     epoch = self._epoch

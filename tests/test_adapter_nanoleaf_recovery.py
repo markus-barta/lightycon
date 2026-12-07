@@ -1,6 +1,6 @@
 """Round-four recovery, scheduler and playback regressions; synthetic only."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from copy import deepcopy
 import errno
 import json
@@ -15,7 +15,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from service.adapters.base import AdapterError, PlaySettings, Sample
+from service.adapters.base import AdapterError, PlaySettings, Sample, revision
 from service.adapters.memory import ManualClock
 from service.adapters.nanoleaf import (
     AbortEvidence, ControllerLane, HTTPReply, MIN_RESPONSE_ALLOWANCE, NanoleafAdapter, RecoveryJournal,
@@ -701,6 +701,49 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
                     save.assert_not_called()
                     self.assertEqual(fake.recovery_store.value, before)
 
+    def test_unreadable_journal_requarantines_after_barrier_and_bulk_observation(self):
+        for invalid in ('future_field', 'target'):
+            for reject_store in (False, True):
+                with self.subTest(invalid=invalid, reject_store=reject_store), tempfile.TemporaryDirectory() as directory:
+                    adapter, fake, clock, _, _, _ = self.pending()
+                    value = deepcopy(fake.recovery_store.value)
+                    value['work'][0][invalid] = {'retain': True}
+                    path = Path(directory) / 'recovery.json'
+                    store = RecoveryJournal(path)
+                    store.save(value)
+                    before = path.read_bytes()
+                    rejected = []
+                    if reject_store:
+                        store.reject = lambda: rejected.append(True)
+                    fake.reconciliation_barrier = lambda *a, **k: True
+                    observations = []
+                    def bulk(epoch, **kwargs):
+                        observations.append(epoch.number)
+                        return tuple(Sample(f'panel:{pid}', {'hue': 240, 'sat': 100})
+                                     for pid in sorted(epoch.outputs))
+                    with patch.object(store, 'save', wraps=store.save) as save:
+                        restarted = NanoleafAdapter(adapter.config, transport=fake, clock=clock,
+                            wait=clock.advance, load_credential=fake.load, reviewed_panels=(11, 12),
+                            recovery_store=store, process_instance='new-process', bulk_reconciler=bulk)
+                        self.assertTrue(restarted._recovery_unreadable)
+                        self.assertTrue(restarted.observe().ambiguous)
+                        self.assertEqual(rejected, [True] if reject_store else [])
+                        fake.current = '*Dynamic*'  # load authority without complete clearance evidence
+                        clock.advance(40)
+                        restarted.tick()
+                        self.assertTrue(restarted.observe().ambiguous)
+                        fake.current = '*Solid*'
+                        epoch = restarted._epoch.number
+                        self.assertRefused('ambiguous-command', lambda: _call(restarted, 'reconcile'))
+                        self.assertIn(epoch, observations)  # full evidence reached the durable-clear step
+                        self.assertTrue(restarted.observe().ambiguous)
+                        self.assertIsNotNone(restarted._epoch)
+                        self.assertGreater(restarted._epoch.number, epoch)
+                        self.assertEqual(restarted._epoch.kinds, frozenset({'power', 'effect', 'bulk'}))
+                        self.assertIsNone(restarted._persistence_only_epoch)
+                        self.assertEqual(path.read_bytes(), before)
+                        save.assert_not_called()
+
     def test_restore_rejects_wrong_membership_and_untrusted_command_targets(self):
         adapter, fake, clock, _, _, _ = self.pending()
         for value in (replace(adapter._epoch, outputs=frozenset({11})),):
@@ -894,20 +937,27 @@ class RoundSevenRegressions(ErrorAssertions, unittest.TestCase):
 
     def test_legacy_pending_marker_recovers_at_upgrade_without_manual_clearance(self):
         adapter, fake, clock, _, _, _ = self.pending()
-        legacy = fake.recovery_store.value
-        legacy['version'] = 1
-        for key in ('process', 'closed_through', 'suspicions', 'last_suspicion', 'events'):
-            legacy.pop(key)
+        saved = fake.recovery_store.value
+        # Exact a0f7c87 writer shape, including the old binding formula.
+        fake.recovery_store.value = dict(version=1,
+            binding=revision([asdict(adapter.config), 'direct', sorted(adapter._reviewed)]),
+            ordinal=saved['ordinal'], epoch_number=saved['epoch_number'], disabled=False,
+            clearance=None, epoch=deepcopy(saved['epoch']), work=deepcopy(saved['work']), monitor=None)
         restarted_clock = ManualClock(wall=clock().wall, mono=0)
         restarted = NanoleafAdapter(adapter.config, transport=fake, clock=restarted_clock,
                                     wait=restarted_clock.advance, load_credential=fake.load,
                                     reviewed_panels=(11, 12), recovery_store=fake.recovery_store)
+        self.assertFalse(restarted._recovery_unreadable)
         restarted.tick()
         self.assertTrue(restarted.observe().ambiguous)
         restarted_clock.advance(5)
         restarted.tick()
         self.assertFalse(restarted.observe().ambiguous)
         self.assertEqual(fake.recovery_store.value['version'], 2)
+        self.assertEqual(fake.recovery_store.value['binding'], restarted._recovery_binding())
+        self.assertIsNone(fake.recovery_store.value['epoch'])
+        self.assertEqual(fake.recovery_store.value['work'], [])
+        self.assertNotIn('disabled', fake.recovery_store.value)
 
     def test_failed_older_clearance_cannot_replace_newer_epoch_window(self):
         adapter, fake, clock, _, _, _ = self.pending()
