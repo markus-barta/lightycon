@@ -354,6 +354,16 @@ class HueRecoveryJournal:
         self.directory = os.fspath(directory)
         self._locks = {}
         self._mutex = threading.Lock()
+        self._rejected = set()
+
+    def reject(self, key, light):
+        with self._mutex:
+            if key not in self._rejected:
+                self._rejected.add(key)
+                logging.getLogger(__name__).warning("v3-private-state-refused light=%s reason=recovery-unreadable", light)
+
+    def rejected(self, key):
+        return key in self._rejected
 
     def _claim(self, key, directory, outputs=()):
         if (not re.fullmatch(r"[a-f0-9]{64}", key) or len(outputs) > 256
@@ -433,6 +443,8 @@ class HueRecoveryJournal:
                 return None
 
     def save(self, key, record):
+        if key in self._rejected:
+            raise ValueError()
         raw = canonical_bytes(record)
         if len(raw) > MAX_RAW_BYTES or not re.fullmatch(r"[a-f0-9]{64}", key):
             raise ValueError()
@@ -1219,6 +1231,11 @@ class HueBridge:
                 raise AdapterError("deadline-exceeded")
             self._cancel_all()
             for adapter in self._adapters:
+                rejected = getattr(self._recovery, "rejected", None)
+                if callable(rejected) and rejected(adapter._recovery_key):
+                    # This adapter never admitted output after rejecting its
+                    # ledger. Close its resources without replacing evidence.
+                    continue
                 adapter._save_recovery()
             if self._event_reader is not None:
                 try:
@@ -2073,6 +2090,9 @@ class HueAdapter(Adapter):
                     monitor["until"] = self.clock().mono + 600
                 self._saved_recovery, self._saved_journal = saved, self.bridge._recovery
             except Exception:
+                reject = getattr(self.bridge._recovery, "reject", None)
+                if callable(reject):
+                    reject(self._recovery_key, self.config.light)
                 self._recovery_bad = True
                 self._restore_quarantine()
             finally:

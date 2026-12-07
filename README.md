@@ -125,6 +125,27 @@ or `-` when no light is identified. Unknown keys name their containing schema
 field. Paths, device addresses, credentials and exception text are never logged.
 A held runtime lock reports `field=runtime.lock check=busy`. Configuration
 tracebacks omit chained private input errors.
+
+**Rollback and partial corruption.**
+
+A rollback can encounter per-light private files written by a newer build.
+Unknown formats, malformed JSON and incompatible bindings block only the
+affected light. The service and other lights, including the pendant, continue
+to work. The journal records a fixed value-free line such as
+`v3-private-state-refused light=sky reason=content-unreadable`;
+`binding-mismatch` and `recovery-unreadable` identify retained binding and
+recovery refusals. Public status uses the existing contract v3 states and
+reasons: an inert light is `unsupported`, and rejected recovery stays blocked
+under its adapter's existing quarantine rules.
+
+The service leaves unreadable files in place without rewriting or deleting
+them, including during maintenance and shutdown. Retain those bytes for the
+operator; restart with a compatible build or restore an explicitly reviewed,
+matching backup. Never discard recovery evidence just to make a light start.
+Custody checks (symlinks, ownership, permissions, hardlinks and file type),
+global configuration, state-directory checks and single-instance locks still
+refuse service startup. File and request limits remain enforced.
+
 Scheduler diagnostics name the public light id, fixed surface and validated
 error word, for example
 `v3-scheduler-refused light=sky surface=health error=needs-secret`.

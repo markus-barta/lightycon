@@ -717,6 +717,7 @@ class PendantAdapter:
                     self._no_profile_hold.update(remaining=remaining, wall=at.wall, mono=at.mono, boot=self._boot)
         except Exception:
             self._journal_failed = self._journal_untrusted = True
+            logging.getLogger(__name__).warning("v3-private-state-refused light=%s reason=recovery-unreadable", self.config.light)
             self._quarantine_now()
 
     def _save(self, context=None, *, value=None):

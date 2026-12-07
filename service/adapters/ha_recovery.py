@@ -172,6 +172,9 @@ class HARecoveryJournal:
             if migrated:
                 store.save(self.value)  # Atomic, durable migration; failure stays closed.
         except Exception:
+            reject = getattr(store, "reject", None)
+            if callable(reject):
+                reject()
             self.value = empty_journal()
             self.failed = True
 

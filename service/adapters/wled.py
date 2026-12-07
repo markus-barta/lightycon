@@ -31,7 +31,7 @@ from .base import (
     Adapter, AdapterConfig, AdapterError, AdapterSnapshot, ColourFrame, DispatchContext,
     DispatchRecord, DispatchResult, EffectCurrent, EffectRef, Effects,
     EffectsCache, Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_LAYOUT_POINTS,
-    MAX_RAW_BYTES, Moment, PairingReply, PlaySettings, QuarantineState,
+    MAX_RAW_BYTES, Moment, PairingReply, PlaySettings, PrivateStateError, QuarantineState,
     ReconciliationSnapshot, RouteObservation, Support,
     canonical_bytes, capabilities, connection_truth, fresh, public_times, require_fits, revision,
 )
@@ -939,6 +939,10 @@ class WledAdapter(Adapter):
             self._last_clearance, self._intent = deepcopy(clearance), deepcopy(saved["intent"])
         except Exception:
             # Untrusted recovery state never becomes a clean startup.
+            reject = getattr(self._journal, "reject", None)
+            if callable(reject):
+                reject()
+                raise PrivateStateError() from None
             raise AdapterError("ambiguous-command") from None
 
     def _validate_command_record(self, command):

@@ -958,6 +958,9 @@ class NanoleafAdapter(Adapter):
                     self._close_through = self._ordinal
                     self._relax_after = self._started.mono + self._suspicion_window()
         except Exception:
+            reject = getattr(self._recovery_store, 'reject', None)
+            if callable(reject):
+                reject()
             self._relax_after = None
             self._close_through = 0
             self._epoch_number += 1
@@ -1510,7 +1513,9 @@ class NanoleafAdapter(Adapter):
                                         self._draining['operation']['components'][self._draining['component']][0])
             self._drain()
         if self._recovery_store is not None:
-            self._persist()
+            rejected = getattr(self._recovery_store, 'rejected', None)
+            if not (callable(rejected) and rejected()):
+                self._persist()
 
     @staticmethod
     def _target(resource, body, bulk):

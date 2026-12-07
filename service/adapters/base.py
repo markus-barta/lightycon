@@ -56,6 +56,13 @@ class AdapterError(Exception):
         return {"error": self.word}
 
 
+class PrivateStateError(AdapterError):
+    """Unreadable per-output content; never use for custody or configuration."""
+
+    def __init__(self):
+        super().__init__("unsupported")
+
+
 @dataclass(frozen=True)
 class Moment:
     wall: float

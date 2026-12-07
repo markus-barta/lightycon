@@ -231,12 +231,25 @@ class StartupDiagnosticsTests(unittest.TestCase):
         self.files.write(raw=b'{"synthetic-private-token":"synthetic-private-value",')
         self.assert_private_traceback(lambda: v3.load_config(self.files.environ), "lights", "invalid")
 
-    def test_binding_mismatch_full_traceback_is_value_free(self):
+    def test_binding_mismatch_is_local_and_diagnostic_is_value_free(self):
         self.files.value["lights"][0]["listed_only"] = False
         config = self.files.config()
-        with patch.object(v3.AdapterFactory, "check_other_routes", side_effect=v3.BindingMismatch(
-                str(self.files.root / "synthetic-private-binding"))):
-            self.assert_private_traceback(lambda: v3.Runtime(config, producer=farbspiel), "adapter", "adapter-refused")
+        original = v3.AdapterFactory.check_other_routes
+        def mismatch(factory, row):
+            if row.public.adapter.light == "pendant":
+                raise v3.BindingMismatch(str(self.files.root / "synthetic-private-binding"))
+            return original(factory, row)
+        with patch.object(v3.AdapterFactory, "check_other_routes", mismatch), self.assertLogs(v3.LOGGER) as logs:
+            runtime = v3.Runtime(config, producer=farbspiel)
+        self.addCleanup(runtime.close)
+        self.assertEqual([record.getMessage() for record in logs.records],
+                         ["v3-private-state-refused light=pendant reason=binding-mismatch"])
+        self.assertIs(type(runtime.registry.get("pendant").adapter), v3.InertAdapter)
+        self.assertEqual(runtime.registry.get("pendant").adapter.truth().state, "unsupported")
+        self.assertIsNot(type(runtime.registry.get("strip").adapter), v3.InertAdapter)
+        output = repr((logs.records, runtime.api.status()))
+        self.assertNotIn(str(self.files.root), output)
+        self.assertNotIn("synthetic-private", output)
 
     def test_configuration_boundary_clears_explicit_and_implicit_chains(self):
         for explicit in (False, True):
