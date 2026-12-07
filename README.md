@@ -333,7 +333,21 @@ across areas and retained if any area is removed. Journals preserve uncertain wo
 backoff across restarts. Fingerprints cover physical device refs/output bindings,
 kind, declared routes and endpoints, HA entities/profile/user, segments,
 panels and pendant topics. Names, house participation, commissioning flags and
-explicit default options do not invalidate recovery. Changing the initial route
+explicit default options do not change this physical fingerprint. Canvas's
+own recovery journal still fingerprints `house_enabled`: changing it currently
+quarantines that adapter on restart and requires separate review.
+The first explicit Nanoleaf `panels` membership may replace the empty membership
+when every other fingerprint field is identical, the manifest has no legacy
+binding and every listed direct/HA ledger is null or idle. Any existing direct
+recovery journal must also match the exact empty-membership adapter binding,
+including house participation and fallback. The first-panels deploy must change
+only `options.panels`. Runtime startup atomically updates only `binding.json`,
+retaining the journal manifest and paired authority. The adapter adopts its idle
+empty-membership journal, preserving counters, suspicions and events; its next
+persist records the new binding.
+Operator tools refuse this transition. Later membership changes, removal,
+additional fingerprint changes and non-idle recovery still refuse.
+Changing the initial route
 reopens its separate ledger without reinterpreting another route's recovery.
 Unresolved work, active diagnostic monitoring or an opaque recovery format on
 the inactive route blocks that change: select the original route for its owning
@@ -479,6 +493,47 @@ producer's listener/Host/network allowlists.
 
 ## Operations
 
+### Private Nanoleaf panel readout and first membership
+
+After direct pairing, read the exact emitting membership before enabling a
+Canvas display. Stop the v3 service in an announced quiet slot and run as its
+identity, with the existing private config and state and a new output filename
+in an existing owned `0700` directory:
+
+```sh
+python3 scripts/nanoleaf-panel-readout.py \
+  --config /path/to/private/v3-runtime.json \
+  --state-directory /path/to/private/v3-state --light reference-light \
+  --output /path/to/private/panel-candidate.json
+```
+
+The shared runtime lock must be free. The tool requires a directly selected,
+paired Nanoleaf light with stored authority; it never falls back to deployment
+credentials. HA-routed, listed-only, incompatible bindings and quarantined
+adapters refuse. Only health and layout GETs are sent; no pairing or device
+write occurs. The cached geometry is read before orientation projection, so
+an unconfirmed rotated Canvas still exposes its emitting membership. The
+emitting control square is included; accessories and unknown shapes are not.
+The new `0600` file contains `panels` (sorted renderable ids) and `rotation`
+(`"0"`, `"90"`, `"180"`, `"270"` or `"other"`). Stdout contains only emitting,
+accessory and unknown counts, the rotation class and `shapes_supported`, or a
+fixed refusal word in `error`. Shape support does not verify installed firmware
+or approve membership. Output custody, exclusive atomic publication, fsync,
+no-replace race protection and private pending-file handling are the same as
+the Hue binding readout above. Never publish or commit the candidate file.
+
+Privately review the emitting membership, then change only `options.panels` in
+the deployed config for the first-panels deploy. Keep every other setting
+unchanged, including house participation and fallback; leave `verified_canvas`
+and `orientation_confirmed` false. Start the runtime once to accept this first
+membership with idle ledgers on both routes, preserving the paired token and
+recovery history. Stop it again before the orientation check below. Tools never
+accept first membership on the runtime's behalf: a candidate that adds panels
+before runtime acceptance refuses without rewriting `binding.json`.
+Changed/removed memberships and non-idle
+ledgers require the reviewed genuine-rebind procedure above, never a ledger
+deletion or an automatic re-pair.
+
 ### One-shot Nanoleaf orientation check
 
 Only a person looking at the wall can confirm the DIRECT Canvas rotation.
@@ -493,11 +548,17 @@ HA-routed, listed-only and unsupported lights refuse before any display write.
    prevent concurrent operator, timer or socket starts. Follow the service
    identity, config, state and credential custody guidance in the HA check
    section below, including its DynamicUser precautions.
-2. Run as the service identity with the existing private configuration and state:
+2. Create a private `0600` CANDIDATE configuration from the deployed config,
+   changing only `options.verified_canvas` to `true` for the target light.
+   Retain the already accepted emitting `panels` and leave
+   `orientation_confirmed` false. These two commissioning flags are not
+   fingerprinted. Run the check as the service identity against that candidate
+   and the existing state; never start the live service with this unverified
+   candidate:
 
    ```sh
    python3 scripts/nanoleaf-orientation-check.py \
-     --config /path/to/private/v3-runtime.json \
+     --config /path/to/private/v3-runtime-candidate.json \
      --state-directory /path/to/private/v3-state --light reference-light --hold 20
    ```
 
@@ -506,16 +567,25 @@ HA-routed, listed-only and unsupported lights refuse before any display write.
    in the runtime; the check never pairs, discovers or chooses another route.
    Credentials must remain accessible to the stopped service's identity. A
    stopped unit's vanished `LoadCredential` path cannot be reused.
-3. After the tool exits, start the v3 unit and check that it is active and the
-   prior power, brightness and effect baseline is back. Review any failure or
-   `changed-by-someone-else` result before resuming automation.
+3. After the tool exits, verify the prior power, brightness and effect baseline
+   is back. Review any failure or `changed-by-someone-else` result before
+   resuming automation. Restart with the deployed configuration, retaining its
+   unverified flags until the observed result and required firmware review have
+   been accepted.
 4. Ask the person who watched the pattern: **"As you face the wall, are the red
    panels along the top and the green panels along the left?"** Record
    yes/no from what they saw during the hold. A tool verdict of `passed` means
    the display/restore sequence passed; it does not confirm the wall direction.
-5. On yes after a successful check, set `options.orientation_confirmed: true`
-   in the private configuration and deploy through the normal review gates.
-   On no, open a ticket and leave the direction unconfirmed.
+5. On yes after a successful check and the required installed-firmware review,
+   set `options.verified_canvas: true` and `options.orientation_confirmed: true`
+   in the private deployed configuration through the normal review gates.
+   On no, open a ticket and retain the unverified flags.
+
+The orientation check supplies display/restore and human direction evidence;
+it does not close the remaining installed-firmware items: the temporary
+display's current selector (`*Static*` versus `*Dynamic*`), T=0, version fields,
+parent reads, Lines connectors and tolerance of client RST on every exchange.
+Record those reviews separately before claiming complete firmware acceptance.
 
 The hold defaults to 20 seconds and accepts values greater than 0 through 60.
 Panel centers with normalized `y <= 1/3` are red. Of the rest, centers with

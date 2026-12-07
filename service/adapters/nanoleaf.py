@@ -841,8 +841,12 @@ class NanoleafAdapter(Adapter):
             value = self._recovery_store.load()
             if value is None:
                 return
+            first_panels = (isinstance(value, dict) and bool(self._reviewed)
+                            and value.get('binding') == revision([asdict(self.config), 'direct', []])
+                            and 'epoch' in value and value['epoch'] is None and value.get('work') == []
+                            and 'monitor' in value and value['monitor'] is None)
             if (not isinstance(value, dict) or not _integer(value.get('version'), 1, 2)
-                    or value.get('binding') != self._recovery_binding()
+                    or (value.get('binding') != self._recovery_binding() and not first_panels)
                     or not _integer(value.get('ordinal'), 0, 2**63 - 1)
                     or not _integer(value.get('epoch_number'), 0, 2**63 - 1)
                     or not isinstance(value.get('work'), list) or len(value['work']) > 256):

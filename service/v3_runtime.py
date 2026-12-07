@@ -941,7 +941,8 @@ class HueJobs:
 
 class AdapterFactory:
     """Registry of private constructors. Listed-only bypasses every constructor."""
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, accept_first_panels=True):
+        self.accept_first_panels = accept_first_panels
         self.runtime, self.builders = runtime, {"wled": self.wled, "nanoleaf": self.nanoleaf,
                                                "ha": self.ha}
         self.route_adapters = {}
@@ -1121,6 +1122,34 @@ class AdapterFactory:
                 return route.route
         return None
 
+    def _first_panels(self, row, stored):
+        """Only runtime startup may accept an idle empty-membership binding."""
+        if (not self.accept_first_panels or row.public.adapter.adapter != "nanoleaf"
+                or "panels" not in row.options or not isinstance(stored, dict)
+                or set(stored) != {"version", "binding", "journals", "legacy"}
+                or not _integer(stored["version"], 2, 2) or stored["legacy"] is not None
+                or stored["binding"] != revision(dict(self._binding(row), panels=[]))):
+            return False
+        names = stored["journals"]
+        if (not isinstance(names, list)
+                or any(not isinstance(n, str) or not re.fullmatch(r"(?:direct|ha)/[a-z][a-z0-9-]{0,31}", n)
+                       for n in names) or len(names) != len(set(names))):
+            return False
+        directory = self.runtime.config.state_dir / "lights" / row.public.adapter.light
+        for name in names:
+            try:
+                value = _json(PrivateFile(directory / "routes" / (name + ".json")).read(limit=1048576))
+            except (OSError, ValueError):
+                return False
+            if not self._idle_recovery(row, name.split("/")[0], value):
+                return False
+            # Match the owning adapter's adoption check before committing the
+            # manifest; an idle journal for another config cannot be adopted.
+            if (name == "direct/recovery" and value is not None
+                    and value["binding"] != revision([asdict(row.public.adapter), "direct", []])):
+                return False
+        return True
+
     def directory(self, row):
         root = self.runtime.config.state_dir / "lights"
         root.mkdir(mode=0o700, exist_ok=True)
@@ -1154,6 +1183,10 @@ class AdapterFactory:
                 if (row.public.adapter.adapter == "hue" and "binding" in row.options
                         and stored == expected):
                     _atomic(binding_path, binding)
+                elif self._first_panels(row, stored):
+                    # Preserve every ledger and authority byte. The owning
+                    # adapter adopts its idle empty-membership journal too.
+                    _atomic(binding_path, dict(stored, binding=binding["binding"]))
                 else:
                     raise BindingMismatch()
             else:
