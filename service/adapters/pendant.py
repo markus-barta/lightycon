@@ -315,6 +315,7 @@ class PendantAdapter:
         self._early_suback = None
         self._suback = Event()
         self._ready = False
+        self._mqtt_unsupported = False
         self._validation_refused = False
         self._closed = False
         self._socket_closed = True
@@ -438,7 +439,16 @@ class PendantAdapter:
 
     def truth(self, *, at=None):
         with self._lock:
-            return connection_truth(self.config, self.observe(), at or self.clock())
+            return self._dependency_truth(self.observe(), at or self.clock())
+
+    def _dependency_truth(self, obs, at):
+        truth = connection_truth(self.config, obs, at)
+        # A local library refusal happens before broker validation. Expose it
+        # without inventing pairing authority; preserve higher-priority guards.
+        if self._mqtt_unsupported and truth.connection["blocked"] == "not-paired":
+            return replace(truth, state="unsupported", reachable=False,
+                           connection=dict(truth.connection, blocked="unsupported"))
+        return truth
 
     def owner_intent_truth(self, *, at=None):
         """Pure A10 admission only. The full-state dispatch performs clearance."""
@@ -447,7 +457,7 @@ class PendantAdapter:
             obs = self.observe()
             if self._no_profile_recoverable(at):
                 obs = replace(obs, ambiguous=False)
-            return connection_truth(self.config, obs, at)
+            return self._dependency_truth(obs, at)
 
     def capabilities(self, *, at=None):
         return capabilities(self.config, self.truth(at=at), Support(), False, False)
@@ -1012,6 +1022,8 @@ class PendantAdapter:
     def _start(self, context):
         self._check(context)
         self._load(context)
+        if self._mqtt_unsupported:
+            raise AdapterError("unsupported")
         if self._client is not None:
             return
         # Real credential values live only in these locals and Paho's private
@@ -1026,10 +1038,20 @@ class PendantAdapter:
             if mqtt is None:
                 import paho.mqtt as package
                 import paho.mqtt.client as mqtt
-                # This reviewed raw-TCP profile covers Paho 2.1.0. In that
-                # implementation socks=None makes _get_proxy return None,
-                # before consulting environment/default proxy configuration.
-                if package.__version__ != "2.1.0" or mqtt.socks is not None:
+                # Reviewed 2.1.0/2.2.0: socks=None bypasses proxy lookup;
+                # raw socket/linger lifecycle, QoS-0 queue/loss receipts, v2
+                # callback order, noLocal, reconnect delays, log suppression
+                # and loop-thread retirement preserve the recovery profile.
+                reviewed = package.__version__ in {"2.1.0", "2.2.0"}
+                if not reviewed or mqtt.socks is not None:
+                    with self._lock:
+                        self._mqtt_unsupported = True
+                        self._obs = replace(self._obs, supported=False, direct_health=None,
+                                            checked_at=self.clock().wall)
+                    # Sticky for this adapter start: scheduler retries do not
+                    # flood the journal or expose raw dependency/config values.
+                    logging.getLogger(__name__).warning("pendant.unsupported-mqtt-library version-class=%s",
+                                                        "reviewed" if reviewed else "other")
                     raise AdapterError("unsupported")
             client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
                                  protocol=mqtt.MQTTv5, reconnect_on_failure=True)
@@ -1358,7 +1380,7 @@ class PendantAdapter:
                     if payload.get("brightness") == old_brightness:
                         command.pop("brightness", None)
                 receipt = self._client.publish(base + "/set", json.dumps(command, separators=(",", ":")), qos=0, retain=False)
-                # Threaded Paho 2.1.0 QoS 0: 0 means queued, 4 means no socket
+                # Threaded Paho 2.1.0/2.2.0 QoS 0: 0 means queued, 4 means no socket
                 # and nothing enqueued. Queue-size (15) only applies to QoS>0.
                 if receipt.rc == 4:
                     return self._finish_partial(components, ordinal, "mqtt-disconnected", context, count=count)

@@ -323,12 +323,21 @@ adapter; this direct binding refuses it with `ha-unbound` without changing route
 Paho uses callback API v2, MQTT v5, QoS 0, retain false, queue setting 2,
 one-to-two-second reconnect delay, clean-start sessions and file-provisioned
 credentials, retaining the producer conventions. Publications are serialized.
-The production dependency profile is Paho 2.1.0 **without PySocks**. Other
+The production dependency profiles are exactly Paho 2.1.0 and 2.2.0 **without PySocks**. Other
 versions/proxy-capable installations refuse `unsupported` pending profile
-review. In the [reviewed source](https://raw.githubusercontent.com/eclipse-paho/paho.mqtt.python/v2.1.0/src/paho/mqtt/client.py),
+review. In the reviewed [2.1.0 source](https://raw.githubusercontent.com/eclipse-paho/paho.mqtt.python/v2.1.0/src/paho/mqtt/client.py)
+and [2.2.0 source](https://raw.githubusercontent.com/eclipse-paho/paho.mqtt.python/v2.2.0/src/paho/mqtt/client.py),
 that absence disables proxy selection before environment/default proxy lookup;
 the adapter never prints or changes proxy configuration. Transport is raw TCP,
 without TLS/WebSocket/file wrappers, redirects or per-command client retries.
+The review covers socket/zero-linger closure, private QoS-0 queue and receipt
+semantics, callback order, reconnect settings, MQTTv5 noLocal, suppressed
+exceptions/logging and loop-thread retirement. A dependency refusal emits one
+`pendant.unsupported-mqtt-library version-class=other|reviewed` warning per
+adapter start, with no raw values. Polling retries remain refused without
+repeating the warning. Status exposes `state=unsupported` and
+`connection.blocked=unsupported`, even before broker validation; pairing
+authority stays false. Listed-only and quarantine guards retain precedence.
 There is at most one unresolved pair and one drain record. The queue setting
 is retained as a ceiling configuration, not treated as proof that a QoS-0
 packet cannot be buffered. Credentials are opened no-follow/nonblocking, with
@@ -352,7 +361,7 @@ The classification boundary is deliberately conservative:
 | Upper accepted, lower proven unsent | `known-partial`; no complete frame or PendantSent. |
 | Both confirmed written, completion later fenced | `accepted` with cancellation/error and both components retained; no frame. |
 
-In the reviewed Paho 2.1.0 source, threaded QoS-0 publication queues on success;
+In both reviewed Paho versions, threaded QoS-0 publication queues on success;
 code 4 returns before queueing. `MQTT_ERR_QUEUE_SIZE` (15) applies to QoS>0's
 message queue and is unreachable for these QoS-0 calls. `is_published()` raises
 for a nonzero receipt code. Reconnect marks queued QoS-0 packets lost (code 7,

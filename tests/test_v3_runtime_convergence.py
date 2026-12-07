@@ -5,6 +5,7 @@ from dataclasses import asdict
 import inspect
 from itertools import count
 import json
+import sys
 import time
 import threading
 from types import SimpleNamespace
@@ -40,7 +41,7 @@ class RuntimeConvergence(unittest.TestCase):
         head, body = raw.split(b"\r\n\r\n", 1)
         return int(head.split()[1]), json.loads(body)
 
-    def pendant_runtime(self, *, recovery_profile=True):
+    def pendant_runtime(self, *, recovery_profile=True, start=True):
         f = Fixture(self, clock=self.clock, recovery_profile=recovery_profile)
         recovery = self.files.root / "pendant-recovery.json"
         recovery.write_text("{}")
@@ -66,10 +67,33 @@ class RuntimeConvergence(unittest.TestCase):
         f.mqtt.store = Marker()
         adapter._mqtt_module = f.mqtt
         self.assertEqual(f.mqtt.clients, [])  # construction cannot connect
-        runtime.scheduler.work("pendant")  # actual tick(context) starts health
-        self.assertEqual(runtime.scheduler.errors, 0)
-        self.assertEqual(adapter.truth().state, "ready")
+        if start:
+            runtime.scheduler.work("pendant")  # actual tick(context) starts health
+            self.assertEqual(runtime.scheduler.errors, 0)
+            self.assertEqual(adapter.truth().state, "ready")
         return runtime, adapter, f.mqtt
+
+    def test_unreviewed_paho_startup_has_public_unsupported_status_and_one_warning(self):
+        runtime, adapter, mqtt = self.pendant_runtime(start=False)
+        adapter._mqtt_module = None
+        mqtt.socks = None
+        package = SimpleNamespace(__version__="3.0.0", client=mqtt)
+        with patch.dict(sys.modules, {"paho": SimpleNamespace(mqtt=package), "paho.mqtt": package,
+                                    "paho.mqtt.client": mqtt}), self.assertLogs(
+                "service.adapters.pendant", level="WARNING") as logs:
+            for _ in range(3):
+                runtime.scheduler.work("pendant")
+                self.clock.advance(5)
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         ["pendant.unsupported-mqtt-library version-class=other"])
+        status = runtime.api.status()
+        entry = status["lights"][0]
+        self.assertEqual((entry["state"], entry["connection"]["blocked"]), ("unsupported", "unsupported"))
+        self.assertFalse(entry["paired"])
+        self.assertFalse(entry["reachable"])
+        self.assertEqual(entry["playback"]["mqtt"], "disconnected")
+        self.assertEqual(mqtt.clients, [])
+        self.assertEqual(runtime.scheduler.errors, 0)
 
     def paint_no_profile_frames(self, runtime, adapter, client, count):
         for _ in range(count):
