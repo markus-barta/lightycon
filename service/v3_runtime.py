@@ -32,7 +32,7 @@ from . import api_v3
 from . import library_v3
 from .adapters.base import (ERROR_STATUS, AdapterConfig, AdapterError, AdapterSnapshot, Capabilities,
     ColourFrame, ConnectionTruth, DispatchContext, DispatchResult, Effects, Layout,
-    Moment, RouteObservation, Sample, connection_truth, public_times, revision, valid_text)
+    Moment, RouteObservation, Sample, connection_truth, public_interval, public_times, revision, valid_text)
 from .lights import DeviceRef, KINDS, LightConfig, LightRegistry
 
 SWITCH = "FARBSPIEL_V3_ENABLED"
@@ -2049,7 +2049,7 @@ class Runtime:
                         programs = {frame.settings.program: intent["recipe"]}
                         interval = max(1, min(self.producer.next_boundary(boundary_settings,
                             frame.phase + position + offset, hard=True, programs=programs) for position in positions))
-                    p["now"]["interval"] = None if still else interval
+                    p["now"]["interval"] = None if still else public_interval(interval)
                     self.next_frame[lid] = math.inf if still else self.clock().mono + interval
                 except AdapterError as error:
                     if error.word == "deadline-exceeded":

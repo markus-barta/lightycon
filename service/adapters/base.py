@@ -237,6 +237,18 @@ def public_time(value):
     return float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
 
 
+def public_interval(value):
+    """Project one published interval (contract v3 PositiveSeconds).
+
+    At most four fractional digits, nearest-even on the shortest decimal like
+    Time, and within 0 < s <= 3600. Scheduling keeps the unrounded value.
+    """
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise AdapterError("internal")
+    rounded = Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+    return float(min(Decimal(3600), max(Decimal("0.0001"), rounded)))
+
+
 def public_times(value):
     """One public Time projection, shared by wire encoding and frame hashing.
 
