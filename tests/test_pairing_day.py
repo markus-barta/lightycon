@@ -395,6 +395,58 @@ class PairingDayTests(unittest.TestCase):
         self.assertEqual(len(self.hue.calls), calls)
         self.assertEqual(adapter.truth().connection["blocked"], "sync-unknown")
 
+    def test_bridge_only_pairing_and_house_start_keep_live_pendant_rendering(self):
+        area_row = next(row for row in self.files.value["lights"] if row["id"] == "area")
+        del area_row["options"]["binding"]
+        runtime = self.runtime()
+        area = runtime.registry.get("area").adapter
+        live = runtime.registry.get("pendant").adapter
+        self.assertIs(type(area), hue.HueBridgeOnlyAdapter)
+        self.assertIs(type(live), pendant.PendantAdapter)
+        self.assertFalse(live.config.listed_only)
+        self.assertEqual(self.pair(runtime, "area"), (202, dict(contract_version=3, paired=False)))
+        self.pairing_tick(runtime, "area")
+        self.clock.advance(2)
+        self.hue.button = True
+        self.pairing_tick(runtime, "area")
+        paired = self.status(runtime, "area")
+        self.assertEqual((paired["state"], paired["connection"]["blocked"], paired["paired"]),
+                         ("unsupported", "unsupported", True))
+        self.assert_private(self.authority_path(runtime, "area"))
+        self.assertEqual(self.pair(runtime, "pendant"), (200, dict(contract_version=3, paired=True)))
+        self.refresh(runtime, "pendant")
+        self.assertEqual(self.status(runtime, "pendant")["state"], "ready")
+        self.assertEqual(self.request(runtime, "POST", "/api/scenes/targets", id="rainbow", expect=0,
+            targets={lid: dict(source="self") for lid in ("pendant", "area")})[0], 200)
+        before = self.command_count("pendant")
+        self.clock.advance(1)
+        code, result = self.request(runtime, "POST", "/api/house/start", program="rainbow", expect=1,
+                                    exclude=["canvas", "sky"])
+        self.assertEqual(code, 200)
+        by_id = {row["light"]: row for row in result["results"]}
+        self.assertEqual(by_id["pendant"], dict(light="pendant", outcome="accepted", reason=None))
+        self.assertEqual(by_id["area"], dict(light="area", outcome="refused", reason="unsupported"))
+        self.assertTrue(result["status"]["running"])
+        for _ in range(4):
+            self.clock.advance(1)
+            for lid in ("pendant", "area"):
+                runtime.scheduler.work(lid)
+        pendant_status = self.status(runtime, "pendant")
+        self.assertTrue(pendant_status["playback"]["running"])
+        self.assertIsNotNone(pendant_status["playback"]["now"]["sent"])
+        self.assertGreater(self.command_count("pendant"), before)
+        self.assertTrue(any(topic.endswith("/set") for client in self.mqtt_fixture.mqtt.clients
+                            for topic, _, _ in client.calls))
+        self.assertFalse(self.status(runtime, "area")["playback"]["running"])
+        self.assertEqual(runtime.scheduler.errors, 0)
+        self.assertEqual(self.hue.commands, [])
+        self.assertEqual(self.hue.frames, [])
+        self.assertEqual(area.bridge._leases, {})
+        self.assertEqual(area.bridge._adapters, [])
+        self.assertEqual(os.listdir(area_row["options"]["recovery_directory"]), [])
+        self.assertFalse((self.files.state / "lights/area/routes").exists())
+        self.assert_public_surfaces(runtime)
+
     def test_house_start_refuses_hue_outside_streamer_without_device_writes(self):
         runtime = self.runtime()
         self.button_success(runtime, "area")

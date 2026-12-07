@@ -160,8 +160,10 @@ broker/device defaults. The profile's positive device-read and colour-preserves-
 power attestations and negative optimistic/cache attestations require review.
 Hue-only options are `bridge_id`, `bridge_mac`, `binding` (the exact private
 `HueBinding` JSON shape from [the adapter interface](docs/adapter-interface.md))
-and `recovery_directory` (an existing private `0700` directory). They must be
-supplied together. Bridge ID must match its MAC; every area on one endpoint
+and `recovery_directory` (an existing private `0700` directory). Bridge identity
+and recovery directory must be supplied together; omit `binding` for bridge-only
+pairing as described below. An explicitly supplied binding must remain complete.
+Bridge ID must match its MAC; every area on one endpoint
 shares that identity, recovery directory and authority source. One bridge ID
 cannot be assigned to different endpoints. Each area's public MAC reference
 must match the bridge MAC, and areas cannot overlap bound light resources
@@ -342,6 +344,100 @@ route gets separate storage. Unrecognized or incompatible bindings retain the
 protective refusal. A genuine mismatch leaves that light unsupported and preserves
 its evidence; other lights remain usable.
 Missing/corrupt existing journals still fail closed.
+
+### Hue bridge-only pairing and binding readout
+
+Pairing does not require an entertainment-area binding. Configure a direct Hue
+row with `listed_only:false`, its endpoint and bridge MAC device reference, and
+`options.bridge_id`, `options.bridge_mac`, `options.recovery_directory`. Omit
+`options.binding` entirely. A null or incomplete supplied binding still refuses
+configuration. Keep real bridge identities, endpoints and bindings in the owning
+deployment's private configuration; they do not belong in this public repo.
+
+Before pairing this row reports `paired:false`, `state:unpaired`,
+`connection.blocked:not-paired` and `capabilities.pairing:link-button`. After
+validated durable pairing it reports `paired:true`, `direct_paired:true`,
+`state:unsupported`, `connection.blocked:unsupported`. All output capabilities
+stay false, layout/effects are `unsupported/not-supported`, and no output is
+enrolled. Start and default/off looks are refused; unrelated bound lights keep
+working. These are existing contract v3 §2 words, with no wire changes. Until
+stored authority validates, the scheduler runs only pairing polls and this row
+logs nothing. After pairing, only bridge health runs with the validated key;
+expected health failures log `v3-scheduler-refused` with the error word, never
+`v3-scheduler-error`. Current, layout, effect-list and hue-guard stay unscheduled.
+Reachability never authorizes output without review.
+
+Deploy that private bridge-only row through the deployment's normal review
+path. Request `/api/pairing/start` for its public light ID, then press the
+bridge's link button. Pending replies are 202 with `paired:false`; repeated
+requests retain the first request's 30-second window. Polling, authenticated
+validation and durable key custody are the same as for a bound area. Wait
+for `paired:true`; the key remains service-owned and is never operator output.
+Then perform the readout:
+
+1. Stop the v3 service unit. The tool refuses while the service holds the shared
+   runtime lock.
+2. Run `hue-binding-readout` as the service identity, with access to the same
+   private config and state directory. Use an existing service-owned `0700`
+   output directory and a new filename.
+   `--state-directory` can be omitted when the service's `STATE_DIRECTORY` is
+   already set.
+
+   ```sh
+   sudo -u lightycon -- python3 scripts/hue-binding-readout.py \
+     --config /path/to/private/v3-runtime.json --light area \
+     --state-directory /path/to/private/v3-state \
+     --output /path/to/private/review/binding-candidates.json
+   ```
+
+3. Start the v3 service unit again, including after a readout refusal. Check the
+   baseline: contract 3, MQTT connected, and the lights' states unchanged.
+4. Review the candidate output privately. It contains `{"bindings":[...]}`, in
+   private area-ID order; every entry already passes the runtime binding validator
+   unchanged. The tool resolves CLIP v2 entertainment configurations, renderer
+   services, lights and device ownership. `Element N`, `kind:other`,
+   `path_role:outer` are placeholders; channel indices follow sorted native
+   channel IDs and `strip_order` initially includes every local channel. Review
+   names, physical kinds/roles, membership and the actual TV strip order before
+   approving a binding. These proposals do not establish physical layout or
+   commissioning. The unchanged validator requires at least two channels in
+   `strip_order`. The tool skips whole areas it cannot represent or whose members
+   cannot be resolved, while writing the representable candidates. Its JSON
+   summary includes `skipped:<count>` and a `reasons` object with counts by the
+   fixed reason words `unrepresentable-area` and `unresolved-members`, with no
+   area identities.
+   Only when no area is representable does it refuse with `unsupported-area`
+   and write no candidate file; that refusal summary also includes `skipped`
+   and `reasons`. Review the candidate before sealing: the first
+   sealed binding cannot be edited later, even to change an element's name,
+   without the documented rebind or retirement repair below.
+5. Seal the selected, reviewed binding into that row's `options.binding` through
+   the owning deployment's private configuration and review path, then deploy
+   and restart. Keep the endpoint, bridge identity, recovery directory, device
+   refs, output labels and declared routes unchanged for this transition. The
+   exact bridge-only fingerprint with no journals or legacy recovery is treated
+   as fresh once: `lights/<id>/binding.json` receives the bound fingerprint in
+   the same directory. The shared `controllers/hue-<fingerprint>/authority` is
+   keyed only by endpoint and survives unchanged; no new pairing is required.
+   Normal health/layout validation can then make the area ready. Changes to an
+   already bound area, physical identity or retained recovery still block for
+   review and preserve the evidence. Streaming commissioning remains separate.
+
+The readout never pairs or writes bridge state, reads only the stored authority
+(no deployment-credential fallback), and prints a value-free JSON summary with
+area/element/channel counts, `skipped` and `reasons`, or a fixed refusal word in
+`error`. An `unsupported-area` refusal also includes `skipped` and `reasons`.
+Adapter warnings are silenced for the CLI. It writes and fsyncs a private `0600`
+temporary file in the owned `0700` output directory,
+then atomically renames it to the new single-link output file without replacing
+an existing file or symlink, including one created during the read. Failed
+writes remove their temporary file. A crash during a write can leave a private
+`.pending-<hex>` file in the output directory; the operator removes that leftover
+privately. A directory-fsync failure after the rename
+can leave a complete candidate file, never a truncated one. Exclusive rename
+requires Linux or macOS support; unavailable support fails closed. Config, state and
+authority have the same owner/mode/no-symlink custody requirements as the runtime.
+Do not print, log, publish or commit the private candidate file or authority.
 
 Repair a genuine rebind only as a reviewed private commissioning action: stop
 the service, retain a private backup of the old binding, recovery and authority,

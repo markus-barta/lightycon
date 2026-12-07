@@ -3355,6 +3355,116 @@ _runtime_bridges = weakref.WeakValueDictionary()
 _runtime_bridge_lock = threading.Lock()
 
 
+class HueBridgeOnlyAdapter:
+    """Pairable bridge authority with no reviewed physical output membership.
+
+    Deliberately never registered in HueBridge's output/recovery set. It shares
+    the bridge's jobs, authentication and custody, but cannot enroll an output.
+    """
+    verified_direct = False
+
+    def __init__(self, config, *, bridge):
+        if config.adapter != "hue" or config.mode != "direct":
+            raise AdapterError("unsupported")
+        self.config, self.bridge, self.clock = config, bridge, bridge.clock
+        self._generation = 0
+
+    def observe(self):
+        with self.bridge._lock:
+            return RouteObservation(selected="direct", direct_paired=self.bridge._paired,
+                                    direct_health=self.bridge._health, checked_at=self.bridge._checked,
+                                    supported=False)
+
+    def snapshot(self):
+        with self.bridge._lock:
+            return AdapterSnapshot(self.observe(), self._generation, None, None)
+
+    def truth(self, *, at=None):
+        return connection_truth(self.config, self.observe(), at or self.clock())
+
+    def capabilities(self, *, at=None):
+        return capabilities(self.config, self.truth(at=at), Support(False, False, False, False), False, False)
+
+    def read_layout(self, *, at=None):
+        if self.config.listed_only:
+            return Layout("unavailable", reason="listed-only")
+        return Layout("unsupported", reason="not-supported")
+
+    def read_effects(self, *, at=None):
+        if self.config.listed_only:
+            return Effects("unavailable", reason="listed-only")
+        return Effects("unsupported", reason="not-supported")
+
+    def read_frame(self):
+        return dict(contract_version=3, light=self.config.light, frame=None)
+
+    def effect_list_valid(self, *, at):
+        return False
+
+    def connection_refusal(self, *, mode, fallback):
+        return "listed-only" if self.config.listed_only else "unsupported"
+
+    def _refuse(self, *args, **kwargs):
+        return DispatchResult("not-sent", error="listed-only" if self.config.listed_only else "unsupported")
+
+    configure_connection = reconcile = apply_colours = play_effect = set_power = publish_frame = _refuse
+
+    def cancel(self):
+        if self.config.listed_only:
+            return self._refuse()
+        with self.bridge._lock:
+            self._generation += 1
+        return DispatchResult("accepted", cancelled=True)
+
+    def clear_frame(self):
+        return self._refuse() if self.config.listed_only else DispatchResult("accepted")
+
+    def _context(self, context):
+        if not isinstance(context, DispatchContext) or self.clock().mono >= context.deadline or context.is_current() is not True:
+            raise AdapterError("deadline-exceeded")
+        if self.bridge._closed:
+            raise AdapterError("device-unreachable")
+
+    def pairing_start(self, *, context=None):
+        if self.config.listed_only:
+            return self._refuse()
+        try:
+            self._context(context)
+            reply = self.bridge.pairing_start(context=context)
+            return DispatchResult("accepted", pairing=reply)
+        except AdapterError as error:
+            return DispatchResult("not-sent", error=error.word)
+        except Exception:
+            return DispatchResult("not-sent", error="internal")
+
+    def pairing_status(self):
+        return self.bridge.direct_paired
+
+    def refresh(self, surface, *, context=None):
+        try:
+            self._context(context)
+            if surface not in ("health", "current", "layout", "effect-list"):
+                raise AdapterError("bad-request")
+            if surface in ("health", "current"):
+                attempt = self.clock()
+                self.bridge._read_areas(context.deadline, fence=context.is_current)
+                self._context(context)
+                with self.bridge._lock:
+                    self.bridge._health = self.clock().mono
+                    self.bridge._checked = public_time(attempt.wall)
+            return DispatchResult("accepted")
+        except AdapterError as error:
+            return DispatchResult("not-sent", error=error.word)
+        except Exception:
+            return DispatchResult("not-sent", error="internal")
+
+    def set_on_foreign(self, callback):
+        pass  # No output, playback, lease or uncertain command can be owned.
+
+    def close(self):
+        self.bridge.close()
+
+
 def _runtime_credentials(path):
     """Lazy private-file authority, never configuration-inline or diagnostic data."""
     try:
@@ -3396,8 +3506,8 @@ def build_runtime_adapter(row):
     Accept a private runtime row or its ConstructionContext (row/clock/close
     hooks). The row has public.adapter, endpoint.address/port, credential.path
     and options.
-    options contains bridge_id, bridge_mac, binding (HueBinding or its exact
-    dataclass JSON shape), and an absolute private recovery_directory. The host
+    options contains bridge_id, bridge_mac, an optional reviewed binding
+    (HueBinding or its exact dataclass JSON shape), and recovery_directory. The host
     must admit these options and schedule the bridge's guard/events/pairing jobs.
     Authority is provisioned in the private credential file; this seam never
     rewrites that deployment-owned file. Commissioned construction probes the codec.
@@ -3410,8 +3520,8 @@ def build_runtime_adapter(row):
         config, options = row.public.adapter, row.options
         if config.adapter != "hue" or config.mode != "direct" or config.listed_only:
             raise AdapterError("unsupported" if not config.listed_only else "listed-only")
-        if not isinstance(options, dict) or options.keys() != {
-                "bridge_id", "bridge_mac", "binding", "recovery_directory"}:
+        required = {"bridge_id", "bridge_mac", "recovery_directory"}
+        if not isinstance(options, dict) or not required <= options.keys() or options.keys() - required - {"binding"}:
             raise AdapterError("bad-request")
         if not all(isinstance(options[key], str) for key in ("bridge_id", "bridge_mac")):
             raise AdapterError("bad-request")
@@ -3422,13 +3532,13 @@ def build_runtime_adapter(row):
         path, directory = os.fspath(row.credential.path), os.fspath(options["recovery_directory"])
         if any(not os.path.isabs(p) or os.path.normpath(p) != p for p in (path, directory)):
             raise AdapterError("bad-request")
-        binding = options["binding"]
+        binding = options.get("binding")
         if isinstance(binding, dict):
             if binding.keys() != {"area", "elements", "channels", "strip_order"}:
                 raise AdapterError("bad-request")
             binding = HueBinding(binding["area"], tuple(HueElement(**e) for e in binding["elements"]),
                 tuple(tuple(pair) for pair in binding["channels"]), tuple(binding["strip_order"]))
-        if not isinstance(binding, HueBinding):
+        if "binding" in options and not isinstance(binding, HueBinding):
             raise AdapterError("bad-request")
         controller = getattr(construction, "controller", None)
         custody = controller().custody if callable(controller) else None
@@ -3450,7 +3560,8 @@ def build_runtime_adapter(row):
                 bridge = HueBridge(transport, owner=owner, recovery=HueRecoveryJournal(directory),
                                    clock=construction.clock if construction else system_clock)
                 _runtime_bridges[key] = bridge
-            adapter = HueAdapter(config, bridge=bridge, binding=binding)
+            adapter = (HueAdapter(config, bridge=bridge, binding=binding) if binding is not None
+                       else HueBridgeOnlyAdapter(config, bridge=bridge))
             if construction is not None:
                 construction.register_close(bridge.close)
                 adapter.set_on_foreign(construction.on_foreign)

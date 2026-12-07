@@ -325,10 +325,10 @@ def _pendant_profile(profile):
 
 @_configuration("option", field="options")
 def _hue_options(options):
-    keys = {"bridge_id", "bridge_mac", "binding", "recovery_directory"}
-    if not keys.intersection(options):
+    keys = {"bridge_id", "bridge_mac", "recovery_directory"}
+    if not (keys | {"binding"}).intersection(options):
         return
-    _keys(options, keys)
+    _keys(options, keys, ("binding",))
     _need(isinstance(options["bridge_id"], str)
           and re.fullmatch(r"[0-9a-f]{16}", options["bridge_id"]), field="bridge_id")
     _need(isinstance(options["bridge_mac"], str)
@@ -337,8 +337,8 @@ def _hue_options(options):
     _need(options["bridge_id"] == compact[:6] + "fffe" + compact[6:], field="bridge_id")
     with _configuration(field="recovery_directory"):
         _directory(_path(options["recovery_directory"]))
-    binding = options["binding"]
-    _hue_binding(binding)
+    if "binding" in options:
+        _hue_binding(options["binding"])
 
 
 @_configuration("option", field="binding")
@@ -469,7 +469,7 @@ def load_config(environ=None):
                         specification = identity + (light.options["recovery_directory"],)
                         _need(owner not in bridges or bridges[owner] == specification)
                         _need(identity[0] not in identities or identities[identity[0]] == owner)
-                        outputs = {(identity[0], e["light"]) for e in light.options["binding"]["elements"]}
+                        outputs = {(identity[0], e["light"]) for e in light.options.get("binding", {}).get("elements", [])}
                         _need(not members.intersection(outputs))
                         members.update(outputs)
                         bridges[owner], identities[identity[0]] = specification, owner
@@ -1144,7 +1144,18 @@ class AdapterFactory:
                 # so losing an entire used route directory fails closed too.
                 _atomic(binding_path, dict(binding, legacy=dict(route=legacy, binding=stored["binding"])))
             elif not isinstance(stored, dict) or stored.get("binding") != binding["binding"]:
-                raise BindingMismatch()
+                # A bridge-only row cannot dispatch output or create a recovery
+                # journal. Its first reviewed binding starts fresh, but only
+                # when every other physical/route field is unchanged and no
+                # prior ledger exists. Bound-to-bound changes still fail closed.
+                unbound = self._binding(row)
+                unbound.pop("binding", None)
+                expected = dict(version=2, binding=revision(unbound), journals=[], legacy=None)
+                if (row.public.adapter.adapter == "hue" and "binding" in row.options
+                        and stored == expected):
+                    _atomic(binding_path, binding)
+                else:
+                    raise BindingMismatch()
             else:
                 _keys(stored, ("version", "binding", "journals", "legacy"))
                 names = stored["journals"]
@@ -1287,6 +1298,8 @@ class Scheduler:
     HA clients share one global budget. There is at most one submitted job per
     worker, no executor backlog and no accumulated observation/frame burst.
     """
+    HEALTH_PERIOD = 10
+
     def __init__(self, runtime, *, workers=4):
         _need(_integer(workers, 1, 4), field="workers")
         self.runtime, self.workers = runtime, workers
@@ -1296,6 +1309,13 @@ class Scheduler:
         self.cursor = 0
         self.ids = tuple(entry.config.adapter.light for entry in runtime.registry
                          if type(entry.adapter) is not InertAdapter)
+        self.hue_bridge_only = set()
+        if getattr(runtime, "hue_lights", ()):
+            from .adapters.hue import HueBridgeOnlyAdapter
+            self.hue_bridge_only = {entry.config.adapter.light for entry in runtime.registry
+                                    if isinstance(entry.adapter, HueBridgeOnlyAdapter)}
+        # Value-free validation cache shared by all bridge-only rows on a bridge.
+        self.hue_authority, self.hue_authority_after = {}, {}
         self.stop_event, self.thread = threading.Event(), None
         self.errors = 0
         self.log_after = {}
@@ -1326,6 +1346,36 @@ class Scheduler:
             except Exception:
                 pass
 
+    def _validate_hue_authority(self, adapter, now):
+        bridge = adapter.bridge
+        with bridge._lock:
+            # Authenticated health or pairing already validated the authority.
+            # Steady-state surface choice must never open custody or stat files.
+            if bridge.direct_paired or now < self.hue_authority_after.get(bridge, -math.inf):
+                return
+            self.hue_authority_after[bridge] = now + self.HEALTH_PERIOD
+        try:
+            metadata = os.lstat(bridge._store.destination)
+            signature = (metadata.st_ino, metadata.st_mtime_ns, metadata.st_size,
+                         metadata.st_mode, metadata.st_uid)
+        except OSError:
+            signature = None
+        cached = self.hue_authority.get(bridge)
+        if cached is not None and cached[0] == signature:
+            return
+        valid = False
+        if signature is not None:
+            try:
+                # Restart validation shares the request lane with bound areas;
+                # a passive read must not steal their non-blocking custody lock.
+                with bridge._lane(now + 3):
+                    if bridge.direct_paired:
+                        return
+                    valid = bridge._transport._key() is not None
+            except AdapterError:
+                return  # retry the changed destination next health period
+        self.hue_authority[bridge] = (signature, valid)
+
     def _surface(self, lid, adapter, now):
         # Nanoleaf.tick owns its six-second current/health and 296-second static
         # polls, plus drain/journal work, all through its shared ControllerLane.
@@ -1336,19 +1386,25 @@ class Scheduler:
         if managed:
             return "tick" if now >= max(self.due.get((lid, "tick"), 0),
                                        self.retry_after.get((lid, "tick"), 0)) else None
-        quarantine = adapter.snapshot().quarantine
-        candidates = (["reconcile"] if quarantine else []) + ["health", "current", "layout", "effect-list"]
-        if callable(getattr(adapter, "tick", None)):
-            candidates.insert(0, "tick")
-        if callable(getattr(adapter, "refresh_guard", None)):
-            candidates.insert(0, "guard")
-        if callable(getattr(adapter, "poll_events", None)):
-            candidates.append("events")
-        if lid in getattr(self.runtime, "hue_lights", ()):
-            candidates.append("pairing")
-            job = self.runtime.hue_jobs[adapter.config.credential_owner]
-            if now >= job.guard_due:
-                candidates.insert(0, "hue-guard")
+        if lid in self.hue_bridge_only:
+            # No output membership means no guard, current or static reads.
+            # Restart custody validation is cached outside this I/O-free choice.
+            paired = adapter.bridge.direct_paired or self.hue_authority.get(adapter.bridge, (None, False))[1]
+            candidates = ["health"] if paired else ["pairing"]
+        else:
+            quarantine = adapter.snapshot().quarantine
+            candidates = (["reconcile"] if quarantine else []) + ["health", "current", "layout", "effect-list"]
+            if callable(getattr(adapter, "tick", None)):
+                candidates.insert(0, "tick")
+            if callable(getattr(adapter, "refresh_guard", None)):
+                candidates.insert(0, "guard")
+            if callable(getattr(adapter, "poll_events", None)):
+                candidates.append("events")
+            if lid in getattr(self.runtime, "hue_lights", ()):
+                candidates.append("pairing")
+                job = self.runtime.hue_jobs[adapter.config.credential_owner]
+                if now >= job.guard_due:
+                    candidates.insert(0, "hue-guard")
         eligible = []
         for surface in candidates:
             floor = 5 if surface in ("health", "current", "reconcile") else 0
@@ -1365,6 +1421,8 @@ class Scheduler:
         now = self.runtime.clock().mono
         surface = None
         try:
+            if lid in self.hue_bridge_only:
+                self._validate_hue_authority(adapter, now)
             surface = self._surface(lid, adapter, now)
             if surface:
                 self.last_attempt[(lid, surface)] = now
@@ -1415,7 +1473,7 @@ class Scheduler:
                 if result is not None and result.error is not None:
                     self._note(lid, "v3-scheduler-refused", now, surface=surface, error=result.error)
                 if result is None or result.error != "deadline-exceeded":
-                    period = 2 if surface == "pairing" else 1 if surface in ("guard", "hue-guard", "tick", "events") else 5 if surface == "reconcile" else 300 if surface in ("layout", "effect-list") else 10
+                    period = 2 if surface == "pairing" else 1 if surface in ("guard", "hue-guard", "tick", "events") else 5 if surface == "reconcile" else 300 if surface in ("layout", "effect-list") else self.HEALTH_PERIOD
                     self.due[(lid, surface)] = now + period
             self.runtime.inspect(lid)
             if not self.stop_event.is_set():
