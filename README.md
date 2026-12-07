@@ -450,10 +450,12 @@ area/element/channel counts, `skipped` and `reasons`, or a fixed refusal word in
 `error`. An `unsupported-area` refusal also includes `skipped` and `reasons`.
 For `ConfigurationError`, `error` keeps the `operation-failed` prefix and appends
 `stage=<stage> light=<id-or-> field=<field> check=<check>`, using the same
-code-owned labels and validated public light ID as startup diagnostics. The ID
-names the failing inventory row, including a non-target light, or `-` when no
-validated ID is available. Paths, configuration/credential values and underlying
-exception text are never included. The refusal still exits `2`.
+code-owned labels and validated public light ID as startup diagnostics, with
+`credential` and `output` as tool-only stages. The ID names the failing inventory
+row, including a non-target light, or `-` when no validated ID is available.
+The `output` check also uses `-` because it runs before the target row is selected.
+Paths, configuration/credential values and underlying exception text are never
+included. The refusal still exits `2`.
 Adapter warnings are silenced for the CLI. It writes and fsyncs a private `0600`
 temporary file in the owned `0700` output directory,
 then atomically renames it to the new single-link output file without replacing
@@ -537,8 +539,10 @@ the Hue binding readout above. Never publish or commit the candidate file.
 
 For `ConfigurationError`, stdout's `error` keeps the `operation-failed` prefix
 and appends `stage=<stage> light=<id-or-> field=<field> check=<check>`. These are
-startup diagnostics' code-owned labels and validated public light ID of the
-failing row (which may be a non-target light), or `-` before an ID is validated.
+startup diagnostics' code-owned labels, with `credential` and `output` as tool-only
+stages, and the validated public light ID of the failing row (which may be a
+non-target light), or `-` before an ID is validated. The `output` check also uses
+`-` because it runs before the target row is selected.
 No paths, configuration/credential values or underlying exception text appear;
 the refusal still exits `2`.
 
@@ -627,9 +631,9 @@ them during the hold. For a prior off state, brightness is restored before a
 separate final off write. The tool restores only if that state still belongs to
 the check, and confirms the prior state with a bounded readback retry. A detected
 foreign change leaves the light alone. State/effect reads do not expose
-individual pixels: an external change that leaves power, brightness and either
-accepted effect readback (`*Static*` or `*Dynamic*`) identical is not detectable
-through this API. Uncertain writes retain the runtime's quarantine;
+individual pixels: an external change that leaves power and brightness unchanged
+and the effect readback at *Static* or *Dynamic* is not detectable through this
+API. Uncertain writes retain the runtime's quarantine;
 the tool never retries them or bypasses recovery.
 
 Stdout contains one JSON line: public light id, rotation class
@@ -931,6 +935,13 @@ For example, a missing config reports `invalid v3 configuration stage=config-fil
 light=- field=FARBSPIEL_V3_CONFIG_FILE check=missing`. Paths,
 configuration/credential values and underlying exception text stay private.
 Configuration refusal still exits `2`.
+
+Credential-staging problems in the systemd `CREDENTIALS_DIRECTORY` fallback
+also report as configuration refusals with `stage=credential`, the validated
+target light ID and `field=credential_file`. Missing directories or credentials
+use `check=missing`; access denials use `check=access`, unsafe file modes use
+`check=mode` and symlinks use `check=symlink`. The verdict remains `refused`
+with exit code `2`.
 
 ## Test
 
