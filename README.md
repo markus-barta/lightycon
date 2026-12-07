@@ -391,8 +391,14 @@ health can be refreshed, but reachability never authorizes output without review
    names, physical kinds/roles, membership and the actual TV strip order before
    approving a binding. These proposals do not establish physical layout or
    commissioning. The unchanged validator requires at least two channels in
-   `strip_order`; an unrepresentable or unresolved area returns
-   `unsupported-area` and writes no candidate file, including no partial set.
+   `strip_order`. The tool skips whole areas it cannot represent or whose members
+   cannot be resolved, while writing the representable candidates. Its JSON
+   summary includes `skipped:<count>` and counts by the fixed reason words
+   `unrepresentable-area` and `unresolved-members`, with no area identities.
+   Only when no area is representable does it refuse with `unsupported-area`
+   and write no candidate file. Review the candidate before sealing: the first
+   sealed binding cannot be edited later, even to change an element's name,
+   without the documented rebind or retirement repair below.
 4. Seal the selected, reviewed binding into that row's `options.binding` through
    the owning deployment's private configuration and review path, then deploy
    and restart. Keep the endpoint, bridge identity, recovery directory, device
@@ -407,8 +413,13 @@ health can be refreshed, but reachability never authorizes output without review
 
 The readout never pairs or writes bridge state, reads only the stored authority
 (no deployment-credential fallback), and prints only area/element/channel counts
-or a fixed refusal word. It creates a new single-link `0600` output file in an
-owned `0700` directory, refusing existing files and symlinks. Config, state and
+or a fixed refusal word. Adapter warnings are silenced for the CLI. It writes
+and fsyncs a private `0600` temporary file in the owned `0700` output directory,
+then atomically renames it to the new single-link output file without replacing
+an existing file or symlink, including one created during the read. Failed
+writes remove their temporary file; a directory-fsync failure after the rename
+can leave a complete candidate file, never a truncated one. Exclusive rename
+requires Linux or macOS support; unavailable support fails closed. Config, state and
 authority have the same owner/mode/no-symlink custody requirements as the runtime.
 Do not print, log, publish or commit the private candidate file or authority.
 

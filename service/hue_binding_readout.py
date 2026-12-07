@@ -5,10 +5,16 @@ words leave stdout; candidate identifiers stay in a new private output file.
 Importing performs no I/O.
 """
 
+from contextlib import contextmanager
+import ctypes
 from dataclasses import asdict
+import errno
 import json
+import logging
 import os
 import stat
+import sys
+import uuid
 
 from . import v3_runtime as v3
 from .adapters import hue
@@ -16,17 +22,11 @@ from .adapters.base import canonical_bytes
 from .ha_route_check import Parser, Refused, stopped_runtime
 
 
-def candidates(resources):
-    """Deterministic proposals, never a reviewed spatial/physical allowlist.
-
-    Resource ownership must resolve completely. Names and physical roles are
-    conservative placeholders; the operator reviews them and channel order.
-    Unrepresentable areas refuse the entire readout, never a partial file.
-    """
-    result = []
-    for identity, area in sorted(resources["entertainment_configuration"].items()):
-        elements = []
-        for index, service_id in enumerate(sorted(hue._services(area))):
+def candidate(resources, identity, area):
+    """Resolve one whole area's ownership; never emit a partial binding."""
+    elements = []
+    for index, service_id in enumerate(sorted(hue._services(area))):
+        try:
             service = resources["entertainment"].get(service_id, {})
             light_id = hue._ref(service.get("renderer_reference"), "light")
             device_id = hue._ref(service.get("owner"), "device")
@@ -36,18 +36,36 @@ def candidates(resources):
                     or not isinstance(device.get("services"), list)
                     or {("light", light_id), ("entertainment", service_id)} - {
                         (r.get("rtype"), r.get("rid")) for r in device["services"] if isinstance(r, dict)}):
-                raise Refused("unsupported-area")
+                raise Refused("unresolved-members")
             elements.append(hue.HueElement(index, f"Element {index + 1}", "other", "outer",
                                            service_id, light_id, device_id))
-        channels = tuple((channel_id, index) for index, channel_id in enumerate(
-            sorted(c["channel_id"] for c in area["channels"])))
-        binding = hue.HueBinding(identity, tuple(elements), channels, tuple(range(len(channels))))
-        # Ownership is resolved above. Physical roles and the TV path require
-        # operator review; never infer those from product names or coordinates.
-        value = json.loads(canonical_bytes(asdict(binding)))
-        v3._hue_binding(value)
-        result.append(value)
-    return result
+        except hue.AdapterError:
+            raise Refused("unresolved-members") from None
+    channels = tuple((channel_id, index) for index, channel_id in enumerate(
+        sorted(c["channel_id"] for c in area["channels"])))
+    binding = hue.HueBinding(identity, tuple(elements), channels, tuple(range(len(channels))))
+    # Physical roles and the TV path require operator review; never infer them
+    # from product names or coordinates.
+    value = json.loads(canonical_bytes(asdict(binding)))
+    v3._hue_binding(value)
+    return value
+
+
+def candidates(resources):
+    """Deterministic proposals and value-free counts of skipped area classes."""
+    result, skipped = [], {}
+    for identity, area in sorted(resources["entertainment_configuration"].items()):
+        try:
+            value = candidate(resources, identity, area)
+        except Refused:
+            reason = "unresolved-members"
+        except (hue.AdapterError, v3.ConfigurationError, KeyError, TypeError, ValueError):
+            reason = "unrepresentable-area"
+        else:
+            result.append(value)
+            continue
+        skipped[reason] = skipped.get(reason, 0) + 1
+    return result, dict(sorted(skipped.items()))
 
 
 def output_directory(path):
@@ -58,6 +76,24 @@ def output_directory(path):
     return target
 
 
+def _rename_new(directory, source, target):
+    """Same-directory atomic rename with an OS-enforced no-replace flag.
+
+    Plain os.rename replaces a racing destination. Fail closed on platforms
+    without the exclusive rename primitive (Linux and macOS are supported).
+    """
+    # Linux RENAME_NOREPLACE = 1; macOS RENAME_EXCL = 4.
+    name, flags = (("renameat2", 1) if sys.platform == "linux" else
+                   ("renameatx_np", 4) if sys.platform == "darwin" else (None, 0))
+    rename = getattr(ctypes.CDLL(None, use_errno=True), name, None) if name else None
+    if rename is None:
+        raise OSError(errno.ENOTSUP, "exclusive-rename-unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(directory, os.fsencode(source), directory, os.fsencode(target), flags) != 0:
+        raise OSError(ctypes.get_errno(), "output-publish-failed")
+
+
 def write_private(target, value):
     raw = canonical_bytes(value)
     if len(raw) > v3.MAX_CONFIG_BYTES:
@@ -65,20 +101,46 @@ def write_private(target, value):
     # Pin the checked parent inode; never follow or replace an existing entry.
     v3._directory(target.parent)
     directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    temporary = None
     try:
         info = os.fstat(directory)
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise Refused("unsafe-output")
-        fd = os.open(target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
+        name = f".pending-{uuid.uuid4().hex}"
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
                      0o600, dir_fd=directory)
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
+        temporary = name
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            os.close(fd)
+        _rename_new(directory, temporary, target.name)
+        temporary = None
         os.fsync(directory)
+    except FileExistsError:
+        raise Refused("output-exists") from None
     finally:
-        os.close(directory)
+        try:
+            if temporary is not None:
+                os.unlink(temporary, dir_fd=directory)
+        finally:
+            os.close(directory)
+
+
+@contextmanager
+def quiet_adapter():
+    """Keep adapter warnings inside the CLI's single value-free JSON result."""
+    logger = logging.getLogger(hue.__name__)
+    previous = logger.disabled
+    logger.disabled = True
+    try:
+        yield
+    finally:
+        logger.disabled = previous
 
 
 def execute(args, *, environ=None, clock=v3.clock, wait=None, transport_factory=hue.HueHTTPS):
@@ -118,13 +180,13 @@ def execute(args, *, environ=None, clock=v3.clock, wait=None, transport_factory=
                 deadline = clock().mono + 12
                 resources = {kind: bridge._read(kind, deadline) for kind in
                              ("entertainment_configuration", "entertainment", "light", "device")}
-                try:
-                    bindings = candidates(resources)
-                except Exception:
-                    raise Refused("unsupported-area") from None
+                bindings, reasons = candidates(resources)
+                skipped = sum(reasons.values())
+                if not bindings:
+                    return dict(error="unsupported-area", skipped=skipped, reasons=reasons), 2
                 write_private(target, dict(bindings=bindings))
                 return dict(areas=len(bindings), counts=[dict(elements=len(b["elements"]), channels=len(b["channels"]))
-                                                        for b in bindings]), 0
+                                                        for b in bindings], skipped=skipped, reasons=reasons), 0
             finally:
                 bridge.close()
     except Exception as error:
@@ -148,7 +210,8 @@ def main(argv=None):
     except Refused:
         result, code = dict(error="invalid-arguments"), 2
     else:
-        result, code = execute(args)
+        with quiet_adapter():
+            result, code = execute(args)
     print(json.dumps(result, separators=(",", ":"), allow_nan=False))
     return code
 

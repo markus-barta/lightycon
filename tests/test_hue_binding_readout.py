@@ -13,6 +13,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -201,6 +202,24 @@ class BridgeOnlyTests(HueFixture, unittest.TestCase):
                 self.assertEqual(path.read_bytes(), before)
                 runtime.close()
 
+    def test_editing_an_element_name_after_first_seal_preserves_rebind_refusal(self):
+        runtime = self.runtime()
+        authority = self.pair(runtime).bridge._store.destination
+        before_authority = authority.read_bytes()
+        runtime.close()
+        self.row["options"]["binding"] = json.loads(json.dumps(asdict(self.model.binding)))
+        runtime = self.runtime()
+        manifest = self.files.state / "lights/area/binding.json"
+        sealed = manifest.read_bytes()
+        runtime.close()
+        self.row["options"]["binding"]["elements"][0]["name"] = "Reviewed new name"
+        runtime = v3.Runtime(self.files.config(), producer=farbspiel, clock=self.clock)
+        self.addCleanup(runtime.close)
+        self.assertIs(type(runtime.registry.get("area").adapter), v3.InertAdapter)
+        self.assertEqual(manifest.read_bytes(), sealed)
+        self.assertEqual(authority.read_bytes(), before_authority)
+        self.assertEqual(self.model.commands, [])
+
     def test_invalid_supplied_binding_still_refuses_before_state_io(self):
         for binding in (None, {}, dict(area="incomplete")):
             with self.subTest(binding=binding):
@@ -264,10 +283,12 @@ class ReadoutTests(HueFixture, unittest.TestCase):
         self.model.resources["entertainment_configuration"] = [self.model.area(), self.model.area(1001)]
         before = len(self.requests)
         result, code = self.run_readout(readout, args)
-        self.assertEqual((result, code), (dict(areas=2, counts=[dict(elements=3, channels=6)] * 2), 0))
+        self.assertEqual((result, code), (dict(areas=2, counts=[dict(elements=3, channels=6)] * 2,
+                                               skipped=0, reasons={}), 0))
         path = Path(args.output)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(path.stat().st_nlink, 1)
         values = json.loads(path.read_bytes())["bindings"]
         for value in values:
             original = deepcopy(value)
@@ -282,18 +303,59 @@ class ReadoutTests(HueFixture, unittest.TestCase):
         self.assertNotIn(self.model._synthetic_app.encode(), path.read_bytes())
         self.assertNotIn(self.model._synthetic_client.encode(), path.read_bytes())
 
-    def test_unrepresentable_area_refuses_whole_readout(self):
+    def test_only_unrepresentable_area_refuses_without_an_empty_file(self):
         readout, args, _ = self.prepared()
         # The existing reviewed validator requires at least two channels in
         # strip_order; a single-channel area cannot be represented unchanged.
         self.model.area()["channels"] = self.model.area()["channels"][:1]
-        self.assertEqual(self.run_readout(readout, args), (dict(error="unsupported-area"), 2))
+        self.assertEqual(self.run_readout(readout, args), (dict(error="unsupported-area", skipped=1,
+            reasons={"unrepresentable-area": 1}), 2))
         self.assertFalse(Path(args.output).exists())
 
     def test_readout_rejects_unresolved_members(self):
         readout, args, _ = self.prepared()
         self.model.resources["device"] = []
-        self.assertEqual(self.run_readout(readout, args), (dict(error="unsupported-area"), 2))
+        self.assertEqual(self.run_readout(readout, args), (dict(error="unsupported-area", skipped=1,
+            reasons={"unresolved-members": 1}), 2))
+        self.assertFalse(Path(args.output).exists())
+
+    def test_unusual_areas_are_skipped_while_valid_candidates_remain_unchanged(self):
+        readout, args, _ = self.prepared()
+        # Mix a one-channel area and an unresolved service with an area whose
+        # channels are malformed. Sort the malformed area before the good row.
+        self.model.resources["entertainment_configuration"] = [
+            self.model.area(), deepcopy(self.model.area())]
+        malformed = self.model.resources["entertainment_configuration"][1]
+        malformed.update(id="00000000-0000-0000-0000-000000000000", channels=[])
+        one = deepcopy(self.model.area())
+        one.update(id="00000000-0000-0000-0000-000000000002", channels=one["channels"][:1])
+        unresolved = deepcopy(self.model.area())
+        unresolved.update(id="00000000-0000-0000-0000-000000000003")
+        unresolved["channels"][0]["members"][0]["service"]["rid"] = "00000000-0000-0000-0000-000000000999"
+        self.model.resources["entertainment_configuration"] += [one, unresolved]
+        self.assertEqual(self.run_readout(readout, args), (dict(areas=1,
+            counts=[dict(elements=3, channels=6)], skipped=3,
+            reasons={"unrepresentable-area": 2, "unresolved-members": 1}), 0))
+        values = json.loads(Path(args.output).read_bytes())["bindings"]
+        self.assertEqual(len(values), 1)
+        self.assertEqual(values[0]["area"], self.model.binding.area)
+        original = deepcopy(values[0])
+        v3._hue_binding(values[0])
+        self.assertEqual(values[0], original)
+        self.row["options"]["binding"] = values[0]
+        self.model.resources["entertainment_configuration"] = [self.model.area()]
+        runtime = self.runtime()
+        bound = runtime.registry.get("area").adapter
+        self.assertIs(type(bound), hue.HueAdapter)
+        self.assertIsNone(bound.refresh("health", context=self.context()).error)
+        # Placeholder physical roles still require review before commissioning.
+        self.assertEqual(self.model.commands, [])
+
+    def test_empty_area_inventory_refuses_without_creating_output(self):
+        readout, args, _ = self.prepared()
+        self.model.resources["entertainment_configuration"] = []
+        self.assertEqual(self.run_readout(readout, args),
+                         (dict(error="unsupported-area", skipped=0, reasons={}), 2))
         self.assertFalse(Path(args.output).exists())
 
     def test_config_state_authority_and_output_custody_refused_without_network(self):
@@ -393,7 +455,9 @@ class ReadoutTests(HueFixture, unittest.TestCase):
                 "--output", args.output]
         with patch.object(readout, "execute", execute), redirect_stdout(stream), redirect_stderr(err):
             self.assertEqual(readout.main(argv), 0)
-        self.assertEqual(json.loads(stream.getvalue()), dict(areas=1, counts=[dict(elements=3, channels=6)]))
+        self.assertEqual(json.loads(stream.getvalue()), dict(areas=1, counts=[dict(elements=3, channels=6)],
+                                                            skipped=0, reasons={}))
+        self.assertEqual(err.getvalue(), "")
         diagnostic = stream.getvalue() + err.getvalue() + repr(args)
         for value in (self.model._synthetic_app, self.model._synthetic_client, self.model.binding.area,
                       self.model.binding.elements[0].service, "Element 1", "application_key", "client_key"):
@@ -403,6 +467,180 @@ class ReadoutTests(HueFixture, unittest.TestCase):
             result, code = self.run_readout(readout, args)
         self.assertEqual(code, 2)
         self.assertNotIn(self.model._synthetic_app, repr(result))
+
+    def test_cli_contains_adapter_warnings_on_success_and_failure_and_restores_logger(self):
+        readout, args, _ = self.prepared()
+        logger = logging.getLogger(hue.__name__)
+        self.addCleanup(setattr, logger, "disabled", logger.disabled)
+        original_execute = readout.execute
+        for disabled, fail in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(disabled=disabled, fail=fail):
+                logger.disabled = disabled
+                args.output = str(self.files.root / f"quiet-{disabled}-{fail}.json")
+                def warn(method, path):
+                    hue._log_warnings([dict(description="synthetic-private-warning")])
+                    logger.warning("synthetic-private-log-value")
+                    if fail:
+                        raise RuntimeError("synthetic-private-exception")
+                self.model.before_request = warn
+                def execute(value):
+                    return original_execute(value, environ={}, clock=self.clock, wait=self.clock.advance)
+                out, err = io.StringIO(), io.StringIO()
+                handler = logging.StreamHandler(err)
+                argv = ["--config", args.config, "--light", args.light, "--state-directory", args.state_directory,
+                        "--output", args.output]
+                with patch.object(logger, "handlers", [handler]), patch.object(readout, "execute", execute), \
+                        redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(readout.main(argv), 2 if fail else 0)
+                self.assertEqual(err.getvalue(), "")
+                self.assertEqual(logger.disabled, disabled)
+                result = json.loads(out.getvalue())
+                self.assertEqual(result, dict(error="device-unreachable") if fail else
+                    dict(areas=1, counts=[dict(elements=3, channels=6)], skipped=0, reasons={}))
+                self.assertNotIn("synthetic-private", out.getvalue())
+
+
+class PrivateOutputTests(unittest.TestCase):
+    def setUp(self):
+        from service import hue_binding_readout as readout
+        self.readout = readout
+        self.files = Files()
+        self.addCleanup(self.files.close)
+        self.target = self.files.root / "candidates.json"
+        self.value = dict(bindings=[dict(name="synthetic-private-candidate")])
+        self.raw = readout.canonical_bytes(self.value)
+
+    def test_final_name_appears_only_after_private_complete_file_is_synced(self):
+        readout = self.readout
+        real_open, real_fsync, real_rename = os.open, os.fsync, readout._rename_new
+        synced, opened = [], []
+        def checked_open(name, flags, mode=0o777, *, dir_fd=None):
+            if dir_fd is not None:
+                self.assertTrue(flags & os.O_EXCL)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                self.assertEqual(mode, 0o600)
+                opened.append(name)
+            return real_open(name, flags, mode, dir_fd=dir_fd)
+        def sync(fd):
+            if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                self.assertFalse(self.target.exists())
+                scratch = list(self.files.root.glob(".pending-*"))
+                self.assertEqual(len(scratch), 1)
+                self.assertEqual(scratch[0].read_bytes(), self.raw)
+                self.assertEqual(scratch[0].stat().st_mode & 0o777, 0o600)
+                synced.append("file")
+            else:
+                self.assertEqual(self.target.read_bytes(), self.raw)
+                synced.append("directory")
+            return real_fsync(fd)
+        def rename(directory, source, target):
+            self.assertEqual(synced, ["file"])
+            self.assertEqual(opened, [source])
+            self.assertFalse(self.target.exists())
+            return real_rename(directory, source, target)
+        with patch.object(os, "open", checked_open), patch.object(os, "fsync", sync), \
+                patch.object(readout, "_rename_new", rename):
+            readout.write_private(self.target, self.value)
+        self.assertEqual(synced, ["file", "directory"])
+        self.assertEqual(self.target.read_bytes(), self.raw)
+        self.assertEqual(self.target.stat().st_nlink, 1)
+        self.assertEqual(list(self.files.root.glob(".pending-*")), [])
+
+    def test_every_write_stage_failure_cleans_scratch_and_never_leaves_truncated_output(self):
+        readout = self.readout
+        real_fdopen, real_fchmod, real_fsync, real_rename = os.fdopen, os.fchmod, os.fsync, readout._rename_new
+        for stage in ("fdopen", "chmod", "write", "flush", "file-sync", "rename", "directory-sync"):
+            with self.subTest(stage=stage):
+                target = self.files.root / f"{stage}.json"
+                def fdopen(*args, **kwargs):
+                    if stage == "fdopen":
+                        raise OSError("synthetic-private-failure")
+                    stream = real_fdopen(*args, **kwargs)
+                    class FaultyStream:
+                        def __enter__(self):
+                            stream.__enter__()
+                            return self
+                        def __exit__(self, *exc):
+                            return stream.__exit__(*exc)
+                        def fileno(self):
+                            return stream.fileno()
+                        def write(self, raw):
+                            if stage == "write":
+                                stream.write(raw[:len(raw) // 2])
+                                raise OSError("synthetic-private-failure")
+                            return stream.write(raw)
+                        def flush(self):
+                            if stage == "flush":
+                                raise OSError("synthetic-private-failure")
+                            return stream.flush()
+                    return FaultyStream()
+                def chmod(fd, mode):
+                    if stage == "chmod":
+                        raise OSError("synthetic-private-failure")
+                    return real_fchmod(fd, mode)
+                def sync(fd):
+                    is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+                    if stage == ("directory-sync" if is_directory else "file-sync"):
+                        raise OSError("synthetic-private-failure")
+                    return real_fsync(fd)
+                def rename(*args):
+                    if stage == "rename":
+                        raise OSError("synthetic-private-failure")
+                    return real_rename(*args)
+                with patch.object(os, "fdopen", fdopen), patch.object(os, "fchmod", chmod), \
+                        patch.object(os, "fsync", sync), patch.object(readout, "_rename_new", rename):
+                    with self.assertRaises(OSError):
+                        readout.write_private(target, self.value)
+                self.assertEqual(list(self.files.root.glob(".pending-*")), [])
+                if stage == "directory-sync":
+                    self.assertEqual(target.read_bytes(), self.raw)
+                else:
+                    self.assertFalse(target.exists())
+
+    def test_destination_created_at_publication_is_never_replaced(self):
+        readout = self.readout
+        real_rename = readout._rename_new
+        for kind in ("regular", "symlink", "hardlink"):
+            with self.subTest(kind=kind):
+                target = self.files.root / f"racing-{kind}.json"
+                retained = self.files.root / f"retained-{kind}"
+                retained.write_bytes(b"retained-private-evidence")
+                def race(directory, source, name):
+                    if kind == "regular":
+                        target.write_bytes(b"existing-output")
+                    elif kind == "symlink":
+                        target.symlink_to(retained)
+                    else:
+                        os.link(retained, target)
+                    return real_rename(directory, source, name)
+                with patch.object(readout, "_rename_new", race):
+                    with self.assertRaises(readout.Refused) as refused:
+                        readout.write_private(target, self.value)
+                self.assertEqual(refused.exception.args, ("output-exists",))
+                self.assertEqual(target.read_bytes(), b"existing-output" if kind == "regular" else
+                                 b"retained-private-evidence")
+                self.assertEqual(retained.read_bytes(), b"retained-private-evidence")
+                self.assertEqual(target.is_symlink(), kind == "symlink")
+                self.assertEqual(list(self.files.root.glob(".pending-*")), [])
+
+    def test_scratch_collision_does_not_remove_an_entry_this_write_did_not_create(self):
+        readout = self.readout
+        retained = self.files.root / ".pending-collision"
+        retained.write_bytes(b"retained-private-evidence")
+        with patch.object(readout.uuid, "uuid4", return_value=SimpleNamespace(hex="collision")):
+            with self.assertRaises(readout.Refused):
+                readout.write_private(self.target, self.value)
+        self.assertEqual(retained.read_bytes(), b"retained-private-evidence")
+        self.assertFalse(self.target.exists())
+
+    def test_missing_exclusive_rename_support_fails_closed_and_cleans_scratch(self):
+        readout = self.readout
+        with patch.object(readout.ctypes, "CDLL", return_value=SimpleNamespace()):
+            with self.assertRaises(OSError) as error:
+                readout.write_private(self.target, self.value)
+        self.assertEqual(error.exception.errno, readout.errno.ENOTSUP)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(list(self.files.root.glob(".pending-*")), [])
 
 
 if __name__ == "__main__":
