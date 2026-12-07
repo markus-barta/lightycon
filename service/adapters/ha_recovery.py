@@ -138,6 +138,11 @@ class HARecoveryJournal:
                         or type(value["disabled"]) is not bool):
                     raise ValueError()
                 value = deepcopy(value)
+                # Validate before migration can consume a legacy diagnostic set.
+                if (not isinstance(value["pending"], dict)
+                        or not all(_command(c) for c in value["pending"].values())
+                        or not _clearance(value["cleared"], value["epoch"])):
+                    raise ValueError()
                 disabled = value.pop("disabled")
                 value.update(schema=2, backoff=empty_journal()["backoff"], incidents=[])
                 if disabled:

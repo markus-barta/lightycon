@@ -676,6 +676,31 @@ class RecoveryTests(ErrorAssertions, unittest.TestCase):
         _call(restarted, 'reconcile')
         self.assertFalse(restarted.observe().ambiguous)
 
+    def test_unknown_nested_recovery_fields_never_reach_a_rewrite(self):
+        for cleared, locations in ((False, ((), ('work', 0), ('work', 0, 'target'), ('epoch',))),
+                                   (True, (('clearance',), ('clearance', 'observed'), ('monitor',),
+                                           ('monitor', 'baseline'), ('monitor', 'targets', 0)))):
+            for location in locations:
+                with self.subTest(cleared=cleared, location=location):
+                    if cleared:
+                        adapter, fake, clock = self.clear_by_relaxation()
+                    else:
+                        adapter, fake, clock, _, _, _ = self.pending()
+                    value = fake.recovery_store.value
+                    record = value
+                    for key in location:
+                        record = record[key]
+                    record['future_field'] = {'retain': True}
+                    before = deepcopy(value)
+                    restarted = NanoleafAdapter(adapter.config, transport=fake, clock=clock,
+                        reviewed_panels=(11, 12), recovery_store=fake.recovery_store)
+                    self.assertTrue(restarted.observe().ambiguous)
+                    with patch.object(fake.recovery_store, 'save', wraps=fake.recovery_store.save) as save:
+                        self.assertRefused('ambiguous-command', restarted._persist)
+                        restarted.tick()
+                    save.assert_not_called()
+                    self.assertEqual(fake.recovery_store.value, before)
+
     def test_restore_rejects_wrong_membership_and_untrusted_command_targets(self):
         adapter, fake, clock, _, _, _ = self.pending()
         for value in (replace(adapter._epoch, outputs=frozenset({11})),):

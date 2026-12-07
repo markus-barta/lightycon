@@ -518,6 +518,22 @@ class BackoffTests(unittest.TestCase):
                 refresh(other)
                 self.assertFalse(other.observe().ambiguous)
 
+    def test_schema_one_migration_cannot_drop_unknown_cleared_command_fields(self):
+        adapter, client, core, clock = cleared_fixture()
+        value = deepcopy(core.recovery_store.value)
+        value.update(schema=1, disabled=True, quarantined=True)
+        value.pop("backoff")
+        value.pop("incidents")
+        self.assertTrue(value["cleared"]["commands"])
+        value["cleared"]["commands"][0]["future_field"] = {"retain": True}
+        core.recovery_store.value = deepcopy(value)
+        with patch.object(core.recovery_store, "save", wraps=core.recovery_store.save) as save:
+            restarted = HomeAssistantClient(client.binding, core, clock=clock, budget=client._budget,
+                recovery_store=core.recovery_store, observe_recovery=core.observe_recovery, dedicated_user="reference_user")
+        self.assertTrue(restarted.recovery.failed)
+        save.assert_not_called()
+        self.assertEqual(core.recovery_store.value, value)
+
     def test_failed_or_invalid_migration_stays_closed_without_replacing_record(self):
         for malformed in (False, True):
             store = MemoryRecoveryStore()

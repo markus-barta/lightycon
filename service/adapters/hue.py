@@ -340,6 +340,11 @@ class _DeadlineReader:
         self._raw.close()
 
 
+def _recovery_keys(value, required, optional=()):
+    """Closed private record shapes; known optional legacy fields may be absent."""
+    return isinstance(value, dict) and required <= value.keys() and not value.keys() - required - set(optional)
+
+
 class HueRecoveryJournal:
     """Private nonsecret recovery records, atomically durable before send.
 
@@ -1204,6 +1209,7 @@ class HueBridge:
         self._transport, self._owner = transport, owner
         self._started_at = clock().mono
         self._closed = False
+        self.shutdown_errors = 0
         self._recovery = recovery
         self.clock, self._wait, self._store, self._stream = clock, wait, store, stream
         self._lock = threading.RLock()
@@ -1239,29 +1245,37 @@ class HueBridge:
             return
         if not self._io_lock.acquire(blocking=False):
             raise AdapterError("deadline-exceeded")
+        error_word = "persistence-failed"
         try:
             if self._draining is not None and not self._draining[2].done.is_set():
                 raise AdapterError("deadline-exceeded")
             self._cancel_all()
             for adapter in self._adapters:
-                adapter._load_recovery()
-                rejected = getattr(self._recovery, "rejected", None)
-                if (adapter._recovery_busy or adapter._recovery_unreadable
-                        or callable(rejected) and rejected(adapter._recovery_key)):
-                    # Preserve unread evidence, but keep the last save retry for
-                    # an admitted ledger after a transient write failure.
-                    continue
-                adapter._save_recovery()
+                try:
+                    adapter._load_recovery()
+                    rejected = getattr(self._recovery, "rejected", None)
+                    if (adapter._recovery_busy or adapter._recovery_unreadable
+                            or callable(rejected) and rejected(adapter._recovery_key)):
+                        # Preserve unread evidence, but keep the last save retry
+                        # for an admitted ledger after a transient write failure.
+                        continue
+                    adapter._save_recovery()
+                except Exception:
+                    self.shutdown_errors += 1
             if self._event_reader is not None:
                 try:
                     self._event_reader.close()
                 except Exception:
-                    raise AdapterError("deadline-exceeded") from None
+                    self.shutdown_errors += 1
+                    error_word = "deadline-exceeded"
                 self._event_reader = None
             self._closed = True
             for adapter in self._adapters:
                 if self._recovery is not None:
-                    self._recovery.close(adapter._recovery_key)
+                    try:
+                        self._recovery.close(adapter._recovery_key)
+                    except Exception:
+                        self.shutdown_errors += 1
             self._leases.clear()
             with self._registry_lock:
                 self._by_transport.pop(self._transport, None)
@@ -1272,6 +1286,9 @@ class HueBridge:
             self._io_lock.release()
         for adapter in self._adapters:
             self._notify_cancellation(adapter)
+        if self.shutdown_errors:
+            logging.getLogger(__name__).warning("hue-shutdown-errors count=%d", self.shutdown_errors)
+            raise AdapterError(error_word)
 
     @property
     def stream_supported(self):
@@ -2035,7 +2052,9 @@ class HueAdapter(Adapter):
                 record = self.bridge._recovery.load(self._recovery_key, outputs=self._output_keys)
                 if record is None:
                     return
-                if (not isinstance(record, dict) or record.get("version") != 1
+                if (not _recovery_keys(record, {"version", "binding", "outputs", "epoch", "serial", "pending", "monitors"},
+                                       {"quarantined", "backoff", "diagnostic"})
+                        or record.get("version") != 1
                         or record.get("binding") not in (revision(self.binding.physical()),
                                                         revision(asdict(self.binding)))
                         or record.get("outputs") != self._output_keys
@@ -2049,7 +2068,8 @@ class HueAdapter(Adapter):
                 pending = record["pending"]
                 for serial, work in pending.items():
                     if (not serial.isdecimal() or not 1 <= int(serial) <= record["serial"]
-                            or not isinstance(work, dict) or work.get("kind") not in ("light", "claim", "release", "stream")
+                            or not _recovery_keys(work, {"kind", "fields"}, {"element", "closed", "suspected"})
+                            or work.get("kind") not in ("light", "claim", "release", "stream")
                             or not isinstance(work.get("fields"), dict)
                             or type(work.get("suspected", False)) is not bool
                             or work.get("element") not in {e.light for e in self.binding.elements} | {None}):
@@ -2057,6 +2077,8 @@ class HueAdapter(Adapter):
                     if work["kind"] == "light" and not HueHTTPS._allowed(
                             "PUT", "/clip/v2/resource/light/" + (work["element"] or ""), work["fields"]):
                         raise ValueError()
+                    if work["kind"] != "light" and work["fields"]:
+                        raise ValueError()  # known non-light records have no field payload
                     if work.get("closed") is True or (
                             work["kind"] == "light" and isinstance(self.bridge._transport, HueHTTPS)):
                         # The journal's exclusive lifetime output locks prove
@@ -2068,7 +2090,8 @@ class HueAdapter(Adapter):
                 self._quarantine_epoch, self._write_serial = record["epoch"], record["serial"]
                 self._pending_work = pending
                 backoff = record.get("backoff", dict(k=0, last_suspicion=None))
-                if (not isinstance(backoff, dict) or not _integer(backoff.get("k"), 0, 2**63 - 1)
+                if (not _recovery_keys(backoff, {"k", "last_suspicion"})
+                        or not _integer(backoff.get("k"), 0, 2**63 - 1)
                         or (backoff["k"] == 0 and backoff.get("last_suspicion") is not None)
                         or (backoff["k"] > 0 and not _number(backoff.get("last_suspicion"), 0, 253402300800))):
                     raise ValueError()
@@ -2084,20 +2107,27 @@ class HueAdapter(Adapter):
                 for monitor in self._monitors:
                     work = monitor.get("work", {}) if isinstance(monitor, dict) else {}
                     current = monitor.get("current") if isinstance(monitor, dict) else None
-                    if (work.get("kind") != "light" or work.get("element") not in {e.light for e in self.binding.elements}
+                    if (not _recovery_keys(monitor, {"work", "dispatch", "current"}, {"baseline", "suspected"})
+                            or not _recovery_keys(work, {"kind", "fields", "element"}, {"closed", "suspected"})
+                            or work.get("kind") != "light" or work.get("element") not in {e.light for e in self.binding.elements}
                             or not _integer(monitor.get("dispatch"), 1, record["serial"])
                             or not isinstance(work.get("fields"), dict) or not HueHTTPS._allowed(
                                 "PUT", "/clip/v2/resource/light/" + work["element"], work["fields"])
-                            or not isinstance(current, dict) or type(current.get("on")) is not bool
+                            or not _recovery_keys(current, {"on", "brightness"}, {"element", "ct", "xy", "colour_mode"})
+                            or "xy" in current and not _recovery_keys(current["xy"], {"x", "y"})
+                            or type(current.get("on")) is not bool
                             or not _number(current.get("brightness"), 0, 100)):
                         raise ValueError()
                     baseline = monitor.setdefault("baseline", deepcopy(current))
-                    if (not isinstance(baseline, dict) or type(baseline.get("on")) is not bool
+                    if (not _recovery_keys(baseline, {"on", "brightness"}, {"element", "ct", "xy", "colour_mode"})
+                            or "xy" in baseline and not _recovery_keys(baseline["xy"], {"x", "y"})
+                            or type(baseline.get("on")) is not bool
                             or not _number(baseline.get("brightness"), 0, 100)
                             or type(monitor.get("suspected", False)) is not bool):
                         raise ValueError()
                 self._recovery_record = record.get("diagnostic")
-                if self._recovery_record is not None and (not isinstance(self._recovery_record, dict)
+                if self._recovery_record is not None and (not _recovery_keys(self._recovery_record,
+                        {"result"}, {"epoch", "light", "k"})
                         or self._recovery_record.get("result") not in (
                             "cleared by relaxation", "cleared by proof", "suspected late-write violation")):
                     raise ValueError()
@@ -2137,6 +2167,8 @@ class HueAdapter(Adapter):
         if self.bridge._closed:
             return
         self._load_recovery()
+        if self._recovery_busy or self._recovery_unreadable:
+            raise AdapterError("persistence-failed")
         with self._journal_lock:
             if self.bridge._recovery is None:
                 if isinstance(self.bridge._transport, HueHTTPS) and self._pending_work:

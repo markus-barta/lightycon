@@ -806,6 +806,7 @@ class NanoleafAdapter(Adapter):
         self._epoch = self._reconciled = None
         self._attempted = {}
         self._recovery_store = recovery_store
+        self._recovery_unreadable = False
         self._persistence_lock = threading.Lock()
         self._retirements = self._saved_retirements = 0
         self._retirement_at = None
@@ -865,6 +866,13 @@ class NanoleafAdapter(Adapter):
                     or not _integer(value.get('epoch_number'), 0, 2**63 - 1)
                     or not isinstance(value.get('work'), list) or len(value['work']) > 256):
                 raise ValueError()
+            # Known legacy fields remain optional; unknown fields never enter
+            # a writer that could discard a newer build's recovery evidence.
+            keys = {'version', 'binding', 'ordinal', 'epoch_number', 'clearance', 'epoch', 'work', 'monitor'}
+            if value['version'] == 2:
+                keys |= {'process', 'closed_through', 'suspicions', 'last_suspicion', 'events'}
+            if value.keys() - keys:
+                raise ValueError()
             self._ordinal = max(self._ordinal, value['ordinal'])
             self._epoch_number = max(self._epoch_number, value['epoch_number'])
             if value['version'] == 2:
@@ -896,6 +904,7 @@ class NanoleafAdapter(Adapter):
             clearance = value.get('clearance')
             if clearance is not None:
                 if (not isinstance(clearance, dict)
+                        or clearance.keys() - {'epoch', 'method', 'violation', 'observed'}
                         or not _integer(clearance.get('epoch'), 1, self._epoch_number)
                         or clearance.get('method') not in ('cleared by relaxation', 'proof-based')
                         or clearance.get('violation') not in (None, 'suspected late-write violation')
@@ -908,7 +917,8 @@ class NanoleafAdapter(Adapter):
                     self._suspicions = 1
                     self._last_suspicion, self._last_suspicion_mono = self._started.wall, self._started.mono
             for record in value['work']:
-                if (not isinstance(record, dict) or not _integer(record.get('ordinal'), 1, self._ordinal)
+                if (not isinstance(record, dict) or record.keys() != {'ordinal', 'kind', 'target'}
+                        or not _integer(record.get('ordinal'), 1, self._ordinal)
                         or record.get('kind') not in ('power', 'effect', 'bulk')
                         or not self._valid_target(record.get('target'))
                         or record['ordinal'] in self._work):
@@ -916,7 +926,8 @@ class NanoleafAdapter(Adapter):
                 self._work[record['ordinal']] = record
             monitor = value.get('monitor')
             if monitor is not None:
-                if (not isinstance(monitor, dict) or not isinstance(monitor.get('targets'), list)
+                if (not isinstance(monitor, dict) or monitor.keys() - {'targets', 'intent', 'baseline'}
+                        or not isinstance(monitor.get('targets'), list)
                         or not 0 <= len(monitor['targets']) <= 256
                         or any(not self._valid_target(t) for t in monitor['targets'])
                         or not self._valid_target(monitor.get('intent'))):
@@ -935,7 +946,8 @@ class NanoleafAdapter(Adapter):
                 if self._epoch is not None:
                     kinds |= self._epoch.kinds
                 if saved is not None:
-                    if (not isinstance(saved, dict) or not _integer(saved.get('number'), 1, self._epoch_number)
+                    if (not isinstance(saved, dict) or saved.keys() != {'number', 'through', 'kinds'}
+                            or not _integer(saved.get('number'), 1, self._epoch_number)
                             or not _integer(saved.get('through'), 1, self._ordinal)
                             or not isinstance(saved.get('kinds'), list) or not saved['kinds']
                             or not set(saved['kinds']) <= {'power', 'effect', 'bulk'}):
@@ -960,6 +972,7 @@ class NanoleafAdapter(Adapter):
                     self._close_through = self._ordinal
                     self._relax_after = self._started.mono + self._suspicion_window()
         except Exception:
+            self._recovery_unreadable = True
             reject = getattr(self._recovery_store, 'reject', None)
             if callable(reject):
                 reject()
@@ -975,6 +988,8 @@ class NanoleafAdapter(Adapter):
     def _persist(self):
         if self._recovery_store is None:
             raise AdapterError('unsupported')
+        if self._recovery_unreadable:
+            raise AdapterError('ambiguous-command')
         try:
             with self._persistence_lock:
                 with self._lock:

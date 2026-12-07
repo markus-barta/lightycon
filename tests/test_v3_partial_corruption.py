@@ -1,5 +1,6 @@
 """Per-light rollback/corruption containment with a live fake-MQTT pendant."""
 
+from copy import deepcopy
 from dataclasses import asdict, replace
 import fcntl
 import json
@@ -145,6 +146,9 @@ class PartialCorruption(unittest.TestCase):
         if isinstance(affected, hue.HueAdapter):
             with self.assertRaises(Exception):
                 affected._save_recovery()
+        if quarantined and callable(getattr(getattr(affected, "_state", None), "rebuild", None)):
+            with self.assertRaises(v3.AdapterError):
+                affected._state.rebuild()
         runtime.close()
         self.assertEqual(path.read_bytes(), before)
 
@@ -152,6 +156,112 @@ class PartialCorruption(unittest.TestCase):
         directory = self.seed("lametric-sky")
         path = directory / "sky-binding.json"
         self.check_content(path, dict(json.loads(path.read_bytes()), version=999))
+
+    def check_unknown_fields(self, kind, relative, *, quarantined=False, nested=()):
+        directory = self.seed(kind)
+        path = self.hue_journal if relative is None else directory / relative
+        if not path.exists():
+            from service.adapters.lametric_sky import PrivatePin, PrivateState
+            store = PrivatePin(directory) if relative == "sky-pin.json" else PrivateState(directory)
+            self.write(path, store.data)
+        known = json.loads(path.read_bytes())
+        if known is None and kind == "wled":
+            runtime = self.runtime()
+            runtime.registry.get(self.lid).adapter._save_recovery()
+            runtime.close()
+            known = json.loads(path.read_bytes())
+        if kind == "hue" and relative is None:
+            work = dict(kind="light", fields=dict(on=dict(on=False)),
+                        element=HueBridgeFake().binding.elements[0].light, closed=True)
+            state = dict(element=0, on=True, brightness=80, xy=dict(x=.3, y=.3))
+            known.update(epoch=1, serial=1, pending={"1": work},
+                monitors=[dict(work=deepcopy(work), dispatch=1, current=state, baseline=deepcopy(state))],
+                diagnostic=dict(epoch=1, result="cleared by relaxation"))
+        for location in ((), *nested):
+            with self.subTest(location=location):
+                value = deepcopy(known)
+                record = value
+                for key in location:
+                    record = record[key]
+                record["future_field"] = {"opaque": [1, "retain-verbatim"]}
+                self.check_content(path, value, quarantined=quarantined,
+                    reason="recovery-unreadable" if quarantined or kind == "wled" and relative != "binding.json"
+                    else "content-unreadable")
+
+    def test_unknown_nanoleaf_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.check_unknown_fields("nanoleaf", "routes/direct/recovery.json", quarantined=True)
+
+    def test_unknown_wled_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.check_unknown_fields("wled", "routes/direct/recovery.json", nested=(("backoff",),))
+
+    def test_unknown_ha_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.check_unknown_fields("ha", "routes/ha/recovery.json", quarantined=True, nested=(("backoff",),))
+
+    def test_unknown_hue_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.check_unknown_fields("hue", None, quarantined=True, nested=(
+            ("backoff",), ("pending", "1"), ("pending", "1", "fields", "on"),
+            ("monitors", 0), ("monitors", 0, "work"), ("monitors", 0, "current"),
+            ("monitors", 0, "baseline"), ("monitors", 0, "baseline", "xy"), ("diagnostic",)))
+
+    def test_unknown_runtime_manifest_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.check_unknown_fields("wled", "binding.json")
+
+    def test_unknown_hue_nonlight_work_fields_preserve_bytes(self):
+        self.seed("hue")
+        known = json.loads(self.hue_journal.read_bytes())
+        for kind in ("claim", "release", "stream"):
+            with self.subTest(kind=kind):
+                value = dict(known, epoch=1, serial=1, pending={"1": dict(kind=kind,
+                    element=None, fields=dict(future_field=True))})
+                self.check_content(self.hue_journal, value, quarantined=True, reason="recovery-unreadable")
+
+    def test_unknown_pendant_binding_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.seed("wled")
+        self.lid = "pendant"
+        path = self.files.state / "lights/pendant/binding.json"
+        self.write(path, dict(json.loads(path.read_bytes()), future_field=True))
+        before = path.read_bytes()
+        with self.assertLogs(v3.LOGGER, level="WARNING"):
+            runtime = self.runtime()
+        self.assertIs(type(runtime.registry.get("pendant").adapter), v3.InertAdapter)
+        for lid in ("other", "affected"):
+            other = runtime.registry.get(lid).adapter
+            self.assertIsNone(other.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True)).error)
+            self.assertEqual(other.truth().state, "ready")
+        runtime.close()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_unknown_sky_binding_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.check_unknown_fields("lametric-sky", "sky-binding.json")
+
+    def test_unknown_sky_pin_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.check_unknown_fields("lametric-sky", "sky-pin.json")
+
+    def test_unknown_sky_state_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.check_unknown_fields("lametric-sky", "sky-state.json", quarantined=True, nested=(("recovery",),))
+
+    def test_unknown_pendant_journal_fields_preserve_bytes_and_contain_only_that_light(self):
+        self.seed("wled")
+        runtime = self.runtime()
+        self.assert_other_lights_work(runtime)
+        runtime.close()
+        value = json.loads(self.recovery.read_bytes())
+        value["future_field"] = {"opaque": True}
+        self.write(self.recovery, value)
+        before = self.recovery.read_bytes()
+        runtime = self.runtime()
+        affected = runtime.registry.get("pendant").adapter
+        affected._mqtt_module = self.mqtt_fixture.mqtt
+        with self.assertLogs("service.adapters.pendant", level="WARNING"):
+            runtime.scheduler.work("pendant")
+        self.assertIsNotNone(affected.snapshot().quarantine)
+        self.assertFalse(affected._save())
+        for lid in ("other", "affected"):
+            other = runtime.registry.get(lid).adapter
+            self.assertIsNone(other.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True)).error)
+            self.assertEqual(other.truth().state, "ready")
+        runtime.close()
+        self.assertEqual(self.recovery.read_bytes(), before)
 
     def test_future_hue_manifest_is_local_with_live_pendant(self):
         directory = self.seed("hue")
