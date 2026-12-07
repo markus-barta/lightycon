@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from . import v3_runtime as v3
 from .adapters import nanoleaf as nl
 from .adapters.base import DispatchContext
-from .ha_route_check import Parser, Refused, stopped_runtime
+from .ha_route_check import Parser, Refused, configuration_message, stopped_runtime
 from .hue_binding_readout import output_directory, write_private
 from .nanoleaf_orientation_check import quiet_adapter
 
@@ -88,6 +88,8 @@ def execute(args, *, environ=None, clock=v3.clock, wait=None, transport_factory=
                     raise Refused("cleanup-failed")
             write_private(target, dict(panels=emitting, rotation=rotation))
             return summary, 0
+    except v3.ConfigurationError as error:
+        return dict(error=configuration_message(error, "operation-failed")), 2
     except Exception as error:
         # Never stringify a private exception, row, authority or geometry.
         word = (error.args[0] if type(error) is Refused else error.word if isinstance(error, nl.AdapterError)

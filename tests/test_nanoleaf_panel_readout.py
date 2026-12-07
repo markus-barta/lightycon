@@ -202,7 +202,9 @@ class PanelReadoutTests(PanelFixture, unittest.TestCase):
         args.output = str(self.files.root / "symlink-output")
         Path(args.output).symlink_to(path)
         result, code = self.run_readout(args)
-        self.assertEqual((result, code), (dict(error="operation-failed"), 2))
+        self.assertEqual((result, code), (dict(error="operation-failed stage=runtime-build "
+                                                "light=- field=runtime check=symlink"), 2))
+        self.assertNotIn(str(self.files.root), json.dumps(result))
         self.assertTrue(Path(args.output).is_symlink())
         self.assertEqual(path.read_bytes(), b"private-existing-output")
         args.output = str(self.files.root / "racing-output")

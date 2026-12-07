@@ -35,6 +35,16 @@ class Refused(Exception):
     pass
 
 
+def configuration_message(error, prefix):
+    """Use log_startup's captured labels, never private inputs or error text.
+
+    The runtime owns stage/field/check and validates the public light id when
+    capturing the configuration context. Do not substitute the requested id.
+    """
+    return (f"{prefix} stage={error.stage} light={error.light} "
+            f"field={error.field} check={error.check}")
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise Refused("invalid-arguments")
@@ -177,6 +187,8 @@ def plans(adapter, states):
 
 
 class Check:
+    configuration_prefix = "invalid v3 configuration"
+
     def __init__(self, *, stop, clock=v3.clock, wait=None):
         self.stop, self.clock = stop, clock
         self.wait = wait or time.sleep
@@ -198,6 +210,9 @@ class Check:
             else:
                 row["outcome"] = outcome
             return value
+        except v3.ConfigurationError as error:
+            row["message"] = configuration_message(error, self.configuration_prefix)
+            raise
         except AdapterError as error:
             row["error"] = error.word
             raise
@@ -467,7 +482,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None, transpo
             check.output["verdict"] = "failed"
         # Never format an underlying exception or a private adapter object.
         message = (error.args[0] if type(error) is Refused else
-                   "invalid v3 configuration" if isinstance(error, v3.ConfigurationError) else
+                   configuration_message(error, check.configuration_prefix) if isinstance(error, v3.ConfigurationError) else
                    "hue-streaming-or-unknown" if isinstance(error, AdapterError) and error.word in ("syncing", "sync-unknown", "ha-unbound")
                    and check.output["kind"] == "hue" else "operation-failed")
         check.output["steps"].append(dict(step="result", outcome="refused" if check.output["verdict"] == "refused" else "failed", message=message))
