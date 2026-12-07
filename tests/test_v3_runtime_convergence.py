@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 from service import farbspiel, library_v3, v3_runtime as v3
 from service.adapters import hue, pendant
-from service.adapters.base import DispatchContext
+from service.adapters.base import DispatchContext, public_times
+from service.adapters.memory import ManualClock
 from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake
 from test_adapter_pendant import Fixture, Receipt, profile
 from test_v3_runtime import Clock, Files, light
@@ -190,7 +191,7 @@ class RuntimeConvergence(unittest.TestCase):
         runtime.process_events()
         status = runtime.api.status()
         self.assertFalse(status["running"])
-        self.assertEqual(status["last_end"], dict(at=round(self.clock().wall, 4), reason="foreign", look="none"))
+        self.assertEqual(status["last_end"], public_times(dict(at=self.clock().wall, reason="foreign", look="none")))
         self.assertIsNone(status["now"]["sent"])
         runtime.paint("pendant")
         runtime.process_events()
@@ -228,17 +229,33 @@ class RuntimeConvergence(unittest.TestCase):
         self.assertIn(b"X-Lightycon-Library-Durable: true\r\n", raw)
 
     def test_fractional_foreign_and_shutdown_end_times_remain_durable(self):
-        runtime, adapter, mqtt = self.pendant_runtime()
-        self.clock.advance(.123456789)
-        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
-        runtime.paint("pendant")
-        mqtt.clients[-1].message(adapter._binding.topics[0] + "/set", b"OFF")
-        runtime.process_events()
-        public = runtime.api.status()["last_end"]
-        runtime.close()
-        snapshot = json.loads((self.files.state / "settings.json").read_text())
-        self.assertEqual(snapshot["last_end"], public)
-        self.assertFalse(runtime.library.failure_streak)
+        # Decimal halfway values can lie above or below the binary midpoint.
+        # Control wall time independently of the recovery file's OS deadline.
+        cases = ((1800704628.49265, 1800704628.4926),
+                 (1800704628.49255, 1800704628.4926),
+                 (1800000000.1234567, 1800000000.1235))
+        for reason in ("foreign", "shutdown"):
+            for wall, expected in cases:
+                with self.subTest(reason=reason, wall=wall):
+                    self.clock = ManualClock(wall=wall, mono=time.monotonic())
+                    runtime, adapter, mqtt = self.pendant_runtime()
+                    try:
+                        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                        runtime.paint("pendant")
+                        if reason == "foreign":
+                            mqtt.clients[-1].message(adapter._binding.topics[0] + "/set", b"OFF")
+                            runtime.process_events()
+                        else:
+                            runtime.close()
+                        public = runtime.api.status()["last_end"]
+                        self.assertEqual(public, dict(at=expected, reason=reason, look="none"))
+                        self.assertEqual(runtime.api.playbacks["pendant"]["last_end"]["at"], wall)
+                        runtime.close()
+                        snapshot = json.loads((self.files.state / "settings.json").read_text())
+                        self.assertEqual(snapshot["last_end"], public)
+                        self.assertFalse(runtime.library.failure_streak)
+                    finally:
+                        runtime.close()
 
     def test_due_timer_is_captured_before_library_repair_without_io_and_look_is_fenced(self):
         runtime, adapter, mqtt = self.pendant_runtime()
