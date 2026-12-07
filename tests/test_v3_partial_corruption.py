@@ -1,6 +1,7 @@
 """Per-light rollback/corruption containment with a live fake-MQTT pendant."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
+import fcntl
 import json
 import os
 from types import SimpleNamespace
@@ -194,6 +195,256 @@ class PartialCorruption(unittest.TestCase):
     def test_future_wled_journal_is_local(self):
         path = self.seed("wled") / "routes/direct/recovery.json"
         self.check_content(path, dict(version=999), reason="recovery-unreadable")
+
+    def test_deep_wled_journal_is_local_before_deepcopy(self):
+        path = self.seed("wled") / "routes/direct/recovery.json"
+        self.check_content(path, b"[" * 100000 + b"]" * 100000, reason="recovery-unreadable")
+
+    def test_deep_nanoleaf_journal_is_local(self):
+        self.check_content(self.seed("nanoleaf") / "routes/direct/recovery.json",
+                           b"[" * 65 + b"]" * 65, quarantined=True, reason="recovery-unreadable")
+
+    def test_deep_ha_journal_is_local(self):
+        self.check_content(self.seed("ha") / "routes/ha/recovery.json",
+                           b"[" * 65 + b"]" * 65, quarantined=True, reason="recovery-unreadable")
+
+    def test_deep_hue_journal_is_local(self):
+        self.seed("hue")
+        self.check_content(self.hue_journal, b"[" * 65 + b"]" * 65,
+                           quarantined=True, reason="recovery-unreadable")
+
+    def test_deep_sky_binding_is_local(self):
+        self.check_content(self.seed("lametric-sky") / "sky-binding.json", b"[" * 65 + b"]" * 65)
+
+    def test_deep_sky_pin_is_local(self):
+        self.check_content(self.seed("lametric-sky") / "sky-pin.json", b"[" * 65 + b"]" * 65)
+
+    def test_deep_sky_state_stays_quarantined(self):
+        path = self.seed("lametric-sky") / "sky-state.json"
+        self.write(path, b"[" * 65 + b"]" * 65)
+        before = path.read_bytes()
+        with self.assertLogs(v3.LOGGER, level="WARNING"):
+            runtime = self.runtime()
+        adapter = runtime.registry.get(self.lid).adapter
+        self.assertIsNotNone(adapter.snapshot().quarantine)
+        self.assert_other_lights_work(runtime)
+        runtime.close()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_deep_pendant_journal_stays_quarantined(self):
+        self.seed("wled")
+        self.write(self.recovery, b"[" * 65 + b"]" * 65)
+        before = self.recovery.read_bytes()
+        runtime = self.runtime()
+        adapter = runtime.registry.get("pendant").adapter
+        adapter._mqtt_module = self.mqtt_fixture.mqtt
+        with self.assertLogs("service.adapters.pendant", level="WARNING"):
+            runtime.scheduler.work("pendant")
+        self.assertIsNotNone(adapter.snapshot().quarantine)
+        self.assertTrue(all(not c.calls for c in self.mqtt_fixture.mqtt.clients))
+        runtime.close()
+        self.assertEqual(self.recovery.read_bytes(), before)
+
+    def test_standalone_private_readers_reject_excessive_depth(self):
+        from service import library, library_v3
+        from service.adapters import ha_recovery, nanoleaf, wled_io
+        path = self.files.root / "nested.json"
+        self.write(path, b"[" * 65 + b"]" * 65)
+        nano = nanoleaf.RecoveryJournal.__new__(nanoleaf.RecoveryJournal)
+        nano.path = str(path)
+        wled_store = wled_io.RecoveryJournal.__new__(wled_io.RecoveryJournal)
+        wled_store.path = path
+        readers = (ha_recovery.HARecoveryFile(path).load, nano.load, wled_store._read,
+                   lambda: library_v3._decoded(path.read_bytes()))
+        for read in readers:
+            with self.subTest(reader=read):
+                with self.assertRaises((ValueError, v3.AdapterError)):
+                    read()
+        settings = self.files.root / "settings.json"
+        self.write(settings, path.read_bytes())
+        with self.assertRaises(ValueError):
+            library.SnapshotStore(self.files.root).read()
+
+    def test_nanoleaf_authority_custody_stays_local(self):
+        directory = self.seed("nanoleaf")
+        authority = directory / "credentials" / "authority"
+        self.write(authority, b"synthetic-private-authority")
+        authority.chmod(0o644)
+        runtime = self.runtime()
+        adapter = runtime.registry.get(self.lid).adapter
+        self.assertIsNot(type(adapter), v3.InertAdapter)
+        with self.assertRaises(v3.AdapterError) as caught:
+            adapter._load()
+        self.assertEqual(caught.exception.word, "not-paired")
+        self.assert_other_lights_work(runtime)
+
+    def test_sky_pin_custody_stays_needs_secret(self):
+        path = self.seed("lametric-sky") / "sky-pin.json"
+        self.write(path, dict(version=1, pin=None, reset_consumed=False))
+        before = path.read_bytes()
+        path.chmod(0o644)
+        runtime = self.runtime()
+        adapter = runtime.registry.get(self.lid).adapter
+        self.assertIsNot(type(adapter), v3.InertAdapter)
+        self.assertEqual(adapter.truth().state, "needs-secret")
+        self.assert_other_lights_work(runtime)
+        runtime.close()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_private_depth_limit_counts_containers_outside_strings(self):
+        path = self.files.root / "nested.json"
+        self.write(path, b"[" * 64 + b'"[\\\"{]"' + b"]" * 64)
+        value = v3._private_json(path)
+        for _ in range(64):
+            value = value[0]
+        self.assertEqual(value, '["{]')
+        self.write(path, b"[" * 65 + b"]" * 65)
+        with self.assertRaises(v3.PrivateStateError):
+            v3._private_json(path)
+        # Match json.loads' encoding detection; UTF-16 must not bypass the scan.
+        self.write(path, ('["\\\"",' + '[' * 65 + ']' * 65 + ']').encode("utf-16"))
+        with self.assertRaises(v3.PrivateStateError):
+            v3._private_json(path)
+
+    def _stray_siblings(self, kind):
+        directory = self.seed(kind)
+        if kind == "hue":
+            directory = self.hue_journal.parent
+        backup = directory / "recovery.json.bak"
+        self.write(backup, b"unrelated backup")
+        backup.chmod(0o644)
+        (directory / "latest").symlink_to(self.files.root)
+        runtime = self.runtime()
+        self.assertIsNot(type(runtime.registry.get(self.lid).adapter), v3.InertAdapter)
+        self.assert_other_lights_work(runtime)
+
+    def test_wled_ignores_unrelated_siblings(self):
+        self._stray_siblings("wled")
+
+    def test_hue_ignores_unrelated_recovery_siblings(self):
+        self._stray_siblings("hue")
+
+    def test_nanoleaf_ignores_unrelated_siblings(self):
+        self._stray_siblings("nanoleaf")
+
+    def test_selected_route_ignores_unopened_json_sibling(self):
+        directory = self.seed("wled")
+        unused = directory / "routes/direct/unused.json"
+        self.write(unused, {})
+        unused.chmod(0o644)
+        runtime = self.runtime()
+        self.assertIsNot(type(runtime.registry.get(self.lid).adapter), v3.InertAdapter)
+
+    def test_binding_mismatch_does_not_inspect_unused_journal_custody(self):
+        directory = self.seed("wled")
+        manifest = directory / "binding.json"
+        self.write(manifest, dict(json.loads(manifest.read_bytes()), binding="different"))
+        (directory / "routes/direct/recovery.json").chmod(0o644)
+        with self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            runtime = self.runtime()
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         [f"v3-private-state-refused light={self.lid} reason=binding-mismatch"])
+        self.assertIs(type(runtime.registry.get(self.lid).adapter), v3.InertAdapter)
+        self.assert_other_lights_work(runtime)
+
+    def test_hue_busy_is_blocked_without_freezing_valid_content(self):
+        self.seed("hue")
+        before = self.hue_journal.read_bytes()
+        fd = os.open(self.hue_journal.with_suffix(".lock"), os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        runtime = self.runtime()
+        adapter = runtime.registry.get(self.lid).adapter
+        with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
+            adapter._load_recovery()
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         [f"v3-private-state-refused light={self.lid} reason=recovery-busy"])
+        self.assertIsNotNone(adapter.snapshot().quarantine)
+        self.assertFalse(adapter.bridge._recovery.rejected(adapter._recovery_key))
+        self.assertTrue(adapter._recovery_bad)
+        self.assert_other_lights_work(runtime)
+        runtime.close()
+        self.assertEqual(runtime.shutdown_errors, 0)
+        self.assertEqual(self.hue_journal.read_bytes(), before)
+
+    def test_hue_fifo_swap_is_nonblocking_and_local(self):
+        self.seed("hue")
+        runtime = self.runtime()  # Swap after the runtime's custody preflight.
+        self.hue_journal.unlink()
+        os.mkfifo(self.hue_journal, 0o600)
+        adapter = runtime.registry.get(self.lid).adapter
+        real_open, flags_seen = os.open, []
+        def nonblocking_open(path, flags, *args, **kwargs):
+            if os.fspath(path) == self.hue_journal.name:
+                flags_seen.append(flags)
+                self.assertTrue(flags & os.O_NONBLOCK)
+            return real_open(path, flags, *args, **kwargs)
+        with patch("os.open", nonblocking_open), self.assertLogs(level="WARNING"):
+            adapter._load_recovery()
+        self.assertTrue(flags_seen)
+        self.assertIsNotNone(adapter.snapshot().quarantine)
+        self.assert_other_lights_work(runtime)
+
+    def test_ha_migration_write_failure_does_not_freeze_valid_content(self):
+        path = self.seed("ha") / "routes/ha/recovery.json"
+        value = json.loads(path.read_bytes())
+        value.update(schema=1, disabled=False)
+        value.pop("backoff")
+        value.pop("incidents")
+        self.write(path, value)
+        before = path.read_bytes()
+        atomic, journals = v3._atomic, []
+        original = v3.AdapterFactory.journal
+        def track(factory, row, **kwargs):
+            journal = original(factory, row, **kwargs)
+            if row.public.adapter.light == self.lid:
+                journals.append(journal)
+            return journal
+        def fail_migration(target, value, **kwargs):
+            if target == path:
+                raise OSError("synthetic write failure")
+            return atomic(target, value, **kwargs)
+        with patch.object(v3, "_atomic", fail_migration), patch.object(v3.AdapterFactory, "journal", track), \
+                self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            runtime = self.runtime()
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         [f"v3-private-state-refused light={self.lid} reason=recovery-write-failed"])
+        self.assertEqual(len(journals), 1)
+        self.assertFalse(journals[0].rejected())
+        self.assertIsNotNone(runtime.registry.get(self.lid).adapter.snapshot().quarantine)
+        self.assert_other_lights_work(runtime)
+        runtime.close()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_ha_fallback_binding_mismatch_uses_binding_reason(self):
+        self.seed("wled")
+        runtime = self.runtime()
+        factory = v3.AdapterFactory(runtime)
+        row = next(r for r in runtime.config.lights if r.public.adapter.light == self.lid)
+        # A reviewed HA route need not contact its transport to refuse binding.
+        row = replace(row, routes=(replace(row.routes[0], route="ha"),))
+        with patch.object(factory, "check_other_routes", side_effect=v3.BindingMismatch), \
+                self.assertLogs(v3.LOGGER, level="WARNING") as logs:
+            adapter = factory.route_adapter(row, "ha")
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         [f"v3-private-state-refused light={self.lid} reason=binding-mismatch"])
+        self.assertIs(type(adapter), v3.InertAdapter)
+
+    def test_pendant_binding_mismatch_is_not_ready_in_http_status(self):
+        self.files.write()
+        self.runtime().close()
+        row = self.files.value["lights"][0]
+        row["devices"][0] = dict(mac="02:00:00:00:10:99")
+        self.files.write()
+        with self.assertLogs(v3.LOGGER, level="WARNING"):
+            runtime = self.runtime()
+        raw = memory_request(farbspiel, SimpleNamespace(v3_runtime=runtime), "GET", "/api/status")
+        self.assertEqual(int(raw.split()[1]), 200, raw)
+        status = json.loads(raw.split(b"\r\n\r\n", 1)[1])
+        affected = next(entry for entry in status["lights"] if entry["id"] == "pendant")
+        self.assertEqual(affected["state"], "unsupported")
+        self.assertFalse(affected["reachable"])
+        self.assertEqual(affected["connection"]["blocked"], "unsupported")
 
     def test_future_hue_recovery_keeps_quarantine(self):
         self.seed("hue")

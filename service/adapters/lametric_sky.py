@@ -76,7 +76,7 @@ from .base import (
     DispatchContext, DispatchRecord, DispatchResult, QuarantineState, ReconciliationSnapshot,
     Effects, Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_LAYOUT_POINTS,
     MAX_RAW_BYTES, Moment, PairingReply, PlaySettings, PrivateStateError, RouteObservation, Sample,
-    Support, capabilities, connection_truth, fresh, public_times, require_fits, revision,
+    Support, capabilities, check_private_json_depth, connection_truth, fresh, public_times, require_fits, revision,
 )
 
 REQUEST_SECONDS = 3.0
@@ -350,6 +350,7 @@ class PrivateState:
             finally:
                 os.close(fd)
             if raw is not None:
+                check_private_json_depth(raw)
                 candidate = _decode_json(raw)
                 if isinstance(candidate, dict) and candidate.get("version") == 1:
                     # Preserve continuity when separating the old combined file.
@@ -461,6 +462,7 @@ class PrivatePin(PrivateState):
         self._directory = os.fspath(directory)
         self._lock = threading.RLock()
         self.trusted, self.needs_repair = True, False
+        self.content_unreadable = False
         self.data = {"version": 1, "pin": None, "reset_consumed": False}
         try:
             fd = self._dirfd()
@@ -469,16 +471,21 @@ class PrivatePin(PrivateState):
             finally:
                 os.close(fd)
             if raw is not None:
-                value = _decode_json(raw)
-                if isinstance(value, dict) and value.keys() == {"version", "pin"}:
-                    value = dict(value, reset_consumed=False)
-                if (not isinstance(value, dict) or value.keys() != self.data.keys()
-                        or not _integer(value["version"], 1, 1)
-                        or type(value["reset_consumed"]) is not bool
-                        or value["pin"] is not None and (not isinstance(value["pin"], str)
-                        or re.fullmatch(r"[0-9a-f]{64}", value["pin"]) is None)):
-                    raise ValueError()
-                self.data = value
+                try:
+                    check_private_json_depth(raw)
+                    value = _decode_json(raw)
+                    if isinstance(value, dict) and value.keys() == {"version", "pin"}:
+                        value = dict(value, reset_consumed=False)
+                    if (not isinstance(value, dict) or value.keys() != self.data.keys()
+                            or not _integer(value["version"], 1, 1)
+                            or type(value["reset_consumed"]) is not bool
+                            or value["pin"] is not None and (not isinstance(value["pin"], str)
+                            or re.fullmatch(r"[0-9a-f]{64}", value["pin"]) is None)):
+                        raise ValueError()
+                    self.data = value
+                except (ValueError, TypeError, RecursionError):
+                    self.content_unreadable = True
+                    raise
         except (OSError, ValueError, TypeError, RecursionError):
             self.trusted = False
 
@@ -2406,6 +2413,7 @@ class _RuntimeBinding(PrivateState):
             raw = _private_read(self.filename, 256, missing=True, dir_fd=descriptor, content=True)
             if raw is not None:
                 try:
+                    check_private_json_depth(raw)
                     saved = _decode_json(raw)
                 except (ValueError, TypeError, RecursionError):
                     raise PrivateStateError() from None
@@ -2493,7 +2501,7 @@ def build_runtime_adapter(row):
             adapter._state.preserve_unreadable = True
             if not adapter._state.trusted:
                 construction.note_private("recovery-unreadable")
-            if not adapter._pin.trusted:
+            if adapter._pin.content_unreadable:
                 raise PrivateStateError()
         adapter._binding, adapter._runtime_lock = binding, descriptor
         return adapter

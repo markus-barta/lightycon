@@ -43,7 +43,7 @@ from .base import (
     EffectCurrent, EffectRef, Effects,
     EffectsCache, Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_RAW_BYTES, Moment,
     PairingReply, PlaySettings, RouteObservation, Sample, Support, capabilities,
-    connection_truth, public_time, public_times, require_fits, revision, valid_text,
+    check_private_json_depth, connection_truth, public_time, public_times, require_fits, revision, valid_text,
 )
 
 # Reviewed Nanoleaf admission allowance, inside the caller's original budget.
@@ -112,7 +112,9 @@ class RecoveryJournal:
     def load(self):
         try:
             with open(self.path, 'rb') as source:
-                return _json(source.read(MAX_RAW_BYTES + 1))
+                raw = source.read(MAX_RAW_BYTES + 1)
+                check_private_json_depth(raw)
+                return _json(raw)
         except FileNotFoundError:
             return None
 

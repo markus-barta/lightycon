@@ -32,7 +32,8 @@ from . import api_v3
 from . import library_v3
 from .adapters.base import (ERROR_STATUS, AdapterConfig, AdapterError, AdapterSnapshot, Capabilities,
     ColourFrame, ConnectionTruth, DispatchContext, DispatchResult, Effects, Layout,
-    Moment, PrivateStateError, RouteObservation, Sample, connection_truth, public_interval, public_times, revision, valid_text)
+    Moment, PrivateStateError, RouteObservation, Sample, check_private_json_depth,
+    connection_truth, public_interval, public_times, revision, valid_text)
 from .lights import DeviceRef, KINDS, LightConfig, LightRegistry
 
 SWITCH = "FARBSPIEL_V3_ENABLED"
@@ -117,6 +118,7 @@ def _object(pairs):
 def _json(raw):
     def invalid(_):
         raise ConfigurationError()
+    check_private_json_depth(raw)
     value = json.loads(raw, object_pairs_hook=_object, parse_constant=invalid)
     # Also refuse escaped unpaired surrogates, including in unused strings.
     json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -591,6 +593,10 @@ class Journal:
 
     def rejected(self):
         return self._rejected
+
+    def note_failure(self, reason):
+        if self._on_reject is not None:
+            self._on_reject(reason)
 
     def load(self):
         with self._mutex:
@@ -1110,27 +1116,80 @@ class AdapterFactory:
 
     def note_private(self, row, reason):
         # Labels are code-owned; contents, paths and exception text stay private.
-        _need(reason in ("content-unreadable", "binding-mismatch", "recovery-unreadable"))
+        _need(reason in ("content-unreadable", "binding-mismatch", "recovery-unreadable",
+                         "recovery-busy", "recovery-write-failed"))
         key = (row.public.adapter.light, reason)
         if key not in self.private_notes:
             self.private_notes.add(key)
             LOGGER.warning("v3-private-state-refused light=%s reason=%s", *key)
 
     def check_private_custody(self, row):
-        """Check custody before parsing can short-circuit on corrupt content."""
-        def walk(directory):
-            _directory(directory)
-            for path in directory.iterdir():
-                info = path.lstat()
-                if stat.S_ISDIR(info.st_mode) and path.suffix not in (".json", ".lock", ".pending"):
-                    walk(path)
-                else:
-                    _custody(info)
+        """Preflight only runtime-owned reads whose custody refusal is global.
+
+        Hue's external journals and Sky's state/pin belong to local owning
+        readers. Unrelated siblings must never turn those into startup errors.
+        """
+        def check(path):
+            if path.parent.exists() or path.parent.is_symlink():
+                _directory(path.parent)
+            if path.exists() or path.is_symlink():
+                _custody(path.lstat())
         directory = self.runtime.config.state_dir / "lights" / row.public.adapter.light
-        if directory.exists() or directory.is_symlink():
-            walk(directory)
-        if row.public.adapter.adapter == "hue" and "recovery_directory" in row.options:
-            walk(Path(row.options["recovery_directory"]))
+        if not directory.exists():
+            return
+        _directory(directory)
+        check(directory / "binding.json")
+        try:
+            stored = _private_json(directory / "binding.json", limit=16384)
+        except PrivateStateError:
+            stored = None
+        else:
+            if (self._legacy_route(row, stored) is None
+                    and (not isinstance(stored, dict) or stored.get("binding") not in
+                         (revision(self._binding(row)), revision(self._binding(row, legacy=True))))):
+                # The existing reader stops at a mismatched physical binding.
+                # Do not escalate a local refusal by inspecting unused stores.
+                return
+        config = row.public.adapter
+        selected = "ha" if config.mode == "home-assistant" else "direct"
+        journals = set()
+        legacy = None
+        if isinstance(stored, dict):
+            names = stored.get("journals")
+            if isinstance(names, list):
+                journals.update(n for n in names if isinstance(n, str)
+                    and re.fullmatch(r"(?:direct|ha)/[a-z][a-z0-9-]{0,31}", n)
+                    and not n.startswith(selected + "/"))
+            legacy = stored.get("legacy")
+        if config.mode == "home-assistant" or config.adapter in ("wled", "nanoleaf"):
+            if isinstance(legacy, dict) and legacy.get("route") == selected:
+                check(directory / "recovery.json")
+                check(directory / "recovery.lock")
+            else:
+                journals.add(selected + "/recovery")
+        if journals:
+            routes = directory / "routes"
+            if routes.exists() or routes.is_symlink():
+                _directory(routes)
+        for name in journals:
+            path = directory / "routes" / (name + ".json")
+            check(path)
+            # Only the selected route claims a journal lock.
+            if name.startswith(selected + "/"):
+                check(path.with_suffix(".lock"))
+        if isinstance(legacy, dict) and legacy.get("route") != selected:
+            for path in directory.glob("*.json"):
+                if path.name != "binding.json":
+                    check(path)
+        if selected == "direct" and config.adapter == "lametric-sky":
+            check(directory / "sky-binding.json")
+            check(directory / "sky-runtime.lock")
+        if selected == "direct" and config.adapter == "nanoleaf":
+            credentials = directory / "credentials"
+            if credentials.exists() or credentials.is_symlink():
+                _directory(credentials)
+            # Authority is read by CredentialCustody.load(), whose refusal is
+            # local (not-paired), not a whole-runtime custody precondition.
 
     def check_other_routes(self, row):
         directory = self.runtime.config.state_dir / "lights" / row.public.adapter.light
@@ -1329,7 +1388,7 @@ class AdapterFactory:
             _directory(directory)
         journal = Journal(directory / (name + ".json"), fresh=fresh, initial=initial,
                           default_context=self.runtime.journal_context,
-                          on_reject=lambda: self.note_private(row, "recovery-unreadable"))
+                          on_reject=lambda reason="recovery-unreadable": self.note_private(row, reason))
         self.runtime.resources.append(journal.close)
         return journal
 
@@ -1368,7 +1427,10 @@ class AdapterFactory:
                 try:
                     self.check_other_routes(projected)
                     adapter = self.ha(projected)
-                except (BindingMismatch, PrivateStateError):
+                except BindingMismatch:
+                    self.note_private(row, "binding-mismatch")
+                    adapter = InertAdapter(config, clock=self.runtime.clock)
+                except PrivateStateError:
                     self.note_private(row, "content-unreadable")
                     adapter = InertAdapter(config, clock=self.runtime.clock)
             self.route_adapters[key] = adapter

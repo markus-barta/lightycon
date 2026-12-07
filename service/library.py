@@ -17,6 +17,34 @@ from datetime import date
 from decimal import Decimal
 
 
+def check_private_json_depth(raw, maximum=64):
+    """Bound nesting before decoding, independent of the interpreter's stack.
+
+    Brackets inside strings (including escaped quotes) do not count. Syntax
+    and encoding remain the owning decoder's responsibility.
+    """
+    if not isinstance(raw, str):
+        raw = raw.decode(json.detect_encoding(raw), "surrogatepass")
+    depth, quoted, escaped = 0, False, False
+    for char in raw:
+        code = ord(char)
+        if quoted:
+            if escaped:
+                escaped = False
+            elif code == 92:
+                escaped = True
+            elif code == 34:
+                quoted = False
+        elif code == 34:
+            quoted = True
+        elif code in (91, 123):
+            depth += 1
+            if depth > maximum:
+                raise ValueError("private JSON depth")
+        elif code in (93, 125):
+            depth -= 1
+
+
 MAX_BYTES = 128 * 1024
 MAX_BODY = 4096
 MAX_REBASE_WRITES = 3
@@ -331,6 +359,7 @@ class SnapshotStore:
                 data = stream.read(MAX_BYTES + 1)
             if len(data) > MAX_BYTES:
                 raise ValueError()
+            check_private_json_depth(data)
             value = json.loads(data.decode("utf-8"), object_pairs_hook=_json_object,
                                parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
             return value, data

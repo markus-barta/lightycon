@@ -28,7 +28,7 @@ from .base import (
     DispatchRecord, DispatchResult, Effects, Layout, LayoutCache, Moment,
     PairingReply, PlaySettings, QuarantineState, ReconciliationSnapshot,
     RouteObservation, Sample, Support, capabilities, connection_truth,
-    require_fits, revision,
+    check_private_json_depth, require_fits, revision,
 )
 from ..lights import DeviceRef
 
@@ -202,7 +202,9 @@ class PendantRecoveryFile:
         return "<PendantRecoveryFile>"
 
     def load(self):
-        return _json(_private_read(self._path, 131072))
+        raw = _private_read(self._path, 131072)
+        check_private_json_depth(raw)
+        return _json(raw)
 
     def save(self, value, *, deadline, is_current):
         """Use a process-local OS-monotonic deadline, never persisted in the journal."""

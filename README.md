@@ -134,7 +134,10 @@ affected light. The service and other lights, including the pendant, continue
 to work. The journal records a fixed value-free line such as
 `v3-private-state-refused light=sky reason=content-unreadable`;
 `binding-mismatch` and `recovery-unreadable` identify retained binding and
-recovery refusals. Public status uses the existing contract v3 states and
+recovery refusals. `recovery-busy` identifies a held Hue recovery lock, and
+`recovery-write-failed` identifies a failed HA recovery migration write; these
+block control without marking valid content unreadable or freezing its store.
+These are journal log labels only. Public status uses the existing contract v3 states and
 reasons: an inert light is `unsupported`, and rejected recovery stays blocked
 under its adapter's existing quarantine rules.
 
@@ -142,9 +145,18 @@ The service leaves unreadable files in place without rewriting or deleting
 them, including during maintenance and shutdown. Retain those bytes for the
 operator; restart with a compatible build or restore an explicitly reviewed,
 matching backup. Never discard recovery evidence just to make a light start.
-Custody checks (symlinks, ownership, permissions, hardlinks and file type),
-global configuration, state-directory checks and single-instance locks still
-refuse service startup. File and request limits remain enforced.
+Global configuration, state-directory checks, the service's single-instance
+lock, runtime binding-manifest custody, runtime route-journal custody/locks,
+and the Sky binding/runtime-lock custody still refuse service startup.
+Credential provisioning checks also remain startup requirements. In contrast,
+unsafe or inaccessible Hue recovery journals remain local quarantine failures;
+Sky state failures quarantine that light. Unreadable Sky pin content makes that
+light inert; unsafe or inaccessible pin storage retains its `needs-secret`
+state. Unrelated backup files and stray symlinks are ignored by the per-light
+custody preflight. Unknown or corrupt per-light content, including JSON nested
+more than 64 containers deep, is contained locally. A pendant binding mismatch
+makes the pendant inert and reports its `/api/status` state as `unsupported`.
+File and request limits remain enforced.
 
 Scheduler diagnostics name the public light id, fixed surface and validated
 error word, for example

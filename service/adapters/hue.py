@@ -35,7 +35,7 @@ from .base import (
     DispatchRecord, DispatchResult, Effects, GUARD_VALID_SECONDS,
     Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_RAW_BYTES, Moment, PairingReply,
     PlaySettings, QuarantineState, ReconciliationSnapshot, RouteObservation, Sample, Support, canonical_bytes,
-    capabilities, connection_truth, fresh, public_time, public_times, require_fits, revision, valid_text,
+    capabilities, check_private_json_depth, connection_truth, fresh, public_time, public_times, require_fits, revision, valid_text,
 )
 
 
@@ -406,13 +406,15 @@ class HueRecoveryJournal:
 
     @staticmethod
     def _read_record(directory, name):
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(source.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                     or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
                 raise ValueError()
-            return _decode(source.read(MAX_RAW_BYTES + 1))
+            raw = source.read(MAX_RAW_BYTES + 1)
+            check_private_json_depth(raw)
+            return _decode(raw)
 
     def load(self, key, *, outputs=()):
         with self._directory() as directory:
@@ -1232,9 +1234,9 @@ class HueBridge:
             self._cancel_all()
             for adapter in self._adapters:
                 rejected = getattr(self._recovery, "rejected", None)
-                if callable(rejected) and rejected(adapter._recovery_key):
-                    # This adapter never admitted output after rejecting its
-                    # ledger. Close its resources without replacing evidence.
+                if adapter._recovery_bad or callable(rejected) and rejected(adapter._recovery_key):
+                    # No output was admitted after a recovery refusal, including
+                    # busy storage. Release resources without saving a ledger.
                     continue
                 adapter._save_recovery()
             if self._event_reader is not None:
@@ -2089,6 +2091,11 @@ class HueAdapter(Adapter):
                 for monitor in self._monitors:
                     monitor["until"] = self.clock().mono + 600
                 self._saved_recovery, self._saved_journal = saved, self.bridge._recovery
+            except BlockingIOError:
+                logging.getLogger(__name__).warning(
+                    "v3-private-state-refused light=%s reason=recovery-busy", self.config.light)
+                self._recovery_bad = True
+                self._restore_quarantine()
             except Exception:
                 reject = getattr(self.bridge._recovery, "reject", None)
                 if callable(reject):
@@ -3541,6 +3548,7 @@ def _runtime_credentials(path):
             raw = source.read(16385)
         if len(raw) > 16384:
             return None
+        check_private_json_depth(raw)
         value = _decode(raw)
         if not isinstance(value, dict) or value.keys() != {"application_key", "client_key"}:
             return None
