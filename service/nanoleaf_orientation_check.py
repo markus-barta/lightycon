@@ -211,7 +211,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None, transpo
         with stopped_runtime(config):
             runtime = SimpleNamespace(config=config, clock=clock, resources=resources,
                                       journal_context=None, foreign=lambda *a, **k: None)
-            factory = v3.AdapterFactory(runtime)
+            factory = v3.AdapterFactory(runtime, accept_first_panels=False)
             try:
                 factory.check_other_routes(row)
                 adapter = factory.nanoleaf(row, transport_factory=transport_factory, wait=wait or time.sleep)
