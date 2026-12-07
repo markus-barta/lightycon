@@ -119,6 +119,8 @@ V3 startup refusals log one value-free diagnostic, for example
 Stage, field and check use fixed labels; `light` is the validated public config id,
 or `-` when no light is identified. Unknown keys name their containing schema
 field. Paths, device addresses, credentials and exception text are never logged.
+A held runtime lock reports `field=runtime.lock check=busy`. Configuration
+tracebacks omit chained private input errors.
 The [example](docs/v3-runtime.example.json) uses documentation addresses and
 placeholder paths; it is not commissioning evidence.
 
