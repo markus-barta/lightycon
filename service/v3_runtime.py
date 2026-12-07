@@ -1298,6 +1298,8 @@ class Scheduler:
     HA clients share one global budget. There is at most one submitted job per
     worker, no executor backlog and no accumulated observation/frame burst.
     """
+    HEALTH_PERIOD = 10
+
     def __init__(self, runtime, *, workers=4):
         _need(_integer(workers, 1, 4), field="workers")
         self.runtime, self.workers = runtime, workers
@@ -1309,9 +1311,11 @@ class Scheduler:
                          if type(entry.adapter) is not InertAdapter)
         self.hue_bridge_only = set()
         if getattr(runtime, "hue_lights", ()):
-            self.hue_bridge_only = {row.public.adapter.light for row in runtime.config.lights
-                                    if row.public.adapter.light in runtime.hue_lights
-                                    and "binding" not in row.options}
+            from .adapters.hue import HueBridgeOnlyAdapter
+            self.hue_bridge_only = {entry.config.adapter.light for entry in runtime.registry
+                                    if isinstance(entry.adapter, HueBridgeOnlyAdapter)}
+        # Value-free validation cache shared by all bridge-only rows on a bridge.
+        self.hue_authority, self.hue_authority_after = {}, {}
         self.stop_event, self.thread = threading.Event(), None
         self.errors = 0
         self.log_after = {}
@@ -1342,6 +1346,36 @@ class Scheduler:
             except Exception:
                 pass
 
+    def _validate_hue_authority(self, adapter, now):
+        bridge = adapter.bridge
+        with bridge._lock:
+            # Authenticated health or pairing already validated the authority.
+            # Steady-state surface choice must never open custody or stat files.
+            if bridge.direct_paired or now < self.hue_authority_after.get(bridge, -math.inf):
+                return
+            self.hue_authority_after[bridge] = now + self.HEALTH_PERIOD
+        try:
+            metadata = os.lstat(bridge._store.destination)
+            signature = (metadata.st_ino, metadata.st_mtime_ns, metadata.st_size,
+                         metadata.st_mode, metadata.st_uid)
+        except OSError:
+            signature = None
+        cached = self.hue_authority.get(bridge)
+        if cached is not None and cached[0] == signature:
+            return
+        valid = False
+        if signature is not None:
+            try:
+                # Restart validation shares the request lane with bound areas;
+                # a passive read must not steal their non-blocking custody lock.
+                with bridge._lane(now + 3):
+                    if bridge.direct_paired:
+                        return
+                    valid = bridge._transport._key() is not None
+            except AdapterError:
+                return  # retry the changed destination next health period
+        self.hue_authority[bridge] = (signature, valid)
+
     def _surface(self, lid, adapter, now):
         # Nanoleaf.tick owns its six-second current/health and 296-second static
         # polls, plus drain/journal work, all through its shared ControllerLane.
@@ -1354,9 +1388,9 @@ class Scheduler:
                                        self.retry_after.get((lid, "tick"), 0)) else None
         if lid in self.hue_bridge_only:
             # No output membership means no guard, current or static reads.
-            # Validate stored authority rather than the in-memory paired flag:
-            # it starts false after restart, even with a durable paired key.
-            candidates = ["health"] if adapter.bridge._transport._key() is not None else ["pairing"]
+            # Restart custody validation is cached outside this I/O-free choice.
+            paired = adapter.bridge.direct_paired or self.hue_authority.get(adapter.bridge, (None, False))[1]
+            candidates = ["health"] if paired else ["pairing"]
         else:
             quarantine = adapter.snapshot().quarantine
             candidates = (["reconcile"] if quarantine else []) + ["health", "current", "layout", "effect-list"]
@@ -1387,6 +1421,8 @@ class Scheduler:
         now = self.runtime.clock().mono
         surface = None
         try:
+            if lid in self.hue_bridge_only:
+                self._validate_hue_authority(adapter, now)
             surface = self._surface(lid, adapter, now)
             if surface:
                 self.last_attempt[(lid, surface)] = now
@@ -1437,7 +1473,7 @@ class Scheduler:
                 if result is not None and result.error is not None:
                     self._note(lid, "v3-scheduler-refused", now, surface=surface, error=result.error)
                 if result is None or result.error != "deadline-exceeded":
-                    period = 2 if surface == "pairing" else 1 if surface in ("guard", "hue-guard", "tick", "events") else 5 if surface == "reconcile" else 300 if surface in ("layout", "effect-list") else 10
+                    period = 2 if surface == "pairing" else 1 if surface in ("guard", "hue-guard", "tick", "events") else 5 if surface == "reconcile" else 300 if surface in ("layout", "effect-list") else self.HEALTH_PERIOD
                     self.due[(lid, surface)] = now + period
             self.runtime.inspect(lid)
             if not self.stop_event.is_set():

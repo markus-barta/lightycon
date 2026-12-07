@@ -16,6 +16,8 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -273,6 +275,150 @@ class BridgeOnlySchedulerTests(HueFixture, unittest.TestCase):
                 self.clock.advance(1)
         surfaces = {surface for lid, surface in runtime.scheduler.last_attempt if lid == "area"}
         return surfaces, [call.args[0] for call in warning.call_args_list]
+
+    def test_surface_selection_never_reads_authority(self):
+        runtime = self.runtime()
+        adapter = runtime.registry.get("area").adapter
+        for paired in (False, True):
+            if paired:
+                self.pair(runtime)
+            with patch.object(adapter.bridge._store, "load", side_effect=AssertionError("custody read")) as load, \
+                    patch.object(v3.os, "lstat", side_effect=AssertionError("metadata read")) as metadata:
+                if paired:
+                    runtime.scheduler._validate_hue_authority(adapter, self.clock.now)
+                self.assertEqual(runtime.scheduler._surface("area", adapter, self.clock.now),
+                                 "health" if paired else "pairing")
+            load.assert_not_called()
+            metadata.assert_not_called()
+
+    def test_unchanged_invalid_authority_is_validated_once(self):
+        runtime = self.runtime()
+        custody = runtime.registry.get("area").adapter.bridge._store
+        custody.destination.write_bytes(b"{}")
+        custody.destination.chmod(0o600)
+        with patch.object(custody, "load", wraps=custody.load) as load:
+            surfaces, logs = self.drive(runtime)
+        self.assertEqual(load.call_count, 1)
+        self.assertEqual(surfaces, {"pairing"})
+        self.assertEqual(logs, [])
+        self.assertEqual(self.requests, [])
+
+    def test_authority_changes_are_revalidated_at_most_once_per_health_period(self):
+        runtime = self.runtime()
+        adapter = runtime.registry.get("area").adapter
+        custody = adapter.bridge._store
+        custody.destination.write_bytes(b"{}")
+        custody.destination.chmod(0o600)
+        with patch.object(custody, "load", wraps=custody.load) as load:
+            self.drive(runtime, seconds=1)
+            # Atomic replacement changes inode even with identical size/mtime.
+            replacement = custody.destination.with_name("replacement")
+            replacement.write_bytes(b"[]")
+            replacement.chmod(0o600)
+            os.utime(replacement, ns=(custody.destination.stat().st_atime_ns,
+                                      custody.destination.stat().st_mtime_ns))
+            os.replace(replacement, custody.destination)
+            self.drive(runtime, seconds=9)
+            self.assertEqual(load.call_count, 1)
+            self.drive(runtime, seconds=1)
+            self.assertEqual(load.call_count, 2)
+            custody.destination.write_bytes(json.dumps(dict(application_key=self.model._synthetic_app,
+                                                            client_key=self.model._synthetic_client)).encode())
+            custody.destination.chmod(0o644)
+            self.drive(runtime, seconds=10)
+            self.assertEqual(load.call_count, 3)
+            self.assertEqual(self.requests, [])
+            custody.destination.chmod(0o600)
+            self.model.authorized = True
+            self.drive(runtime, seconds=10)
+        self.assertTrue(adapter.pairing_status())
+        self.assertEqual(runtime.scheduler.errors, 0)
+        self.assertEqual({surface for lid, surface in runtime.scheduler.last_attempt}, {"pairing", "health"})
+
+    def test_threaded_shared_bridge_never_revokes_authority_or_logs_scheduler_errors(self):
+        # Regression from the gate's race_rt.py: actual start()/executor threads,
+        # one bridge-only row and one bound area sharing the real custody lock.
+        binding = self.model.add_disjoint_area()
+        other = deepcopy(self.row)
+        other.update(id="area-two", physical_outputs=["other-output"])
+        other["options"]["binding"] = json.loads(json.dumps(asdict(binding)))
+        self.files.value["lights"].append(other)
+        runtime = self.runtime()
+        bridge = self.pair(runtime).bridge
+        bound = runtime.registry.get("area-two").adapter
+        self.assertIs(bound.bridge, bridge)
+        self.assertIsNone(bound.refresh("health", context=self.context()).error)
+        stop, revoked, outside_lane = threading.Event(), threading.Event(), threading.Event()
+        read, revoke = v3.PrivateFile.read, bridge._revoke_authority
+
+        def delayed_read(private, **kwargs):
+            if private.path == bridge._store.destination:
+                if not bridge._io_lock.locked():
+                    # Deterministically expose a passive read racing a bound
+                    # request on r3, without replacing scheduler or lane logic.
+                    outside_lane.set()
+                    revoked.wait(.5)
+                time.sleep(.005)
+            return read(private, **kwargs)
+
+        def record_revoke():
+            revoked.set()
+            return revoke()
+
+        def ticker():
+            while not stop.wait(.01):
+                self.clock.advance(.02)
+
+        ticker_thread = threading.Thread(target=ticker, daemon=True)
+        with patch.object(v3.PrivateFile, "read", delayed_read), \
+                patch.object(bridge, "_revoke_authority", side_effect=record_revoke) as revokes, \
+                patch.object(v3.LOGGER, "warning") as warning:
+            ticker_thread.start()
+            runtime.scheduler.start()
+            try:
+                stop.wait(2)
+            finally:
+                runtime.scheduler.close()
+                stop.set()
+                ticker_thread.join()
+        self.assertEqual(revokes.call_count, 0)
+        self.assertEqual(runtime.scheduler.errors, 0)
+        self.assertFalse(any("v3-scheduler-error" in c.args[0] for c in warning.call_args_list))
+        self.assertFalse(outside_lane.is_set())
+        self.assertTrue(bridge.direct_paired)
+        self.assertEqual(bound.truth().state, "ready")
+        self.assertIn(("area-two", "hue-guard"), runtime.scheduler.last_attempt)
+        self.assertIn(("area-two", "current"), runtime.scheduler.last_attempt)
+        self.assertGreater(len(self.requests), 5)
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.frames, [])
+
+    def test_ha_routed_hue_without_binding_keeps_full_surface_set(self):
+        # Same inventory shape as the gate's haroute.py, without HA socket I/O.
+        self.row["options"]["binding"] = json.loads(json.dumps(asdict(self.model.binding)))
+        row = deepcopy(self.row)
+        row["options"].pop("binding")
+        token = self.files.root / "ha-authority"
+        token.write_bytes(b"synthetic-private-material")
+        token.chmod(0o600)
+        direct = dict(route="direct", endpoint=row.pop("endpoint"))
+        ha = dict(route="ha", endpoint=dict(address="127.0.0.1", port=18123), credential_file=str(token),
+                  ha=dict(entities=["light.reference"], reviewed=True, profile="hue", user="reference_user"))
+        row.update(id="area-ha", route="ha", routes=[direct, ha], physical_outputs=["ha-output"])
+        self.files.value["lights"].append(row)
+        runtime = self.runtime()
+        adapter = runtime.registry.get("area-ha").adapter
+        self.assertEqual(type(adapter).__name__, "HomeAssistantAdapter")
+        self.assertIn("area-ha", runtime.hue_lights)
+        self.assertNotIn("area-ha", runtime.scheduler.hue_bridge_only)
+        surfaces = set()
+        for _ in range(10):
+            surface = runtime.scheduler._surface("area-ha", adapter, self.clock.now)
+            if surface is None:
+                break
+            surfaces.add(surface)
+            runtime.scheduler.due[("area-ha", surface)] = self.clock.now + 300
+        self.assertEqual(surfaces, {"health", "current", "layout", "effect-list", "events", "hue-guard", "pairing"})
 
     def test_unpaired_bridge_only_is_silent_for_several_minutes(self):
         runtime = self.runtime()

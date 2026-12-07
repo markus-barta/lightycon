@@ -367,16 +367,19 @@ expected health failures log `v3-scheduler-refused` with the error word, never
 `v3-scheduler-error`. Current, layout, effect-list and hue-guard stay unscheduled.
 Reachability never authorizes output without review.
 
-1. Deploy that private bridge-only row through the deployment's normal review
-   path. Request `/api/pairing/start` for its public light ID, then press the
-   bridge's link button. Pending replies are 202 with `paired:false`; repeated
-   requests retain the first request's 30-second window. Polling, authenticated
-   validation and durable key custody are the same as for a bound area. Wait
-   for `paired:true`; the key remains service-owned and is never operator output.
-2. Run `hue-binding-readout` only with the v3 service unit stopped: the shared
-   runtime lock refuses otherwise. As its service identity, with access to the
-   same private config and state directory, run the read-only tool below. Use an
-   existing service-owned `0700` output directory and a new filename.
+Deploy that private bridge-only row through the deployment's normal review
+path. Request `/api/pairing/start` for its public light ID, then press the
+bridge's link button. Pending replies are 202 with `paired:false`; repeated
+requests retain the first request's 30-second window. Polling, authenticated
+validation and durable key custody are the same as for a bound area. Wait
+for `paired:true`; the key remains service-owned and is never operator output.
+Then perform the readout:
+
+1. Stop the v3 service unit. The tool refuses while the service holds the shared
+   runtime lock.
+2. Run `hue-binding-readout` as the service identity, with access to the same
+   private config and state directory. Use an existing service-owned `0700`
+   output directory and a new filename.
    `--state-directory` can be omitted when the service's `STATE_DIRECTORY` is
    already set.
 
@@ -387,8 +390,10 @@ Reachability never authorizes output without review.
      --output /path/to/private/review/binding-candidates.json
    ```
 
-3. Review the output privately. It contains `{"bindings":[...]}`, in private
-   area-ID order; every entry already passes the runtime binding validator
+3. Start the v3 service unit again, including after a readout refusal. Check the
+   baseline: contract 3, MQTT connected, and the lights' states unchanged.
+4. Review the candidate output privately. It contains `{"bindings":[...]}`, in
+   private area-ID order; every entry already passes the runtime binding validator
    unchanged. The tool resolves CLIP v2 entertainment configurations, renderer
    services, lights and device ownership. `Element N`, `kind:other`,
    `path_role:outer` are placeholders; channel indices follow sorted native
@@ -398,13 +403,15 @@ Reachability never authorizes output without review.
    commissioning. The unchanged validator requires at least two channels in
    `strip_order`. The tool skips whole areas it cannot represent or whose members
    cannot be resolved, while writing the representable candidates. Its JSON
-   summary includes `skipped:<count>` and counts by the fixed reason words
-   `unrepresentable-area` and `unresolved-members`, with no area identities.
+   summary includes `skipped:<count>` and a `reasons` object with counts by the
+   fixed reason words `unrepresentable-area` and `unresolved-members`, with no
+   area identities.
    Only when no area is representable does it refuse with `unsupported-area`
-   and write no candidate file. Review the candidate before sealing: the first
+   and write no candidate file; that refusal summary also includes `skipped`
+   and `reasons`. Review the candidate before sealing: the first
    sealed binding cannot be edited later, even to change an element's name,
    without the documented rebind or retirement repair below.
-4. Seal the selected, reviewed binding into that row's `options.binding` through
+5. Seal the selected, reviewed binding into that row's `options.binding` through
    the owning deployment's private configuration and review path, then deploy
    and restart. Keep the endpoint, bridge identity, recovery directory, device
    refs, output labels and declared routes unchanged for this transition. The
@@ -417,12 +424,16 @@ Reachability never authorizes output without review.
    review and preserve the evidence. Streaming commissioning remains separate.
 
 The readout never pairs or writes bridge state, reads only the stored authority
-(no deployment-credential fallback), and prints only area/element/channel counts
-or a fixed refusal word. Adapter warnings are silenced for the CLI. It writes
-and fsyncs a private `0600` temporary file in the owned `0700` output directory,
+(no deployment-credential fallback), and prints a value-free JSON summary with
+area/element/channel counts, `skipped` and `reasons`, or a fixed refusal word in
+`error`. An `unsupported-area` refusal also includes `skipped` and `reasons`.
+Adapter warnings are silenced for the CLI. It writes and fsyncs a private `0600`
+temporary file in the owned `0700` output directory,
 then atomically renames it to the new single-link output file without replacing
 an existing file or symlink, including one created during the read. Failed
-writes remove their temporary file; a directory-fsync failure after the rename
+writes remove their temporary file. A crash during a write can leave a private
+`.pending-<hex>` file in the output directory; the operator removes that leftover
+privately. A directory-fsync failure after the rename
 can leave a complete candidate file, never a truncated one. Exclusive rename
 requires Linux or macOS support; unavailable support fails closed. Config, state and
 authority have the same owner/mode/no-symlink custody requirements as the runtime.
