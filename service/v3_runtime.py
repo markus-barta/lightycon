@@ -1766,8 +1766,15 @@ class Runtime:
                     break
                 lid, generation = event[:2]
                 if len(event) == 4:
-                    if not self.closing:
-                        self._merge_pendant_foreign(event[2], generation, event[3])
+                    try:
+                        if not self.closing:
+                            self._merge_pendant_foreign(event[2], generation, event[3])
+                    finally:
+                        # Idle/stale/closing events have also received a controller
+                        # decision. Never leave their admission fence latched, or
+                        # acknowledge a newer detection queued during this merge.
+                        self.registry.get(lid).adapter.acknowledge_foreign_detection(
+                            getattr(event[2], "detection_sequence", 0))
                     continue
                 if self.api.generations[lid] == generation and self.api.playbacks[lid]["running"]:
                     self.api.house.ended(lid, generation, "foreign")

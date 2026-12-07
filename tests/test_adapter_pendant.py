@@ -630,7 +630,8 @@ class PendantTests(unittest.TestCase):
         f.clock.advance(.25)
         f.client.message(topic, b" on ")
         self.assertEqual(summaries, [ForeignSummary("up", "ON", False, .25)])
-        self.assertEqual(asdict(summaries[0]), dict(lamp="up", state="ON", colour=False, arrived=.25))
+        self.assertEqual(asdict(summaries[0]), dict(lamp="up", state="ON", colour=False, arrived=.25,
+                                                  detection_sequence=0))
         f.client.message(f.binding.topics[1] + "/set", b"x" * 100000)
         self.assertEqual(summaries[-1], ForeignSummary("down", None, True, .25))
         self.assertEqual(f.foreign, 2)
