@@ -1565,6 +1565,29 @@ class RoundThreeTests(SkyFixture, unittest.TestCase):
         self.fake.run = run
         self.recover_owned(adapter)
 
+    def test_unknown_state_fields_cannot_be_rebuilt_even_outside_runtime(self):
+        self.ready()
+        current = PrivateState(self.state_path).data
+        legacy = dict(version=1, pin=None, pending=None, saved=67,
+                      monitor=[], recovery=dict(k=0, last_suspicion=None, epoch=0, journal=[]))
+        for value, location in ((current, ()), (current, ("recovery",)), (legacy, ())):
+            with self.subTest(version=value["version"], location=location):
+                candidate = deepcopy(value)
+                record = candidate
+                for key in location:
+                    record = record[key]
+                # 'owned' would otherwise be overwritten by the v1 migration.
+                record["owned" if value["version"] == 1 else "future_field"] = {"retain": True}
+                path = self.state_path / "sky-state.json"
+                path.write_bytes(json.dumps(candidate).encode())
+                path.chmod(0o600)
+                before = path.read_bytes()
+                state = PrivateState(self.state_path)
+                self.assertFalse(state.trusted)
+                with self.assertRaises(AdapterError):
+                    state.rebuild()
+                self.assertEqual(path.read_bytes(), before)
+
     def test_legacy_pin_migrates_separately_and_survives_recovery_corruption(self):
         self.ready()
         (self.state_path / "sky-pin.json").rename(self.state_path / "prior-test-only-pin")

@@ -352,8 +352,35 @@ class PrivateState:
             if raw is not None:
                 check_private_json_depth(raw)
                 candidate = _decode_json(raw)
+                if isinstance(candidate, dict) and candidate.get("version") in (1, 2):
+                    # Preserve future fields even for standalone users that
+                    # normally rebuild malformed recovery after observation.
+                    legacy = candidate["version"] == 1
+                    shapes = [(candidate, {"version", "pending", "saved", "monitor", "recovery",
+                                           "pin" if legacy else "owned"})]
+                    if not legacy:
+                        shapes.extend((candidate.get(k), keys) for k, keys in (
+                            ("owned", {"dispatch", "session_id", "port"}),
+                            ("saved", {"brightness", "brightness_mode"})))
+                    pending = candidate.get("pending")
+                    shapes.append((pending, {"target", "aborted", "dispatch", "watch"}))
+                    targets = [pending.get("target")] if isinstance(pending, dict) else []
+                    for monitor in candidate.get("monitor", []) if isinstance(candidate.get("monitor"), list) else []:
+                        shapes.append((monitor, {"target", "dispatch", "baseline", "consumed"}))
+                        if isinstance(monitor, dict):
+                            targets.append(monitor.get("target"))
+                    shapes.extend((target, {"status", "brightness", "brightness_mode"}) for target in targets)
+                    recovery = candidate.get("recovery")
+                    shapes.append((recovery, {"k", "last_suspicion", "epoch", "journal"}))
+                    if isinstance(recovery, dict) and isinstance(recovery.get("journal"), list):
+                        shapes.extend((event, {"code", "light", "k", "epoch"}) for event in recovery["journal"])
+                    if any(isinstance(record, dict) and record.keys() - keys for record, keys in shapes):
+                        self.preserve_unreadable = True
+                        raise ValueError()
                 if isinstance(candidate, dict) and candidate.get("version") == 1:
                     # Preserve continuity when separating the old combined file.
+                    if candidate.keys() != {"version", "pin", "pending", "saved", "monitor", "recovery"}:
+                        raise ValueError()
                     legacy_pin = candidate.get("pin")
                     if legacy_pin is not None and (not isinstance(legacy_pin, str) or
                             re.fullmatch(r"[0-9a-f]{64}", legacy_pin) is None):
