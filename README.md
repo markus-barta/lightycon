@@ -275,8 +275,9 @@ Ordinary pendant MQTT disconnect/offline observations pause the current run and
 resume at its current phase with a fresh first frame after health returns.
 Foreign commands end playback without a look; no compensating OFF is sent.
 Alongside zero-argument cancellation, `set_on_foreign_summary` receives a bounded
-typed notification containing only lamp, normalized state/colour flags and
-monotonic arrival time. An interrupted run opens v2's per-lamp correction window,
+typed notification containing lamp, normalized state/colour flags, monotonic
+arrival time and a private detection sequence for controller
+acknowledgement. An interrupted run opens v2's per-lamp correction window,
 debounced until 0.7 seconds after the last non-retained foreign command. As in v2,
 bare ON, dimmed ON and commands without state or colour receive the inherited
 `{color_temp: 427, transition: 2}` payload unless the coalesced state is OFF.

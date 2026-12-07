@@ -996,7 +996,8 @@ class AdapterFactory:
                         if kind == "pendant":
                             native = (("apply_step", (None, 0), dict(programs={}, context=None)),
                                       ("pendant_snapshot", (), {}),
-                                      ("correct_bare_on", ("up",), dict(context=None)))
+                                      ("correct_bare_on", ("up",), dict(context=None)),
+                                      ("acknowledge_foreign_detection", (0,), {}))
                             for name, args, kwargs in native:
                                 method = getattr(result, name, None)
                                 _need(callable(method))

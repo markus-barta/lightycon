@@ -568,6 +568,8 @@ class SeamRegressions(RuntimeCase):
                 self.callback = callback
             def set_on_foreign_summary(self, callback):
                 self.summary_callback = callback
+            def acknowledge_foreign_detection(self, sequence):
+                pass
             def capabilities(self, *, at=None):
                 return Capabilities(True, True, False, False, "none", None)
             def tick(self, *, context):

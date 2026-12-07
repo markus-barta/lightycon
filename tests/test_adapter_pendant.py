@@ -507,6 +507,34 @@ class PendantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.load()
 
+    def test_recovery_file_job_expiry_or_cancellation_preserves_previous_journal(self):
+        for expiry in ("adapter", "storage", "cancel"):
+            with self.subTest(expiry=expiry):
+                f = Fixture(self, clock=ManualClock(wall=1800000000, mono=37))
+                path = f.directory / "recovery"
+                path.write_text("{}")
+                path.chmod(0o600)
+                f.adapter._store = store = PendantRecoveryFile(path)
+                os_clock = ManualClock(mono=50000)
+                current = True
+                fsync = os.fsync
+                def expire(fd):
+                    nonlocal current
+                    fsync(fd)
+                    if expiry == "adapter":
+                        f.clock.advance(3)
+                    elif expiry == "storage":
+                        os_clock.advance(3)
+                    else:
+                        current = False
+                context = DispatchContext(f.clock().mono + 3, lambda: current)
+                with patch("service.adapters.pendant.time.monotonic", lambda: os_clock().mono), \
+                        patch("service.adapters.pendant.os.fsync", expire):
+                    self.assertFalse(f.adapter._save(context))
+                    self.assertTrue(f.adapter._store_job["done"].wait(1))
+                self.assertEqual(store.load(), {})
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
     def test_builder_matches_runtime_row_shape_is_inert_and_strict(self):
         f = self.f
         public = LightConfig(f.adapter.config, "Pendant", "pendant", f.binding.devices, ("output:0", "output:1"))

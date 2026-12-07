@@ -205,6 +205,7 @@ class PendantRecoveryFile:
         return _json(_private_read(self._path, 131072))
 
     def save(self, value, *, deadline, is_current):
+        """Use a process-local OS-monotonic deadline, never persisted in the journal."""
         if time.monotonic() >= deadline or not is_current():
             return False
         self.load()  # custody of target and parent, before replacement
@@ -610,7 +611,9 @@ class PendantAdapter:
                 if self._store is None:
                     raise ValueError()
                 job["result"] = self._store.load() if method == "load" else self._store.save(
-                    value, deadline=context.deadline, is_current=current)
+                    # The store uses the OS clock; current() also fences the
+                    # original adapter-clock deadline and generation.
+                    value, deadline=expires, is_current=current)
             except Exception:
                 job["failed"] = True
             finally:
