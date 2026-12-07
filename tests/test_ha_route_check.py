@@ -7,6 +7,7 @@ real HA admission budget with a virtual wait; signals use the CLI's handlers.
 import argparse
 from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from copy import deepcopy
+import errno
 import fcntl
 import io
 import json
@@ -22,7 +23,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from service import ha_route_check as check
 from service.adapters import home_assistant as ha
@@ -291,6 +292,46 @@ class RouteCheckTests(unittest.TestCase):
                 output, code = check.execute(args, environ={"CREDENTIALS_DIRECTORY": str(server.token_file.resolve().parent)},
                     clock=clock, wait=clock.advance, transport_factory=factory)
                 self.assertEqual((output["verdict"], code), ("passed", 0), output)
+
+    def test_systemd_credential_fallback_refusal_labels(self):
+        cases = (("missing-directory", "missing"), ("missing-parent", "missing"),
+                 ("directory-access", "access"), ("file-access", "access"),
+                 ("mode-0644", "mode"), ("symlink", "symlink"))
+        for case, reason in cases:
+            with self.subTest(case=case), self.fixture() as f:
+                files, row, clock, core, server, args, _ = f
+                row.pop("credential_file")
+                directory = files.root / "staged-credentials"
+                if case == "missing-parent":
+                    directory = files.root / "missing-parent" / directory.name
+                credential = directory / args.credential_name
+                if reason != "missing":
+                    directory.mkdir(mode=0o700)
+                    if case == "symlink":
+                        credential.symlink_to(server.token_file)
+                    else:
+                        credential.write_bytes(b"synthetic-authority")
+                        credential.chmod(0o644 if case == "mode-0644" else 0o400)
+                denied = (directory if case == "directory-access" else
+                          credential if case == "file-access" else None)
+                original_lstat = Path.lstat
+                def lstat(path, *args, **kwargs):
+                    if path == denied:
+                        raise PermissionError(errno.EACCES, "synthetic access refusal", str(path))
+                    return original_lstat(path, *args, **kwargs)
+                files.write()
+                transport = Mock(side_effect=AssertionError("transport forbidden"))
+                with patch.object(Path, "lstat", lstat):
+                    output, code = check.execute(args, environ={"CREDENTIALS_DIRECTORY": str(directory)},
+                        clock=clock, wait=clock.advance, transport_factory=transport)
+                self.assertEqual((output["verdict"], code), ("refused", 2))
+                self.assertEqual(output["steps"][-1], dict(step="result", outcome="refused",
+                    message="invalid v3 configuration stage=credential light=probe "
+                            f"field=credential_file check={reason}"))
+                self.assertNotIn(str(files.root), json.dumps(output))
+                transport.assert_not_called()
+                self.assertEqual(core.calls, [])
+                self.assertEqual(core.reads, [])
 
     def test_readonly_credential_directory_preserves_config_and_state_guards(self):
         with self.fixture() as f:

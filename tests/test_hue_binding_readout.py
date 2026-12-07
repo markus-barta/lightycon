@@ -642,6 +642,21 @@ class ReadoutTests(HueFixture, unittest.TestCase):
         self.assertEqual(self.run_readout(readout, args)[1], 2)
         self.assertFalse(Path(args.output).exists())
 
+    def test_output_symlink_refusal_has_exact_output_labels(self):
+        readout, args, _ = self.prepared()
+        existing = self.files.root / "retained-output.json"
+        existing.write_bytes(b"private-existing-output")
+        target = Path(args.output)
+        target.symlink_to(existing)
+        before = len(self.requests)
+        result, code = self.run_readout(readout, args)
+        self.assertEqual((result, code), (dict(error="operation-failed stage=output "
+                                                "light=- field=output check=symlink"), 2))
+        self.assertNotIn(str(self.files.root), json.dumps(result))
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(existing.read_bytes(), b"private-existing-output")
+        self.assertEqual(len(self.requests), before)
+
     def test_authority_symlink_and_symlinked_output_parent_are_refused(self):
         readout, args, authority = self.prepared()
         parent_link = self.files.root / "linked-output-directory"
