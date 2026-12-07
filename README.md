@@ -627,9 +627,9 @@ them during the hold. For a prior off state, brightness is restored before a
 separate final off write. The tool restores only if that state still belongs to
 the check, and confirms the prior state with a bounded readback retry. A detected
 foreign change leaves the light alone. State/effect reads do not expose
-individual pixels: an external change
-that leaves power, brightness and the `*Static*` selector identical is not
-detectable through this API. Uncertain writes retain the runtime's quarantine;
+individual pixels: an external change that leaves power, brightness and either
+accepted effect readback (`*Static*` or `*Dynamic*`) identical is not detectable
+through this API. Uncertain writes retain the runtime's quarantine;
 the tool never retries them or bypasses recovery.
 
 Stdout contains one JSON line: public light id, rotation class
@@ -645,7 +645,9 @@ For `ConfigurationError`, the failed step's `message` and the final result
 step's `message` keep the `operation-failed` prefix and append
 `stage=<stage> light=<id-or-> field=<field> check=<check>`. The labels match
 startup diagnostics: code-owned stage/field/check and the failing row's validated
-public light ID, including non-target lights, or `-` before an ID is validated.
+public light ID, including non-target lights, or `-` whenever no public light ID
+has been validated yet, including the `env`, `state-dir`, `config-file` and
+`config-json` stages.
 Paths, configuration/credential values and underlying exception text stay
 private. Configuration refusal still exits `2`.
 
@@ -922,7 +924,9 @@ For `ConfigurationError`, the failed step's `message` and the final result
 step's `message` keep the `invalid v3 configuration` prefix and append
 `stage=<stage> light=<id-or-> field=<field> check=<check>`. The labels match
 startup diagnostics: code-owned stage/field/check and the failing row's validated
-public light ID, including non-target lights, or `-` before an ID is validated.
+public light ID, including non-target lights, or `-` whenever no public light ID
+has been validated yet, including the `env`, `state-dir`, `config-file` and
+`config-json` stages.
 For example, a missing config reports `invalid v3 configuration stage=config-file
 light=- field=FARBSPIEL_V3_CONFIG_FILE check=missing`. Paths,
 configuration/credential values and underlying exception text stay private.

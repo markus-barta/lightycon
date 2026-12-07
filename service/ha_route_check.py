@@ -446,8 +446,9 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None, transpo
             directory = source.get("CREDENTIALS_DIRECTORY")
             if not directory or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", args.credential_name):
                 raise Refused("configured HA credential required")
-            credential = v3.PrivateFile(v3._path(str(Path(directory) / args.credential_name)))
-            credential.check(readonly=True)
+            with v3._configuration("credential", light=row.public.adapter.light, field="credential_file"):
+                credential = v3.PrivateFile(v3._path(str(Path(directory) / args.credential_name)))
+                credential.check(readonly=True)
         projected = replace(row, public=replace(row.public, adapter=replace(row.public.adapter, mode="home-assistant")),
                             endpoint=route.endpoint, credential=credential,
                             ha_binding=route.ha_binding, ha_user=route.ha_user)
