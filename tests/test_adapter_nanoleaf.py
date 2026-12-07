@@ -970,6 +970,24 @@ class RoundTwoTransportTests(ErrorAssertions, unittest.TestCase):
 
 
 class TransportTests(ErrorAssertions, unittest.TestCase):
+    def test_public_observation_times_use_decimal_ties(self):
+        for wall, expected in ((1800704628.49265, 1800704628.4926),
+                               (1800704628.49255, 1800704628.4926)):
+            for surface in ("health", "layout", "effect-list"):
+                with self.subTest(wall=wall, surface=surface):
+                    adapter, _, clock = adapter_fixture()
+                    self.assertIsNone(_call(adapter, 'refresh', 'health').error)
+                    clock.advance(1)  # clear the fake transport's pacing slot
+                    clock.wall = wall
+                    mono = clock().mono
+                    self.assertIsNone(_call(adapter, 'refresh', surface).error)
+                    observed = (adapter.observe().checked_at if surface == "health" else
+                                adapter.read_layout().observed_at if surface == "layout" else
+                                adapter.read_effects().observed_at)
+                    self.assertEqual(observed, expected)
+                    self.assertEqual(clock().wall, wall)
+                    self.assertEqual(clock().mono, mono)
+
     def test_public_wall_times_are_rounded_without_rounding_validity_clock(self):
         clock = ManualClock(wall=1000.123456, mono=.123456)
         adapter, fake, _ = adapter_fixture(clock=clock)

@@ -42,7 +42,7 @@ This module does not activate v3 HTTP, implement a second engine or write storag
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_HALF_EVEN
+from decimal import Decimal
 from enum import Enum
 import json
 import math
@@ -51,7 +51,7 @@ from threading import RLock
 from typing import Callable
 from uuid import uuid4
 
-from .adapters.base import AdapterError, Moment, canonical_bytes, require_fits
+from .adapters.base import AdapterError, Moment, canonical_bytes, public_time as _public_time, require_fits
 
 MAX_REVISION = 9007199254740991
 SAFETY = frozenset(("device-unreachable", "syncing", "sync-unknown", "cache-stale",
@@ -102,7 +102,7 @@ def number(value, low, high):
 def public_time(value):
     if value is None:
         return None
-    rounded = float(Decimal(value).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+    rounded = _public_time(value)
     if not number(rounded, 0, 253402300799.9999):
         raise AdapterError("internal")
     return rounded
