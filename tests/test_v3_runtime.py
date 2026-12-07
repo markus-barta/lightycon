@@ -68,8 +68,10 @@ class ConfigurationTests(unittest.TestCase):
 
     def refusal(self, value):
         self.files.write(raw=json.dumps(value).encode())
-        with self.assertRaisesRegex(v3.ConfigurationError, "^invalid v3 configuration$"):
+        with self.assertRaises(v3.ConfigurationError) as caught:
             v3.load_config(self.files.environ)
+        error = caught.exception
+        self.assertEqual(str(error), f"invalid v3 configuration field={error.field} check={error.check}")
         self.assertEqual(list(self.files.state.iterdir()), [])
 
     def test_exact_switch_and_disabled_start_have_no_reads_or_mutations(self):
@@ -91,27 +93,31 @@ class ConfigurationTests(unittest.TestCase):
     def test_explicit_allowed_hosts_must_equal_producer_policy_before_state_io(self):
         config = self.files.config()
         hosts = frozenset(("lights.example", "lights.example:18080"))
-        with patch.object(farbspiel, "ALLOWED_HOSTS", hosts):
-            for candidate in (("127.0.0.1",), (), ("lights.example",),
-                              tuple(hosts) + ("wrong.example",)):
-                with self.subTest(hosts=candidate), self.assertRaises(v3.ConfigurationError) as caught:
-                    v3.Runtime(config, producer=farbspiel, allowed_hosts=candidate)
-                self.assertEqual((caught.exception.field, caught.exception.check), ("allowed_hosts", "host-policy"))
-                self.assertEqual(list(self.files.state.iterdir()), [])
+        for producer_hosts in (hosts, tuple(sorted(hosts)), list(sorted(hosts))):
+            with patch.object(farbspiel, "ALLOWED_HOSTS", producer_hosts):
+                for candidate in (("127.0.0.1",), ("127.0.0.1", "localhost"), (), ("lights.example",),
+                                  tuple(hosts) + ("wrong.example",)):
+                    with self.subTest(producer_type=type(producer_hosts).__name__, hosts=candidate), \
+                            self.assertRaises(v3.ConfigurationError) as caught:
+                        v3.Runtime(config, producer=farbspiel, allowed_hosts=candidate)
+                    self.assertEqual((caught.exception.field, caught.exception.check), ("allowed_hosts", "host-policy"))
+                    self.assertEqual(list(self.files.state.iterdir()), [])
 
     def test_allowed_hosts_can_match_or_inherit_producer_policy(self):
         hosts = frozenset(("lights.example", "lights.example:18080"))
-        for candidate in (None, tuple(sorted(hosts, reverse=True))):
-            with self.subTest(hosts=candidate), patch.object(farbspiel, "ALLOWED_HOSTS", hosts):
-                files = Files()
-                self.addCleanup(files.close)
-                for row in files.value["lights"]:
-                    row["listed_only"] = True
-                runtime = v3.Runtime(files.config(), producer=farbspiel, allowed_hosts=candidate)
-                try:
-                    self.assertEqual(runtime.api.allowed_hosts, hosts)
-                finally:
-                    runtime.close()
+        for producer_hosts in (hosts, tuple(sorted(hosts)), list(sorted(hosts))):
+            for candidate in (None, tuple(sorted(hosts, reverse=True))):
+                with self.subTest(producer_type=type(producer_hosts).__name__, explicit=candidate is not None), \
+                        patch.object(farbspiel, "ALLOWED_HOSTS", producer_hosts):
+                    files = Files()
+                    self.addCleanup(files.close)
+                    for row in files.value["lights"]:
+                        row["listed_only"] = True
+                    runtime = v3.Runtime(files.config(), producer=farbspiel, allowed_hosts=candidate)
+                    try:
+                        self.assertEqual(runtime.api.allowed_hosts, hosts)
+                    finally:
+                        runtime.close()
 
     def test_inventory_and_closed_key_refusals(self):
         base = self.files.value

@@ -54,10 +54,10 @@ def clock():
 
 class ConfigurationError(ValueError):
     """Fixed value-free diagnostic; never format a private input/exception."""
-    def __init__(self, *, check="value", field=None):
-        super().__init__("invalid v3 configuration")
+    def __init__(self, *, check="invalid", field=None):
         self.stage, self.light, current_field = _CONFIGURATION_CONTEXT.get()
         self.field, self.check = current_field if field is None else field, check
+        super().__init__(f"invalid v3 configuration field={self.field} check={self.check}")
 
     def log_startup(self, log):
         log("farbspiel: startup failed: configuration "
@@ -76,12 +76,18 @@ def _configuration(stage=None, *, light=None, field=None):
         for new, old in zip((stage, light, field), previous)))
     try:
         yield
-    except ConfigurationError:
+    except ConfigurationError as error:
+        # Refusals raised inside another handler can retain private inputs.
+        error.__cause__ = None
+        error.__context__ = None
+        error.__suppress_context__ = True
         raise
     except Exception as error:
         check = ("missing" if isinstance(error, (FileNotFoundError, KeyError)) else
-                 "mode" if isinstance(error, PermissionError) else
-                 "symlink" if isinstance(error, OSError) and error.errno == errno.ELOOP else "value")
+                 "access" if isinstance(error, PermissionError) else
+                 "symlink" if isinstance(error, OSError) and error.errno == errno.ELOOP else
+                 "busy" if (isinstance(error, BlockingIOError) or isinstance(error, OSError)
+                            and error.errno in (errno.EAGAIN, errno.EWOULDBLOCK)) else "invalid")
         raise ConfigurationError(check=check) from None
     finally:
         _CONFIGURATION_CONTEXT.reset(token)
@@ -92,7 +98,7 @@ def _public_light_id(row):
     return value if isinstance(value, str) and re.fullmatch(r"[a-z0-9-]{1,24}", value) else "-"
 
 
-def _need(condition, *, check="value", field=None):
+def _need(condition, *, check="invalid", field=None):
     if not condition:
         raise ConfigurationError(check=check, field=field)
 
@@ -1510,7 +1516,7 @@ class Runtime:
         # Production requests use the producer's boundary. An explicit host
         # policy must agree with it; omission inherits that single authority.
         allowed_hosts = frozenset(producer.ALLOWED_HOSTS if allowed_hosts is None else allowed_hosts)
-        _need(allowed_hosts == producer.ALLOWED_HOSTS, check="host-policy", field="allowed_hosts")
+        _need(allowed_hosts == frozenset(producer.ALLOWED_HOSTS), check="host-policy", field="allowed_hosts")
         self.config, self.producer, self.clock = config, producer, clock
         self.resources, self.adapters, self.ha_budget, self.events = [], [], None, SimpleQueue()
         self.connections = SharedConnections()
@@ -1531,15 +1537,16 @@ class Runtime:
             monotonic=lambda: clock().mono, log=LOGGER.warning))
         try:
             # Single service owner, including different per-light journal sets.
-            lock_path = config.state_dir / "runtime.lock"
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            self.resources.append(lambda: os.close(fd))
-            info = os.fstat(fd)
-            _need(stat.S_ISREG(info.st_mode), check="type", field="runtime.lock")
-            _need(info.st_uid == os.getuid(), check="owner", field="runtime.lock")
-            _need(stat.S_IMODE(info.st_mode) == 0o600, check="mode", field="runtime.lock")
-            _need(info.st_nlink == 1, check="links", field="runtime.lock")
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with _configuration(field="runtime.lock"):
+                lock_path = config.state_dir / "runtime.lock"
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+                self.resources.append(lambda: os.close(fd))
+                info = os.fstat(fd)
+                _need(stat.S_ISREG(info.st_mode), check="type", field="runtime.lock")
+                _need(info.st_uid == os.getuid(), check="owner", field="runtime.lock")
+                _need(stat.S_IMODE(info.st_mode) == 0o600, check="mode", field="runtime.lock")
+                _need(info.st_nlink == 1, check="links", field="runtime.lock")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _sweep_pending(config.state_dir)
             self.library = self.library_factory(config.state_dir)
             self.library_durable = (isinstance(self.library, library_v3.Library)

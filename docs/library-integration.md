@@ -73,7 +73,9 @@ backoff, within a shared two-second budget. Native blocked I/O may outlive that
 budget on its daemon writer; shutdown does not promise durability in that case.
 
 Release note: a v3 build from before `f881d03` is not a rollback target for this
-storage: its four-decimal timestamp validator can reject these snapshots.
+storage: its four-decimal timestamp validator can reject these snapshots. When
+that older build rejects a snapshot, it starts with safe defaults, refuses
+library writes with `persistence-failed`, and does not overwrite the file.
 
 ### V2 rollback and roll-forward
 
@@ -134,7 +136,8 @@ The production `Runtime` uses the producer's `ALLOWED_HOSTS` through its shared
 request boundary. Omitting `Runtime(allowed_hosts=...)` inherits that policy;
 an explicit value must contain exactly the same hosts (order does not matter),
 or construction fails before state I/O. It is an assertion of the producer's
-policy, not a second request filter.
+policy, not a second request filter. The former default `("127.0.0.1", "localhost")`
+is not special: passing it explicitly must also equal the producer's hosts.
 
 Create one `SnapshotStore(existing_state_directory)` and one `Library` per
 controller. Do not accept a directory or filename from an HTTP request. Supply:
