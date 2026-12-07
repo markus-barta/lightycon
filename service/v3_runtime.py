@@ -86,7 +86,8 @@ def _configuration(stage=None, *, light=None, field=None):
         check = ("missing" if isinstance(error, (FileNotFoundError, KeyError)) else
                  "access" if isinstance(error, PermissionError) else
                  "symlink" if isinstance(error, OSError) and error.errno == errno.ELOOP else
-                 "busy" if (isinstance(error, BlockingIOError) or isinstance(error, OSError)
+                 "busy" if (_CONFIGURATION_CONTEXT.get()[2] == "runtime.lock"
+                            and isinstance(error, OSError)
                             and error.errno in (errno.EAGAIN, errno.EWOULDBLOCK)) else "invalid")
         raise ConfigurationError(check=check) from None
     finally:

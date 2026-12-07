@@ -1318,6 +1318,57 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(adapter.read_frame()["frame"])
         self.assertNotIn("strip", self.api.intents)
 
+    def test_house_replan_generation_checks_frame_invalidation_refusal(self):
+        self.assertEqual(self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})[0], 200)
+        self.assertEqual(self.post("/api/house/start", program="rainbow")[0], 200)
+        refusal = DispatchResult("not-sent", error="device-unreachable")
+        with patch.object(self.adapter("strip"), "cancel", return_value=refusal) as cancel:
+            with self.api.lock, self.assertRaises(AdapterError) as caught:
+                self.api.house.playbacks["strip"].replan_generation()
+        cancel.assert_called_once_with()
+        self.assertEqual(caught.exception.word, "device-unreachable")
+        self.assertNotIn("strip", self.api.intents)
+
+    def test_house_intent_collection_checks_frame_invalidation_refusal(self):
+        self.assertEqual(self.post("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})[0], 200)
+        refusal = DispatchResult("not-sent", error="device-unreachable")
+        with patch.object(self.adapter("strip"), "clear_frame", return_value=refusal) as clear:
+            code, reply = self.post("/api/house/start", program="rainbow")
+        clear.assert_called_once_with()
+        self.assertEqual(code, 200)  # pendant accepted; strip reports its own refusal
+        result = next(row for row in reply["results"] if row["light"] == "strip")
+        self.assertEqual((result["outcome"], result["reason"]), ("refused", "device-unreachable"))
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+        self.assertNotIn("strip", self.api.intents)
+
+    def test_recipe_route_checks_frame_invalidation_refusal_during_plan(self):
+        self.assertEqual(self.post("/api/start", light="strip")[0], 200)
+        recipe = dict(name="Reference", kind="still", colours=[{"ct": 370}, {"ct": 455}], tempo=None,
+                      bri=30, transition=0, plays="loop", direction="forward")
+        before = deepcopy(self.runtime.library.state)
+        playback = deepcopy(self.api.playbacks["strip"])
+        # Library planning has a passive adapter facade. Refuse there so the
+        # later transaction replay cannot mask an unchecked planning call.
+        with patch("service.api_v3._PlanAdapter.frame_handoff",
+                   return_value=DispatchResult("not-sent", error="internal")) as handoff:
+            self.error("/api/scenes/override", "internal", 500, id="rainbow", scene=recipe)
+        handoff.assert_called_once_with(cancel=False)
+        self.assertEqual(self.runtime.library.state, before)
+        self.assertEqual(self.api.playbacks["strip"], playback)
+
+    def test_layout_route_checks_frame_invalidation_refusal_during_plan(self):
+        self.assertEqual(self.post("/api/start", light="area")[0], 200)
+        base = self.get("/api/lights/area/layout")[1]["layout"]["revision"]
+        before = deepcopy(self.runtime.library.state)
+        playback = deepcopy(self.api.playbacks["area"])
+        with patch("service.api_v3._PlanAdapter.frame_handoff",
+                   return_value=DispatchResult("not-sent", error="internal")) as handoff:
+            self.error("/api/lights/layout", "internal", 500, light="area", base_revision=base,
+                       points=[dict(point="channel:1", x=.25, y=.25)])
+        handoff.assert_called_once_with(cancel=True)
+        self.assertEqual(self.runtime.library.state, before)
+        self.assertEqual(self.api.playbacks["area"], playback)
+
     def test_successful_stop_does_not_invoke_failure_path(self):
         self.post("/api/start", light="strip")
         with patch.object(self.api, "fail_playback", side_effect=AssertionError("successful stop failed")):

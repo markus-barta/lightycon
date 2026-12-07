@@ -12,7 +12,6 @@ import logging
 import os
 import stat
 import threading
-import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -32,7 +31,7 @@ class PairingDayTests(unittest.TestCase):
     def setUp(self):
         self.files, self.clock = Files(), Clock()
         self.addCleanup(self.files.close)
-        self.clock.now = time.monotonic()
+        self.clock.now = 37
         self.counter, self.responses = 0, []
         self.output = io.StringIO()
         handler = logging.StreamHandler(self.output)

@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import asdict
 import inspect
+from itertools import count
 import json
 import time
 import threading
@@ -92,8 +93,11 @@ class RuntimeConvergence(unittest.TestCase):
 
     def test_pendant_recovery_file_uses_storage_clock_with_arbitrary_adapter_origin(self):
         self.clock = ManualClock(wall=1800000000, mono=37)
-        # Deliberately separate the storage clock from the adapter's origin.
-        with patch.object(pendant.time, "monotonic", return_value=50000):
+        # Separate the storage clock's origin without freezing process-wide
+        # timeout loops. Every pendant-local reading advances, even in a wait.
+        storage_time = SimpleNamespace(time=lambda: self.clock().wall,
+                                       monotonic=count(50000, .001).__next__)
+        with patch.object(pendant, "time", storage_time):
             runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
             self.assertEqual(self.post(runtime, "/api/start")[0], 200)
             runtime.paint("pendant")
@@ -204,14 +208,16 @@ class RuntimeConvergence(unittest.TestCase):
         client = mqtt.clients[-1]
         self.paint_no_profile_frames(runtime, adapter, client, 4)
         before = len(client.calls)
-        self.clock.wall = 1800000003.12345  # deterministic decimal tie at takeover
+        takeover = 1800000010.12345  # forward decimal tie after the four frames
+        self.assertGreater(takeover, self.clock().wall)
+        self.clock.wall = takeover
         client.message(adapter._binding.topics[0] + "/set", command)
         # The callback fences the adapter immediately; the controller merges
         # its queued summary without blocking the MQTT receipt thread.
         runtime.process_events()
         status = runtime.api.status()
         self.assertFalse(status["running"])
-        self.assertEqual(status["last_end"], dict(at=1800000003.1234, reason="foreign", look="none"))
+        self.assertEqual(status["last_end"], dict(at=1800000010.1234, reason="foreign", look="none"))
         self.assertIsNone(status["now"]["sent"])
         runtime.paint("pendant")
         runtime.process_events()

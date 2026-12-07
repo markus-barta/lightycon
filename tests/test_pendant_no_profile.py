@@ -569,6 +569,25 @@ class NoProfilePendant(unittest.TestCase):
                 if method == "cancel":
                     self.assertIsNone(f.adapter._owned_brightness)
 
+    def test_clear_frame_releases_unacknowledged_foreign_fence(self):
+        f = Fixture(self, recovery_profile=False).ready()
+        self.assertIsNone(f.call("apply_step", PlaySettings(), 0).error)
+        self.assertTrue(f.adapter._owned)
+        f.client.message(f.binding.topics[0] + "/set", dict(state="OFF"))
+        self.assertGreater(f.adapter._foreign_frame_pending, 0)
+        before = len(f.client.calls)
+        self.assertEqual(f.call("apply_step", PlaySettings(), .1).error, "deadline-exceeded")
+        self.assertEqual(len(f.client.calls), before)
+        # No controller acknowledgement or cancel: clear_frame is the backup
+        # boundary that releases an old run's outstanding detection fence.
+        self.assertIsNone(f.adapter.clear_frame().error)
+        self.assertEqual(f.adapter._foreign_frame_pending, 0)
+        self.assertFalse(f.adapter._owned)
+        self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
+        f.clock.advance(1)  # respect the ordinary frame dispatch floor
+        self.assertIsNone(f.call("apply_step", PlaySettings(), .2).error)
+        self.assertEqual(len(f.client.calls), before + 2)
+
     def test_probe_e_queued_off_survives_settings_generation_bump(self):
         runtime, adapter, client = self.playing()
         self.clock.advance(1.5)  # outside M1's recent-output window
