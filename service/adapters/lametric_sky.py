@@ -523,6 +523,7 @@ def _valid_pending(value):
 
 
 def _valid_target(value):
+    # Journal/control targets use only internal words; standby is device input.
     return (isinstance(value, dict) and
             (value.keys() == {"status"} and value["status"] in ("stopped", "receiving")
              or _valid_display_target(value)))
@@ -899,18 +900,29 @@ def _display(value):
         raise AdapterError("unsupported") from None
 
 
+def _stream_status(value):
+    # Recorded firmware assumption: standby is idle, equivalent to stopped.
+    if value == "standby":
+        return "stopped"
+    if value in ("stopped", "receiving"):
+        return value
+    raise AdapterError("unsupported")
+
+
 def _stream(value):
     try:
+        # canvas.triangle and features are tolerated firmware metadata. Only
+        # the bounded pixel canvas participates in layout and LMSP rendering.
         size = value["canvas"]["pixel"]["size"]
         width, height, port = size["width"], size["height"], value["port"]
+        status = _stream_status(value["status"])
         if (value["protocol"] != "lmsp" or value["version"] != "1.0"
-                or value["status"] not in ("stopped", "receiving")
                 or not _integer(width, 1, 4096) or not _integer(height, 1, 4096)
                 or not _integer(port, 1, 65535)):
             raise ValueError()
         if width * height > 4096:
             raise AdapterError("layout-size-limit")
-        return {"width": width, "height": height, "port": port, "status": value["status"]}
+        return {"width": width, "height": height, "port": port, "status": status}
     except (KeyError, TypeError, ValueError):
         raise AdapterError("unsupported") from None
 
@@ -1518,13 +1530,13 @@ class LaMetricSkyAdapter(Adapter):
                     if success["path"].lstrip("/") != path.lstrip("/"):
                         raise ValueError()
                     if path.endswith("/start"):
-                        if (data["status"] != "receiving" or
+                        if (_stream_status(data["status"]) != "receiving" or
                                 re.fullmatch(r"[0-9a-fA-F]{32}", data["session_id"]) is None
                                 or not _integer(data["port"], 1, 65535)
                                 or data["canvas"]["render_mode"] != "pixel"
                                 or data["canvas"]["fill_type"] != "scale"):
                             raise ValueError()
-                    elif data["status"] != "stopped":
+                    elif _stream_status(data["status"]) != "stopped":
                         raise ValueError()
                 return "accepted", None
             except AdapterError as error:

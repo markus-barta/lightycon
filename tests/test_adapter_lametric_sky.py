@@ -29,17 +29,17 @@ from service.adapters.lametric_sky import (
     AbortEvidence, DispatchOutcome, Exchange, HTTPSTransport, LaMetricSkyAdapter,
     OwnerKeyFile, PrivateState, Reply, SKY_SETTLE_SECONDS, SkyBudget, START_BODY,
     BACKOFF_RESET_SECONDS, MAX_MONITORS, MAX_PRIVATE_STATE_BYTES, MAX_RECOVERY_JOURNAL, _BoundedFile,
-    lmsp_packet, recovery_window, rgb888, warning_code,
+    _stream, _valid_target, lmsp_packet, recovery_window, rgb888, warning_code,
 )
 from service.adapters.memory import ManualClock
 from test_adapter_interface import AdapterConformance, ErrorAssertions
 
 sys.path.insert(0, str(Path(__file__).parent / "fakes"))
-from lametric_sky_fake import FakeWire, SkyFake
+from lametric_sky_fake import FakeWire, SkyFake, stream_fixture
 
 
 class SkyFixture(ErrorAssertions):
-    def make_adapter(self, clock, listed_only=False):
+    def make_adapter(self, clock, listed_only=False, *, idle_status="standby"):
         temporary = tempfile.TemporaryDirectory(prefix="sky-test-only-")
         self.addCleanup(temporary.cleanup)
         directory = Path(temporary.name)
@@ -49,7 +49,7 @@ class SkyFixture(ErrorAssertions):
         key.chmod(0o600)
         state = directory / "state"
         state.mkdir(mode=0o700)
-        transport = SkyFake(clock)
+        transport = SkyFake(clock, idle_status=idle_status)
         self.fake, self.key, self.state_path = transport, key, state
         self.warnings = []
         self.cancellations = []
@@ -63,9 +63,9 @@ class SkyFixture(ErrorAssertions):
         self.adapter = adapter
         return adapter
 
-    def ready(self):
+    def ready(self, *, idle_status="standby"):
         self.clock = ManualClock()
-        adapter = self.make_adapter(self.clock)
+        adapter = self.make_adapter(self.clock, idle_status=idle_status)
         sky_call(adapter, 'refresh', "health")
         sky_call(adapter, 'refresh', "layout")
         return adapter
@@ -246,6 +246,98 @@ class CustodyTests(SkyFixture, unittest.TestCase):
 
 
 class ProtocolTests(SkyFixture, unittest.TestCase):
+    def test_firmware_standby_shape_is_ready_with_256_pixel_points(self):
+        adapter = self.ready()
+        self.fake.stream = stream_fixture()
+        self.fake.display.update(brightness_limit={"min": 2, "max": 100},
+                                 brightness_range={"min": 0, "max": 100},
+                                 height=8, width=32, on=False, type="full_rgb")
+        adapter.invalidate("layout")
+        result = sky_call(adapter, 'refresh', "layout")
+        self.assertIsNone(result.error)
+        self.assertEqual(adapter.truth().state, "ready")
+        layout = adapter.read_layout()
+        self.assertEqual(layout.status, "ready")
+        self.assertEqual(layout.geometry, {"type": "lametric-sky", "pixel": {"width": 32, "height": 8},
+                         "triangle": None, "tiles": None, "fidelity": "canvas"})
+        self.assertEqual(len(layout.path["points"]), 256)
+        self.assertEqual(adapter._stream, {"width": 32, "height": 8, "port": 9999, "status": "stopped"})
+        self.assertFalse(adapter.observe().external_sync)
+        self.assertFalse(self.foreign_ends)
+
+    def test_start_receiving_stop_idle_keeps_internal_status_words(self):
+        for idle in ("standby", "stopped"):
+            with self.subTest(idle=idle):
+                adapter = self.ready(idle_status=idle)
+                self.assertEqual(self.fake.stream["status"], idle)
+                self.assertEqual(adapter._stream["status"], "stopped")
+                sky_call(adapter, 'start_stream')
+                self.assertEqual(self.fake.stream["status"], "receiving")
+                self.assertIsNotNone(adapter._session)
+                self.assertIsNotNone(adapter._state.data["owned"])
+                sky_call(adapter, 'refresh', "current")
+                self.assertEqual(adapter._stream["status"], "receiving")
+                self.assertFalse(adapter.observe().external_sync)
+                sky_call(adapter, 'stop_stream')
+                self.assertEqual(self.fake.stream["status"], idle)
+                self.assertEqual(adapter.last_outcome.classification, "accepted")
+                self.assertIsNone(adapter._state.data["owned"])
+                self.assertIsNone(adapter._state.data["pending"])
+                self.assertIsNone(adapter._session)
+                adapter.invalidate("current")
+                sky_call(adapter, 'refresh', "current")
+                self.assertEqual(adapter._stream["status"], "stopped")
+                self.assertEqual(adapter._desired["status"], "stopped")
+                self.assertFalse(adapter.observe().external_sync)
+                self.assertFalse(adapter.observe().ambiguous)
+                self.assertFalse(self.foreign_ends)
+
+    def test_standby_is_device_input_only_and_cannot_confirm_start(self):
+        self.assertFalse(_valid_target({"status": "standby"}))
+        for status in ("stopped", "receiving"):
+            self.assertTrue(_valid_target({"status": status}))
+        data = {"canvas": {"fill_type": "scale", "render_mode": "pixel"},
+                "port": 9999, "session_id": "0" * 32, "status": "standby"}
+        path = "/api/v2/device/stream/start"
+        reply = Reply(200, {"success": {"path": path, "data": data}})
+        self.assertEqual(LaMetricSkyAdapter._validate("PUT", path, reply),
+                         ("uncertain", "device-unreachable"))
+
+    def test_unknown_stream_status_is_unsupported(self):
+        for status in ("unknown", "idle", "", None, True, [], {}):
+            with self.subTest(status=status):
+                adapter = self.ready()
+                self.fake.stream["status"] = status
+                self.assertRefused("unsupported", lambda: _stream(self.fake.stream))
+                adapter.invalidate("layout")
+                result = sky_call(adapter, 'refresh', "layout")
+                self.assertEqual(result.error, "unsupported")
+                self.assertEqual(adapter.read_layout().reason, "invalid-layout")
+                self.assertIsNone(adapter._stream)
+                # The refused observation invalidates the cache; controls keep
+                # their existing cache-stale guard and cannot send a write.
+                self.assertRefused("cache-stale", lambda: sky_call(adapter, 'start_stream'))
+                self.assertFalse(any(c.operation.startswith("write-") for c in self.fake.commands))
+        for operation in ("start", "stop"):
+            path = "/api/v2/device/stream/" + operation
+            data = {"status": "unknown"}
+            reply = Reply(200, {"success": {"path": path, "data": data}})
+            self.assertEqual(LaMetricSkyAdapter._validate("PUT", path, reply)[0], "uncertain")
+
+    def test_standby_metadata_does_not_relax_stream_bounds(self):
+        for field, values in (("protocol", ("other", None)), ("version", ("2.0", None)),
+                              ("port", (0, 65536, True)), ("width", (0, 4097, True)),
+                              ("height", (0, 4097, True))):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    stream = stream_fixture()
+                    target = stream["canvas"]["pixel"]["size"] if field in ("width", "height") else stream
+                    target[field] = value
+                    self.assertRefused("unsupported", lambda: _stream(stream))
+        self.assertRefused("layout-size-limit", lambda: _stream(stream_fixture(width=65, height=64)))
+        self.assertEqual(_stream(stream_fixture(width=4096, height=1))["width"], 4096)
+        self.assertEqual(_stream(stream_fixture(width=1, height=4096))["height"], 4096)
+
     def test_center_pixel_has_zero_position(self):
         adapter = self.ready()
         self.fake.stream["canvas"]["pixel"]["size"] = {"width": 1, "height": 1}
@@ -330,7 +422,7 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         self.clock.advance(5)
         sky_call(adapter, 'refresh', "current")
         sky_call(adapter, 'set_power', False)
-        self.assertEqual(self.fake.stream["status"], "stopped")
+        self.assertEqual(self.fake.stream["status"], "standby")
         self.assertEqual(self.fake.display["brightness"], 5)
         self.assertEqual(self.fake.display["brightness_mode"], "manual")
         self.assertEqual(adapter._state.data["saved"], {"brightness": 67, "brightness_mode": "manual"})
@@ -487,6 +579,7 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         self.fake.stream["status"] = "receiving"
         self.clock.advance(5)
         sky_call(adapter, 'refresh', "current")
+        self.assertTrue(adapter.observe().external_sync)
         count = len(self.fake.commands)
         self.assertRefused("syncing", lambda: sky_call(adapter, 'set_power', False))
         self.assertRefused("syncing", lambda: sky_call(adapter, 'apply_colours', self.frame()))
@@ -495,16 +588,23 @@ class ProtocolTests(SkyFixture, unittest.TestCase):
         self.assertEqual(self.foreign_ends, [])
         self.assertIsNone(adapter.last_end)
 
-    def test_observed_stopped_cancels_without_compensating_write(self):
-        adapter = self.ready()
-        sky_call(adapter, 'apply_colours', self.frame())
-        self.fake.stream["status"] = "stopped"
-        self.clock.advance(5)
-        sky_call(adapter, 'refresh', "current")
-        self.assertIsNone(adapter._session)
-        self.assertIsNone(adapter.read_frame()["frame"])
-        self.assertEqual([c.operation for c in self.fake.commands][-2:], ["read-stream", "read-display"])
-        self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+    def test_observed_idle_cancels_lost_session_without_compensating_write(self):
+        for idle in ("standby", "stopped"):
+            with self.subTest(idle=idle):
+                adapter = self.ready(idle_status=idle)
+                sky_call(adapter, 'apply_colours', self.frame())
+                self.fake.stream["status"] = idle
+                count = len(self.fake.commands)
+                self.clock.advance(5)
+                sky_call(adapter, 'refresh', "current")
+                self.assertEqual(adapter._stream["status"], "stopped")
+                self.assertFalse(adapter.observe().external_sync)
+                self.assertIsNone(adapter._state.data["owned"])
+                self.assertIsNone(adapter._session)
+                self.assertIsNone(adapter.read_frame()["frame"])
+                self.assertEqual([c.operation for c in self.fake.commands[count:]], ["read-stream", "read-display"])
+                self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
+                self.assertIn("ownership-lost", self.warnings)
 
     def test_effects_unsupported_and_warning_allowlist(self):
         adapter = self.ready()
@@ -984,27 +1084,32 @@ class RecoveryTests(SkyFixture, unittest.TestCase):
         self.assertNotIn(("close", aborter), events)
         self.assertLess(events.index(("shutdown-rd", aborter)), events.index(("close", context["job"].worker_id)))
 
-    def uncertain_closed(self):
-        adapter = self.ready()
+    def uncertain_closed(self, *, idle_status="standby"):
+        adapter = self.ready(idle_status=idle_status)
         self.fake.fault, self.fake.fault_operation = "malformed", "write-start"
         self.assertRefused("ambiguous-command", self.mutation)
         self.fake.fault = None
-        self.fake.stream["status"] = "stopped"
+        self.fake.stream["status"] = idle_status
         return adapter
 
-    def test_first_complete_post_s_observation_clears_stopped_by_relaxation(self):
-        adapter = self.uncertain_closed()
-        count = len(self.fake.commands)
-        self.clock.advance(SKY_SETTLE_SECONDS - .001)
-        self.assertFalse(sky_call(adapter, 'maintenance'))
-        self.assertEqual(len(self.fake.commands), count)
-        self.clock.advance(.001)
-        self.assertTrue(sky_call(adapter, 'maintenance'))
-        self.assertFalse(adapter.observe().ambiguous)
-        self.assertIsNone(adapter.read_frame()["frame"])
-        self.assertIsNone(adapter._state.data["pending"])
-        self.assertIn("cleared-by-relaxation", self.warnings)
-        self.assertEqual([c.operation for c in self.fake.commands][-2:], ["read-stream", "read-display"])
+    def test_first_complete_post_s_observation_clears_idle_by_relaxation(self):
+        for idle in ("standby", "stopped"):
+            with self.subTest(idle=idle):
+                adapter = self.uncertain_closed(idle_status=idle)
+                count = len(self.fake.commands)
+                self.clock.advance(SKY_SETTLE_SECONDS - .001)
+                self.assertFalse(sky_call(adapter, 'maintenance'))
+                self.assertEqual(len(self.fake.commands), count)
+                self.clock.advance(.001)
+                self.assertTrue(sky_call(adapter, 'maintenance'))
+                self.assertFalse(adapter.observe().ambiguous)
+                self.assertFalse(adapter.observe().external_sync)
+                self.assertEqual(adapter._stream["status"], "stopped")
+                self.assertIsNone(adapter._state.data["owned"])
+                self.assertIsNone(adapter.read_frame()["frame"])
+                self.assertIsNone(adapter._state.data["pending"])
+                self.assertIn("cleared-by-relaxation", self.warnings)
+                self.assertEqual([c.operation for c in self.fake.commands[count:]], ["read-stream", "read-display"])
 
     def test_unowned_receiving_stream_is_never_stopped_during_recovery(self):
         adapter = self.uncertain_closed()
@@ -1653,7 +1758,7 @@ class RoundFourTests(SkyFixture, unittest.TestCase):
                 self.assertIsNone(adapter._state.data["owned"])
                 self.assertIsNone(adapter._session)
                 self.assertIsNone(adapter.read_frame()["frame"])
-                self.assertEqual(self.fake.stream["status"], "stopped")
+                self.assertEqual(self.fake.stream["status"], "standby")
                 self.assertEqual(self.fake.display[field], value)
                 self.assertEqual([c.operation for c in self.fake.commands[count:]],
                                  ["read-stream", "read-display", "write-stop"])
@@ -1670,7 +1775,7 @@ class RoundFourTests(SkyFixture, unittest.TestCase):
         self.fake.display["brightness"] = 23
         sky_call(adapter, 'refresh', "current")
         self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
-        self.assertEqual(self.fake.stream["status"], "stopped")
+        self.assertEqual(self.fake.stream["status"], "standby")
         self.assertEqual(adapter.truth().state, "ready")
 
     def test_owner_change_stop_survives_run_cancellation_and_rechecks_guard(self):
@@ -1691,7 +1796,7 @@ class RoundFourTests(SkyFixture, unittest.TestCase):
                 self.fake.display["brightness"] = 23
                 with patch.object(self.fake, "run", side_effect=guarded):
                     sky_call(adapter, 'refresh', "current")
-                self.assertEqual(self.fake.stream["status"], "stopped" if guard else "receiving")
+                self.assertEqual(self.fake.stream["status"], "standby" if guard else "receiving")
                 self.assertFalse(adapter.observe().ambiguous)
                 self.assertFalse(adapter._state.needs_repair)
                 self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
@@ -1711,7 +1816,7 @@ class RoundFourTests(SkyFixture, unittest.TestCase):
         self.fake.fault = None
         adapter.invalidate("current")
         sky_call(adapter, 'refresh', "current")
-        self.assertEqual(self.fake.stream["status"], "stopped")
+        self.assertEqual(self.fake.stream["status"], "standby")
         self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
 
     def test_uncertain_stop_after_owner_change_still_quarantines_without_disk_repair(self):
@@ -1758,7 +1863,7 @@ class RoundFourTests(SkyFixture, unittest.TestCase):
         self.fake.display["brightness_mode"] = "manual"
         adapter.invalidate("current")
         sky_call(adapter, 'refresh', "current")
-        self.assertEqual(self.fake.stream["status"], "stopped")
+        self.assertEqual(self.fake.stream["status"], "standby")
         self.assertEqual(self.foreign_ends, [{"reason": "foreign", "look": "none"}])
 
     def construct_with_reset(self, reset):
@@ -1859,11 +1964,11 @@ class RoundSixTests(SkyFixture, unittest.TestCase):
                 if change == "brightness":
                     self.fake.display["brightness"] = 23
                 else:
-                    self.fake.stream["status"] = "stopped"
+                    self.fake.stream["status"] = "standby"
                 sky_call(adapter, 'refresh', "current")
                 self.assertEqual(adapter.last_end, {"reason": "user", "look": "default"})
                 self.assertFalse(self.foreign_ends)
-                self.assertEqual(self.fake.stream["status"], "stopped")
+                self.assertEqual(self.fake.stream["status"], "standby")
                 self.assertFalse(adapter.observe().ambiguous)
                 expected = ["read-stream", "read-display"]
                 if change == "brightness":
@@ -2107,7 +2212,7 @@ class RoundSevenTests(SkyFixture, unittest.TestCase):
         self.assertTrue(adapter.capabilities().on_off)
         self.assertFalse(adapter.observe().ambiguous)
         self.assertEqual(self.fake.display["brightness"], original_display if second_on else 1)
-        self.assertEqual(self.fake.stream["status"], "receiving" if second_on else "stopped")
+        self.assertEqual(self.fake.stream["status"], "receiving" if second_on else "standby")
 
     def test_p26_stop_during_start_restore_or_off_readback(self):
         for first, second_on in (("start", False), ("off", True)):

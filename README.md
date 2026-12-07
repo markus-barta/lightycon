@@ -1237,7 +1237,11 @@ v2 requires two consecutive dual-reader releases and the contract review groupâ€
 readiness signal; local integration does not authorize rollout.
 
 The staged direct SKY adapter uses HTTPS with a private certificate pin and
-owner-provisioned key, plus LMSP pixel frames at at most 10 fps. Its `on_off`
+owner-provisioned key, plus LMSP pixel frames at at most 10 fps. It uses the
+pixel canvas only; stream `canvas.triangle` and `features`
+metadata are ignored. Device stream `standby` is assumed to mean idle and is
+normalised to internal `stopped`; `receiving` is unchanged and unknown statuses
+are refused. This does not change lightycon's API status words. Its `on_off`
 capability means verified **minimum brightness**, not screen power-off: stop our
 stream, set manual minimum, then read back. Start restores the saved brightness
 mode and value only if observations still show our minimum; an owner change
