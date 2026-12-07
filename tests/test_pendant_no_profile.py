@@ -1,6 +1,8 @@
 """OPS-941 gate regressions using isolated MQTT, clocks and private fake stores."""
 
 import os
+from copy import deepcopy
+from dataclasses import replace
 import subprocess
 import sys
 import threading
@@ -151,6 +153,133 @@ class NoProfilePendant(unittest.TestCase):
     def report(self, adapter, client, state, lamp=0):
         client.message(adapter._binding.topics[lamp], dict(state=state, brightness=94,
             color_mode="color_temp", color_temp=370))
+
+    def test_off_report_between_replan_cancel_and_replacement_frame(self):
+        for change in ("settings", "layout", "house"):
+            for lamp in (0, 1):
+                with self.subTest(change=change, lamp=lamp):
+                    runtime, adapter, client = self.playing()
+                    if change == "house":
+                        self.assertEqual(self.post(runtime, "/api/lights/participation",
+                                                   light="pendant", enabled=True)[0], 200)
+                        self.assertEqual(self.post(runtime, "/api/house/start", program="rainbow")[0], 200)
+                        self.clock.advance(1)
+                        runtime.paint("pendant")
+                    self.clock.advance(1.5)
+                    self.assertTrue(adapter._owned)
+                    before = len(client.calls)
+                    cancelled, injected = adapter.cancel, []
+
+                    def cancel_then_report(**kwargs):
+                        result = cancelled(**kwargs)
+                        if not injected:
+                            injected.append(adapter.snapshot().generation)
+                            self.assertTrue(runtime.api.playbacks["pendant"]["running"])
+                            self.assertIsNone(adapter.pendant_snapshot()["sent"])
+                            self.assertEqual(len(client.calls), before)
+                            # Exactly the gap: the old lane has been cancelled,
+                            # and no replacement has entered MQTT. Only a report,
+                            # never a /set or a controller-side foreign call.
+                            self.report(adapter, client, "OFF", lamp)
+                        return result
+
+                    layout = adapter.read_layout(at=self.clock())
+                    changed_layout = replace(layout, revision="f" * 64)
+                    with patch.object(adapter, "cancel", cancel_then_report):
+                        if change == "settings":
+                            # Exercise paint's revalidation of changed settings;
+                            # HTTP settings normally queues a new generation itself.
+                            settings = runtime.api.playbacks["pendant"]["settings"]
+                            settings["brightness"] = 60 if settings["brightness"] != 60 else 61
+                        elif change == "house":
+                            self.assertTrue(runtime.api.house.replan("pendant"))
+                        with patch.object(adapter, "read_layout", return_value=(
+                                changed_layout if change == "layout" else layout)):
+                            runtime.paint("pendant")
+                    self.assertEqual(len(injected), 1)
+                    runtime.process_events()
+                    status = runtime.api.status()
+                    self.assertFalse(status["running"])
+                    ended = status["last_end"]
+                    self.assertEqual((ended["reason"], ended["look"]), ("foreign", "none"))
+                    self.assertIsNone(status["now"]["sent"])
+                    self.assertFalse(adapter._owned)
+                    self.assertIsNone(adapter.snapshot().quarantine)
+                    # No in-flight write existed, so a report alone needs no M1.
+                    self.assertEqual(client.calls[before:], [])
+                    for state in ("OFF", "ON", "OFF"):
+                        self.report(adapter, client, state, lamp)
+                        self.clock.advance(2)
+                        runtime.paint("pendant")
+                        runtime.process_events()
+                    self.assertEqual(client.calls[before:], [])
+                    self.assertEqual(runtime.api.status()["last_end"], ended)
+
+    def test_off_report_between_recipe_frame_clear_and_replacement(self):
+        for house in (False, True):
+            with self.subTest(house=house):
+                runtime, adapter, client = self.playing()
+                if house:
+                    self.assertEqual(self.post(runtime, "/api/lights/participation",
+                                               light="pendant", enabled=True)[0], 200)
+                    self.assertEqual(self.post(runtime, "/api/house/start", program="rainbow")[0], 200)
+                    self.clock.advance(1)
+                    runtime.paint("pendant")
+                self.clock.advance(1.5)
+                before, injected = len(client.calls), []
+                clear = adapter.clear_frame
+
+                def clear_then_report(**kwargs):
+                    result = clear(**kwargs)
+                    if not injected:
+                        injected.append(True)
+                        self.assertTrue(runtime.api.playbacks["pendant"]["running"])
+                        self.assertIsNone(adapter.pendant_snapshot()["sent"])
+                        self.assertEqual(len(client.calls), before)
+                        self.report(adapter, client, "OFF")
+                    return result
+
+                program = runtime.api.playbacks["pendant"]["settings"]["program"]
+                recipe = runtime.api.recipe("pendant", program)
+                scene = dict(name="Example", **{k: deepcopy(recipe[k]) for k in (
+                    "kind", "colours", "tempo", "bri", "transition", "plays", "direction")})
+                colour = scene["colours"][0]
+                key, value = ("ct", 250) if "ct" in colour else ("hue", 15)
+                colour[key] = value if colour[key] != value else value + 1
+                with patch.object(adapter, "clear_frame", clear_then_report):
+                    self.assertEqual(self.post(runtime, "/api/scenes/override", id=program,
+                        scene=scene, expect=runtime.api._view()["library_revision"])[0], 200)
+                    runtime.paint("pendant")
+                self.assertEqual(injected, [True])
+                runtime.process_events()
+                status = runtime.api.status()
+                self.assertFalse(status["running"])
+                ended = status["last_end"]
+                self.assertEqual((ended["reason"], ended["look"]), ("foreign", "none"))
+                self.assertEqual(client.calls[before:], [])
+                for _ in range(3):
+                    self.clock.advance(2)
+                    runtime.paint("pendant")
+                self.assertEqual(client.calls[before:], [])
+                self.assertEqual(runtime.api.status()["last_end"], ended)
+
+    def test_handoff_does_not_acquire_or_restore_ownership(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                f = Fixture(self, recovery_profile=False).ready()
+                self.assertIsNone(f.adapter.frame_handoff(cancel=cancel).error)
+                f.observation("up", on=False)
+                self.assertEqual(f.foreign, 0)  # before the first owned frame
+                self.assertFalse(f.adapter._owned)
+                self.assertIsNone(f.call("apply_step", PlaySettings(), 0).error)
+                self.assertTrue(f.adapter._owned)
+                self.assertIsNone(f.adapter.frame_handoff(cancel=cancel).error)
+                self.assertTrue(f.adapter._owned)
+                f.adapter.cancel()  # a real boundary clears retained ownership
+                f.adapter.frame_handoff(cancel=cancel)
+                f.observation("up", on=False)
+                self.assertEqual(f.foreign, 0)
+                self.assertFalse(f.adapter._owned)
 
     def test_probe_e_queued_off_survives_settings_generation_bump(self):
         runtime, adapter, client = self.playing()

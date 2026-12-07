@@ -295,6 +295,12 @@ class ControllerPlayback:
     def phase_now(self, at):
         return self.api.phase(self.light, at)
 
+    def replan_generation(self):
+        """Fence old frames while the same house run keeps lamp ownership."""
+        self.api.generations[self.light] += 1
+        self.api.intents.pop(self.light, None)
+        self.api._invalidate_frame(self.light, cancel=True, continuing=True)
+
 
 class Layouts(Protocol):
     def read(self, api: "APIv3", light: str, at: Moment): ...
@@ -423,6 +429,11 @@ class _PlanAdapter:
 
     def clear_frame(self):
         return self._record("clear_frame")
+
+    def frame_handoff(self, *, cancel=False):
+        if callable(getattr(self._adapter, "frame_handoff", None)):
+            return self._record("frame_handoff", cancel=cancel)
+        return self._record("cancel" if cancel else "clear_frame")
 
     def configure_connection(self, *, mode, fallback):
         self.config = replace(self.config, mode=mode, fallback=fallback)
@@ -1070,7 +1081,7 @@ class APIv3:
                     self.local_result(adapter.publish_frame(frame, context=self.context(light, deadline)))
                     self.playbacks[light]["now"]["sent"] = frame["sent"]
                 else:
-                    self.local_result(adapter.clear_frame())
+                    self._invalidate_frame(light, continuing=intent.operation == "replan")
                     self._queue_scene(light, intent.at)
             except AdapterError as error:
                 reason = "device-unreachable" if error.word == "deadline-exceeded" else self.house._runtime_reason(error)
@@ -1086,6 +1097,14 @@ class APIv3:
             if result["light"] in failures:
                 result.update(outcome="refused", reason=failures[result["light"]])
         return self.house._reply(results).status, dict(contract_version=3, status=self.house.status(), results=results)
+
+    def _invalidate_frame(self, light, *, cancel=False, continuing=False):
+        adapter = self.registry.get(light).adapter
+        handoff = getattr(adapter, "frame_handoff", None)
+        if continuing and callable(handoff):
+            self.local_result(handoff(cancel=cancel))
+        else:
+            self.local_result(adapter.cancel() if cancel else adapter.clear_frame())
 
     def _queue_scene(self, light, at, *, owner_intent=False):
         p = self.playbacks[light]
@@ -1773,7 +1792,7 @@ class APIv3:
                     else:
                         self.generations[lid] += 1
                         p["now"]["sent"] = None
-                        self.local_result(self.registry.get(lid).adapter.clear_frame())
+                        self._invalidate_frame(lid, continuing=True)
                         self._queue_scene(lid, at)
         if path == "/api/lights/layout":
             lid = value["light"]
@@ -1781,7 +1800,7 @@ class APIv3:
                 self.house.replan(lid, deadline=deadline)
             elif self.playbacks[lid]["running"]:
                 self.generations[lid] += 1
-                self.local_result(self.registry.get(lid).adapter.cancel())
+                self._invalidate_frame(lid, cancel=True, continuing=True)
                 self._queue_scene(lid, at)
 
 def handle_request(api: APIv3, request: dict):

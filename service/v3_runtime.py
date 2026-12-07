@@ -1845,10 +1845,14 @@ class Runtime:
                         if api.house._owned(lid):
                             api.house.replan(lid)
                         else:
-                            adapter.cancel()
+                            api._invalidate_frame(lid, cancel=True, continuing=True)
                             api.generations[lid] += 1
                             api._queue_scene(lid, self.clock())
                 api.collect_house_intents(light=lid)
+                if lid == "pendant" and getattr(adapter, "_profile", True) is None:
+                    # A report can arrive during our own cancel/replace. Merge
+                    # its foreign end before admitting a replacement generation.
+                    self.process_events()
                 # Drain only this light: another worker must not lose its intent.
                 if lid in api.intents:
                     self.engine[lid] = deepcopy(api.intents.pop(lid))
