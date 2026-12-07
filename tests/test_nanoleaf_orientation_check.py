@@ -112,15 +112,116 @@ class OrientationCheckTests(unittest.TestCase):
                 self.assertEqual(code, 0, output)
                 self.assertEqual(output["rotation"], "other")
 
+    def test_dynamic_display_and_selector_switches_hold_then_restore(self):
+        for initial, final in (("*Dynamic*", "*Dynamic*"), ("*Static*", "*Dynamic*"),
+                               ("*Dynamic*", "*Static*")):
+            with self.subTest(initial=initial, final=final), self.fixture(90) as f:
+                before = deepcopy(f[3].state), f[3].current
+                request = f[3].request
+                held = []
+                def firmware(method, path, **kwargs):
+                    reply = request(method, path, **kwargs)
+                    if method == "PUT" and path == "/effects" and "write" in kwargs["body"]:
+                        f[3].current = initial
+                    return reply
+                def wait(seconds):
+                    if seconds <= .1:
+                        if not held:
+                            self.assertEqual(f[3].current, initial)
+                            f[3].current = final
+                        self.assertEqual(f[3].current, final)
+                        self.assertTrue(f[3].state["on"]["value"])
+                        self.assertEqual(f[3].state["brightness"]["value"], 70)
+                        held.append(seconds)
+                    f[2].advance(seconds)
+                with patch.object(f[3], "request", side_effect=firmware):
+                    output, code = self.run_check(f, wait=wait)
+                self.assertEqual((output["verdict"], code), ("passed", 0), output)
+                self.assertTrue(output["restored"])
+                self.assertAlmostEqual(sum(held), f[4].hold)
+                self.assertEqual((f[3].state, f[3].current), before)
+                restores = [c for c in f[3].commands if c.operation == "effect"]
+                self.assertEqual(len(restores), 1)
+                self.assertGreaterEqual(restores[0].at, f[4].hold)
+
+    def test_pattern_readback_settle_retries_once_and_still_requires_owned_state(self):
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent), self.fixture() as f:
+                request = f[3].request
+                observations = []
+                def stale(method, path, **kwargs):
+                    reply = request(method, path, **kwargs)
+                    if method == "GET" and path == "/effects/select" and f[3].current == "*Static*":
+                        observations.append(True)
+                        if persistent or len(observations) == 1:
+                            return f[3]._reply("Reference")
+                    return reply
+                with patch.object(f[3], "request", side_effect=stale):
+                    output, code = self.run_check(f)
+                steps = [s for s in output["steps"] if s["step"] == "readback"]
+                self.assertEqual(len(steps), 2)
+                self.assertEqual(steps[0]["outcome"], "mismatch")
+                self.assertEqual(steps[1]["outcome"], "mismatch" if persistent else "confirmed")
+                self.assertEqual(code, 3 if persistent else 0, output)
+                self.assertEqual(output["restored"], not persistent)
+                self.assertEqual(any(s["step"] == "hold" for s in output["steps"]), not persistent)
+                self.assertEqual(len([c for c in f[3].commands if c.points]), 1)
+
     def test_restores_prior_off_power_brightness_and_effect(self):
         with self.fixture() as f:
             f[3].state["on"]["value"] = False
             f[3].current = "Second"
             before = deepcopy(f[3].state)
-            output, code = self.run_check(f)
+            request = f[3].request
+            writes = []
+            def firmware(method, path, **kwargs):
+                reply = request(method, path, **kwargs)
+                if method == "PUT":
+                    body = kwargs["body"]
+                    writes.append((path, deepcopy(body)))
+                    # Model firmware that powers on for effect/brightness writes,
+                    # even when an off field appears in the same request.
+                    if path == "/effects" or "brightness" in body:
+                        f[3].state["on"]["value"] = True
+                return reply
+            with patch.object(f[3], "request", side_effect=firmware):
+                output, code = self.run_check(f)
             self.assertEqual(code, 0, output)
+            self.assertTrue(output["restored"])
             self.assertEqual(f[3].state, before)
             self.assertEqual(f[3].current, "Second")
+            self.assertEqual(writes[-3:], [
+                ("/effects", {"select": "Second"}),
+                ("/state", {"brightness": {"value": 37}}),
+                ("/state", {"on": {"value": False}}),
+            ])
+
+    def test_dynamic_display_still_detects_foreign_power_brightness_or_effect(self):
+        changes = (lambda f: f.state["on"].update(value=False),
+                   lambda f: f.state["brightness"].update(value=19),
+                   lambda f: setattr(f, "current", "Second"),
+                   lambda f: setattr(f, "current", "*Solid*"))
+        for change in changes:
+            with self.subTest(change=change), self.fixture() as f:
+                request = f[3].request
+                changed = []
+                def firmware(method, path, **kwargs):
+                    reply = request(method, path, **kwargs)
+                    if method == "PUT" and path == "/effects" and "write" in kwargs["body"]:
+                        f[3].current = "*Dynamic*"
+                    return reply
+                def wait(seconds):
+                    if seconds <= .1 and not changed:
+                        self.assertEqual(f[3].current, "*Dynamic*")
+                        change(f[3])
+                        changed.append(True)
+                    f[2].advance(seconds)
+                with patch.object(f[3], "request", side_effect=firmware):
+                    output, code = self.run_check(f, wait=wait)
+                self.assertEqual((output["verdict"], code), ("changed-by-someone-else", 3), output)
+                self.assertFalse(output["restored"])
+                self.assertEqual(len(f[3].commands), 2)
+                self.assertFalse(any(s["step"] == "restore" for s in output["steps"]))
 
     def test_foreign_power_brightness_or_effect_change_never_restores(self):
         changes = (lambda f: f.state["on"].update(value=False),

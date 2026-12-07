@@ -23,6 +23,7 @@ from .ha_route_check import Check as RouteCheck, Parser, Refused, stopped_runtim
 
 RGB = {"red": (255, 0, 0), "green": (0, 255, 0), "white": (24, 24, 24)}
 BRIGHTNESS = 70
+DISPLAY_EFFECTS = ("*Static*", "*Dynamic*")
 
 
 @contextmanager
@@ -125,7 +126,7 @@ class Check(RouteCheck):
             raise Refused("snapshot-not-restorable")
         if self.stopped():
             raise Refused("interrupted-before-write")
-        expected = dict(on=True, brightness=BRIGHTNESS, effect="*Static*")
+        expected = [dict(on=True, brightness=BRIGHTNESS, effect=effect) for effect in DISPLAY_EFFECTS]
         commands = (("/effects", body, True),
                     ("/state", dict(on=dict(value=True), brightness=dict(value=BRIGHTNESS)), False))
         result, baseline, applied = None, None, False
@@ -135,10 +136,14 @@ class Check(RouteCheck):
                 result = dispatch(adapter, commands, layout_revision=layout.revision, context=self.context())
                 return result
             self.step("apply", apply)
-            baseline = self.retry("readback", lambda: self.read(adapter))
-            if baseline != expected:
+            for attempt in (1, 2):
+                baseline = self.retry("readback", lambda: self.read(adapter))
+                if baseline in expected:
+                    break
                 self.output["steps"][-1]["outcome"] = "mismatch"
-                raise Refused("pattern-not-confirmed")
+                if attempt == 2:
+                    raise Refused("pattern-not-confirmed")
+                self.wait(.5)
             applied = True
             self.step("hold", lambda: self.hold(hold), "completed")
             if self.stopped():
@@ -154,17 +159,26 @@ class Check(RouteCheck):
             accepted = result.components if result is not None else ()
             owned = [before]
             if accepted and accepted[0] == "accepted":
-                owned.extend([dict(before, effect="*Static*"), dict(before, on=True, effect="*Static*")])
+                for effect in DISPLAY_EFFECTS:
+                    owned.extend([dict(before, effect=effect), dict(before, on=True, effect=effect)])
                 if len(accepted) > 1 and accepted[1] == "accepted":
-                    owned = [expected]
-            if fresh not in owned or baseline is not None and (baseline not in owned or fresh != baseline):
+                    owned = expected
+            # Firmware may switch between the two temporary-display selectors;
+            # power and brightness must still match our acknowledged writes.
+            if fresh not in owned or baseline is not None and baseline not in owned:
                 self.output["verdict"] = "changed-by-someone-else"
                 self.output["steps"][-1]["outcome"] = "changed-by-someone-else"
             else:
                 if fresh != before:
+                    state = dict(brightness=dict(value=before["brightness"]))
+                    if before["on"]:
+                        state["on"] = dict(value=True)
                     restore = (("/effects", dict(select=before["effect"]), False),
-                               ("/state", dict(on=dict(value=before["on"]),
-                                               brightness=dict(value=before["brightness"])), False))
+                               ("/state", state, False))
+                    # Selecting an effect or setting brightness can turn panels
+                    # on. Keep the final off write separate, as in set_power.
+                    if not before["on"]:
+                        restore += (("/state", dict(on=dict(value=False)), False),)
                     self.step("restore", lambda: dispatch(adapter, restore, context=self.context()))
                 self.confirm_restore(adapter, before)
                 self.restored = True

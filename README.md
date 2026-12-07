@@ -509,7 +509,8 @@ HA-routed, listed-only and unsupported lights refuse before any display write.
 3. After the tool exits, start the v3 unit and check that it is active and the
    prior power, brightness and effect baseline is back. Review any failure or
    `changed-by-someone-else` result before resuming automation.
-4. Ask the person who watched the pattern: **"top red, left green?"** Record
+4. Ask the person who watched the pattern: **"As you face the wall, are the red
+   panels along the top and the green panels along the left?"** Record
    yes/no from what they saw during the hold. A tool verdict of `passed` means
    the display/restore sequence passed; it does not confirm the wall direction.
 5. On yes after a successful check, set `options.orientation_confirmed: true`
@@ -529,10 +530,14 @@ brightness, even if power is off. Prior `*Static*`, `*Solid*`, other reserved or
 unlisted effects and zero brightness refuse before any write: the closed adapter
 surface cannot reconstruct their exact prior state. The tool records power,
 brightness and current effect, applies one verified temporary static display,
-reads back, holds, then compares again immediately before restoration. It
-restores only if that state still belongs to the check, and confirms the prior
-state with a bounded readback retry. A detected foreign change leaves the light
-alone. State/effect reads do not expose individual pixels: an external change
+reads back with one short settle retry, holds, then compares again immediately
+before restoration. Power must be on and brightness 70; either `*Static*` or
+`*Dynamic*` identifies the check's temporary display, including a switch between
+them during the hold. For a prior off state, brightness is restored before a
+separate final off write. The tool restores only if that state still belongs to
+the check, and confirms the prior state with a bounded readback retry. A detected
+foreign change leaves the light alone. State/effect reads do not expose
+individual pixels: an external change
 that leaves power, brightness and the `*Static*` selector identical is not
 detectable through this API. Uncertain writes retain the runtime's quarantine;
 the tool never retries them or bypasses recovery.
