@@ -335,9 +335,12 @@ semantics, callback order, reconnect settings, MQTTv5 noLocal, suppressed
 exceptions/logging and loop-thread retirement. A dependency refusal emits one
 `pendant.unsupported-mqtt-library version-class=other|reviewed` warning per
 adapter start, with no raw values. Polling retries remain refused without
-repeating the warning. Status exposes `state=unsupported` and
-`connection.blocked=unsupported`, even before broker validation; pairing
-authority stays false. Listed-only and quarantine guards retain precedence.
+repeating the warning. Status follows §2's ordered table: before broker
+validation, absent pairing authority yields `state=unpaired` and
+`connection.blocked=not-paired`; with previously validated authority, the
+dependency refusal yields `state=unsupported` and `connection.blocked=unsupported`.
+The dependency check never grants pairing authority. Higher-priority listed-only,
+sync/guard and quarantine rows retain precedence.
 There is at most one unresolved pair and one drain record. The queue setting
 is retained as a ceiling configuration, not treated as proof that a QoS-0
 packet cannot be buffered. Credentials are opened no-follow/nonblocking, with
@@ -349,9 +352,11 @@ same-directory file-fsync/replace/directory-fsync writes. An explicit empty
 private journal is the commissioning initializer; missing, corrupt or
 binding-incompatible existing state fails closed, without automatic repair.
 Credential startup refusal emits one `pendant.not-paired check=missing|custody|parse`
-warning per adapter start. These are fixed check classes, with no exception text
-or private values; polling retries do not repeat it. Credential repair remains
-retryable. Refusal clears any earlier pairing authority and health, so status
+warning per failure episode. These are fixed check classes, with no exception text
+or private values; polling retries do not repeat it, even if the check class changes.
+A successful credential parse re-arms the warning before client creation, including
+when the subsequent connection fails. Credential repair remains retryable.
+Refusal clears any earlier pairing authority and health, so status
 uses the existing `state=unpaired` and `connection.blocked=not-paired` under the
 ordinary guard precedence; the MQTT field keeps its connected/disconnected enum.
 

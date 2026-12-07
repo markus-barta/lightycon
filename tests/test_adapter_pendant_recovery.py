@@ -525,30 +525,50 @@ class PendantRecoveryTests(unittest.TestCase):
         self.assertEqual(f.client.calls, [])
 
     def test_production_dependency_profile_rejects_proxies_and_unreviewed_paho(self):
-        for version, socks in (("2.1.0", object()), ("2.2.0", object()), ("3.0.0", None),
-                               ("unreviewed-library-value", None)):
-            f = Fixture(self)
-            f.adapter._mqtt_module = None
-            f.mqtt.socks = socks
-            package = SimpleNamespace(__version__=version, client=f.mqtt)
-            root = SimpleNamespace(mqtt=package)
-            with patch.dict(sys.modules, {"paho": root, "paho.mqtt": package, "paho.mqtt.client": f.mqtt}), self.assertLogs(
-                    "service.adapters.pendant", level="WARNING") as logs:
-                for _ in range(3):  # scheduler retries must not flood the journal
-                    result = f.call("refresh", "health")
-                    self.assertEqual((result.outcome, result.error), ("not-sent", "unsupported"))
-            category = "reviewed" if version in {"2.1.0", "2.2.0"} else "other"
-            self.assertEqual([record.getMessage() for record in logs.records],
-                             ["pendant.unsupported-mqtt-library version-class=" + category])
-            self.assertEqual((result.outcome, result.error), ("not-sent", "unsupported"))
-            self.assertEqual(f.mqtt.clients, [])
-            self.assertEqual((f.adapter.truth().state, f.adapter.truth().connection["blocked"]),
-                             ("unsupported", "unsupported"))
-            self.assertFalse(f.adapter.truth().paired)
-            self.assertFalse(f.adapter.truth().reachable)
-            self.assertFalse(f.adapter.observe().supported)
-            self.assertEqual(f.adapter.owner_intent_truth(), f.adapter.truth())
-            self.assertEqual(f.call("set_power", False).error, "unsupported")
+        cases = (("2.1.0", object()), ("2.2.0", object()),
+                 ("2.2.1", None), ("2.3.0", None), ("2.2.0rc1", None),
+                 ("2.2", None), ("2.1.0 ", None), ("2.10.0", None),
+                 ("3.0.0", None), ("unreviewed-library-value", None))
+        for paired in (False, True):
+            for version, socks in cases:
+                with self.subTest(paired=paired, version=version, proxy=socks is not None):
+                    f = Fixture(self)
+                    if paired:
+                        # Preserve previously validated authority across transport
+                        # retirement; dependency checks must create no new client.
+                        f.ready()
+                        self.assertTrue(f.adapter._abort())
+                        f.mqtt.clients.clear()
+                    f.adapter._mqtt_module = None
+                    f.mqtt.socks = socks
+                    package = SimpleNamespace(__version__=version, client=f.mqtt)
+                    root = SimpleNamespace(mqtt=package)
+                    with patch.dict(sys.modules, {"paho": root, "paho.mqtt": package,
+                            "paho.mqtt.client": f.mqtt}), patch.object(f.mqtt, "Client",
+                            wraps=f.mqtt.Client) as client, self.assertLogs(
+                            "service.adapters.pendant", level="WARNING") as logs:
+                        for _ in range(3):  # scheduler retries must not flood the journal
+                            result = f.call("refresh", "health")
+                            self.assertEqual((result.outcome, result.error), ("not-sent", "unsupported"))
+                        client.assert_not_called()
+                    category = "reviewed" if version in {"2.1.0", "2.2.0"} else "other"
+                    self.assertEqual([record.getMessage() for record in logs.records],
+                                     ["pendant.unsupported-mqtt-library version-class=" + category])
+                    self.assertEqual([record.levelname for record in logs.records], ["WARNING"])
+                    self.assertTrue(all(record.exc_info is None and record.stack_info is None
+                                        for record in logs.records))
+                    self.assertEqual(f.mqtt.clients, [])
+                    truth = f.adapter.truth()
+                    # Contract §2 evaluates not-paired before unsupported. A
+                    # local dependency check cannot invent broker authorization.
+                    state, blocked = ("unsupported", "unsupported") if paired else ("unpaired", "not-paired")
+                    self.assertEqual((truth.state, truth.connection["blocked"]), (state, blocked))
+                    self.assertEqual(truth.paired, paired)
+                    self.assertFalse(truth.reachable)
+                    self.assertIsNone(truth.connection["active"])
+                    self.assertFalse(f.adapter.observe().supported)
+                    self.assertEqual(f.adapter.owner_intent_truth(), truth)
+                    self.assertEqual(f.call("set_power", False).error, blocked)
 
     def test_is_connected_alone_never_renews_successful_broker_health(self):
         f = self.f

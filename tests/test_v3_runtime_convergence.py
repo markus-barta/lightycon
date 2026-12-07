@@ -74,7 +74,7 @@ class RuntimeConvergence(unittest.TestCase):
             self.assertEqual(adapter.truth().state, "ready")
         return runtime, adapter, f.mqtt
 
-    def test_unreviewed_paho_startup_has_public_unsupported_status_and_one_warning(self):
+    def test_unreviewed_paho_startup_preserves_not_paired_precedence_and_one_warning(self):
         runtime, adapter, mqtt = self.pendant_runtime(start=False)
         adapter._mqtt_module = None
         mqtt.socks = None
@@ -89,7 +89,9 @@ class RuntimeConvergence(unittest.TestCase):
                          ["pendant.unsupported-mqtt-library version-class=other"])
         status = runtime.api.status()
         entry = status["lights"][0]
-        self.assertEqual((entry["state"], entry["connection"]["blocked"]), ("unsupported", "unsupported"))
+        # §2 orders absent authority before unsupported functionality; the
+        # dependency warning diagnoses why broker validation cannot start.
+        self.assertEqual((entry["state"], entry["connection"]["blocked"]), ("unpaired", "not-paired"))
         self.assertFalse(entry["paired"])
         self.assertFalse(entry["reachable"])
         self.assertEqual(entry["playback"]["mqtt"], "disconnected")
