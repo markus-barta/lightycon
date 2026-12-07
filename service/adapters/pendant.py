@@ -322,6 +322,7 @@ class PendantAdapter:
         self._quarantine = self._reconciliation = None
         self._layout = self._receipt = self._sent = None
         self._owned = False
+        self._foreign_frame_pending = False
         self._owned_brightness = None
         self._pending = {}
         self._no_profile_hold = None
@@ -389,11 +390,14 @@ class PendantAdapter:
         self._receipt = self._sent = None
         if not keep_ownership or self._profile is not None:
             self._owned = False
+            self._foreign_frame_pending = False
             self._owned_brightness = None
 
     def _foreign(self, summary: ForeignSummary | OffReport | None = None):
         with self._lock:
             self._cancel()
+            if self._profile is None:
+                self._foreign_frame_pending = True
             callback = self._on_foreign
             notify = self._on_foreign_summary
         if summary is not None:
@@ -1098,6 +1102,12 @@ class PendantAdapter:
         cancelled = stop
         acquired = False
         with self._lock:
+            # A foreign detection can precede this generation capture while
+            # its controller notification is still queued. Test that pending
+            # stop atomically with admission; later detections are fenced by
+            # the captured generation. Continuing handoffs cannot rearm it.
+            if self._profile is None and output and not look and self._foreign_frame_pending:
+                return self._result("not-sent", error="deadline-exceeded")
             generation = self._generation if not passive else None
         try:
             self._check(context, generation)

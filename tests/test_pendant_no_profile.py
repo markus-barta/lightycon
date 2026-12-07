@@ -1,5 +1,6 @@
 """OPS-941 gate regressions using isolated MQTT, clocks and private fake stores."""
 
+import json
 import os
 from copy import deepcopy
 from dataclasses import replace
@@ -154,6 +155,100 @@ class NoProfilePendant(unittest.TestCase):
     def report(self, adapter, client, state, lamp=0):
         client.message(adapter._binding.topics[lamp], dict(state=state, brightness=94,
             color_mode="color_temp", color_temp=370))
+
+    def off_report_before_frame_admission(self, *, replacement):
+        for lamp in (0, 1):
+            with self.subTest(lamp=lamp):
+                runtime, adapter, client = self.playing()
+                self.clock.advance(1.5)
+                self.clock.advance(max(0, runtime.next_frame["pendant"] - self.clock().mono))
+                if replacement:
+                    settings = runtime.api.playbacks["pendant"]["settings"]
+                    settings["brightness"] = 60 if settings["brightness"] != 60 else 61
+                before, generation = len(client.calls), adapter.snapshot().generation
+                lamps = ["ON", "ON"]
+                run, drain = adapter._run, runtime.process_events
+                drains, injected = [], []
+
+                def process_events():
+                    drain()
+                    drains.append(True)
+
+                def admit(context, action, **kwargs):
+                    if kwargs.get("output") and not kwargs.get("look") and not injected:
+                        # Both paint drains have finished, but _run has yet to
+                        # capture its generation or acquire the output lane.
+                        self.assertEqual(len(drains), 2)
+                        self.assertTrue(runtime.api.playbacks["pendant"]["running"])
+                        self.assertTrue(adapter._owned)
+                        self.assertEqual(adapter.snapshot().generation, generation + int(replacement))
+                        self.assertEqual(len(client.calls), before)
+                        injected.append(True)
+                        lamps[lamp] = "OFF"
+                        self.report(adapter, client, "OFF", lamp)
+                    return run(context, action, **kwargs)
+
+                publish = client.publish
+                def published(topic, payload, **kwargs):
+                    value = json.loads(payload)
+                    if "state" in value:
+                        lamps[adapter._binding.topics.index(topic[:-4])] = value["state"]
+                    return publish(topic, payload, **kwargs)
+
+                with patch.object(runtime, "process_events", process_events), \
+                        patch.object(adapter, "_run", admit), patch.object(client, "publish", published):
+                    runtime.paint("pendant")
+                self.assertEqual(injected, [True])
+                runtime.process_events()
+                status = runtime.api.status()
+                self.assertFalse(status["running"])
+                ended = status["last_end"]
+                self.assertEqual((ended["reason"], ended["look"]), ("foreign", "none"))
+                self.assertEqual(lamps[lamp], "OFF")
+                self.assertEqual(client.calls[before:], [])  # no ON escaped; no correction needed
+                for _ in range(3):
+                    self.clock.advance(2)
+                    runtime.paint("pendant")
+                    runtime.process_events()
+                self.assertEqual(client.calls[before:], [])
+                self.assertEqual(runtime.api.status()["last_end"], ended)
+                self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                self.paint_no_profile_frames(runtime, adapter, client, 1)
+
+    def test_off_report_before_replacement_frame_admission(self):
+        self.off_report_before_frame_admission(replacement=True)
+
+    def test_off_report_before_ordinary_frame_admission(self):
+        self.off_report_before_frame_admission(replacement=False)
+
+    def test_pending_off_detection_fences_frames_before_notification_returns(self):
+        for method in ("apply_step", "apply_colours"):
+            for cancel in (False, True):
+                with self.subTest(method=method, cancel_handoff=cancel):
+                    f = Fixture(self, recovery_profile=False).ready()
+                    args = ((PlaySettings(), 0) if method == "apply_step" else
+                            (ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)),
+                                                            Sample("down", dict(ct=370)))),))
+                    self.assertIsNone(f.call(method, *args).error)
+                    f.clock.advance(1.5)
+                    before, results = len(f.client.calls), []
+
+                    def notified(summary):
+                        # Reenter before the controller receives the detection.
+                        # A continuing handoff must preserve the admission fence
+                        # even when it increments the adapter generation again.
+                        f.adapter.frame_handoff(cancel=cancel)
+                        results.append(f.call(method, *args))
+
+                    f.adapter.set_on_foreign_summary(notified)
+                    f.observation("up", on=False)
+                    self.assertEqual(len(results), 1)
+                    self.assertEqual(results[0].error, "deadline-exceeded")
+                    self.assertEqual(len(f.client.calls), before)
+                    self.assertEqual(f.foreign, 1)
+                    f.adapter.cancel()  # a new explicit run may acquire output
+                    self.assertIsNone(f.call(method, *args, start=True).error)
+                    self.assertEqual(len(f.client.calls), before + 2)
 
     def test_paint_settings_recheck_ignores_cancel_error(self):
         for profile in (False, True):
