@@ -372,7 +372,7 @@ class HouseTests(ErrorCase):
     def test_house_public_time_rounds_nearest_even_without_rounding_internal_clock(self):
         self.clock.wall = 1000.12345
         status = self.start().body["status"]
-        self.assertEqual(status["started_at"], 1000.1235)
+        self.assertEqual(status["started_at"], 1000.1234)
         self.assertEqual(self.playbacks["pendant"].started_at, 1000.12345)
         self.clock.wall = 1000.03125  # exact binary tie, nearest-even rounds down
         self.assertEqual(self.start().body["status"]["started_at"], 1000.0312)

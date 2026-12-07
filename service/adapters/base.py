@@ -228,6 +228,15 @@ def fresh(observed: float | None, now: float, window: float) -> bool:
     return observed is not None and 0 <= now - observed <= window
 
 
+def public_time(value):
+    """Project one nullable Time using its decimal value and nearest-even."""
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise AdapterError("internal")
+    return float(Decimal(str(value)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+
+
 def public_times(value):
     """One public Time projection, shared by wire encoding and frame hashing.
 
@@ -238,10 +247,8 @@ def public_times(value):
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
-            if key in times and item is not None:
-                if type(item) not in (int, float) or not math.isfinite(item) or item < 0:
-                    raise AdapterError("internal")
-                item = float(Decimal(str(item)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+            if key in times:
+                item = public_time(item)
             result[key] = public_times(item)
         return result
     if isinstance(value, (list, tuple)):

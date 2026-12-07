@@ -35,7 +35,7 @@ from .base import (
     DispatchRecord, DispatchResult, Effects, GUARD_VALID_SECONDS,
     Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_RAW_BYTES, Moment, PairingReply,
     PlaySettings, QuarantineState, ReconciliationSnapshot, RouteObservation, Sample, Support, canonical_bytes,
-    capabilities, connection_truth, fresh, public_times, require_fits, revision, valid_text,
+    capabilities, connection_truth, fresh, public_time, public_times, require_fits, revision, valid_text,
 )
 
 
@@ -2908,7 +2908,7 @@ class HueAdapter(Adapter):
                     raise AdapterError("deadline-exceeded")
                 with self.bridge._lock:
                     self._health = self.bridge._health = self.clock().mono
-                    self.bridge._checked = _rounded(attempt.wall)
+                    self.bridge._checked = public_time(attempt.wall)
             if surface == "layout":
                 area = areas.get(self.binding.area)
                 if area is None:
@@ -2944,7 +2944,7 @@ class HueAdapter(Adapter):
                 if error.word in ("device-unreachable", "bad-request"):
                     if surface in ("health", "current"):
                         self._health = self.bridge._health = None
-                        self.bridge._checked = _rounded(attempt.wall)
+                        self.bridge._checked = public_time(attempt.wall)
                         self.bridge._cancel(self)
                     if surface == "layout" and self._layout is not None:
                         self._layout = replace(self._layout, failed=True)

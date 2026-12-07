@@ -32,7 +32,7 @@ from . import api_v3
 from . import library_v3
 from .adapters.base import (AdapterConfig, AdapterError, AdapterSnapshot, Capabilities,
     ColourFrame, ConnectionTruth, DispatchContext, DispatchResult, Effects, Layout,
-    Moment, RouteObservation, Sample, connection_truth, revision, valid_text)
+    Moment, RouteObservation, Sample, connection_truth, public_times, revision, valid_text)
 from .lights import DeviceRef, KINDS, LightConfig, LightRegistry
 
 SWITCH = "FARBSPIEL_V3_ENABLED"
@@ -1457,9 +1457,10 @@ class RuntimeAPI(api_v3.APIv3):
         value = super()._runtime_capture()
         # Controller times stay high resolution internally; durable v3 state
         # uses the same four-decimal timestamp precision as public status.
+        # Binary round() disagrees with that decimal projection at some ties.
         for playback in value.values():
             if playback["last_end"] is not None:
-                playback["last_end"]["at"] = round(playback["last_end"]["at"], 4)
+                playback["last_end"] = public_times(playback["last_end"])
         return value
 
     def _library_effects(self, *args, **kwargs):
