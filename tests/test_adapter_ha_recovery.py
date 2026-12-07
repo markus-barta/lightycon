@@ -1,7 +1,7 @@
 """Deterministic recovery gates: no device access or production credentials."""
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -12,7 +12,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from service.adapters.base import AdapterConfig, AdapterError, Moment, RouteObservation, connection_truth
+from service.adapters.base import AdapterConfig, AdapterError, Moment, RouteObservation, connection_truth, revision
 from service.adapters.ha_recovery import HADeviceEvidence, HARecoveryFile, HARecoveryJournal
 from service.adapters.home_assistant import (
     HABinding, HABudget, HAHTTPTransport, HARequestError, HTTPReply,
@@ -44,6 +44,21 @@ def uncertain(adapter, client, core, clock, *, done=False, reply=None):
 
 
 class RecoveryTests(ErrorAssertions, unittest.TestCase):
+    def test_existing_formula_pending_ledger_survives_nonphysical_config_flags(self):
+        adapter, client, core, clock = fixture()
+        uncertain(adapter, client, core, clock)
+        saved = deepcopy(core.recovery_store.value)
+        self.assertEqual(saved["binding"], revision([client.binding.entities, asdict(client.binding.profile), "reference_user"]))
+        restarted = HomeAssistantClient(client.binding, core, clock=clock, budget=client._budget,
+            recovery_store=core.recovery_store, observe_recovery=core.observe_recovery, dedicated_user="reference_user")
+        restored = HomeAssistantAdapter(replace(adapter.config, house_enabled=True, listed_only=True, fallback=True),
+            restarted, clock=clock)
+        self.assertFalse(restarted.recovery.failed)
+        self.assertEqual(restarted.recovery.value, saved)
+        self.assertIsNotNone(restored.snapshot().quarantine)
+        self.assertTrue(saved["pending"])
+        self.assertEqual(core.recovery_store.value, saved)
+
     def test_before_send_marker_and_startup_preserve_unretired_work(self):
         adapter, client, core, clock = fixture()
         seen = []

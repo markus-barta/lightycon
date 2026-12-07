@@ -80,6 +80,12 @@ class BindingAndCallTests(ErrorAssertions, unittest.TestCase):
         self.adapter, self.client, self.core, self.clock = fixture()
         ha_call(self.adapter, 'refresh', "health")
 
+    def test_favourite_hue_wrap_keeps_one_decimal_in_ha_commands(self):
+        for hue, expected in ((411.4, 51.4), (719.9, 359.9), (360, 0), (720, 0), (359.99, 0)):
+            with self.subTest(hue=hue):
+                ha_call(self.adapter, 'set_power', True, colour=dict(hue=hue, sat=83.125))
+                self.assertEqual(self.core.calls[-1].fields["hs_color"], [expected, 83.125])
+
     def test_inert_protocol_and_complete_reviewed_binding(self):
         adapter, client, core, _ = fixture()
         self.assertIsInstance(client, HAClient)
