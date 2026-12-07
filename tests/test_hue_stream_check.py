@@ -8,9 +8,11 @@ import fcntl
 import io
 import json
 import logging
+import os
 from pathlib import Path
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -18,7 +20,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from service import hue_stream_check as check, v3_runtime as v3
+from service import hue_binding_readout, hue_stream_check as check, v3_runtime as v3
 from service.adapters import hue, hue_dtls, hue_stream
 from fakes.hue_bridge_fake import HueTLSFake, ref
 from test_hue_dtls import dtls_server, receive, IDENTITY, TEST_PSK
@@ -124,7 +126,14 @@ class Fixture:
         self.authority.write_text(json.dumps(dict(application_key="synthetic-test-only", client_key=TEST_PSK)))
         self.authority.chmod(0o600)
         self.args = argparse.Namespace(config=str(self.files.path), state_directory=str(self.files.state),
-            light="area", phase="own-release", operator_confirmed_sync_on=False)
+            light="area", phase="own-release", operator_confirmed_sync_on=False, candidate=None, seconds=4)
+
+    def identify(self, *, seconds=.5, binding=None):
+        candidate = self.files.root / "binding-candidates.json"
+        candidate.write_text(json.dumps(dict(bindings=[binding or self.row["options"]["binding"]])))
+        candidate.chmod(0o600)
+        self.args.phase, self.args.candidate, self.args.seconds = "identify", str(candidate), seconds
+        return candidate
 
     def run_check(self, **kwargs):
         return check.execute(self.args, environ={}, clock=self.model.clock, wait=self.model.clock.advance,
@@ -185,7 +194,9 @@ class Commissioning(Fixture, unittest.TestCase):
         self.assertEqual(releases[0][1], 0)
         self.assertEqual(self.model.actions, ["start"])
         self.assertEqual(self.model.commands, [])
-        self.assertEqual(output["timings"]["total_seconds"], releases[0][0])
+        self.assertLessEqual(output["timings"]["total_seconds"] - releases[0][0], 30)
+        self.assertEqual(self.outcome(output, "stolen_to_inactive_seconds"), ["timeout"])
+        self.assertNotIn("stolen_to_inactive_seconds", output["timings"])
 
     def test_not_foreign_active_and_missing_confirmation_send_nothing(self):
         for own, confirmed in ((False, True), (True, True), (False, False)):
@@ -364,13 +375,14 @@ class Commissioning(Fixture, unittest.TestCase):
         self.assertEqual(len(self.model.commands), 1)
         self.assertEqual(self.model.actions, ["start", "start"])
 
-    def test_all_requires_inactive_before_own_phase(self):
+    def test_all_refuses_before_io_for_operator_transition(self):
         self.foreign()
         self.args.phase = "all"
         output, code = self.run_check()
-        self.assertEqual(code, 1)
-        self.assertEqual(output["steps"][-1]["message"], "area-active")
-        self.assertEqual(self.model.actions, ["start"])
+        self.assertEqual(code, 2)
+        self.assertEqual(output["steps"][-1]["message"], "phase-all-needs-operator-transition")
+        self.assertEqual(self.model.actions, [])
+        self.assertEqual(self.model.http, [])
         self.assertEqual(self.library.sessions, [])
 
     def test_end_state_restored_and_off(self):
@@ -427,6 +439,426 @@ class Commissioning(Fixture, unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(self.model.http, [])
 
+    def test_native_gradient_effect_and_dynamic_snapshots_refuse_before_writes(self):
+        member = self.model.resources["light"][0]
+        original = deepcopy(member)
+        unsafe = [dict(gradient=dict(points=[dict(color=dict(xy=dict(x=.4, y=.3)))])),
+            dict(effects=dict(status="candle")), dict(effects=dict(effect="prism")),
+            dict(effects_v2=dict(status=dict(effect="sparkle"))),
+            dict(effects_v2=dict(action=dict(effect="fire"))),
+            dict(dynamics=dict(status="dynamic_palette")), dict(dynamics=dict(status="scene")),
+            dict(dynamics=dict(status="none", speed_valid=True)), dict(active_scene="synthetic-private-scene")]
+        for phase in ("own-release", "identify"):
+            if phase == "identify":
+                self.identify()
+            for fields in unsafe:
+                with self.subTest(phase=phase, fields=list(fields)):
+                    member.clear()
+                    member.update(deepcopy(original), **fields)
+                    output, code = self.run_check()
+                    self.assertEqual((code, output["steps"][-1]["message"]), (2, "snapshot-not-restorable"))
+                    self.assertEqual(self.model.commands, [])
+                    self.assertEqual(self.model.actions, [])
+                    self.assertEqual(self.library.sessions, [])
+                    self.assertNotIn("synthetic-private", json.dumps(output))
+
+    def test_inactive_effect_capabilities_allow_static_snapshot(self):
+        self.model.resources["light"][0].update(gradient=dict(points=[], points_capable=4),
+            effects=dict(status="no_effect", effect_values=["candle"]),
+            effects_v2=dict(status=dict(effect="no_effect")),
+            dynamics=dict(status="none", speed=0, speed_valid=False))
+        output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+
+    def test_restored_end_state_skips_restore_entirely(self):
+        self.model.end_state = "restored"
+        with patch.object(check.Check, "restore", side_effect=AssertionError("unnecessary restore")) as restore:
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["end_state"]), (0, "restored"))
+        self.assertEqual(output["evidence"]["restore"], "confirmed")
+        restore.assert_not_called()
+        self.assertEqual(self.model.commands, [])
+
+    def test_restore_skips_unchanged_members_and_gives_each_member_a_receipt(self):
+        self.model.end_state = "restored"
+        end = self.model.end
+        def change_one(lost):
+            self.model.resources["light"][0]["dimming"]["brightness"] = 5
+            end(lost)
+        with patch.object(self.model, "end", change_one):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertEqual([c.element for c in self.model.commands], [0])
+        self.model.end_state = "changed"
+        self.model.ends.clear()
+        self.model.commands.clear()
+        dispatch, calls = check.restore_members, []
+        def receipt(adapter, commands, *, context):
+            calls.append((len(commands), adapter.clock().mono, context.deadline))
+            return dispatch(adapter, commands, context=context)
+        with patch.object(check, "restore_members", receipt):
+            output, code = self.run_check()
+        self.assertEqual(code, 0, output)
+        self.assertEqual([c[0] for c in calls], [1, 1, 1])
+        self.assertTrue(all(deadline - at == 3 for _, at, deadline in calls))
+        self.assertGreater(calls[-1][1] - calls[0][1], 3)
+
+    def test_stolen_read_only_poll_records_inactive_without_more_mutations(self):
+        self.foreign("steal")
+        release = hue_stream.HueEntertainment.release_if_owned
+        def end(stream, area, **kwargs):
+            result = release(stream, area, **kwargs)
+            self.model.release_at = self.model.clock().mono + 2
+            return result
+        with patch.object(hue_stream.HueEntertainment, "release_if_owned", end):
+            output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (1, "stolen"))
+        self.assertGreaterEqual(output["timings"]["stolen_to_inactive_seconds"], 2)
+        self.assertLessEqual(output["timings"]["stolen_to_inactive_seconds"], 30)
+        self.assertEqual(self.model.actions, ["start"])
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.library.sessions, [])
+
+    def test_pre_start_baseline_records_post_power_state_and_last_frame(self):
+        self.model.resources["light"][0]["on"]["on"] = False
+        self.model.end_state = "restored"  # retains the pre-Start power commands
+        output, code = self.run_check()
+        self.assertEqual(code, 0, output)
+        baselines = [s for s in output["steps"] if s["step"] == "pre-start-baseline"]
+        self.assertEqual([s["on_count"] for s in baselines], [3, 3])
+        ends = [s for s in output["steps"] if s["step"] == "end-state"]
+        self.assertTrue(all(s["behavior"] == "reverts-to-pre-stream" for s in ends))
+        self.assertTrue(all(not any(s["baseline_changed"]) for s in ends))
+        self.model.ends.clear()
+        end = self.model.end
+        def keep_frame(lost):
+            for row in self.model.resources["light"]:
+                row["on"]["on"] = True
+                row["dimming"]["brightness"] = 5
+                row["color"]["xy"] = hue._xy(dict(hue=0, sat=0))
+                row["color_temperature"].update(mirek=None, mirek_valid=False)
+            end(lost)
+        with patch.object(self.model, "end", keep_frame):
+            output, code = self.run_check()
+        self.assertEqual(code, 0, output)
+        ends = [s for s in output["steps"] if s["step"] == "end-state"]
+        self.assertEqual(ends[0]["behavior"], "keeps-last-frame")
+
+    def test_interrupt_before_stream_and_failed_interrupt_restore_keep_messages(self):
+        stop = threading.Event()
+        stop.signal = signal.SIGINT
+        output, code = self.run_check(stop=stop)
+        self.assertEqual((code, output["steps"][-1]["message"]), (128 + signal.SIGINT, "interrupted"))
+        self.assertEqual(self.model.http, [])
+        stop.signal = 0
+        connect = self.library.connect
+        def connect_then_interrupt(*args, **kwargs):
+            session = connect(*args, **kwargs)
+            write = session.write
+            def interrupted(*a, **k):
+                write(*a, **k)
+                stop.signal = signal.SIGTERM
+            session.write = interrupted
+            return session
+        self.model.fail_restore = True
+        with patch.object(self.library, "connect", connect_then_interrupt):
+            output, code = self.run_check(stop=stop)
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assertEqual(self.outcome(output, "restore"), ["failed"])
+        self.assertEqual(output["steps"][-1]["message"], "interrupted")
+
+    def test_not_sent_start_is_refused(self):
+        self.foreign()
+        with patch.object(hue_stream.HueEntertainment, "_start", side_effect=hue_stream.StreamRefusal("deadline-exceeded")):
+            output, code = self.run_check()
+        self.assertEqual((code, output["verdict"]), (2, "refused"))
+        self.assertEqual(self.outcome(output, "foreign-start"), ["not-sent"])
+        self.assertEqual(self.model.actions, [])
+
+    def test_close_failure_clears_authority_and_keeps_real_failure_word(self):
+        self.foreign("steal")
+        material, close = [], hue.HueBridge.close
+        def transport(*a, **kwargs):
+            material.append(kwargs["load_credentials"]())
+            return self.model
+        def fail(bridge):
+            close(bridge)
+            raise RuntimeError("synthetic-private-close")
+        with patch.object(hue.HueBridge, "close", fail):
+            output, code = check.execute(self.args, environ={}, clock=self.model.clock, wait=self.model.clock.advance,
+                transport_factory=transport, library_loader=lambda: self.library)
+        self.assertEqual((code, output["steps"][-1]["message"]), (1, "stolen"))
+        self.assertEqual(material, [{}])
+        self.assertTrue(any(s.get("message") == "cleanup-failed" for s in output["steps"]))
+        self.assertNotIn("synthetic-private-close", json.dumps(output))
+
+    def test_close_failure_after_success_marks_failed_and_clears_authority(self):
+        self.foreign()
+        captured, close = [], hue.HueBridge.close
+        def transport(*a, **kwargs):
+            captured.append(kwargs["load_credentials"]())
+            return self.model
+        def fail(bridge):
+            close(bridge)
+            raise RuntimeError("synthetic-private-close")
+        with patch.object(hue.HueBridge, "close", fail):
+            output, code = check.execute(self.args, environ={}, clock=self.model.clock, wait=self.model.clock.advance,
+                transport_factory=transport, library_loader=lambda: self.library)
+        self.assertEqual((code, output["verdict"]), (1, "failed"))
+        self.assertEqual(captured, [{}])
+        self.assertEqual(output["steps"][-1]["message"], "cleanup-failed")
+
+    def test_identify_element_and_channel_order_exclusivity_privacy_and_close(self):
+        binding = deepcopy(self.row["options"]["binding"])
+        binding["elements"] = [binding["elements"][i] for i in (2, 0, 1)]
+        for element in binding["elements"]:
+            element["name"] = "synthetic-private-element"
+        # Local channel indexes need not be wire IDs or enumeration order.
+        binding["channels"] = [[wire, local + 10] for wire, local in binding["channels"]]
+        binding["strip_order"] = [local + 10 for local in binding["strip_order"]]
+        self.identify(seconds=1.5, binding=binding)
+        observations, step = [], check.Check.step
+        def observe(probe, name, *a, **kw):
+            if name == "element":
+                rows = self.model.resources["light"]
+                observations.append([i for i, row in enumerate(rows) if row["on"]["on"]])
+            return step(probe, name, *a, **kw)
+        with patch.object(check.Check, "step", observe):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertEqual(observations, [[2], [0], [1]])
+        initial = self.model.commands[:9]
+        self.assertEqual([c.element for c in initial if c.fields["on"]["on"]], [2, 0, 1])
+        for start in range(0, 9, 3):
+            self.assertEqual([c.fields["on"]["on"] for c in initial[start:start+3]], [False, False, True])
+            self.assertEqual(initial[start+2].fields["dimming"]["brightness"], 10)
+        self.assertEqual(self.model.actions, ["start"])
+        self.assertEqual(len(self.library.sessions), 1)
+        session = self.library.sessions[0]
+        self.assertTrue(session.closed and session.notified)
+        native_order = []
+        for at, frame in session.frames:
+            channels = list(struct.iter_unpack("!BHHH", frame[52:]))
+            lit = [(wire, (r, g, b)) for wire, r, g, b in channels if r or g or b]
+            self.assertEqual(len(lit), 1)
+            self.assertEqual(lit[0][1], hue_dtls.rgb16(dict(hue=0, sat=0), 10))
+            self.assertEqual(len(channels), len(binding["channels"]))
+            if not native_order or native_order[-1] != lit[0][0]:
+                native_order.append(lit[0][0])
+        expected = dict((local, wire) for wire, local in binding["channels"])
+        self.assertEqual(native_order, [expected[k] for k in binding["strip_order"]])
+        self.assertTrue(all(b[0] - a[0] >= .05 - 1e-8 for a, b in zip(session.frames, session.frames[1:])))
+        self.assertLessEqual(session.frames[-1][0], self.model.ends[0][1])
+        for name, count in (("element", 3), ("channel", 4)):
+            items = [s for s in output["steps"] if s["step"] == name]
+            self.assertEqual([s["ordinal"] for s in items], list(range(1, count+1)))
+            self.assertTrue(all(s["seconds"] == 1.5 for s in items))
+            self.assertTrue(all(s.keys() == {"step", "outcome", "ordinal", "seconds"} for s in items))
+        public = json.dumps(output)
+        for private in (str(self.files.root), "synthetic-private", self.model.binding.area,
+                        *(e.light for e in self.model.binding.elements)):
+            self.assertNotIn(private, public)
+
+    def test_identify_interrupts_in_both_passes_restore_and_send_no_more_frames(self):
+        self.identify()
+        for phase in ("element", "channel"):
+            with self.subTest(phase=phase):
+                stop = threading.Event()
+                self.model.ends.clear()
+                self.model.commands.clear()
+                self.library.sessions.clear()
+                step = check.Check.step
+                def interrupt(probe, name, *a, **kw):
+                    result = step(probe, name, *a, **kw)
+                    if name == phase and kw.get("ordinal") == 1:
+                        stop.signal = signal.SIGTERM
+                    return result
+                with patch.object(check.Check, "step", interrupt):
+                    output, code = self.run_check(stop=stop)
+                self.assertEqual(code, 128 + signal.SIGTERM)
+                self.assertEqual(output["evidence"]["restore"], "confirmed", output)
+                self.assertEqual(len(self.outcome(output, phase)), 1)
+                self.assertEqual(output["steps"][-1]["message"], "interrupted")
+                for session in self.library.sessions:
+                    self.assertTrue(session.closed)
+                    self.assertLessEqual(session.frames[-1][0], self.model.ends[-1][1])
+
+    def test_identify_accepts_unreviewed_readout_roles_and_channel_order(self):
+        resources = {kind: {r["id"]: r for r in rows} for kind, rows in self.model.resources.items()}
+        candidate = hue_binding_readout.candidate(resources, self.model.binding.area, self.model.area())
+        self.assertTrue(all(e["path_role"] == "outer" for e in candidate["elements"]))
+        # Candidate order/roles are precisely what this attended phase reviews;
+        # the configured reviewed binding still supplies the runtime guards.
+        candidate["strip_order"].reverse()
+        self.identify(binding=candidate)
+        output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        wire_for = {local: wire for wire, local in candidate["channels"]}
+        lit_order = []
+        for at, frame in self.library.sessions[0].frames:
+            lit_order.extend(wire for wire, r, g, b in struct.iter_unpack("!BHHH", frame[52:]) if r or g or b)
+        self.assertEqual(lit_order, [wire_for[channel] for channel in candidate["strip_order"]])
+
+    def test_identify_active_mid_element_stops_immediately_and_restores_when_idle(self):
+        self.identify()
+        idle = check.Check.require_idle
+        active_seen = []
+        def takeover(probe):
+            if len(self.model.commands) == 3 and not active_seen:
+                self.model.external()
+                active_seen.append(True)
+            try:
+                return idle(probe)
+            except check.Refused as error:
+                if error.args == ("area-active",):
+                    self.model.idle()  # external owner releases; cleanup may restore
+                raise
+        with patch.object(check.Check, "require_idle", takeover):
+            output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (1, "area-active"))
+        self.assertEqual(output["evidence"]["restore"], "confirmed", output)
+        self.assertEqual(self.outcome(output, "element"), [])
+        self.assertEqual(self.library.sessions, [])
+        self.assertEqual(self.model.actions, [])
+
+    def test_identify_persistent_foreign_owner_blocks_restore(self):
+        self.identify()
+        request = self.model.request
+        def takeover(method, path, *a, **kw):
+            reply = request(method, path, *a, **kw)
+            if method == "PUT" and "/light/" in path and len(self.model.commands) == 3:
+                self.model.external()
+            return reply
+        with patch.object(self.model, "request", takeover):
+            output, code = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(output["evidence"]["restore"], "failed")
+        self.assertEqual(len(self.model.commands), 3)
+        self.assertEqual(self.library.sessions, [])
+
+    def test_identify_requires_readback_of_exclusive_low_brightness_look(self):
+        self.identify()
+        request = self.model.request
+        def false_ack(method, path, body=None, **kw):
+            if method == "PUT" and "/light/" in path:
+                return hue.ClipReply(200, dict(errors=[], data=[dict(rid=path.rsplit("/", 1)[1], rtype="light")]))
+            return request(method, path, body, **kw)
+        with patch.object(self.model, "request", false_ack):
+            output, code = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(output["evidence"]["restore"], "confirmed")
+        self.assertEqual(self.outcome(output, "element"), [])
+        self.assertEqual(self.library.sessions, [])
+
+    def test_identify_foreign_takeover_in_channel_pass_closes_without_further_frames(self):
+        self.identify(seconds=2)
+        connect = self.library.connect
+        def take_over_after_frame(*args, **kw):
+            session = connect(*args, **kw)
+            write = session.write
+            def takeover(*a, **k):
+                write(*a, **k)
+                self.model.external()
+            session.write = takeover
+            return session
+        with patch.object(self.library, "connect", take_over_after_frame):
+            output, code = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(output["evidence"]["restore"], "failed")
+        self.assertEqual(self.outcome(output, "channel"), [])
+        self.assertEqual(len(self.library.sessions), 1)
+        self.assertTrue(self.library.sessions[0].closed)
+        self.assertEqual(len(self.library.sessions[0].frames), 1)
+        self.assertEqual(self.model.actions, ["start"])
+
+    def test_identify_candidate_custody_refuses_before_network_or_writes(self):
+        candidate = self.identify()
+        candidate.chmod(0o644)
+        output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (2, "candidate-invalid"))
+        candidate.chmod(0o600)
+        link = self.files.root / "candidate-link"
+        link.symlink_to(candidate)
+        self.args.candidate = str(link)
+        self.assertEqual(self.run_check()[1], 2)
+        directory = self.files.root / "candidate-directory"
+        directory.mkdir(mode=0o700)
+        self.args.candidate = str(directory)
+        self.assertEqual(self.run_check()[1], 2)
+        fifo = self.files.root / "candidate-fifo"
+        os.mkfifo(fifo, 0o600)
+        self.args.candidate = str(fifo)
+        self.assertEqual(self.run_check()[1], 2)
+        private_dir = self.files.root / "candidate-parent"
+        private_dir.mkdir(mode=0o755)
+        unsafe_parent = private_dir / "candidate"
+        unsafe_parent.write_text(candidate.read_text())
+        unsafe_parent.chmod(0o600)
+        self.args.candidate = str(unsafe_parent)
+        self.assertEqual(self.run_check()[1], 2)
+        self.args.candidate = str(candidate)
+        hardlink = self.files.root / "candidate-hardlink"
+        os.link(candidate, hardlink)
+        self.assertEqual(self.run_check()[1], 2)
+        self.assertEqual(self.model.http, [])
+        self.assertEqual(self.model.commands, [])
+
+    def test_identify_candidate_owner_and_opened_inode_custody(self):
+        self.identify()
+        original = os.fstat
+        def wrong_owner(fd):
+            info = original(fd)
+            # Only change the candidate inode, not config/lock/authority.
+            if info.st_ino == Path(self.args.candidate).stat().st_ino:
+                info = SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink,
+                    st_size=info.st_size, st_uid=os.getuid()+1)
+            return info
+        with patch.object(os, "fstat", wrong_owner):
+            output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (2, "candidate-invalid"))
+        self.assertEqual(self.model.http, [])
+
+    def test_identify_candidate_selection_is_unique_and_matches_pinned_outputs(self):
+        path = self.identify()
+        binding = json.loads(path.read_text())["bindings"][0]
+        other = deepcopy(binding)
+        other["area"] = ref("entertainment_configuration", 99)["rid"]
+        path.write_text(json.dumps(dict(bindings=[other, binding])))
+        output, code = self.run_check()
+        self.assertEqual(code, 0, output)
+        self.model.commands.clear()
+        self.model.actions.clear()
+        for candidates, word in (([binding, binding], "candidate-area-mismatch"),
+                ([dict(binding, elements=[dict(e, light=ref("light", 99)["rid"]) if i == 0 else e
+                    for i, e in enumerate(binding["elements"])])], "binding-mismatch")):
+            path.write_text(json.dumps(dict(bindings=candidates)))
+            output, code = self.run_check()
+            self.assertEqual((code, output["steps"][-1]["message"]), (2, word))
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.actions, [])
+
+    def test_identify_candidate_count_area_and_duration_refusals(self):
+        candidate = self.identify()
+        binding = deepcopy(self.row["options"]["binding"])
+        binding["channels"] = binding["channels"][:-1]
+        candidate.write_text(json.dumps(dict(bindings=[binding])))
+        output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (2, "channel-count-mismatch"))
+        binding["channels"] = [[i, i] for i in range(21)]
+        candidate.write_text(json.dumps(dict(bindings=[binding])))
+        output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (2, "too-many-channels"))
+        binding["area"] = ref("entertainment_configuration", 99)["rid"]
+        candidate.write_text(json.dumps(dict(bindings=[binding])))
+        output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (2, "candidate-area-mismatch"))
+        for seconds in (0, -1, 10.1, float("nan"), float("inf")):
+            self.args.seconds = seconds
+            self.assertEqual(self.run_check()[1], 2)
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.actions, [])
+        self.assertEqual(self.library.sessions, [])
+
     def test_cli_one_json_line_silences_logs_and_private_exceptions(self):
         self.foreign()
         execute = check.execute
@@ -466,6 +898,61 @@ class Commissioning(Fixture, unittest.TestCase):
 
 
 class Loopback(Fixture, unittest.TestCase):
+    def test_identify_masked_channels_reach_real_codec_and_close_once(self):
+        library = hue_dtls.OpenSSL.load()
+        if library is None:
+            self.skipTest("OpenSSL 3 unavailable")
+        self.identify()
+        original_socket, frames, clients, notifications = socket.socket, [], [], []
+        class LoopbackSocket(original_socket):
+            def connect(self, address):
+                if address[0] != "127.0.0.1":
+                    raise AssertionError("non-loopback socket forbidden")
+                return super().connect(address)
+            def bind(self, address):
+                if address[0] != "127.0.0.1":
+                    raise AssertionError("non-loopback bind forbidden")
+                return super().bind(address)
+        class RealLibrary:
+            def connect(inner, *args, **kwargs):
+                server = dtls_server(self)
+                process, port = server.__enter__()
+                self.addCleanup(server.__exit__, None, None, None)
+                client = library.connect(args[0], port, *args[2:], **kwargs)
+                write, close, shutdown = client.write, client.close, library.SSL_shutdown
+                class Proxy:
+                    def __getattr__(inner, name):
+                        return getattr(library, name)
+                    def SSL_shutdown(inner, ssl):
+                        notifications.append(True)
+                        return shutdown(ssl)
+                client._lib = Proxy()
+                def send(frame, **kw):
+                    write(frame, **kw)
+                    frames.append((self.model.clock().mono, frame))
+                def finish():
+                    if client._ssl is not None:
+                        receive(self, process, b"".join(frame for at, frame in frames))
+                        close()
+                        self.model.end(False)
+                client.write, client.close = send, finish
+                clients.append(client)
+                return client
+        self.library = RealLibrary()
+        with patch.object(socket, "socket", LoopbackSocket), \
+                patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS forbidden")):
+            output, code = self.run_check()
+        self.assertEqual((code, output["verdict"]), (0, "passed"), output)
+        self.assertEqual(len(clients), 1)
+        self.assertIsNone(clients[0]._ssl)
+        self.assertEqual(notifications, [True])
+        expected = dict((local, wire) for wire, local in self.model.binding.channels)
+        self.assertEqual(len(frames), len(self.model.binding.strip_order))
+        for (at, frame), channel in zip(frames, self.model.binding.strip_order):
+            lit = [(wire, (r, g, b)) for wire, r, g, b in struct.iter_unpack("!BHHH", frame[52:]) if r or g or b]
+            self.assertEqual(lit, [(expected[channel], hue_dtls.rgb16(dict(hue=0, sat=0), 10))])
+            self.assertLessEqual(at, self.model.ends[0][1])
+
     def test_real_codec_frames_close_notify_and_loss_suppresses_shutdown(self):
         library = hue_dtls.OpenSSL.load()
         if library is None:
