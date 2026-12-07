@@ -1033,6 +1033,76 @@ end state is understood, set the private service process flag
 do not open it. This flag is separate from the public API. The full ordering
 procedure is in [the adapter interface](docs/adapter-interface.md).
 
+### Attended Hue stream commissioning
+
+Run `scripts/hue-stream-commissioning-check.py` as the stopped service's user,
+with its existing private v3 config, `STATE_DIRECTORY` (or `--state-directory`),
+paired Hue authority and reviewed area binding. Use an owned 0700 state directory
+and recovery directory, and the same 0600 config and authority custody as the
+runtime. The tool holds the runtime lock through cleanup; leave the service
+stopped for both phases. It never pairs or imports credentials. Hue authority
+comes only from the service's stored controller authority, as with
+`hue-binding-readout.py`; a deployment credential or `CREDENTIALS_DIRECTORY`
+entry cannot substitute for completed bridge pairing. Ensure matching OpenSSL 3
+libraries are available (the overrides below also apply to this tool).
+
+Stay with the TV and lights throughout. First turn **TV sync on** using the
+Sync Box controls, then run the foreign-owner check:
+
+```sh
+python3 scripts/hue-stream-commissioning-check.py \
+  --config /absolute/private/config.json --light hue-area \
+  --state-directory /absolute/private/state \
+  --phase foreign-active --operator-confirmed-sync-on
+```
+
+Substitute the configured public Hue light ID for `hue-area`. The confirmation
+flag records the person's action; the tool also requires an authoritative
+foreign-active observation. It sends exactly one active-area Start, opens no
+DTLS connection and sends no frames, then observes the original owner for up to
+three seconds, polling at most one second apart. `owner-preserved` and `refused`
+(a rejected Start with the original owner preserved) pass this phase. `stolen`
+fails immediately and uses the adapter's local-only release. The tool never
+sends CLIP Stop, including after a steal; let the unused claim time out and
+check the Sync Box manually. There is no Stop override flag.
+
+Next turn **TV sync off**, confirm the area has become inactive, then run:
+
+```sh
+python3 scripts/hue-stream-commissioning-check.py \
+  --config /absolute/private/config.json --light hue-area \
+  --state-directory /absolute/private/state --phase own-release
+```
+
+This phase snapshots member on/brightness/native-colour controls privately,
+starts a neutral 5% stream at no more than 20 Hz for at most three seconds,
+closes with `close_notify`, and waits up to 30 seconds for authoritative inactive.
+It then starts another approximately one-second stream and disposes that local
+session without `close_notify` to measure the lost-session timeout. Setup uses
+the adapter's ordinary bounded receipts. It records both measured durations,
+end-state counts and per-member changed booleans. It restores each member's
+saved controls through the normal guarded look lane with a two-second fade and
+confirms by readback. Originally-off members have their saved brightness/colour
+restored while on, then fade back off. A foreign streamer, unknown ownership,
+release timeout or an unconfirmed restore fails the check; it never forces a
+look over an active area. Ambiguous/unrestorable snapshots refuse before Start.
+
+Each invocation emits one value-free JSON line with `steps`, `timings`,
+`evidence` and `verdict`; exit codes are 0 passed, 1 failed, 2 refused, or
+128 plus the signal on interruption after cleanup. Keep both phase results and
+record the physical bridge/firmware version and observed member-light behavior
+in private commissioning evidence. `--phase all` executes the same phases in
+order and requires the sync-on confirmation; it still refuses the own-release
+phase if the area remains active. Separate attended invocations allow the
+explicit TV-sync transition between phases.
+
+Successful physical evidence from **both phases**, including the release
+durations, understood end state and confirmed restoration, is required before
+setting `LIGHTYCON_HUE_STREAM_COMMISSIONED=1` for the service and restarting it.
+The checker opens only its local experiment instance; it never sets that flag
+or changes production runtime policy. Fake bridges and loopback DTLS tests do
+not commission a physical bridge or firmware.
+
 The codec needs matching OpenSSL 3 libraries. Optional `LIGHTYCON_LIBSSL` and
 `LIGHTYCON_LIBCRYPTO` overrides must be absolute library paths; symlinks are
 resolved and macOS `/usr/lib/` stubs are refused. Success and failure are cached
