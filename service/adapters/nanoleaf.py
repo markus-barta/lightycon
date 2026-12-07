@@ -43,7 +43,7 @@ from .base import (
     EffectCurrent, EffectRef, Effects,
     EffectsCache, Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_RAW_BYTES, Moment,
     PairingReply, PlaySettings, RouteObservation, Sample, Support, capabilities,
-    connection_truth, public_time, public_times, require_fits, revision, valid_text,
+    check_private_json_depth, connection_truth, public_time, public_times, require_fits, revision, valid_text,
 )
 
 # Reviewed Nanoleaf admission allowance, inside the caller's original budget.
@@ -112,7 +112,9 @@ class RecoveryJournal:
     def load(self):
         try:
             with open(self.path, 'rb') as source:
-                return _json(source.read(MAX_RAW_BYTES + 1))
+                raw = source.read(MAX_RAW_BYTES + 1)
+                check_private_json_depth(raw)
+                return _json(raw)
         except FileNotFoundError:
             return None
 
@@ -958,6 +960,9 @@ class NanoleafAdapter(Adapter):
                     self._close_through = self._ordinal
                     self._relax_after = self._started.mono + self._suspicion_window()
         except Exception:
+            reject = getattr(self._recovery_store, 'reject', None)
+            if callable(reject):
+                reject()
             self._relax_after = None
             self._close_through = 0
             self._epoch_number += 1
@@ -1510,7 +1515,9 @@ class NanoleafAdapter(Adapter):
                                         self._draining['operation']['components'][self._draining['component']][0])
             self._drain()
         if self._recovery_store is not None:
-            self._persist()
+            rejected = getattr(self._recovery_store, 'rejected', None)
+            if not (callable(rejected) and rejected()):
+                self._persist()
 
     @staticmethod
     def _target(resource, body, bulk):

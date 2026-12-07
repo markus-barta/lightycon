@@ -35,7 +35,7 @@ from .base import (
     DispatchRecord, DispatchResult, Effects, GUARD_VALID_SECONDS,
     Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_RAW_BYTES, Moment, PairingReply,
     PlaySettings, QuarantineState, ReconciliationSnapshot, RouteObservation, Sample, Support, canonical_bytes,
-    capabilities, connection_truth, fresh, public_time, public_times, require_fits, revision, valid_text,
+    capabilities, check_private_json_depth, connection_truth, fresh, public_time, public_times, require_fits, revision, valid_text,
 )
 
 
@@ -354,6 +354,17 @@ class HueRecoveryJournal:
         self.directory = os.fspath(directory)
         self._locks = {}
         self._mutex = threading.Lock()
+        self._rejected = set()
+        self._blocked = set()
+
+    def reject(self, key, light):
+        with self._mutex:
+            if key not in self._rejected:
+                self._rejected.add(key)
+                logging.getLogger(__name__).warning("v3-private-state-refused light=%s reason=recovery-unreadable", light)
+
+    def rejected(self, key):
+        return key in self._rejected
 
     def _claim(self, key, directory, outputs=()):
         if (not re.fullmatch(r"[a-f0-9]{64}", key) or len(outputs) > 256
@@ -396,17 +407,26 @@ class HueRecoveryJournal:
 
     @staticmethod
     def _read_record(directory, name):
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(source.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                     or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
                 raise ValueError()
-            return _decode(source.read(MAX_RAW_BYTES + 1))
+            raw = source.read(MAX_RAW_BYTES + 1)
+            check_private_json_depth(raw)
+            return _decode(raw)
 
     def load(self, key, *, outputs=()):
         with self._directory() as directory:
-            self._claim(key, directory, outputs)
+            try:
+                self._claim(key, directory, outputs)
+            except BlockingIOError:
+                # Another owner prevented reading its evidence. Releasing that
+                # owner's lock alone cannot admit this process's empty ledger.
+                with self._mutex:
+                    self._blocked.add(key)
+                raise
             if outputs:
                 names = [name for name in os.listdir(directory) if re.fullmatch(r"[a-f0-9]{64}\.json", name)]
                 if len(names) > 1024:
@@ -428,11 +448,16 @@ class HueRecoveryJournal:
             else:
                 raise ValueError()  # a torn replacement is untrusted recovery state
             try:
-                return self._read_record(directory, key + ".json")
+                record = self._read_record(directory, key + ".json")
             except FileNotFoundError:
-                return None
+                record = None
+            with self._mutex:
+                self._blocked.discard(key)  # only a successful read admits saves
+            return record
 
     def save(self, key, record):
+        if key in self._rejected or key in self._blocked:
+            raise ValueError()
         raw = canonical_bytes(record)
         if len(raw) > MAX_RAW_BYTES or not re.fullmatch(r"[a-f0-9]{64}", key):
             raise ValueError()
@@ -1219,6 +1244,13 @@ class HueBridge:
                 raise AdapterError("deadline-exceeded")
             self._cancel_all()
             for adapter in self._adapters:
+                adapter._load_recovery()
+                rejected = getattr(self._recovery, "rejected", None)
+                if (adapter._recovery_busy or adapter._recovery_unreadable
+                        or callable(rejected) and rejected(adapter._recovery_key)):
+                    # Preserve unread evidence, but keep the last save retry for
+                    # an admitted ledger after a transient write failure.
+                    continue
                 adapter._save_recovery()
             if self._event_reader is not None:
                 try:
@@ -1959,6 +1991,8 @@ class HueAdapter(Adapter):
         self._saved_recovery = None
         self._saved_journal = None
         self._recovery_bad = False
+        self._recovery_busy = False
+        self._recovery_unreadable = False
         self._suspicion_k = 0
         self._last_suspicion_wall = self._last_suspicion_mono = None
         self._backoff_started = None
@@ -2072,7 +2106,17 @@ class HueAdapter(Adapter):
                 for monitor in self._monitors:
                     monitor["until"] = self.clock().mono + 600
                 self._saved_recovery, self._saved_journal = saved, self.bridge._recovery
+            except BlockingIOError:
+                logging.getLogger(__name__).warning(
+                    "v3-private-state-refused light=%s reason=recovery-busy", self.config.light)
+                self._recovery_busy = True
+                self._recovery_bad = True
+                self._restore_quarantine()
             except Exception:
+                reject = getattr(self.bridge._recovery, "reject", None)
+                if callable(reject):
+                    reject(self._recovery_key, self.config.light)
+                self._recovery_unreadable = True
                 self._recovery_bad = True
                 self._restore_quarantine()
             finally:
@@ -3521,6 +3565,7 @@ def _runtime_credentials(path):
             raw = source.read(16385)
         if len(raw) > 16384:
             return None
+        check_private_json_depth(raw)
         value = _decode(raw)
         if not isinstance(value, dict) or value.keys() != {"application_key", "client_key"}:
             return None

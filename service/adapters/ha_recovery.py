@@ -13,7 +13,7 @@ import stat
 import tempfile
 import threading
 
-from .base import AdapterError, Moment
+from .base import AdapterError, Moment, check_private_json_depth
 
 
 def empty_journal():
@@ -97,7 +97,9 @@ class HARecoveryFile:
                         raise ValueError()
                     value[key] = item
                 return value
-            value = json.loads(stream.read(131073), object_pairs_hook=pairs,
+            raw = stream.read(131073)
+            check_private_json_depth(raw)
+            value = json.loads(raw, object_pairs_hook=pairs,
                 parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
             json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
             return value
@@ -169,11 +171,24 @@ class HARecoveryJournal:
                 raise ValueError()
             self.value = deepcopy(value)
             self.value["binding"] = binding
-            if migrated:
-                store.save(self.value)  # Atomic, durable migration; failure stays closed.
         except Exception:
+            reject = getattr(store, "reject", None)
+            if callable(reject):
+                reject()
             self.value = empty_journal()
             self.failed = True
+        else:
+            if migrated:
+                try:
+                    store.save(self.value)  # Atomic, durable migration; failure stays closed.
+                except Exception:
+                    # The content was admitted. A failed write must not freeze
+                    # it or describe it as unreadable recovery evidence.
+                    note = getattr(store, "note_failure", None)
+                    if callable(note):
+                        note("recovery-write-failed")
+                    self.value = empty_journal()
+                    self.failed = True
 
     def change(self, update):
         with self._lock:

@@ -8,7 +8,7 @@
       "service/farbspiel.py": "0f036d35dd0fcd9c1efb1bafacf46de6eba19c10f8c89c41fa4c47068aa0dd8b",
       "service/farbspiel-page.html": "f494f23a4e33150395c3c3c50f83e776abcb34756cf7bba1ae234184afe40ac0",
       "scripts/capture-v2-goldens.py": "663510ae9d4747aff4f3e9f6497f77610f1f9b87026eff2352ea63b8b7e458d1",
-      "service/library.py": "80097787fda9983d3adc3271b6e9c75ce60ca7db2adf25e47e4e5cd976bda993"
+      "service/library.py": "eb0c1c2144f1025647f01a84f345f901167e5b10f1047fc5c8268ed0225ca12f"
     },
     "command": "python3 -B scripts/capture-v2-goldens.py",
     "capture_v2_source_sha256": {

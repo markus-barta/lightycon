@@ -18,7 +18,7 @@ import struct
 import threading
 import time
 
-from .base import AdapterError, MAX_RAW_BYTES, canonical_bytes
+from .base import AdapterError, MAX_RAW_BYTES, canonical_bytes, check_private_json_depth
 from .wled import (
     WledMissingMap, WledNotSent, WledPending, WledThrottle, WledTransport,
     _decode, validate_state,
@@ -82,6 +82,7 @@ class RecoveryJournal:
                     raise ValueError()
                 value[key] = item
             return value
+        check_private_json_depth(raw)
         return json.loads(raw, object_pairs_hook=pairs)
 
     def load(self):

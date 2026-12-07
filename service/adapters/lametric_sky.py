@@ -75,8 +75,8 @@ from .base import (
     Adapter, AdapterConfig, AdapterError, AdapterSnapshot, Capabilities, ColourFrame, ConnectionTruth,
     DispatchContext, DispatchRecord, DispatchResult, QuarantineState, ReconciliationSnapshot,
     Effects, Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_LAYOUT_POINTS,
-    MAX_RAW_BYTES, Moment, PairingReply, PlaySettings, RouteObservation, Sample,
-    Support, capabilities, connection_truth, fresh, public_times, require_fits, revision,
+    MAX_RAW_BYTES, Moment, PairingReply, PlaySettings, PrivateStateError, RouteObservation, Sample,
+    Support, capabilities, check_private_json_depth, connection_truth, fresh, public_times, require_fits, revision,
 )
 
 REQUEST_SECONDS = 3.0
@@ -280,18 +280,20 @@ class _Secret:
         return b"Basic " + base64.b64encode(b"dev:" + self.__value)
 
 
-def _private_read(path, maximum, *, missing=False, dir_fd=None):
+def _private_read(path, maximum, *, missing=False, dir_fd=None, content=False):
     """No-follow/nonblocking before inspection: FIFOs must never hang a worker."""
     fd = None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
-                or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > maximum):
+                or info.st_uid != os.getuid() or info.st_nlink != 1):
             raise ValueError()
+        if info.st_size > maximum:
+            raise PrivateStateError() if content else ValueError()
         data = os.read(fd, maximum + 1)
         if len(data) > maximum:
-            raise ValueError()
+            raise PrivateStateError() if content else ValueError()
         return data
     except FileNotFoundError:
         if missing:
@@ -335,6 +337,7 @@ class PrivateState:
         self._directory = os.fspath(directory)
         self._lock = threading.RLock()
         self.trusted = True
+        self.preserve_unreadable = False
         self.needs_repair = False
         self.legacy_pin = None
         self.data = {"version": 2, "owned": None, "pending": None, "saved": None,
@@ -347,6 +350,7 @@ class PrivateState:
             finally:
                 os.close(fd)
             if raw is not None:
+                check_private_json_depth(raw)
                 candidate = _decode_json(raw)
                 if isinstance(candidate, dict) and candidate.get("version") == 1:
                     # Preserve continuity when separating the old combined file.
@@ -440,6 +444,8 @@ class PrivateState:
 
     def rebuild(self):
         with self._lock:
+            if self.preserve_unreadable and not self.trusted:
+                raise AdapterError("persistence-failed")
             self.trusted = True
             try:
                 self.update()
@@ -456,6 +462,7 @@ class PrivatePin(PrivateState):
         self._directory = os.fspath(directory)
         self._lock = threading.RLock()
         self.trusted, self.needs_repair = True, False
+        self.content_unreadable = False
         self.data = {"version": 1, "pin": None, "reset_consumed": False}
         try:
             fd = self._dirfd()
@@ -464,16 +471,21 @@ class PrivatePin(PrivateState):
             finally:
                 os.close(fd)
             if raw is not None:
-                value = _decode_json(raw)
-                if isinstance(value, dict) and value.keys() == {"version", "pin"}:
-                    value = dict(value, reset_consumed=False)
-                if (not isinstance(value, dict) or value.keys() != self.data.keys()
-                        or not _integer(value["version"], 1, 1)
-                        or type(value["reset_consumed"]) is not bool
-                        or value["pin"] is not None and (not isinstance(value["pin"], str)
-                        or re.fullmatch(r"[0-9a-f]{64}", value["pin"]) is None)):
-                    raise ValueError()
-                self.data = value
+                try:
+                    check_private_json_depth(raw)
+                    value = _decode_json(raw)
+                    if isinstance(value, dict) and value.keys() == {"version", "pin"}:
+                        value = dict(value, reset_consumed=False)
+                    if (not isinstance(value, dict) or value.keys() != self.data.keys()
+                            or not _integer(value["version"], 1, 1)
+                            or type(value["reset_consumed"]) is not bool
+                            or value["pin"] is not None and (not isinstance(value["pin"], str)
+                            or re.fullmatch(r"[0-9a-f]{64}", value["pin"]) is None)):
+                        raise ValueError()
+                    self.data = value
+                except (ValueError, TypeError, RecursionError):
+                    self.content_unreadable = True
+                    raise
         except (OSError, ValueError, TypeError, RecursionError):
             self.trusted = False
 
@@ -2398,22 +2410,26 @@ class _RuntimeBinding(PrivateState):
         self.data = {"binding": binding}
         descriptor = self._dirfd()
         try:
-            raw = _private_read(self.filename, 256, missing=True, dir_fd=descriptor)
+            raw = _private_read(self.filename, 256, missing=True, dir_fd=descriptor, content=True)
             if raw is not None:
-                saved = _decode_json(raw)
+                try:
+                    check_private_json_depth(raw)
+                    saved = _decode_json(raw)
+                except (ValueError, TypeError, RecursionError):
+                    raise PrivateStateError() from None
                 if saved == self.data:
                     pass
                 elif legacy_binding is not None and saved == {"binding": legacy_binding}:
                     self.update()  # Exact current-config legacy binding only; never touch recovery/pin.
                 else:
-                    raise ValueError()
+                    raise PrivateStateError()
             else:
                 for name in (PrivateState.filename, PrivatePin.filename):
                     try:
                         os.stat(name, dir_fd=descriptor, follow_symlinks=False)
                     except FileNotFoundError:
                         continue
-                    raise ValueError()
+                    raise PrivateStateError()
                 self.update()
         finally:
             os.close(descriptor)
@@ -2431,6 +2447,7 @@ def build_runtime_adapter(row):
     Construction does no network I/O; no inline authority or implicit state path.
     """
     descriptor = None
+    construction = None
     try:
         construction = row if hasattr(row, "row") else None
         if construction is not None:
@@ -2480,8 +2497,22 @@ def build_runtime_adapter(row):
         adapter = LaMetricSkyAdapter(config, key_file=credential, state_directory=directory,
                                     transport=transport, end_foreign=end_foreign,
                                     reset_pin=options.get("reset_pin", False), clock=runtime_clock)
+        if construction is not None:
+            adapter._state.preserve_unreadable = True
+            if not adapter._state.trusted:
+                construction.note_private("recovery-unreadable")
+            if adapter._pin.content_unreadable:
+                raise PrivateStateError()
         adapter._binding, adapter._runtime_lock = binding, descriptor
         return adapter
+    except PrivateStateError:
+        if descriptor is not None:
+            os.close(descriptor)
+        if construction is not None:
+            raise
+        # Preserve the older standalone constructor's refusal contract. Only
+        # the v3 composition seam consumes the internal containment signal.
+        raise AdapterError("bad-request") from None
     except AdapterError:
         if descriptor is not None:
             os.close(descriptor)

@@ -14,6 +14,8 @@ import re
 from decimal import Decimal, ROUND_HALF_EVEN
 from typing import Callable, Literal, Mapping, Protocol, TypeAlias, runtime_checkable
 
+from ..library import check_private_json_depth
+
 JSON: TypeAlias = None | bool | int | float | str | list["JSON"] | dict[str, "JSON"]
 AdapterName = Literal["pendant", "hue", "nanoleaf", "lametric-sky", "wled"]
 Mode = Literal["direct", "home-assistant"]
@@ -54,6 +56,13 @@ class AdapterError(Exception):
 
     def body(self) -> dict:
         return {"error": self.word}
+
+
+class PrivateStateError(AdapterError):
+    """Unreadable per-output content; never use for custody or configuration."""
+
+    def __init__(self):
+        super().__init__("unsupported")
 
 
 @dataclass(frozen=True)

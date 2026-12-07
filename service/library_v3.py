@@ -31,7 +31,7 @@ import time
 from . import library as v2
 from .api_v3 import (MAX_REVISION, TIME_MAX, RECIPE_KEYS, favourites_valid,
                      identifier, integer, number, own_id, recipe_valid, scene_valid)
-from .adapters.base import AdapterError, EffectRef, public_times
+from .adapters.base import AdapterError, EffectRef, check_private_json_depth, public_times
 from .layout_overlay import ControllerLayouts
 
 
@@ -57,6 +57,7 @@ def _encoded(value):
 
 
 def _decoded(data):
+    check_private_json_depth(data)
     return json.loads(data.decode("utf-8"), object_pairs_hook=v2._json_object,
                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
 

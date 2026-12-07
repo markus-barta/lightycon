@@ -32,7 +32,8 @@ from . import api_v3
 from . import library_v3
 from .adapters.base import (ERROR_STATUS, AdapterConfig, AdapterError, AdapterSnapshot, Capabilities,
     ColourFrame, ConnectionTruth, DispatchContext, DispatchResult, Effects, Layout,
-    Moment, RouteObservation, Sample, connection_truth, public_interval, public_times, revision, valid_text)
+    Moment, PrivateStateError, RouteObservation, Sample, check_private_json_depth,
+    connection_truth, public_interval, public_times, revision, valid_text)
 from .lights import DeviceRef, KINDS, LightConfig, LightRegistry
 
 SWITCH = "FARBSPIEL_V3_ENABLED"
@@ -117,6 +118,7 @@ def _object(pairs):
 def _json(raw):
     def invalid(_):
         raise ConfigurationError()
+    check_private_json_depth(raw)
     value = json.loads(raw, object_pairs_hook=_object, parse_constant=invalid)
     # Also refuse escaped unpaired surrogates, including in unused strings.
     json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -153,12 +155,16 @@ def _directory(path, *, readonly=False):
     _need(path.resolve() == path, check="symlink")
 
 
-def _metadata(info, limit, *, readonly=False):
+def _custody(info, *, readonly=False):
     _need(not stat.S_ISLNK(info.st_mode), check="symlink")
     _need(stat.S_ISREG(info.st_mode), check="type")
     _need(info.st_uid == os.getuid(), check="owner")
     _need(stat.S_IMODE(info.st_mode) in ((0o400, 0o600) if readonly else (0o600,)), check="mode")
     _need(info.st_nlink == 1, check="links")
+
+
+def _metadata(info, limit, *, readonly=False):
+    _custody(info, readonly=readonly)
     _need(0 < info.st_size <= limit, check="size")
 
 
@@ -187,6 +193,21 @@ class PrivateFile:
             raw = stream.read(limit + 1)
         _need(0 < len(raw) <= limit, check="size")
         return raw
+
+
+def _private_json(path, *, limit=1048576):
+    # Read/custody errors remain global refusals. Only the bounded content is
+    # local, including an empty/oversized file; never stringify its exception.
+    try:
+        raw = PrivateFile(path).read(limit=limit)
+    except ConfigurationError as error:
+        if error.check != "size":
+            raise
+        raise PrivateStateError() from None
+    try:
+        return _json(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        raise PrivateStateError() from None
 
 
 @dataclass(frozen=True, repr=False)
@@ -534,10 +555,11 @@ class Journal:
     A fresh null record means no command has ever been dispatched. Each adapter
     durably replaces it with its own pre-send ledger before any transmission.
     """
-    def __init__(self, path, *, fresh=False, initial=None, default_context=None):
+    def __init__(self, path, *, fresh=False, initial=None, default_context=None, on_reject=None):
         self.path, self._mutex, self._fd = path, threading.Lock(), None
         self._save_gate = threading.Lock()
         self._default_context = default_context
+        self._on_reject, self._rejected = on_reject, False
         _directory(path.parent)
         lock = path.with_suffix(".lock")
         fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -549,17 +571,42 @@ class Journal:
             if fresh:
                 _need(not path.exists() and not path.is_symlink())
                 _atomic(path, initial)
-            self._value = _json(PrivateFile(path).read(limit=1048576))
+            try:
+                self._value = _private_json(path)
+            except PrivateStateError:
+                if on_reject is None:
+                    raise
+                self._value = None
+                self.reject()
             self._fd = fd
         except Exception:
             os.close(fd)
-            raise AdapterError("ambiguous-command") from None
+            raise
+
+    def reject(self):
+        # Owning parsers call this for a schema/binding mismatch as well. Keep
+        # their quarantine, but never let recovery overwrite rejected evidence.
+        if not self._rejected:
+            self._rejected = True
+            if self._on_reject is not None:
+                self._on_reject()
+
+    def rejected(self):
+        return self._rejected
+
+    def note_failure(self, reason):
+        if self._on_reject is not None:
+            self._on_reject(reason)
 
     def load(self):
         with self._mutex:
+            if self._rejected:
+                raise PrivateStateError()
             return deepcopy(self._value)
 
     def save(self, value, *, deadline=None, mono=None, is_current=lambda: True):
+        if self._rejected:
+            raise AdapterError("ambiguous-command")
         if self._default_context is not None:
             inherited_deadline, inherited_mono = self._default_context()
             if deadline is None:
@@ -835,6 +882,9 @@ class ConstructionContext:
     def directory(self):
         return self._factory.directory(self.row)[0]
 
+    def note_private(self, reason):
+        self._factory.note_private(self.row, reason)
+
     def journal(self, *, initial=None, name="recovery"):
         return self._factory.journal(self.row, initial=initial, name=name)
 
@@ -946,6 +996,7 @@ class AdapterFactory:
         self.runtime, self.builders = runtime, {"wled": self.wled, "nanoleaf": self.nanoleaf,
                                                "ha": self.ha}
         self.route_adapters = {}
+        self.private_notes = set()
         # Optional modules are admitted only when they supply the common private
         # builder seam. No guessed constructor arguments or memory substitution.
         for kind, module in OPTIONAL_ADAPTERS.items():
@@ -1021,6 +1072,9 @@ class AdapterFactory:
                             owner = row.public.adapter.credential_owner
                             if owner not in runtime.hue_jobs:
                                 runtime.hue_jobs[owner] = HueJobs(result.bridge)
+                    except (ConfigurationError, PrivateStateError, BindingMismatch):
+                        result.close()
+                        raise
                     except Exception:
                         close = getattr(result, "close", None)
                         if callable(close):
@@ -1042,8 +1096,16 @@ class AdapterFactory:
                 adapter = builder(row)
             except BindingMismatch:
                 # Retain all old evidence; only this light is blocked for review.
-                _need(config.light != "pendant", check="adapter-refused")
-                return InertAdapter(config, clock=self.runtime.clock)
+                self.note_private(row, "binding-mismatch")
+                adapter = InertAdapter(config, clock=self.runtime.clock)
+                adapter.private_refused = True
+                return adapter
+            except PrivateStateError:
+                if (config.light, "recovery-unreadable") not in self.private_notes:
+                    self.note_private(row, "content-unreadable")
+                adapter = InertAdapter(config, clock=self.runtime.clock)
+                adapter.private_refused = True
+                return adapter
             except AdapterError as error:
                 if error.word == "bad-request":
                     raise ConfigurationError(check="adapter-refused") from None
@@ -1052,12 +1114,89 @@ class AdapterFactory:
             self.runtime.adapters.append(adapter)
             return adapter
 
+    def note_private(self, row, reason):
+        # Labels are code-owned; contents, paths and exception text stay private.
+        _need(reason in ("content-unreadable", "binding-mismatch", "recovery-unreadable",
+                         "recovery-busy", "recovery-write-failed"))
+        key = (row.public.adapter.light, reason)
+        if key not in self.private_notes:
+            self.private_notes.add(key)
+            LOGGER.warning("v3-private-state-refused light=%s reason=%s", *key)
+
+    def check_private_custody(self, row):
+        """Preflight only runtime-owned reads whose custody refusal is global.
+
+        Hue's external journals and Sky's state/pin belong to local owning
+        readers. Unrelated siblings must never turn those into startup errors.
+        """
+        def check(path):
+            if path.parent.exists() or path.parent.is_symlink():
+                _directory(path.parent)
+            if path.exists() or path.is_symlink():
+                _custody(path.lstat())
+        directory = self.runtime.config.state_dir / "lights" / row.public.adapter.light
+        if not directory.exists():
+            return
+        _directory(directory)
+        check(directory / "binding.json")
+        try:
+            stored = _private_json(directory / "binding.json", limit=16384)
+        except PrivateStateError:
+            stored = None
+        else:
+            if (self._legacy_route(row, stored) is None
+                    and (not isinstance(stored, dict) or stored.get("binding") not in
+                         (revision(self._binding(row)), revision(self._binding(row, legacy=True))))):
+                # The existing reader stops at a mismatched physical binding.
+                # Do not escalate a local refusal by inspecting unused stores.
+                return
+        config = row.public.adapter
+        selected = "ha" if config.mode == "home-assistant" else "direct"
+        journals = set()
+        legacy = None
+        if isinstance(stored, dict):
+            names = stored.get("journals")
+            if isinstance(names, list):
+                journals.update(n for n in names if isinstance(n, str)
+                    and re.fullmatch(r"(?:direct|ha)/[a-z][a-z0-9-]{0,31}", n)
+                    and not n.startswith(selected + "/"))
+            legacy = stored.get("legacy")
+        if config.mode == "home-assistant" or config.adapter in ("wled", "nanoleaf"):
+            if isinstance(legacy, dict) and legacy.get("route") == selected:
+                check(directory / "recovery.json")
+                check(directory / "recovery.lock")
+            else:
+                journals.add(selected + "/recovery")
+        if journals:
+            routes = directory / "routes"
+            if routes.exists() or routes.is_symlink():
+                _directory(routes)
+        for name in journals:
+            path = directory / "routes" / (name + ".json")
+            check(path)
+            # Only the selected route claims a journal lock.
+            if name.startswith(selected + "/"):
+                check(path.with_suffix(".lock"))
+        if isinstance(legacy, dict) and legacy.get("route") != selected:
+            for path in directory.glob("*.json"):
+                if path.name != "binding.json":
+                    check(path)
+        if selected == "direct" and config.adapter == "lametric-sky":
+            check(directory / "sky-binding.json")
+            check(directory / "sky-runtime.lock")
+        if selected == "direct" and config.adapter == "nanoleaf":
+            credentials = directory / "credentials"
+            if credentials.exists() or credentials.is_symlink():
+                _directory(credentials)
+            # Authority is read by CredentialCustody.load(), whose refusal is
+            # local (not-paired), not a whole-runtime custody precondition.
+
     def check_other_routes(self, row):
         directory = self.runtime.config.state_dir / "lights" / row.public.adapter.light
         if not directory.exists():
             return
         self.directory(row)
-        stored = _json(PrivateFile(directory / "binding.json").read())
+        stored = _private_json(directory / "binding.json", limit=16384)
         selected = "ha" if row.public.adapter.mode == "home-assistant" else "direct"
         paths = [(key.split("/")[0], directory / "routes" / (key + ".json"))
                  for key in stored["journals"] if not key.startswith(selected + "/")]
@@ -1068,7 +1207,7 @@ class AdapterFactory:
                 raise BindingMismatch()
             paths.extend((stored["legacy"]["route"], path) for path in legacy)
         for route, path in paths:
-            value = _json(PrivateFile(path).read(limit=1048576))
+            value = _private_json(path)
             if not self._idle_recovery(row, route, value):
                 raise BindingMismatch()
 
@@ -1142,8 +1281,8 @@ class AdapterFactory:
         directory = self.runtime.config.state_dir / "lights" / row.public.adapter.light
         for name in names:
             try:
-                value = _json(PrivateFile(directory / "routes" / (name + ".json")).read(limit=1048576))
-            except (OSError, ValueError):
+                value = _private_json(directory / "routes" / (name + ".json"))
+            except PrivateStateError:
                 return False
             if not self._idle_recovery(row, name.split("/")[0], value):
                 return False
@@ -1169,7 +1308,7 @@ class AdapterFactory:
         if fresh:
             _atomic(binding_path, binding)
         else:
-            stored = _json(PrivateFile(binding_path).read())
+            stored = _private_json(binding_path, limit=16384)
             legacy = self._legacy_route(row, stored)
             if legacy is not None:
                 # Preserve the ledger location; normalize an exact old formula
@@ -1197,15 +1336,18 @@ class AdapterFactory:
                 else:
                     raise BindingMismatch()
             else:
-                _keys(stored, ("version", "binding", "journals", "legacy"))
-                names = stored["journals"]
-                _need(_integer(stored["version"], 2, 2) and isinstance(names, list)
-                      and all(isinstance(n, str) and re.fullmatch(r"(?:direct|ha)/[a-z][a-z0-9-]{0,31}", n)
-                              for n in names) and len(names) == len(set(names)))
-                if stored["legacy"] is not None:
-                    _keys(stored["legacy"], ("route", "binding"))
-                    _need(self._legacy_route(row, dict(binding=stored["legacy"]["binding"]))
-                          == stored["legacy"]["route"] and stored["legacy"]["route"] in ("direct", "ha"))
+                try:
+                    _keys(stored, ("version", "binding", "journals", "legacy"))
+                    names = stored["journals"]
+                    _need(_integer(stored["version"], 2, 2) and isinstance(names, list)
+                          and all(isinstance(n, str) and re.fullmatch(r"(?:direct|ha)/[a-z][a-z0-9-]{0,31}", n)
+                                  for n in names) and len(names) == len(set(names)))
+                    if stored["legacy"] is not None:
+                        _keys(stored["legacy"], ("route", "binding"))
+                        _need(self._legacy_route(row, dict(binding=stored["legacy"]["binding"]))
+                              == stored["legacy"]["route"] and stored["legacy"]["route"] in ("direct", "ha"))
+                except ConfigurationError:
+                    raise PrivateStateError() from None
                 # Only the exact old formula for CURRENT config may migrate.
                 # Keep every ledger and its safety state in its original place.
                 migrated = dict(stored, binding=binding["binding"])
@@ -1220,7 +1362,7 @@ class AdapterFactory:
     def journal(self, row, *, initial=None, name="recovery"):
         _need(isinstance(name, str) and name != "binding" and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name))
         directory, fresh = self.directory(row)
-        stored = _json(PrivateFile(directory / "binding.json").read())
+        stored = _private_json(directory / "binding.json", limit=16384)
         route = "ha" if row.public.adapter.mode == "home-assistant" else "direct"
         # A legacy ledger remains in its original location/format. Other
         # routes get their own directory; no rename or reinterpretation.
@@ -1230,6 +1372,13 @@ class AdapterFactory:
             key = route + "/" + name
             fresh = key not in stored["journals"]
             if fresh:
+                retained = directory / "routes" / route / (name + ".json")
+                if retained.exists() or retained.is_symlink():
+                    _directory(retained.parent)
+                    _custody(retained.lstat())
+                    # Do not register an unexplained old ledger as a fresh
+                    # route: even the manifest must remain unchanged on retry.
+                    raise PrivateStateError()
                 _atomic(directory / "binding.json", dict(stored, journals=sorted(stored["journals"] + [key])))
             root = directory / "routes"
             root.mkdir(mode=0o700, exist_ok=True)
@@ -1238,7 +1387,8 @@ class AdapterFactory:
             directory.mkdir(mode=0o700, exist_ok=True)
             _directory(directory)
         journal = Journal(directory / (name + ".json"), fresh=fresh, initial=initial,
-                          default_context=self.runtime.journal_context)
+                          default_context=self.runtime.journal_context,
+                          on_reject=lambda reason="recovery-unreadable": self.note_private(row, reason))
         self.runtime.resources.append(journal.close)
         return journal
 
@@ -1278,6 +1428,10 @@ class AdapterFactory:
                     self.check_other_routes(projected)
                     adapter = self.ha(projected)
                 except BindingMismatch:
+                    self.note_private(row, "binding-mismatch")
+                    adapter = InertAdapter(config, clock=self.runtime.clock)
+                except PrivateStateError:
+                    self.note_private(row, "content-unreadable")
                     adapter = InertAdapter(config, clock=self.runtime.clock)
             self.route_adapters[key] = adapter
             self.runtime.resources.append(adapter.close)
@@ -1695,6 +1849,10 @@ class Runtime:
                                       allowed_hosts=allowed_hosts, layouts=library_v3.Layouts())
             projection.close()
             factory = AdapterFactory(self)
+            for row in config.lights:
+                if not row.public.adapter.listed_only:
+                    with _configuration(light=row.public.adapter.light, field="adapter"):
+                        factory.check_private_custody(row)
             with _configuration(light="pendant", field="adapter"):
                 _need(all(row.public.adapter.listed_only or row.public.adapter.adapter != "pendant"
                           or row.public.adapter.mode == "home-assistant" or "pendant" in factory.builders
@@ -1703,7 +1861,8 @@ class Runtime:
             self.registry = LightRegistry(configs, lambda c: factory.build(rows[c.light]))
             pendant = self.registry.get("pendant")
             with _configuration(light="pendant", field="adapter"):
-                _need(pendant.config.adapter.listed_only or type(pendant.adapter) is not InertAdapter,
+                _need(pendant.config.adapter.listed_only or type(pendant.adapter) is not InertAdapter
+                      or getattr(pendant.adapter, "private_refused", False),
                       check="adapter-refused")
             self.hue_lights = {entry.config.adapter.light for entry in self.registry
                                if entry.config.adapter.credential_owner in self.hue_jobs}
