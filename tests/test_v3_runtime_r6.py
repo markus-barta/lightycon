@@ -144,7 +144,7 @@ class RuntimeSeams(unittest.TestCase):
         runtime.scheduler.close()
         self.assertFalse(adapter.context.is_current())
 
-    def test_scheduler_logs_actual_tick_refusals_with_bounded_fixed_code(self):
+    def test_scheduler_logs_actual_tick_refusals_with_bounded_public_context(self):
         for error in ("deadline-exceeded", "unsupported"):
             with self.subTest(error=error):
                 runtime, adapter = self.pendant(lambda a: setattr(a, "tick",
@@ -153,10 +153,11 @@ class RuntimeSeams(unittest.TestCase):
                     for second in range(60):
                         self.clock.now = second
                         runtime.scheduler.work("pendant")
-                    self.assertEqual(log.call_args_list, [unittest.mock.call("v3-scheduler-refused")])
+                    line = f"v3-scheduler-refused light=pendant surface=tick error={error}"
+                    self.assertEqual(log.call_args_list, [unittest.mock.call(line)])
                     self.clock.now = 60
                     runtime.scheduler.work("pendant")
-                    self.assertEqual(log.call_count, 2)
+                    self.assertEqual(log.call_args_list, [unittest.mock.call(line)] * 2)
                 self.assertEqual(runtime.scheduler.errors, 0)
                 if error == "deadline-exceeded":
                     self.assertNotIn(("pendant", "tick"), runtime.scheduler.due)
@@ -170,7 +171,8 @@ class RuntimeSeams(unittest.TestCase):
             for second in range(60):
                 self.clock.now = second
                 runtime.scheduler.work("pendant")
-        self.assertEqual(log.call_args_list, [unittest.mock.call("v3-scheduler-error")])
+        self.assertEqual(log.call_args_list, [unittest.mock.call(
+            "v3-scheduler-error light=pendant surface=tick error=internal")])
         self.assertGreater(runtime.scheduler.errors, 0)
         self.assertEqual(len(runtime.scheduler.log_after), 1)
 

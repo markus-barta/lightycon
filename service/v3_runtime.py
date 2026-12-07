@@ -30,7 +30,7 @@ import time
 
 from . import api_v3
 from . import library_v3
-from .adapters.base import (AdapterConfig, AdapterError, AdapterSnapshot, Capabilities,
+from .adapters.base import (ADAPTER_ERRORS, AdapterConfig, AdapterError, AdapterSnapshot, Capabilities,
     ColourFrame, ConnectionTruth, DispatchContext, DispatchResult, Effects, Layout,
     Moment, RouteObservation, Sample, connection_truth, public_times, revision, valid_text)
 from .lights import DeviceRef, KINDS, LightConfig, LightRegistry
@@ -41,6 +41,8 @@ STATE = "STATE_DIRECTORY"
 MAX_CONFIG_BYTES = 131072
 LOGGER = logging.getLogger(__name__)
 OPTIONAL_ADAPTERS = {"hue": "hue", "lametric-sky": "lametric_sky", "pendant": "pendant"}
+SCHEDULER_SURFACES = frozenset(("health", "current", "layout", "effect-list", "reconcile",
+                                "tick", "guard", "pairing", "hue-guard", "events"))
 _CONFIGURATION_CONTEXT = ContextVar("v3_configuration", default=("runtime-build", "-", "runtime"))
 
 
@@ -1298,13 +1300,18 @@ class Scheduler:
         self.errors = 0
         self.log_after = {}
 
-    def _note(self, lid, code, now):
-        # Fixed codes only, at most once per minute per light/code. No adapter
-        # exception, authority, endpoint, row or response reaches the logger.
+    def _note(self, lid, code, now, *, surface, error):
+        # Keep the light/code budget even when the surface or error changes:
+        # failures must not multiply the once-per-minute diagnostic volume.
         key = (lid, code)
         if now >= self.log_after.get(key, -math.inf):
             self.log_after[key] = now + 60
-            LOGGER.warning(code)
+            light = _public_light_id({"id": lid})
+            surface = surface if type(surface) is str and surface in SCHEDULER_SURFACES else "other"
+            error = error if type(error) is str and error in ADAPTER_ERRORS else "other"
+            # Only fixed codes, validated public ids and closed words. Never
+            # format adapter exceptions, authority, endpoints or responses.
+            LOGGER.warning(f"{code} light={light} surface={surface} error={error}")
 
     def _surface(self, lid, adapter, now):
         # Nanoleaf.tick owns its six-second current/health and 296-second static
@@ -1393,17 +1400,18 @@ class Scheduler:
                         surface in ("pairing", "hue-guard") or legacy_tick and surface == "tick")):
                     raise AdapterError("internal")
                 if result is not None and result.error is not None:
-                    self._note(lid, "v3-scheduler-refused", now)
+                    self._note(lid, "v3-scheduler-refused", now, surface=surface, error=result.error)
                 if result is None or result.error != "deadline-exceeded":
                     period = 2 if surface == "pairing" else 1 if surface in ("guard", "hue-guard", "tick", "events") else 5 if surface == "reconcile" else 300 if surface in ("layout", "effect-list") else 10
                     self.due[(lid, surface)] = now + period
             self.runtime.inspect(lid)
             if not self.stop_event.is_set():
                 self.runtime.paint(lid)
-        except Exception:
+        except Exception as error:
             # Never include exceptions, endpoints or response bodies in logs.
             self.errors = min(self.errors + 1, 1000000)
-            self._note(lid, "v3-scheduler-error", now)
+            self._note(lid, "v3-scheduler-error", now, surface=surface,
+                       error=error.word if isinstance(error, AdapterError) else "internal")
             self.due[(lid, surface)] = now + 5
         finally:
             self.runtime.process_events()

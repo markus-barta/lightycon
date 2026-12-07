@@ -125,6 +125,13 @@ or `-` when no light is identified. Unknown keys name their containing schema
 field. Paths, device addresses, credentials and exception text are never logged.
 A held runtime lock reports `field=runtime.lock check=busy`. Configuration
 tracebacks omit chained private input errors.
+Scheduler diagnostics name the public light id, fixed surface and validated
+dispatch error word, for example
+`v3-scheduler-refused light=sky surface=health error=needs-secret`.
+`v3-scheduler-error` uses the same fields, with `error=internal` for unexpected
+exceptions; unknown words/surfaces become `other`. Each code logs at most once
+per minute per light, even if its surface or error changes. Private exception
+text and transport details are never logged.
 The [example](docs/v3-runtime.example.json) uses documentation addresses and
 placeholder paths; it is not commissioning evidence.
 
