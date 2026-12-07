@@ -325,10 +325,10 @@ def _pendant_profile(profile):
 
 @_configuration("option", field="options")
 def _hue_options(options):
-    keys = {"bridge_id", "bridge_mac", "binding", "recovery_directory"}
-    if not keys.intersection(options):
+    keys = {"bridge_id", "bridge_mac", "recovery_directory"}
+    if not (keys | {"binding"}).intersection(options):
         return
-    _keys(options, keys)
+    _keys(options, keys, ("binding",))
     _need(isinstance(options["bridge_id"], str)
           and re.fullmatch(r"[0-9a-f]{16}", options["bridge_id"]), field="bridge_id")
     _need(isinstance(options["bridge_mac"], str)
@@ -337,8 +337,8 @@ def _hue_options(options):
     _need(options["bridge_id"] == compact[:6] + "fffe" + compact[6:], field="bridge_id")
     with _configuration(field="recovery_directory"):
         _directory(_path(options["recovery_directory"]))
-    binding = options["binding"]
-    _hue_binding(binding)
+    if "binding" in options:
+        _hue_binding(options["binding"])
 
 
 @_configuration("option", field="binding")
@@ -469,7 +469,7 @@ def load_config(environ=None):
                         specification = identity + (light.options["recovery_directory"],)
                         _need(owner not in bridges or bridges[owner] == specification)
                         _need(identity[0] not in identities or identities[identity[0]] == owner)
-                        outputs = {(identity[0], e["light"]) for e in light.options["binding"]["elements"]}
+                        outputs = {(identity[0], e["light"]) for e in light.options.get("binding", {}).get("elements", [])}
                         _need(not members.intersection(outputs))
                         members.update(outputs)
                         bridges[owner], identities[identity[0]] = specification, owner
@@ -1144,7 +1144,18 @@ class AdapterFactory:
                 # so losing an entire used route directory fails closed too.
                 _atomic(binding_path, dict(binding, legacy=dict(route=legacy, binding=stored["binding"])))
             elif not isinstance(stored, dict) or stored.get("binding") != binding["binding"]:
-                raise BindingMismatch()
+                # A bridge-only row cannot dispatch output or create a recovery
+                # journal. Its first reviewed binding starts fresh, but only
+                # when every other physical/route field is unchanged and no
+                # prior ledger exists. Bound-to-bound changes still fail closed.
+                unbound = self._binding(row)
+                unbound.pop("binding", None)
+                expected = dict(version=2, binding=revision(unbound), journals=[], legacy=None)
+                if (row.public.adapter.adapter == "hue" and "binding" in row.options
+                        and stored == expected):
+                    _atomic(binding_path, binding)
+                else:
+                    raise BindingMismatch()
             else:
                 _keys(stored, ("version", "binding", "journals", "legacy"))
                 names = stored["journals"]

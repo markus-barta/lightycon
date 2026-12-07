@@ -646,8 +646,9 @@ makes old adapters inert before retiring the registry entry.
 It also accepts the runtime's private construction context, using its clock,
 close registration and generation-fenced cancellation hook. The row supplies
 `public.adapter`, numeric `endpoint.address`/`port`, `credential.path`, and exactly
-four private options: `bridge_id`, `bridge_mac`, `binding` (the `HueBinding`
-dataclass shape), and `recovery_directory`. Disjoint areas share one live bridge
+three required private options: `bridge_id`, `bridge_mac`, and
+`recovery_directory`, plus an optional `binding` (the complete `HueBinding`
+dataclass shape). Disjoint areas share one live bridge
 and its budgets when configured with the same credential owner; the host retains
 that owner in its controller permit table. Conflicting owners/identities or
 overlapping outputs refuse. Construction
@@ -655,6 +656,43 @@ does no network or credential I/O. Lazy authority reads require an owned 0700 pa
 an owned single-link 0600 regular file, and no symlink in the path. The file
 contains `application_key` and `client_key`; inline authority is refused.
 The host must admit these options and schedule guard/event/pairing work.
+
+Omitting `binding` constructs `HueBridgeOnlyAdapter`. Supplying null, partial or
+invalid binding data still refuses; bound-area validation and ownership rules
+are unchanged. This adapter shares the same `HueBridge`, authentication,
+link-button job and endpoint-keyed durable authority, but never registers in the
+bridge's output/recovery set or acquires a lease. Pure truth uses §2's ordered
+projection with `supported:false`: before authority, `unpaired/not-paired`;
+after validated authority, `unsupported/unsupported` with `paired:true` and
+`direct_paired:true`. Guard knowledge is irrelevant to a row with no outputs;
+it never claims an area's streaming ownership. All output capabilities remain
+false, pairing stays `link-button`, layout/effects are
+`unsupported/not-supported`, and all output methods return
+`DispatchResult(not-sent,error=unsupported)`. Local cancellation only advances
+the generation; no bridge write, journal, frame or physical output exists.
+Refresh may authenticate read-only bridge observations; pairing uses the exact
+bound adapter's 202/30-second/pending-reuse and persistence code.
+
+The runtime may replace the exact empty bridge-only fingerprint with its first
+bound fingerprint in the existing light state directory, only if all other
+physical/route fields match and `journals:[]`, `legacy:null`. This one-way fresh
+transition retains the controller authority path, which depends on endpoint,
+not the binding. Bound-to-bound, bound-to-bridge-only or physical/route changes
+retain the existing refusal and recovery evidence. A row without a binding must
+not prevent the remaining inventory from constructing or controlling its lights.
+
+`scripts/hue-binding-readout.py` is the stopped-service, read-only operator seam
+([procedure](../README.md#hue-bridge-only-pairing-and-binding-readout)). It uses
+the runtime config/state parser and runtime lock, stored-authority custody and
+the bounded verified Hue transport. It resolves every entertainment area to a
+candidate with the exact accepted `HueBinding` JSON shape. Generic names, kinds,
+roles and deterministic channel/strip ordering require operator review; this
+does not infer an allowlist or validate a physical TV layout. The existing
+two-channel strip-order minimum remains unchanged; unrepresentable or unresolved
+areas refuse the complete readout without partial output. Output is exclusively
+created as `0600` in an owned `0700` directory with no symlink or overwrite;
+stdout contains only counts or fixed refusals, never identities or authority.
+
 Construction creates a `hue_stream.HueEntertainment` lifecycle. When streaming
 is enabled, construction probes OpenSSL once; the process memoizes both
 successful and failed library loads. Stream support and spatial capabilities
