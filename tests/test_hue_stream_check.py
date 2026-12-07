@@ -713,6 +713,68 @@ class Commissioning(Fixture, unittest.TestCase):
         # continuing items' first frames. Removing either fresh read must fail.
         self.assertEqual([count for _, count, _ in reads[1:]], [2] * (len(reads) - 1))
 
+    def assert_identify_guard_refusal(self, target, projection):
+        self.identify(seconds=2)
+        frame, authoritative = check.identify_frame, hue.HueBridge.authoritative
+        guard, write = hue.HueBridge._guard, hue.HueAdapter._stream_write
+        state = dict(active=False, calls=0, reads=0, reject=False)
+        attempted, rejected = [], []
+        def frames():
+            return sum(len(session.frames) for session in self.library.sessions)
+        def observe(adapter, *args, **kwargs):
+            state["calls"] += 1
+            channel = adapter.bridge._stream._library.channel
+            state.setdefault("first_channel", channel)
+            state["active"] = (state["calls"] == target if isinstance(target, int)
+                else channel != state["first_channel"])
+            state["reads"], state["reject"] = 0, False
+            try:
+                return frame(adapter, *args, **kwargs)
+            finally:
+                state["active"] = state["reject"] = False
+        def read(bridge, adapter, *args, **kwargs):
+            result = authoritative(bridge, adapter, *args, **kwargs)
+            if state["active"]:
+                state["reads"] += 1
+                if state["reads"] == 2:
+                    # The authoritative reads passed. Invalidate the pure
+                    # guard at the final tool boundary, before the send lane.
+                    state["reject"] = True
+                    rejected.append(frames())
+                    if not self.library.sessions:
+                        # No DTLS session exists to close yet; model the
+                        # unused claim expiring while cleanup polls inactive.
+                        self.model.release_at = self.model.clock().mono + .75
+            return result
+        def project(bridge, adapter, at):
+            return projection if state["reject"] else guard(bridge, adapter, at)
+        def send(adapter, kind, *args, **kwargs):
+            if state["reject"] and kind == "stream":
+                attempted.append(kind)
+            return write(adapter, kind, *args, **kwargs)
+        with patch.object(check, "identify_frame", observe), \
+                patch.object(hue.HueBridge, "authoritative", read), \
+                patch.object(hue.HueBridge, "_guard", project), \
+                patch.object(hue.HueAdapter, "_stream_write", send):
+            output, code = self.run_check()
+        self.assertEqual((code, output["verdict"], output["evidence"]["restore"]),
+                         (1, "failed", "confirmed"), output)
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(frames(), rejected[0])
+        # The lower lane also guards. This assertion specifically protects the
+        # tool's per-frame check: removing it must attempt the lane and fail.
+        self.assertEqual(attempted, [])
+        self.assertTrue(all(session.closed for session in self.library.sessions))
+
+    def test_identify_guard_blocks_first_frame_after_claim(self):
+        self.assert_identify_guard_refusal(1, (False, False))
+
+    def test_identify_guard_blocks_continuing_frame(self):
+        self.assert_identify_guard_refusal(2, (True, True))
+
+    def test_identify_guard_blocks_first_frame_of_next_channel(self):
+        self.assert_identify_guard_refusal("next-channel", (False, False))
+
     def test_identify_accepts_unreviewed_readout_roles_and_channel_order(self):
         resources = {kind: {r["id"]: r for r in rows} for kind, rows in self.model.resources.items()}
         candidate = hue_binding_readout.candidate(resources, self.model.binding.area, self.model.area())
@@ -947,6 +1009,92 @@ class Commissioning(Fixture, unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertEqual(journal.read_bytes(), before)
         self.assertEqual(list(self.recovery.iterdir()), [journal])
+
+    def test_identify_bound_row_checks_older_grouping_recovery_read_only(self):
+        self.identify()
+        binding = self.model.binding
+        outputs = sorted(hue.revision(e.light) for e in binding.elements)
+        old_key = hue.revision([binding.elements[0].light])
+        journal = self.recovery / (old_key + ".json")
+        record = dict(version=1, binding="old-grouping", outputs=[hue.revision(binding.elements[0].light)],
+            epoch=0, serial=1, pending={}, quarantined=False, monitors=[])
+        # The current grouping's clean record must not hide an older one.
+        current = self.recovery / (hue.revision(sorted(e.light for e in binding.elements)) + ".json")
+        work_items = (dict(pending={"1": dict(kind="stream", fields={}, element=None)}),
+            dict(quarantined=True), dict(monitors=[{}]), dict(backoff=dict(k=1)))
+        for current_exists, work in ((exists, work) for exists in (False, True) for work in work_items):
+            with self.subTest(current_exists=current_exists, work=work):
+                if current_exists:
+                    current.write_text(json.dumps(dict(record, binding=hue.revision(binding.physical()), outputs=outputs)))
+                    current.chmod(0o600)
+                journal.write_text(json.dumps(dict(record, **work)))
+                journal.chmod(0o600)
+                before = {p.name: (p.stat().st_mode, p.read_bytes()) for p in self.recovery.iterdir()}
+                with patch.object(hue.HueRecoveryJournal, "_claim") as claim, \
+                        patch.object(hue.HueRecoveryJournal, "save") as save:
+                    output, code = self.run_check()
+                self.assertEqual((code, output["verdict"], output["steps"][-1]["message"]),
+                                 (2, "refused", "row-recovery-pending"), output)
+                claim.assert_not_called()
+                save.assert_not_called()
+                self.assertEqual({p.name: (p.stat().st_mode, p.read_bytes()) for p in self.recovery.iterdir()}, before)
+                self.assertEqual(self.model.http, [])
+                self.assertFalse((self.files.state / "tools").exists())
+
+    def test_identify_bound_row_allows_clean_overlap_and_disjoint_pending_record(self):
+        self.identify()
+        output_key = hue.revision(self.model.binding.elements[0].light)
+        for key, outputs, pending in (("ab" * 32, [output_key], {}),
+                ("cd" * 32, ["ef" * 32], {"1": dict(kind="stream", fields={}, element=None)})):
+            path = self.recovery / (key + ".json")
+            path.write_text(json.dumps(dict(version=1, outputs=outputs, pending=pending,
+                quarantined=False, monitors=[])))
+            path.chmod(0o600)
+        before = {p.name: (p.stat().st_mode, p.read_bytes()) for p in self.recovery.iterdir()}
+        output, code = self.run_check()
+        self.assertEqual(code, 0, output)
+        self.assertEqual({p.name: (p.stat().st_mode, p.read_bytes()) for p in self.recovery.iterdir()}, before)
+
+    def test_identify_bound_row_refuses_unreadable_or_torn_older_grouping(self):
+        self.identify()
+        for suffix, raw, mode in ((".json", b"not-json", 0o600),
+                (".json", b"[]", 0o600), (".json", b'{}', 0o600),
+                (".json", b'{"outputs":[{}]}', 0o600),
+                (".json", b'{"outputs":[]}', 0o644), (".pending", b"{}", 0o600)):
+            with self.subTest(suffix=suffix, raw=raw, mode=mode):
+                path = self.recovery / ("ab" * 32 + suffix)
+                path.write_bytes(raw)
+                path.chmod(mode)
+                output, code = self.run_check()
+                self.assertEqual((code, output["steps"][-1]["message"]), (2, "row-recovery-pending"), output)
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+                self.assertEqual(list(self.recovery.iterdir()), [path])
+                path.unlink()
+        self.assertEqual(self.model.http, [])
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.model.actions, [])
+
+    def test_identify_bound_row_limits_recovery_scan(self):
+        row = self.files.config().lights[1]
+        raw = json.dumps(dict(outputs=["ab" * 32], pending={})).encode()
+        for ordinal in range(1024):
+            path = self.recovery / (f"{ordinal:064x}.json")
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        check.require_row_recovered(row)
+        extra = self.recovery / (f"{1024:064x}.json")
+        extra.write_bytes(raw)
+        extra.chmod(0o600)
+        with patch.object(hue.HueRecoveryJournal, "_read_record") as read, \
+                patch.object(hue.HueRecoveryJournal, "_claim") as claim, \
+                patch.object(hue.HueRecoveryJournal, "save") as save:
+            with self.assertRaisesRegex(check.Refused, "^row-recovery-pending$"):
+                check.require_row_recovered(row)
+        read.assert_not_called()
+        claim.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(len(list(self.recovery.iterdir())), 1025)
 
     def test_identify_bound_row_refuses_unreadable_or_torn_recovery(self):
         self.identify()

@@ -1141,8 +1141,11 @@ its provisional `other`/`outer` roles and channel order need no TV-path approval
 An already configured binding still requires matching area, channel count and
 physical membership. Other commissioning phases still require a configured
 binding. Identify on an already bound row refuses with `row-recovery-pending`
-if that row's own recovery journal has pending or quarantined work (or cannot
-be safely read). Resolve the row's recovery before identifying it.
+if any record in its configured recovery directory covers a target light and
+has pending or quarantined work, outstanding monitors or backoff, including
+records from an earlier grouping. Unreadable records or torn replacements also
+refuse. This inspection takes no journal locks and writes no row recovery
+state. Resolve the row's recovery before identifying it.
 The candidate is read without changing or sealing it, and its labels
 and IDs never enter the JSON result.
 
@@ -1156,8 +1159,34 @@ resolving the failure, rerun the **original candidate** until it passes and
 clears its evidence, then run the new candidate. Retrying with a changed
 candidate while its retained evidence cannot be recovered refuses with
 `identify-evidence-pending`. A configured recovery directory overlapping this
-tool namespace refuses. Do not remove retained failure evidence to bypass
-recovery guards.
+tool namespace refuses. Never blindly delete pending work to bypass recovery
+guards.
+
+If the original candidate cannot be regenerated (for example, the area changed
+in the Hue app), use a reviewed operator recovery instead of repeated retries:
+
+1. Stop the service and ensure no commissioning tool is running. Privately
+   inspect the retained tool record, check the affected lights and area by hand,
+   and resolve the failed operation with TV sync off and the area inactive.
+2. Have the recovery reviewed before moving evidence. Record the affected
+   tool-owned record and associated lock files, the reason the original
+   candidate is unavailable, the observed state, the approved archive destination
+   and an exact rollback path back to their original locations. Scope this to
+   the affected tool evidence; preserve any other area's records.
+3. Archive those files intact outside the entire `<state>/tools/` tree, in a
+   private service-owned 0700 directory with 0600 regular files. Verify the
+   archived bytes and permissions before retrying; retain the archive and
+   rollback record. Never delete or overwrite pending work. If rollback is
+   needed, stop the service and tool again and review any new retry evidence
+   before restoring the archive; never overwrite newer evidence blindly.
+4. Generate and privately review a fresh candidate, then rerun the attended
+   identify procedure with the service still stopped. Inspect any new refusal
+   or failure before another retry.
+
+This path applies only to evidence under `<state>/tools/hue-identify/`. Never
+move, clear or edit the row's configured recovery directory, row state or
+`lights/<id>/binding.json` as part of this procedure. A `row-recovery-pending`
+refusal requires the row's normal recovery process.
 
 Stay with the lights and privately map the emitted ordinals to physical
 positions. Pass A follows candidate element order: all other member lights go
