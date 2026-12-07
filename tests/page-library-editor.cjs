@@ -63,7 +63,7 @@ const clock = epoch => String(epoch);
 const GROUP={season:1,mood:1,nature:1,colour:1,mine:1}, REASON={user:1,timer:1,foreign:1,shutdown:1};
 let status = fixture.base, libraryBusy=false, libraryUncertain=false, libraryNotice="";
 let libraryRevision=-1, editorRevision=-1, favouriteRevision=-1, editorId="new";
-let seq=0, op=0, page="0123456789abcdef", settled=0, seenAt=0, seenWall=0, anchor=0, seenClock=0, fault="", missed=0, again=0;
+let seq=0, op=0, page="0123456789abcdef", settled=0, seenAt=0, seenWall=0, anchor=0, seenClock=0, fault="", missed=0, again=0, v3=false;
 const dirty=new Map(), LIMIT_MS=1000, clientId=()=>page, isLive=()=>true, poll=()=>{};
 const render = () => T.renderLibrary();
 let T;

@@ -108,6 +108,10 @@ including an absent flag, retains the frozen v2 process and import graph. The v3
 rollout/reader and commissioning gates in [contract v3](docs/contract-v3.md) still
 apply; this switch is not deployment approval.
 
+When `/api/status` reports contract v3, the built-in page shows a short notice
+directing users to the home dashboard and stops polling. It offers no controls
+in v3; contract v2 keeps the existing page and strict status validation.
+
 Set `FARBSPIEL_V3_CONFIG_FILE` to an absolute private JSON file and
 `STATE_DIRECTORY` to one existing service-owned directory with mode `0700`
 (systemd `StateDirectory=`). It must differ from `FARBSPIEL_STATE_DIRECTORY`.
@@ -694,6 +698,8 @@ The optional 3D module imports `three`; packaging must resolve it into one
 self-contained module and run `service/farbspiel-bundle-check.py` against
 `bundle.js` and esbuild's `meta.json` before supplying the store path. This
 repository bootstrap does not download dependencies or produce that bundle.
+The same checker extracts the page's single inline script with
+`--page service/farbspiel-page.html`; the local gate pipes it to `node --check`.
 
 ## Contract and deployment
 

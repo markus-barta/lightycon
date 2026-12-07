@@ -285,6 +285,20 @@ class CatalogueTests(unittest.TestCase):
 
 
 class BundleTests(unittest.TestCase):
+    def test_page_script_extraction_and_command(self):
+        page = (ROOT / "service/farbspiel-page.html").read_bytes()
+        script = bundle_check.page_script(page)
+        self.assertIn(b"function stopForV3()", script)
+        result = subprocess.run([sys.executable, str(ROOT / "service/farbspiel-bundle-check.py"),
+                                 "--page", str(ROOT / "service/farbspiel-page.html")],
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, script)
+        for invalid in (b"<title>none</title>", b"<script></script><script></script>",
+                        b'<script src="/scene.js"></script>'):
+            with self.subTest(page=invalid), self.assertRaises(ValueError):
+                bundle_check.page_script(invalid)
+
     def check(self, body=SCENE, **output):
         metadata = {"outputs": {"scene.js": dict(bytes=len(body), imports=[], exports=["createLampScene"])}}
         metadata["outputs"]["scene.js"].update(output)
@@ -2500,6 +2514,72 @@ assert.equal(colourAt(p,.125,{...p,direction:"reverse"}).hue,120);
         result=subprocess.run(["node"],input=checks,text=True,capture_output=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
 
+    def test_page_v3_notice_stops_controls_polling_and_posts(self):
+        # V3 fields other than the version are deliberately opaque to this page.
+        replies = (
+            '{"contract_version":3}',
+            '{"contract_version":3,"lights":[{"name":"<img src=x onerror=alert(1)>"}],'
+            '"programs":[{"tempo":1.5,"bri":"untrusted"}],"server_time":null}',
+        )
+        for raw in replies:
+            with self.subTest(raw=raw):
+                self.run_page_contract(raw, notice=True)
+
+    def test_page_v2_requests_and_playback_rendering(self):
+        fixture = self.page_v2_fixture()
+        result = subprocess.run(["node", str(ROOT / "tests/page-contract.cjs"),
+                                 str(ROOT / "service/farbspiel-page.html")],
+                                input=json.dumps(fixture), text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_page_v2_to_v3_transition_stops_existing_preview(self):
+        fixture = dict(raw=json.dumps(self.c.status()), transition='{"contract_version":3}')
+        result = subprocess.run(["node", str(ROOT / "tests/page-contract.cjs"),
+                                 str(ROOT / "service/farbspiel-page.html")],
+                                input=json.dumps(fixture), text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def page_v2_fixture(self):
+        fixture = dict(raw=json.dumps(self.c.status()), steps=[])
+        for path, body in (("/api/settings", dict(brightness=55)), ("/api/start", {}),
+                           ("/api/stop", dict(look="off"))):
+            if path == "/api/settings":
+                self.c.configure(dict(contract_version=2, **body))
+            elif path == "/api/start":
+                self.c.start(value=dict(contract_version=2))
+            else:
+                self.c.stop(dict(contract_version=2, **body))
+            self.c.tick()
+            status = self.c.status()
+            label = (next(p["names"]["de"] for p in status["programs"] if p["id"] == status["settings"]["program"])
+                     + " läuft") if status["running"] else "Keine Wiedergabe"
+            fixture["steps"].append(dict(path=path, body=body, raw=json.dumps(status), label=label))
+        return fixture
+
+    def test_page_unexpected_status_keeps_existing_failure_and_retry(self):
+        replies = ("null", "[]", "true", "3", '"3"', '{',
+                   '[{"contract_version":3}]', '{"status":{"contract_version":3}}',
+                   '{}', '{"contract_version":"3"}', '{"contract_version":4}',
+                   '{"contract_version":2}')
+        for raw in replies:
+            with self.subTest(raw=raw):
+                self.run_page_contract(raw, notice=False)
+        self.run_page_contract('{"contract_version":3}', notice=False, ok=False)
+        self.run_page_contract(json.dumps(dict(contract_version=3, extra="x" * 131072)), notice=False)
+        raw = json.dumps(self.c.status())
+        # The new version check must not bypass v2 shape or lexical validation.
+        for invalid in (raw.replace('"contract_version": 2', '"contract_version": 2.0'),
+                        raw.replace('"contract_version": 2', '"contract_version": 2, "contract_version": 2'),
+                        json.dumps(dict(self.c.status(), extra=True))):
+            self.run_page_contract(invalid, notice=False)
+
+    def run_page_contract(self, raw, *, notice, ok=True):
+        result = subprocess.run(["node", str(ROOT / "tests/page-contract.cjs"),
+                                 str(ROOT / "service/farbspiel-page.html")],
+                                input=json.dumps(dict(raw=raw, notice=notice, ok=ok)),
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_page_library_client_create_conflict_uncertainty_and_single_inflight(self):
         source = (ROOT / "service/farbspiel-page.html").read_text()
         decoder = source[source.index("        function validStatus("):source.index("        async function call(")]
@@ -2508,7 +2588,7 @@ assert.equal(colourAt(p,.125,{...p,direction:"reverse"}).hue,120);
         checks = r'''
 const assert = require("node:assert/strict");
 const GROUP={season:1,mood:1,nature:1,colour:1,mine:1}, REASON={user:1,timer:1,foreign:1,shutdown:1};
-let seq=0,op=0,page="0123456789abcdef",settled=0,seenAt=0,seenWall=0,anchor=0,seenClock=0,fault="",missed=0,again=0;
+let seq=0,op=0,page="0123456789abcdef",settled=0,seenAt=0,seenWall=0,anchor=0,seenClock=0,fault="",missed=0,again=0,v3=false;
 let libraryBusy=false,libraryUncertain=false,libraryNotice="",editorRevision=0,favouriteRevision=0,editorId="rainbow";
 const dirty=new Map(),LIMIT_MS=1000,clientId=()=>page,render=()=>{},poll=()=>{},isLive=()=>true;
 ''' + decoder + client + writer + "\nlet status=" + json.dumps(self.c.status()) + r''';

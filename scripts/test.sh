@@ -16,16 +16,6 @@ for suite in "${suites[@]}"; do
   python3 -m unittest discover -s tests -p "$(basename -- "$suite")"
 done
 
-python3 - <<'PY' | node --check
-from pathlib import Path
-import re
-import sys
-
-page = Path("service/farbspiel-page.html").read_bytes()
-scripts = re.findall(rb"<script\b[^>]*>(.*?)</script\b[^>]*>", page, re.S | re.I)
-if len(scripts) != 1 or re.search(rb"<script\b[^>]*\bsrc\s*=", page, re.I):
-    raise SystemExit("expected exactly one inline script")
-sys.stdout.buffer.write(scripts[0])
-PY
+python3 service/farbspiel-bundle-check.py --page service/farbspiel-page.html | node --check
 node --input-type=module --check < service/farbspiel-scene.js
 echo 'JavaScript syntax checks passed.'
