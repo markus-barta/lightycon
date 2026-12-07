@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from service import api_v3, layout_overlay
 from service.adapters.base import ColourFrame, DispatchContext, PlaySettings, Sample
 from test_adapter_pendant import Fixture, Receipt
 import test_v3_runtime_convergence as convergence
@@ -154,8 +155,40 @@ class NoProfilePendant(unittest.TestCase):
         client.message(adapter._binding.topics[lamp], dict(state=state, brightness=94,
             color_mode="color_temp", color_temp=370))
 
+    def test_paint_settings_recheck_ignores_cancel_error(self):
+        for profile in (False, True):
+            for handoff in (False, True):
+                with self.subTest(profile=profile, handoff=handoff):
+                    runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=profile)
+                    try:
+                        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                        self.clock.advance(1)
+                        runtime.paint("pendant")
+                        self.assertTrue(runtime.api.playbacks["pendant"]["running"])
+                        before = len(mqtt.clients[-1].calls)
+                        generation = runtime.api.generations["pendant"]
+                        settings = runtime.api.playbacks["pendant"]["settings"]
+                        settings["brightness"] = 60 if settings["brightness"] != 60 else 61
+                        cancelled = adapter.cancel
+
+                        def cancel_error(**kwargs):
+                            return replace(cancelled(**kwargs), error="internal")
+
+                        self.clock.advance(1)
+                        with patch.object(adapter, "frame_handoff", adapter.frame_handoff if handoff else None), \
+                                patch.object(adapter, "cancel", side_effect=cancel_error) as cancel:
+                            runtime.paint("pendant")
+                        cancel.assert_called_once()
+                        self.assertEqual(runtime.api.generations["pendant"], generation + 1)
+                        self.assertEqual(runtime.engine["pendant"]["generation"], generation + 1)
+                        self.assertEqual(runtime.engine["pendant"]["settings"], settings)
+                        self.assertTrue(runtime.api.playbacks["pendant"]["running"])
+                        self.assertGreater(len(mqtt.clients[-1].calls), before)
+                    finally:
+                        runtime.close()
+
     def test_off_report_between_replan_cancel_and_replacement_frame(self):
-        for change in ("settings", "layout", "house"):
+        for change in ("settings", "layout", "layout-post", "house"):
             for lamp in (0, 1):
                 with self.subTest(change=change, lamp=lamp):
                     runtime, adapter, client = self.playing()
@@ -183,6 +216,9 @@ class NoProfilePendant(unittest.TestCase):
                             self.report(adapter, client, "OFF", lamp)
                         return result
 
+                    if change == "layout-post":
+                        self.assertIsNone(adapter.refresh("layout", context=DispatchContext(
+                            self.clock().mono + 3, lambda: True)).error)
                     layout = adapter.read_layout(at=self.clock())
                     changed_layout = replace(layout, revision="f" * 64)
                     with patch.object(adapter, "cancel", cancel_then_report):
@@ -193,6 +229,26 @@ class NoProfilePendant(unittest.TestCase):
                             settings["brightness"] = 60 if settings["brightness"] != 60 else 61
                         elif change == "house":
                             self.assertTrue(runtime.api.house.replan("pendant"))
+                        elif change == "layout-post":
+                            self.assertFalse(runtime.api.house._owned("pendant"))
+                            value = dict(light="pendant", base_revision=layout.revision, reset=True)
+                            self.assertEqual(self.post(runtime, "/api/lights/layout", **value),
+                                             (400, dict(error="unsupported")))
+                            # Public placement edits are Hue-only. Supply an
+                            # accepted layout-stage fake to cover this route's
+                            # continuation without changing that contract guard.
+                            def stage(body, *, config, library_revision, device, overlay=None):
+                                self.assertEqual(body["light"], "pendant")
+                                self.assertTrue(body["reset"])
+                                self.assertEqual(body["base_revision"], layout.revision)
+                                self.assertEqual(device.revision, layout.revision)
+                                self.assertIsNone(overlay)
+                                return layout_overlay.OverlayEdit(library_revision, layout.revision,
+                                    "pendant", None, layout)
+
+                            with patch.object(api_v3, "stage_layout_write", side_effect=stage), \
+                                    patch.object(layout_overlay, "stage_layout_write", side_effect=stage):
+                                self.assertEqual(self.post(runtime, "/api/lights/layout", **value)[0], 200)
                         with patch.object(adapter, "read_layout", return_value=(
                                 changed_layout if change == "layout" else layout)):
                             runtime.paint("pendant")
@@ -280,6 +336,18 @@ class NoProfilePendant(unittest.TestCase):
                 f.observation("up", on=False)
                 self.assertEqual(f.foreign, 0)
                 self.assertFalse(f.adapter._owned)
+
+    def test_profile_clears_ownership_even_when_keep_ownership_is_requested(self):
+        for method in ("cancel", "clear_frame"):
+            with self.subTest(method=method):
+                f = Fixture(self, recovery_profile=True).ready()
+                self.assertIsNone(f.call("apply_step", PlaySettings(), 0).error)
+                self.assertTrue(f.adapter._owned)
+                self.assertIsNone(getattr(f.adapter, method)(keep_ownership=True).error)
+                self.assertFalse(f.adapter._owned)
+                self.assertIsNone(f.adapter.pendant_snapshot()["sent"])
+                if method == "cancel":
+                    self.assertIsNone(f.adapter._owned_brightness)
 
     def test_probe_e_queued_off_survives_settings_generation_bump(self):
         runtime, adapter, client = self.playing()

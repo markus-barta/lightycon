@@ -1845,7 +1845,8 @@ class Runtime:
                         if api.house._owned(lid):
                             api.house.replan(lid)
                         else:
-                            api._invalidate_frame(lid, cancel=True, continuing=True)
+                            # A cancel refusal must not skip the replacement generation.
+                            api._invalidate_frame(lid, cancel=True, continuing=True, check=False)
                             api.generations[lid] += 1
                             api._queue_scene(lid, self.clock())
                 api.collect_house_intents(light=lid)

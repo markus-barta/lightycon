@@ -1098,13 +1098,15 @@ class APIv3:
                 result.update(outcome="refused", reason=failures[result["light"]])
         return self.house._reply(results).status, dict(contract_version=3, status=self.house.status(), results=results)
 
-    def _invalidate_frame(self, light, *, cancel=False, continuing=False):
+    def _invalidate_frame(self, light, *, cancel=False, continuing=False, check=True):
         adapter = self.registry.get(light).adapter
         handoff = getattr(adapter, "frame_handoff", None)
         if continuing and callable(handoff):
-            self.local_result(handoff(cancel=cancel))
+            result = handoff(cancel=cancel)
         else:
-            self.local_result(adapter.cancel() if cancel else adapter.clear_frame())
+            result = adapter.cancel() if cancel else adapter.clear_frame()
+        if check:
+            self.local_result(result)
 
     def _queue_scene(self, light, at, *, owner_intent=False):
         p = self.playbacks[light]
