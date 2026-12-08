@@ -1038,6 +1038,19 @@ After 15 seconds the look is dropped with one `hue-release-timeout` diagnostic;
 Start stays refused until inactive. Own-residual activity after release/restart
 is private known activity, not external syncing, and never auto-resumes.
 
+A quarantined Hue claim or stream clears by read-only proof after every affected
+dispatch is settled and has waited `max(15 seconds, RELAXATION_WINDOW)` plus the
+relaxation backoff window (normally 20 seconds total). Recovery reads the complete
+area and member collections in that pass, with an unchanged guard epoch, and
+requires a verified `/auth/v1` application identity: the area must be inactive
+or active under a different application, with no local DTLS session open or
+provisioning. Missing identity, failed reads, changed binding, bad recovery or
+active writes prevent clearance. Mixed light work still needs its own ordering
+proof or existing relaxation. Clearance logs a value-free `cleared by proof`
+diagnostic and persists the journal; it sends no Stop or other write and leaves
+playback stopped. A mixed clearance using light relaxation retains that label
+and its late-write monitoring.
+
 On pairing day, keep `reviewed_nonstealing=False`. Only after recording physical
 evidence that Start on an active area preserves its owner, close_notify and
 lost-session timeout lead to inactive (with measured durations), and the lights'
