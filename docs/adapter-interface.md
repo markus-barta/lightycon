@@ -1090,6 +1090,29 @@ This section is binding for every adapter and for the controller code that dispa
 | Home Assistant | Every bound entity's availability and relevant state attributes, plus any required verified Hue guard. Integration-specific evidence must distinguish device observations from optimistic, restored or cached state. |
 | LaMetric Sky via HA | The same as Home Assistant, across its reviewed binding. No direct Sky reads, stream operations or key requirements as a recovery shortcut. |
 
+Hue claim/stream quarantine has a separate read-only proof: every quarantined
+dispatch must be settled before a fresh observation starts, after
+`settled_at + max(15 s release timeout, RELAXATION_WINDOW) + relaxation_backoff_window`
+and the existing backoff-origin gate. The same reconcile pass must observe the
+complete `entertainment_configuration` and affected light collections at one unchanged guard
+epoch (a complete authoritative collection can substitute for healthy events),
+with a verified `/auth/v1` application identity. The selected area is inactive
+with no streamer, or active with a valid `auth_v1` streamer of a different
+application; an own application, missing identity, failed read, open/provisioning
+local DTLS session, obsolete binding, bad recovery or active write prevents
+clearance. Light kinds in a mixed epoch independently require their existing
+ordering proof or relaxation; only the whole eligible epoch clears atomically.
+Claim/stream clearance records `cleared by proof` without values and re-persists
+the recovery journal. A mixed epoch using light relaxation retains its relaxation
+diagnostic and monitors. Reconciliation sends no remote write, flushes no deferred
+look and never resumes playback. Restart custody proves the previous process
+has exited and starts a fresh monotonic window; it does not prove device state.
+
+After a restart with a rotated application key, an area still active under the
+old application reads as foreign and can clear quarantine through this proof.
+This accepted behaviour is safe: reconciliation sends no write, Start remains
+refused with `syncing`, and playback never resumes automatically.
+
 - **HA echoes.** HA may update state optimistically right after a command. A newer event or REST read alone is therefore not proof of a device observation, and the absence of `assumed_state` does not prove provenance.
   - Identify self-echoes through verified integration/context semantics and pending-command correlation. Equality or timestamps alone are insufficient.
   - A self-echo never triggers foreign cancellation, and its arrival alone does not reconcile physical state.
