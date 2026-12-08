@@ -1123,6 +1123,46 @@ bridge-only row with **no `options.binding`**. Keep **TV sync off** and the area
 Prepare the same plain static look, then use the private candidate from
 `hue-binding-readout.py`:
 
+For an operator-paced review, run one whole lamp at a time. Start with `K=1`:
+
+```sh
+python3 scripts/hue-stream-commissioning-check.py \
+  --config /absolute/private/config.json --light hue-area \
+  --state-directory /absolute/private/state --phase identify-item --item 1 \
+  --candidate /absolute/private/review/binding-candidates.json --hold 120
+```
+
+Only candidate element `K` comes on at neutral 10%; all other members are off.
+The attending agent asks “which is lit?” and the person answers privately.
+End the hold with SIGINT (Ctrl-C) or SIGTERM, or let it expire; both signals
+are normal hold ends. Wait for a passed result and confirmed restoration,
+record the answer, then request the next item by repeating the exact command
+with `--item 2`, through `--item E` (the number of candidate elements). Do not
+run these commands as an unattended loop. Each run reports only that element's
+ordinal, restores the original static look, and releases its stopped-runtime lock.
+
+Then show the strip's first channel once and ask which end is lit:
+
+```sh
+python3 scripts/hue-stream-commissioning-check.py \
+  --config /absolute/private/config.json --light hue-area \
+  --state-directory /absolute/private/state --phase identify-strip \
+  --candidate /absolute/private/review/binding-candidates.json --hold 120
+```
+
+This uses Pass B below with only the first entry of candidate `strip_order`
+at neutral 10% and all other channels black. Its identification step is
+`first-channel shown`, without a channel ID or ordinal. It closes the stream,
+waits for inactivity, then restores as found. Both interactive phases use the
+same custody, live candidate verification, guarded commands and tool recovery
+as `identify`. `--item` accepts an integer from 1 through `E`; `--hold` defaults
+to 120 seconds and accepts 1 through 600 seconds. With a systemd oneshot,
+`--hold` bounds each display run even without an interactive terminal; allow
+additional time for guarded setup, stream release and restoration in the unit's
+timeout. A successful signal-ended hold exits 0; a restore failure still fails.
+
+The existing auto-advance review remains available:
+
 ```sh
 python3 scripts/hue-stream-commissioning-check.py \
   --config /absolute/private/config.json --light hue-area \
@@ -1192,6 +1232,12 @@ Stay with the lights and privately map the emitted ordinals to physical
 positions. Pass A follows candidate element order: all other member lights go
 off before the selected whole light comes on in neutral colour at 10%.
 Each item stays lit for `--seconds` (default 4, greater than 0 and at most 10).
+Native member-state comparisons require exact on/off, brightness within one
+percentage point, xy within Euclidean distance 0.01, and colour temperature
+within two mirek. Identify compares neutral readback against its requested xy;
+restoration compares against the original snapshot, allowing bridge quantisation
+and small gamut corrections. A readback mismatch records `readback mismatch`
+before failure; command rejection records `command rejected`.
 Fresh guards precede each command, and inactivity is checked throughout each
 hold and before the next item. Pass B uses one local streaming session and the
 existing claim/DTLS codec: each channel in candidate `strip_order` is neutral
@@ -1212,11 +1258,12 @@ commissioning phases still need their own evidence.
 
 Each invocation emits one value-free JSON line with `steps`, `timings`,
 `evidence` and `verdict`; exit codes are 0 passed, 1 failed, 2 refused, or
-128 plus the signal on interruption after cleanup. Keep both phase results and
+128 plus the signal on interruption after cleanup (except the normal SIGINT/
+SIGTERM hold ends in the interactive phases described above). Keep both phase results and
 record the physical bridge/firmware version and observed member-light behavior
 in private commissioning evidence. Use separate attended invocations for the
 TV-sync transition. `--phase all` refuses before I/O with
-`phase-all-needs-operator-transition`. An interrupt records `interrupted`;
+`phase-all-needs-operator-transition`. Other interruptions record `interrupted`;
 failed restoration remains visible in the restore step while preserving the
 128-plus-signal exit code. A cleanup failure adds `cleanup-failed` without
 replacing the original failure word.
