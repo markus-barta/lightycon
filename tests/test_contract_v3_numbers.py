@@ -288,6 +288,7 @@ class RuntimeNumberConformance(unittest.TestCase):
         yield "/api/house/status", self.request("GET", "/api/house/status"), HOUSE
         status = json.loads(status_body)
         for entry in status["lights"]:
+            self.assertIs(type(entry["capabilities"]["brightness"]), bool)
             for surface, schema in (("layout", LAYOUT), ("effects", EFFECTS), ("frame", FRAME)):
                 path = f'/api/lights/{entry["id"]}/{surface}'
                 if surface == "frame" and entry["kind"] == "pendant":

@@ -97,7 +97,7 @@ class FakeControlsTests(unittest.TestCase):
             code, _ = (self.post("/api/start", light="sky") if restore == "start"
                        else self.post("/api/stop", light="sky", look="default"))
             self.assertEqual(code, 200)
-            self.assertEqual(adapter._sky_display, display)
+            self.assertEqual(adapter._sky_display, display)  # A12 never changes the A8 display baseline.
             self.assertIsNone(adapter._sky_restore)
             adapter._sky_display.pop("brightness_limit", None)  # range minimum fallback
 

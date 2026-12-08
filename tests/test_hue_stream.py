@@ -571,6 +571,23 @@ class ReleasePolicy(unittest.TestCase):
         self.assertEqual(self.model.actions, ["start"])
         self.assertEqual(self.stream._looks, {})
 
+    def test_delayed_light_on_retains_exact_a12_percent(self):
+        for percent in (30, 1):
+            with self.subTest(percent=percent):
+                adapter, model, bridge, stream, codec = make_stream_seam(self)
+                context = lambda: DispatchContext(model.clock().mono + 3, lambda: True)
+                self.assertIsNone(adapter.apply_colours(frame_for(adapter), start=True, context=context()).error)
+                self.assertIsNone(adapter.set_power(False, stop=True, context=context()).error)
+                self.assertIsNone(adapter.set_power(True, stop=True, colour=dict(ct=370),
+                    brightness=round(percent * 254 / 100), brightness_percent=percent, context=context()).error)
+                self.assertEqual(model.commands, [])
+                self.assertEqual(stream._looks[adapter.binding.area][1]["brightness_percent"], percent)
+                model.idle()
+                call(adapter, "refresh", "health")
+                self.assertEqual(len(model.commands), len(adapter.binding.elements))
+                self.assertTrue(all(c.fields["dimming"]["brightness"] == percent for c in model.commands))
+                self.assertEqual(stream._looks, {})
+
     def test_overlapping_release_keeps_look_under_requesting_area_until_inactive(self):
         self.assertIsNone(self.start().error)
         self.assertIsNone(self.stop().error)

@@ -90,7 +90,11 @@ class CaptureRing(list):
 
 
 class FixtureAdapter(MemoryAdapter):
-    """Explicit QA observations, with independently composable fault kinds."""
+    """Explicit QA observations, with independently composable fault kinds.
+
+    Shared A12 status projection always emits brightness, false for listed-only,
+    unsupported or unpaired rows; true requires connection.active non-null.
+    """
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.faults = set()
@@ -440,7 +444,7 @@ class Runtime:
                         prefs = self.api._playback(lid, self.clock())
                         self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
                             look == "default", colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
-                            if look == "default" else None, stop=True, context=context))
+                            if look == "default" else None, stop=True, **self.api.look_brightness(lid), context=context))
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
 
@@ -464,6 +468,7 @@ class Runtime:
                 try:
                     lid = adapter.config.light
                     self.api.collect_house_intents(light=lid)
+                    self.api.update_effect_brightness(lid)
                     if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"
                             and self.api.playbacks[lid]["running"] and adapter._sky_restore is not None):
                         try:

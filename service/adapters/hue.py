@@ -3407,7 +3407,7 @@ class HueAdapter(Adapter):
             self.bridge._wait(due - self.clock().mono)
 
     @_mutation()
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, context=None):
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, brightness_percent=None, context=None):
         self._listed()
         if type(on) is not bool or type(stop) is not bool:
             raise AdapterError("bad-request")
@@ -3438,7 +3438,10 @@ class HueAdapter(Adapter):
                 raise AdapterError("unsupported")
             body = dict(on=dict(on=on), dynamics=dict(duration=round(transition * 1000)))
             if on:
-                body["dimming"] = dict(brightness=_rounded(brightness / 254 * 100))
+                if brightness_percent is not None and not _integer(brightness_percent, 1, 100):
+                    raise AdapterError("bad-request")
+                body["dimming"] = dict(brightness=_rounded(brightness / 254 * 100) if brightness_percent is None
+                                       else brightness_percent)
             commands = []
             for element in sorted(self.binding.elements, key=lambda e: e.id):
                 command = deepcopy(body)
@@ -3458,7 +3461,7 @@ class HueAdapter(Adapter):
             self._expected_writes = len(commands) + int(self.bridge._leases.get(self.binding.area) is self)
             stream = self.bridge._stream
             if getattr(stream, "defer_look", None) is not None and stream.defer_look(self,
-                    dict(on=on, colour=colour, brightness=brightness)):
+                    dict(on=on, colour=colour, brightness=brightness, brightness_percent=brightness_percent)):
                 return self._result(cancelled=True)  # accepted local pending intent, no wire receipt
             self._dispatch_lights(commands, deadline, _LookToken(self._look_epoch))
 

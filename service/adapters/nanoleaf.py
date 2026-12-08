@@ -2243,16 +2243,31 @@ class NanoleafAdapter(Adapter):
                               operation=operation, power_state=(True, settings.brightness), validate=validate)
 
     @_control
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, deadline, operation):
+    def update_brightness(self, settings: PlaySettings, *, deadline, operation):
+        self._allow()
+        _settings(settings)
+        if not self.capabilities().brightness or not self._frame or not self._frame["sent"]["effect"]:
+            raise AdapterError("unsupported")
+        ref = EffectRef(**self._frame["sent"]["effect"])
+        result = self._publish((), settings, ref)
+        commands = (("/state", dict(brightness=dict(value=settings.brightness)), False),)
+        return self._dispatch(commands, result, deadline=deadline, current=self._fence(operation['context']),
+                              operation=operation, power_state=(True, settings.brightness))
+
+    @_control
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, brightness_percent=None, deadline, operation):
         self._allow()
         if (type(on) is not bool or type(stop) is not bool or not _integer(brightness, 1, 254)
                 or not _number(transition, 0, 3600) or colour is not None and not _colour(colour)):
+            raise AdapterError("bad-request")
+        if brightness_percent is not None and not _integer(brightness_percent, 1, 100):
             raise AdapterError("bad-request")
         if on and colour is not None:
             self._require_uniform()
         body = dict(on=dict(value=on))
         if on:
-            body["brightness"] = dict(value=max(1, round(brightness / 254 * 100)), duration=round(transition))
+            body["brightness"] = dict(value=max(1, round(brightness / 254 * 100)) if brightness_percent is None
+                                      else brightness_percent, duration=round(transition))
         # The closed Nanoleaf state surface is power/brightness only. The shared
         # colour argument is validated, but only verified bulk frames set colour.
         state = ((True, body["brightness"]["value"]) if on

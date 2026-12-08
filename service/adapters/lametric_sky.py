@@ -2351,7 +2351,7 @@ class LaMetricSkyAdapter(Adapter):
     @_mutation()
     @_control_errors
     @_stop_control
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, context=None):
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, brightness_percent=None, context=None):
         """Approximate off/default under one receipt; SKY has no documented fade."""
         self._allow()
         if (type(on) is not bool or type(stop) is not bool or not _integer(brightness, 1, 254)
@@ -2360,6 +2360,8 @@ class LaMetricSkyAdapter(Adapter):
             raise AdapterError("bad-request")
         if self._display is None:
             raise AdapterError("unsupported")
+        if brightness_percent is not None and not _integer(brightness_percent, 1, 100):
+            raise AdapterError("bad-request")
         generation = self._generation
         if not self._operation.acquire(timeout=self._remaining(), priority=True):
             raise AdapterError("deadline-exceeded")
@@ -2384,7 +2386,7 @@ class LaMetricSkyAdapter(Adapter):
                 self._start_stream(generation, self._receipt().deadline)
                 stream = self._stream
                 data = rgb888(dict(colour) if colour else {"ct": 370},
-                              brightness / 254 * 100) * (stream["width"] * stream["height"])
+                              brightness / 254 * 100 if brightness_percent is None else brightness_percent) * (stream["width"] * stream["height"])
                 if not self._current(generation) or not self._budget.datagram():
                     raise AdapterError("deadline-exceeded")
                 session, port = self._session

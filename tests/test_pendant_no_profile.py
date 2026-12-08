@@ -281,7 +281,7 @@ class NoProfilePendant(unittest.TestCase):
                 self.assertFalse(adapter._foreign_frame_pending)
                 self.assertFalse(runtime.api.status()["running"])
 
-    def off_report_before_frame_admission(self, *, replacement):
+    def off_report_before_frame_admission(self, *, replacement, brightness=False):
         for lamp in (0, 1):
             with self.subTest(lamp=lamp):
                 runtime, adapter, client = self.playing()
@@ -289,7 +289,11 @@ class NoProfilePendant(unittest.TestCase):
                 self.clock.advance(max(0, runtime.next_frame["pendant"] - self.clock().mono))
                 if replacement:
                     settings = runtime.api.playbacks["pendant"]["settings"]
-                    settings["brightness"] = 60 if settings["brightness"] != 60 else 61
+                    settings["offset"] = 60 if settings["offset"] != 60 else 61
+                if brightness:
+                    generation = runtime.api.generations["pendant"]
+                    self.assertEqual(self.post(runtime, "/api/settings", brightness=60)[0], 200)
+                    self.assertEqual(runtime.api.generations["pendant"], generation)
                 before, generation = len(client.calls), adapter.snapshot().generation
                 lamps = ["ON", "ON"]
                 run, drain = adapter._run, runtime.process_events
@@ -346,6 +350,9 @@ class NoProfilePendant(unittest.TestCase):
     def test_off_report_before_ordinary_frame_admission(self):
         self.off_report_before_frame_admission(replacement=False)
 
+    def test_off_report_before_live_brightness_frame_admission(self):
+        self.off_report_before_frame_admission(replacement=False, brightness=True)
+
     def test_pending_off_detection_fences_frames_before_notification_returns(self):
         for method in ("apply_step", "apply_colours"):
             for cancel in (False, True):
@@ -388,7 +395,9 @@ class NoProfilePendant(unittest.TestCase):
                         before = len(mqtt.clients[-1].calls)
                         generation = runtime.api.generations["pendant"]
                         settings = runtime.api.playbacks["pendant"]["settings"]
-                        settings["brightness"] = 60 if settings["brightness"] != 60 else 61
+                        # A12 brightness stays in the same generation. Offset
+                        # retains this cancellation-error replan regression.
+                        settings["offset"] = 60 if settings["offset"] != 60 else 61
                         cancelled = adapter.cancel
 
                         def cancel_error(**kwargs):
@@ -444,9 +453,9 @@ class NoProfilePendant(unittest.TestCase):
                     with patch.object(adapter, "cancel", cancel_then_report):
                         if change == "settings":
                             # Exercise paint's revalidation of changed settings;
-                            # HTTP settings normally queues a new generation itself.
+                            # Non-brightness HTTP settings normally queue a new generation.
                             settings = runtime.api.playbacks["pendant"]["settings"]
-                            settings["brightness"] = 60 if settings["brightness"] != 60 else 61
+                            settings["offset"] = 60 if settings["offset"] != 60 else 61
                         elif change == "house":
                             self.assertTrue(runtime.api.house.replan("pendant"))
                         elif change == "layout-post":

@@ -1949,7 +1949,8 @@ class HomeAssistantAdapter:
             and bool({"hs_color", "rgb_color"}.intersection(fields)) for m in modes)
         effects = on_off and "effect" in fields and all(_entity_support(a)[1] & 4
             and "effect_list" in a for a in attrs)
-        self._support = Support(bool(on_off), bool(colour), bool(effects), False)
+        brightness = on_off and "brightness_pct" in fields and all(m - {"onoff"} for m in modes)
+        self._support = Support(bool(on_off), bool(colour), bool(effects), False, bool(brightness))
 
     def _guard_read(self, deadline, current):
         if self.config.adapter != "hue":
@@ -2425,7 +2426,20 @@ class HomeAssistantAdapter:
         return self._complete(candidate, current)
 
     @_mutation()
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False):
+    def update_brightness(self, settings: PlaySettings):
+        self._preflight_guard()
+        self._allow()
+        _settings(settings)
+        if not self.capabilities().brightness or not self._frame or not self._frame["sent"]["effect"]:
+            raise AdapterError("unsupported")
+        effect = EffectRef(**self._frame["sent"]["effect"])
+        candidate = self._publish((), settings, effect)
+        entities = self.client.binding.entities
+        current = self._dispatch(self._group(entities, [self._fields(e, brightness=settings.brightness) for e in entities]))
+        return self._complete(candidate, current)
+
+    @_mutation()
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, brightness_percent=None):
         if self.config.listed_only:
             raise AdapterError("listed-only")
         if (type(on) is not bool or type(stop) is not bool or not _integer(brightness, 1, 254) or not _number(transition, 0, 3600)):
@@ -2437,6 +2451,8 @@ class HomeAssistantAdapter:
                 colour = dict(hue=round(round(colour["hue"], 1) % 360, 1), sat=colour["sat"])
             elif not _valid_colour(colour):
                 raise AdapterError("bad-request")
+        if brightness_percent is not None and not _integer(brightness_percent, 1, 100):
+            raise AdapterError("bad-request")
         self._cancel_local()  # Valid Stop/explicit looks cancel before guards or permits
         self._preflight_guard()
         self._allow()
@@ -2444,7 +2460,8 @@ class HomeAssistantAdapter:
             raise AdapterError("unsupported")
         entities = self.client.binding.entities
         if on:
-            fields = [self._fields(e, colour=colour, brightness=brightness/254*100, transition=transition) for e in entities]
+            fields = [self._fields(e, colour=colour, brightness=brightness/254*100 if brightness_percent is None
+                                  else brightness_percent, transition=transition) for e in entities]
         else:
             fields = []
             for entity in entities:

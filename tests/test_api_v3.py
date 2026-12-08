@@ -102,6 +102,9 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(status[key], value)
         for light in status["lights"]:
             lid = light["id"]
+            self.assertEqual(set(light["capabilities"]), {"on_off", "colour", "effects", "spatial",
+                                                        "brightness", "pairing", "transport"})
+            self.assertIs(type(light["capabilities"]["brightness"]), bool)
             self.assertEqual(light["playback"]["settings"]["light"], lid)
             self.assertEqual(len(light["playback"]["favourites"]), 6)
             layout = self.get(f"/api/lights/{lid}/layout")[1]["layout"]

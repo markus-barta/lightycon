@@ -1743,7 +1743,7 @@ class BoundsTests(ErrorCase):
                      house_enabled=False, connection=dict(active="home-assistant", fallback=False,
                          reason="direct-unavailable", checked_at=wall, direct_paired=False, ha_bound=False,
                          ha_available=False, blocked="device-unreachable"),
-                     capabilities=dict(on_off=False, colour=False, effects=False, spatial=False,
+                     capabilities=dict(on_off=False, colour=False, effects=False, spatial=False, brightness=False,
                                        pairing="power-button", transport="hue-entertainment-v2"),
                      layout=summary, effects=dict(summary, count=512), playback=playback)
         pendant_playback = deepcopy(playback)

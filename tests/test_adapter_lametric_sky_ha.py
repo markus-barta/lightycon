@@ -521,7 +521,7 @@ class SkyHATests(ErrorAssertions, unittest.TestCase):
             self.assertEqual(ha.calls, [])
             self.assertEqual(adapter.events, before)
             self.assertEqual(adapter.capabilities().public(), dict(on_off=False, colour=False,
-                             effects=False, spatial=False, pairing="none", transport=None))
+                             effects=False, spatial=False, brightness=False, pairing="none", transport=None))
 
     def test_external_owner_and_unknown_guard_block_all_illumination(self):
         self.effects()
