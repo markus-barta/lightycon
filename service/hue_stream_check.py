@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import struct
 import sys
 import threading
@@ -22,6 +23,32 @@ from . import hue_binding_readout, v3_runtime as v3
 from .adapters import hue, hue_dtls, hue_stream
 from .adapters.base import AdapterError, ColourFrame, DispatchContext, PlaySettings, Sample
 from .ha_route_check import Parser, Refused, configuration_message, stopped_runtime, termination
+
+
+IDENTIFY_PHASES = ("identify", "identify-item", "identify-strip")
+
+
+def state_matches(actual, expected):
+    """Compare native controls, including partial identify expectations.
+
+    Hue quantises brightness and colour and may correct xy to a lamp's gamut.
+    Restore always uses the captured snapshot as its reference, never a later
+    readback that could let drift accumulate. Power remains exact even off.
+    """
+    if not isinstance(expected, dict):
+        return len(actual) == len(expected) and all(state_matches(a, e) for a, e in zip(actual, expected))
+    if type(actual.get("on")) is not bool or actual["on"] is not expected["on"]:
+        return False
+    for key, tolerance, low, high in (("brightness", 1.0, .0001, 100), ("ct", 2, 153, 500)):
+        if key in expected and (not hue._number(actual.get(key), low, high)
+                or abs(actual[key] - expected[key]) > tolerance):
+            return False
+    if "xy" in expected:
+        xy = actual.get("xy")
+        if (not isinstance(xy, dict) or any(not hue._number(xy.get(k), 0, 1) for k in ("x", "y"))
+                or math.hypot(*(xy[k] - expected["xy"][k] for k in ("x", "y"))) > .01):
+            return False
+    return True
 
 
 class _NoNotify:
@@ -217,6 +244,19 @@ class Check:
         self.clock, self.wait, self.stop = clock, wait, stop
         self.output = dict(light=None, steps=[], timings={}, evidence={}, verdict="refused")
         self.changed = False
+        self.hold_completed = False
+
+    @contextmanager
+    def diagnostic(self, step, outcome="failed"):
+        """Record fixed diagnostics before propagating even private exceptions."""
+        try:
+            yield
+        except Exception:
+            self.step(step, outcome)
+            raise
+
+    def hold_signal(self):
+        return getattr(self.stop, "signal", 0) in (signal.SIGINT, signal.SIGTERM)
 
     def step(self, step, outcome, started=None, **extra):
         self.output["steps"].append(dict(step=step, outcome=outcome,
@@ -391,14 +431,15 @@ class Check:
             raise Refused("area-active")
 
     def command(self, element, body, *, cleanup=False):
-        if not cleanup:
-            self.require_idle()
-        elif self.areas()["status"] != "inactive":
-            raise Refused("area-active")
-        self.result(self.adapter.refresh("health", context=self.context(cleanup=cleanup)), cleanup=cleanup)
-        result = restore_members(self.adapter, [(element, body)], context=self.context(cleanup=cleanup))
-        self.changed |= result.outcome != "not-sent"
-        self.result(result, cleanup=cleanup)
+        with self.diagnostic("command", "rejected"):
+            if not cleanup:
+                self.require_idle()
+            elif self.areas()["status"] != "inactive":
+                raise Refused("area-active")
+            self.result(self.adapter.refresh("health", context=self.context(cleanup=cleanup)), cleanup=cleanup)
+            result = restore_members(self.adapter, [(element, body)], context=self.context(cleanup=cleanup))
+            self.changed |= result.outcome != "not-sent"
+            self.result(result, cleanup=cleanup)
 
     def prepare_start(self, brightness):
         self.require_idle()
@@ -482,13 +523,13 @@ class Check:
                 raise Refused("area-active")
             self.result(self.adapter.refresh("health", context=self.context(cleanup=True)), cleanup=True)
             current = self.read_members()
-            if current == snapshot and not self.nonstatic:
+            if state_matches(current, snapshot) and not self.nonstatic:
                 self.step("restore", "skipped", started)
                 self.output["evidence"]["restore"] = "confirmed"
                 return
             for index, (element, state) in enumerate(zip(self.adapter.binding.elements, snapshot)):
                 actual = self.read_members()[index]
-                if actual == state and element.light not in self.nonstatic:
+                if state_matches(actual, state) and element.light not in self.nonstatic:
                     continue
                 # The normal Hue look lane permits dimming/colour only with on.
                 # Restore stored controls first, then return originally-off
@@ -505,7 +546,7 @@ class Check:
                     self.command(element, dict(on=dict(on=False), dynamics=dict(duration=2000)), cleanup=True)
                     self.wait(2)
             # Acknowledgement is insufficient. Verify the native active controls.
-            confirmed = self.read_members(require_static=True) == snapshot and self.areas()["status"] == "inactive"
+            confirmed = state_matches(self.read_members(require_static=True), snapshot) and self.areas()["status"] == "inactive"
             if not confirmed:
                 raise Refused("restore-failed")
         except Exception:
@@ -538,16 +579,15 @@ class Check:
                 finally:
                     polled = True
                 after = self.read_members()
-                changed = [a != b or e.light in self.nonstatic
+                changed = [not state_matches(b, a) or e.light in self.nonstatic
                     for e, a, b in zip(self.adapter.binding.elements, snapshot, after)]
                 state = "restored" if not any(changed) else "off" if all(not s["on"] for s in after) else "changed"
-                behavior = "reverts-to-pre-stream" if after == baseline else "changed"
+                behavior = "reverts-to-pre-stream" if state_matches(after, baseline) else "changed"
                 neutral = hue._xy(dict(hue=0, sat=0))
-                if after != baseline and all(s["on"] and abs(s["brightness"] - 5) <= .1
-                        and "xy" in s and all(abs(s["xy"][k] - neutral[k]) <= .0001 for k in ("x", "y")) for s in after):
+                if not state_matches(after, baseline) and all(state_matches(s, dict(on=True, brightness=5, xy=neutral)) for s in after):
                     behavior = "keeps-last-frame"
                 self.step("end-state", state, count=len(after), on_count=sum(s["on"] for s in after),
-                          changed=changed, baseline_changed=[a != b for a, b in zip(baseline, after)],
+                          changed=changed, baseline_changed=[not state_matches(b, a) for a, b in zip(baseline, after)],
                           behavior=behavior, attempt=attempt)
                 self.output["evidence"]["end_state"] = state
                 restored = not any(changed)
@@ -573,10 +613,12 @@ class Check:
         elif self.changed:
             self.restore(snapshot)
 
-    def identify(self, seconds):
-        self.require_idle()
-        self.result(self.adapter.refresh("health", context=self.context()))
-        snapshot = self.read_members(require_static=True)
+    def identify(self, seconds, *, item=None, strip=False):
+        normal_end = item is not None or strip
+        with self.diagnostic("snapshot"):
+            self.require_idle()
+            self.result(self.adapter.refresh("health", context=self.context()))
+            snapshot = self.read_members(require_static=True)
         self.step("snapshot", "captured", count=len(snapshot), on_count=sum(s["on"] for s in snapshot))
         polled = False
         try:
@@ -584,6 +626,8 @@ class Check:
             # command gets its own receipt and fresh authoritative guard.
             by_service = {e.service: e for e in self.adapter.binding.elements}
             for ordinal, proposed in enumerate(self.candidate.elements, 1):
+                if strip or item is not None and ordinal != item:
+                    continue
                 selected = by_service[proposed.service]
                 self.require_idle()
                 for element in self.adapter.binding.elements:
@@ -591,23 +635,34 @@ class Check:
                         self.command(element, dict(on=dict(on=False), dynamics=dict(duration=0)))
                 self.command(selected, dict(on=dict(on=True), dimming=dict(brightness=10),
                     color=dict(xy=hue._xy(dict(hue=0, sat=0))), dynamics=dict(duration=0)))
-                actual = self.read_members()
-                if any(state["on"] != (element == selected)
-                        for element, state in zip(self.adapter.binding.elements, actual)):
-                    raise Refused("operation-failed")
-                selected_state = actual[self.adapter.binding.elements.index(selected)]
-                neutral = hue._xy(dict(hue=0, sat=0))
-                if (abs(selected_state["brightness"] - 10) > .1 or "xy" not in selected_state
-                        or any(abs(selected_state["xy"][k] - neutral[k]) > .0001 for k in ("x", "y"))):
-                    raise Refused("operation-failed")
+                with self.diagnostic("readback", "mismatch"):
+                    actual = self.read_members()
+                    expected = tuple(dict(on=True, brightness=10, xy=hue._xy(dict(hue=0, sat=0)))
+                        if element == selected else dict(on=False) for element in self.adapter.binding.elements)
+                    if not state_matches(actual, expected):
+                        raise Refused("operation-failed")
                 started = self.clock().mono
-                while self.clock().mono < started + seconds:
-                    self.require_idle()
-                    self.wait(min(.5, max(0, started + seconds - self.clock().mono)))
+                with self.diagnostic("hold"):
+                    while self.clock().mono < started + seconds:
+                        if normal_end and self.hold_signal():
+                            break
+                        try:
+                            self.require_idle()
+                        except Refused as error:
+                            if normal_end and self.hold_signal() and error.args == ("interrupted",):
+                                break
+                            raise
+                        self.wait(min(.5, max(0, started + seconds - self.clock().mono)))
+                    if normal_end:
+                        self.hold_completed = True
                 self.step("element", "shown", started, ordinal=ordinal)
-            self.prepare_start(10)
+            if item is not None:
+                return
+            with self.diagnostic("prepare"):
+                self.prepare_start(10)
             wire_for = {local: wire for wire, local in self.candidate.channels}
-            for ordinal, channel in enumerate(self.candidate.strip_order, 1):
+            order = self.candidate.strip_order[:1] if strip else self.candidate.strip_order
+            for ordinal, channel in enumerate(order, 1):
                 if self.interrupted():
                     raise Refused("interrupted")
                 # First item requires inactive; subsequent items keep the one
@@ -615,10 +670,16 @@ class Check:
                 if ordinal == 1:
                     self.require_idle()
                 self.stream._library.channel = wire_for[channel]
-                started = self.identify_stream_for(seconds, start=ordinal == 1)
-                self.step("channel", "shown", started, ordinal=ordinal)
+                with self.diagnostic("stream"):
+                    started = self.identify_stream_for(seconds, start=ordinal == 1, normal_end=normal_end)
+                if strip:
+                    self.hold_completed = True
+                    self.step("first-channel", "shown", started)
+                else:
+                    self.step("channel", "shown", started, ordinal=ordinal)
             started = self.clock().mono
-            self.stream.release_if_owned(self.adapter.binding.area, timeout=1)
+            with self.diagnostic("close-notify"):
+                self.stream.release_if_owned(self.adapter.binding.area, timeout=1)
             self.step("close-notify", "local-only", started)
             try:
                 self.inactive("close_to_inactive_seconds", started)
@@ -627,29 +688,47 @@ class Check:
         finally:
             self.finish(snapshot, polled)
 
-    def identify_stream_for(self, seconds, *, start):
+    def identify_stream_for(self, seconds, *, start, normal_end=False):
         channels = tuple((wire, dict(hue=0, sat=0)) for wire, _ in self.candidate.channels)
         setup = self.clock().mono
+        frames = 0
         def send(context, *, claim=False):
-            result = identify_frame(self.adapter, channels, start=claim, context=context)
-            self.changed |= result.outcome != "not-sent"
-            self.result(result)
+            nonlocal frames
+            with self.diagnostic("stream", "rejected"):
+                result = identify_frame(self.adapter, channels, start=claim, context=context)
+                self.changed |= result.outcome != "not-sent"
+                if result.outcome == "accepted":
+                    frames += 1
+                # The signal can fence an in-flight receipt too. Only a clean
+                # accepted/not-sent receipt after an actual frame is a normal
+                # hold end; rejection, ambiguity and quarantine still fail.
+                if (normal_end and self.hold_signal() and frames
+                        and result.outcome in ("accepted", "not-sent")
+                        and result.error in (None, "deadline-exceeded") and result.quarantine_epoch is None):
+                    return
+                self.result(result)
         send(self.context(), claim=start)
-        started, frames = self.clock().mono, 1
+        started = self.clock().mono
         if start:
             self.step("start", "accepted", setup)
         self.wait(.05)
         while self.clock().mono < started + seconds:
             at = self.clock().mono
+            if normal_end and self.hold_signal():
+                break
             if self.interrupted():
                 raise Refused("interrupted")
             if started + seconds - at < .8:
                 break
             send(DispatchContext(min(at + 3, started + seconds), lambda: not self.interrupted()))
-            frames += 1
             self.wait(max(0, min(.05, started + seconds - self.clock().mono)))
-        self.wait(max(0, started + seconds - self.clock().mono))
-        if self.interrupted():
+        # Bounded polls also notice Python's signal flag, which deliberately
+        # does not call Event.set() from the handler.
+        while self.clock().mono < started + seconds and not (normal_end and self.hold_signal()):
+            if self.interrupted():
+                raise Refused("interrupted")
+            self.wait(min(.05, max(0, started + seconds - self.clock().mono)))
+        if self.interrupted() and not (normal_end and self.hold_signal()):
             raise Refused("interrupted")
         self.step("stream", "sent", started, frames=frames)
         return started
@@ -695,15 +774,23 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
     started = clock().mono
     authority = None
     try:
+        identifying = args.phase in IDENTIFY_PHASES
+        interactive = args.phase in ("identify-item", "identify-strip")
         if args.phase == "all":
             raise Refused("phase-all-needs-operator-transition")
-        if args.phase not in ("foreign-active", "own-release", "identify"):
+        if args.phase not in ("foreign-active", "own-release", *IDENTIFY_PHASES):
             raise Refused("invalid-arguments")
         if args.phase == "foreign-active" and not args.operator_confirmed_sync_on:
             raise Refused("operator-confirmation-required")
         if check.interrupted():
             raise Refused("interrupted")
         if args.phase == "identify" and (not math.isfinite(args.seconds) or not 0 < args.seconds <= 10):
+            raise Refused("invalid-arguments")
+        hold = getattr(args, "hold", 120)
+        item = getattr(args, "item", None)
+        if (interactive and (not hue._number(hold, 1, 600))
+                or args.phase == "identify-item" and (type(item) is not int or item < 1)
+                or args.phase != "identify-item" and item is not None):
             raise Refused("invalid-arguments")
         source = dict(os.environ if environ is None else environ)
         source.update({v3.SWITCH: "1", v3.CONFIG: args.config})
@@ -714,16 +801,18 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
         row = next((r for r in config.lights if r.public.adapter.light == args.light), None)
         if row is None:
             raise Refused("light-not-configured")
-        check.output["light"] = None if args.phase == "identify" else row.public.adapter.light
+        check.output["light"] = None if identifying else row.public.adapter.light
         if row.public.adapter.adapter != "hue" or not row.options:
             raise Refused("hue-not-configured")
         if row.public.adapter.listed_only:
             raise Refused("listed-only")
-        if "binding" not in row.options and args.phase != "identify":
+        if "binding" not in row.options and not identifying:
             raise Refused("not-bound")
         binding = v3._hue_binding(row.options["binding"]) if "binding" in row.options else None
-        if args.phase == "identify":
+        if identifying:
             check.candidate = candidate_binding(args.candidate, binding.area if binding else None)
+            if args.phase == "identify-item" and item > len(check.candidate.elements):
+                raise Refused("invalid-arguments")
             if binding and len(check.candidate.channels) != len(binding.channels):
                 raise Refused("channel-count-mismatch")
             if binding and ({(e.service, e.light, e.device) for e in check.candidate.elements}
@@ -743,7 +832,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             raise Refused("direct-bridge-required")
         with stopped_runtime(config):
             check.step("runtime-lock", "held")
-            if args.phase == "identify" and "binding" in row.options:
+            if identifying and "binding" in row.options:
                 require_row_recovered(row)
             owner = v3._controller_owner("hue", route.endpoint)
             root = config.state_dir / "controllers"
@@ -761,12 +850,12 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             library = library_loader()
             if library is None:
                 raise Refused("codec-unavailable")
-            if args.phase == "identify":
+            if identifying:
                 library = _IdentifyCodec(library)
             transport = transport_factory(f"https://{route.endpoint.address}:{route.endpoint.port}",
                 bridge_id=row.options["bridge_id"], bridge_mac=row.options["bridge_mac"],
                 load_credentials=lambda: authority)
-            recovery_directory = None if args.phase == "identify" else row.options["recovery_directory"]
+            recovery_directory = None if identifying else row.options["recovery_directory"]
             bridge = hue.HueBridge(transport, owner=owner, clock=clock,
                 recovery=hue.HueRecoveryJournal(recovery_directory) if recovery_directory is not None else None,
                 **({"wait": wait} if wait else {}))
@@ -785,16 +874,20 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
                 elif args.phase == "own-release":
                     check.own()
                 else:
-                    check.verify_candidate()
+                    with check.diagnostic("candidate", "rejected"):
+                        check.verify_candidate()
                     # Do not let a refused, unverified candidate seed even the
                     # tool's recovery fingerprint. No adapter operation precedes
                     # this point; all later writes use the private tool journal.
-                    recovery_directory = identify_recovery(config.state_dir, config.lights)
-                    bridge._recovery = hue.HueRecoveryJournal(recovery_directory)
-                    adapter._load_recovery()
-                    if adapter._recovery_bad:
-                        raise Refused("identify-evidence-pending")
-                    check.identify(args.seconds)
+                    with check.diagnostic("recovery", "rejected"):
+                        recovery_directory = identify_recovery(config.state_dir, config.lights)
+                        bridge._recovery = hue.HueRecoveryJournal(recovery_directory)
+                        adapter._load_recovery()
+                        if adapter._recovery_bad:
+                            raise Refused("identify-evidence-pending")
+                    with check.diagnostic("identify"):
+                        check.identify(hold if interactive else args.seconds,
+                            item=item, strip=args.phase == "identify-strip")
                 if check.output["evidence"].get("restore") == "failed":
                     raise Refused("restore-failed")
                 if check.output["verdict"] != "failed":
@@ -808,7 +901,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
                         check.output["verdict"] = "failed"
                 finally:
                     authority.clear()
-            if args.phase == "identify" and check.output["verdict"] == "passed":
+            if identifying and check.output["verdict"] == "passed":
                 clear_identify_recovery(recovery_directory, adapter)
     except Exception as error:
         verdict = "failed" if check.changed or check.output["verdict"] == "failed" else "refused"
@@ -829,7 +922,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
         if authority is not None:
             authority.clear()
     check.output["timings"]["total_seconds"] = round(clock().mono - started, 6)
-    code = (128 + stop.signal if getattr(stop, "signal", 0) else
+    code = (128 + stop.signal if getattr(stop, "signal", 0) and not (check.hold_completed and check.hold_signal()) else
             0 if check.output["verdict"] == "passed" else 2 if check.output["verdict"] == "refused" else 1)
     return check.output, code
 
@@ -839,11 +932,13 @@ def main(argv=None):
     parser.add_argument("--config", required=True, help="absolute v3 runtime config path")
     parser.add_argument("--light", required=True, help="configured public Hue light id")
     parser.add_argument("--state-directory", help="existing v3 state directory; otherwise STATE_DIRECTORY")
-    parser.add_argument("--phase", required=True, choices=("foreign-active", "own-release", "identify", "all"),
+    parser.add_argument("--phase", required=True, choices=("foreign-active", "own-release", *IDENTIFY_PHASES, "all"),
                         help="separate attended phase; all refuses before any I/O")
     parser.add_argument("--operator-confirmed-sync-on", action="store_true", help="person has started TV sync")
     parser.add_argument("--candidate", help="private service-owned 0600 binding-candidates.json for identify")
     parser.add_argument("--seconds", type=float, default=4, help="identify hold per item, greater than 0 and at most 10")
+    parser.add_argument("--item", type=int, help="identify-item candidate element ordinal, starting at 1")
+    parser.add_argument("--hold", type=float, default=120, help="interactive hold seconds, 1 to 600; SIGINT/SIGTERM ends normally")
     try:
         args = parser.parse_args(argv)
     except Refused:
