@@ -49,6 +49,7 @@ class HueEntertainment:
         self._identity = None
         self._claimed = set()
         self._sessions, self._sequences = {}, {}
+        self._provisioning = set()
         # Global order: bridge._lock before this lock. Never call bridge guards,
         # adapter truth/current or dispatch fences while holding this lock.
         # It orders frames, close_notify, release state and look changes only.
@@ -63,20 +64,58 @@ class HueEntertainment:
     def admitted(self):
         return self.reviewed_nonstealing is True or self.commissioned
 
-    def identify(self, deadline, *, fence=lambda: True):
+    def identify(self, deadline, *, fence=lambda: True, refresh=False):
         """Scheduler startup check; keeps private identity out of observations."""
         from .hue import _rid
-        if self._identity is None:
+        if self._identity is None or refresh:
             reply = self._bridge._request("GET", "/auth/v1", deadline=deadline, fence=fence,
                                           optional_identity=True)
             identity = reply.get("application_id") if isinstance(reply, dict) else None
-            if not _rid(identity):
+            if not _rid(identity) or self._identity is not None and identity != self._identity:
                 raise AdapterError("sync-unknown")
             with self._lock:
                 self._identity = identity
 
     def own_identity(self, streamer):
         return self._identity is not None and streamer == dict(rid=self._identity, rtype="auth_v1")
+
+    def reconciliation_ready(self, binding, *, dispatches):
+        """Local settlement/window gate, checked before recovery observations."""
+        with self._bridge._lock:
+            adapter = next((a for a in self._bridge._adapters if a.binding == binding), None)
+            if (adapter is None or adapter._recovery_bad or adapter._active_writes
+                    or adapter._is_binding_current() is not True or not dispatches):
+                return False
+            now = self._bridge.clock().mono
+            window = max(self.RELEASE_SECONDS, adapter.RELAXATION_WINDOW) + adapter._relaxation_window()
+            if (any(d not in adapter._settled_at or now < adapter._settled_at[d] + window
+                    for d in dispatches)
+                    or adapter._backoff_started is not None
+                    and now < adapter._backoff_started + adapter._relaxation_window()):
+                return False
+            with self._lock:
+                return binding.area not in self._sessions and binding.area not in self._provisioning
+
+    def reconciliation_fence(self, binding, *, dispatches):
+        """Read-only claim/stream proof; caller fences fresh collection evidence.
+
+        This proves the old stream cannot still be ours, never pixel delivery
+        or ordering of light writes. No lease, playback or remote action starts.
+        """
+        from .hue import _rid
+        with self._bridge._lock:
+            if (not self.reconciliation_ready(binding, dispatches=dispatches)
+                    or self._bridge._binding_guard(binding, self._bridge.clock())[0] is not True):
+                return False
+            with self._lock:
+                if not _rid(self._identity):
+                    return False
+                area = self._bridge._areas.get(binding.area, {})
+                streamer = area.get("active_streamer")
+                return (area.get("status") == "inactive" and streamer is None
+                        or area.get("status") == "active" and isinstance(streamer, dict)
+                        and streamer.keys() == {"rid", "rtype"} and streamer["rtype"] == "auth_v1"
+                        and _rid(streamer["rid"]) and not self.own_identity(streamer))
 
     def _release_states(self, binding):
         """Matching release states; caller holds the stream lock."""
@@ -379,25 +418,31 @@ class HueEntertainment:
             material = self._transport._load()
             if self._transport._key() is None or not isinstance(material, dict):
                 return False
-            try:
-                session = self._library.connect(self._transport._host, self._port, self._identity,
-                    material.get("client_key"), timeout=min(deadline - self._bridge.clock().mono, wall - time.monotonic()))
-            except Exception:
-                session = None
-            finally:
-                del material
-            if session is None:
-                raise StreamRefusal("device-unreachable") from None
-            # A foreign SSE/cancel during handshake must never install or write
-            # the newly connected session after local cancellation.
-            if not current():
-                session.close()
-                return False
             with self._lock:
-                if self._sessions.get(area) is not None or area not in self._claimed:
+                if area in self._provisioning:
+                    return False
+                self._provisioning.add(area)
+            try:
+                try:
+                    session = self._library.connect(self._transport._host, self._port, self._identity,
+                        material.get("client_key"), timeout=min(deadline - self._bridge.clock().mono, wall - time.monotonic()))
+                except Exception:
+                    session = None
+                if session is None:
+                    raise StreamRefusal("device-unreachable") from None
+                # Cancellation during handshake cannot install a session.
+                if not current():
                     session.close()
                     return False
-                self._sessions[area] = session
+                with self._lock:
+                    if self._sessions.get(area) is not None or area not in self._claimed:
+                        session.close()
+                        return False
+                    self._sessions[area] = session
+            finally:
+                del material
+                with self._lock:
+                    self._provisioning.discard(area)
         try:
             if not current():
                 self.cancel(area)

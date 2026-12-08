@@ -1613,7 +1613,7 @@ class HueBridge:
         except Exception:
             return False, False
 
-    def _read_areas(self, deadline, *, fence=lambda: True):
+    def _read_areas(self, deadline, *, fence=lambda: True, with_epoch=False):
         if getattr(self._stream, "expire", None) is not None:
             self._stream.expire()  # the release bound also runs through read failures
         epoch = [None]
@@ -1672,7 +1672,7 @@ class HueBridge:
                         adapter._layout_invalid = True
                         adapter._topology_epoch += 1
                         self._cancel(adapter)
-            return areas
+            return (areas, self._guard_epoch) if with_epoch else areas
 
     def finish_releases(self, deadline):
         if getattr(self._stream, "flush_looks", None) is not None:
@@ -2079,11 +2079,11 @@ class HueAdapter(Adapter):
                         raise ValueError()
                     if work["kind"] != "light" and work["fields"]:
                         raise ValueError()  # known non-light records have no field payload
-                    if work.get("closed") is True or (
-                            work["kind"] == "light" and isinstance(self.bridge._transport, HueHTTPS)):
+                    if work.get("closed") is True or isinstance(self.bridge._transport, HueHTTPS):
                         # The journal's exclusive lifetime output locks prove
                         # the previous owner is gone. Production sockets had
-                        # SO_LINGER(1,0) before sending; process exit closed them.
+                        # SO_LINGER(1,0) before sending; process exit closed them,
+                        # including Start requests and local DTLS sessions.
                         # Startup begins a fresh S, never device-state clearance.
                         self._settled_at[int(serial)] = self.bridge._started_at
                         work["closed"] = True
@@ -2206,6 +2206,7 @@ class HueAdapter(Adapter):
     def _retire(self, dispatch, *, accepted=False):
         with self.bridge._lock:
             work = self._pending_work.pop(str(dispatch), None)
+            self._settled_at.pop(dispatch, None)
             if accepted and work is not None:
                 for monitor in self._monitors:
                     if monitor["work"]["element"] == work["element"]:
@@ -2777,7 +2778,7 @@ class HueAdapter(Adapter):
                     self.bridge._cancel(self)  # no compensating look or power write
             self._check_late_write(states)
             if reconciliation is not None:
-                quarantine, serial, clearance, guard_epoch = reconciliation
+                quarantine, serial, clearance, guard_epoch, *collection = reconciliation
                 required = quarantine.fields
                 complete = all(state["on"] is not None and "brightness" in state
                                and ("color" not in required or "xy" in state)
@@ -2786,6 +2787,14 @@ class HueAdapter(Adapter):
                 stream_evidence = (quarantine.kinds == frozenset({"light"}) or
                                    self.bridge._events_healthy and guard_epoch == self.bridge._guard_epoch
                                    and self.bridge._guard(self, self.clock()) == (True, False))
+                stream = self.bridge._stream
+                if quarantine.kinds - {"light"} and callable(getattr(stream, "reconciliation_ready", None)):
+                    # The complete area collection and light observation belong
+                    # to this pass. Event loss/updates in between invalidate it.
+                    stream_evidence = (guard_epoch == self.bridge._guard_epoch
+                        and (self.bridge._events_healthy or collection == [True])
+                        and stream.reconciliation_fence(quarantine.binding,
+                                                       dispatches=quarantine.dispatches) is True)
                 safe = clearance == "proof" or self.bridge._guard(self, self.clock()) == (True, False)
                 self._reconciliation = ReconciliationSnapshot(quarantine.epoch, self.clock(), serial,
                     dict(lights=deepcopy(states), ownership=dict(
@@ -2809,6 +2818,9 @@ class HueAdapter(Adapter):
                         self._monitors = self._monitors[-16:]
                     self._recovery_record = dict(epoch=quarantine.epoch, result=(
                         "cleared by relaxation" if clearance == "relaxation" else "cleared by proof"))
+                    if quarantine.kinds - {"light"} and clearance == "relaxation":
+                        logging.getLogger(__name__).info("hue-claim-quarantine-cleared by proof")
+                    logging.getLogger(__name__).info("hue-quarantine-%s", self._recovery_record["result"])
                     self._reconciliation = replace(self._reconciliation,
                                                    cleared_by_relaxation=clearance == "relaxation")
                     self._dispatch_records = [replace(record, cleared_by_relaxation=clearance == "relaxation")
@@ -2908,28 +2920,37 @@ class HueAdapter(Adapter):
                 barrier = getattr(self.bridge._transport, "reconciliation_fence", None)
                 ordered = (barrier is not None and adapter._is_binding_current() is True
                            and barrier(quarantine.binding, dispatches=quarantine.dispatches) is True)
-                if quarantine.kinds - {"light"}:
-                    barrier = getattr(self.bridge._stream, "reconciliation_fence", None)
-                    ordered = ordered and barrier is not None and barrier(
-                        quarantine.binding, dispatches=quarantine.dispatches) is True
                 relaxed = (not adapter._recovery_bad
-                           and quarantine.kinds == frozenset({"light"})
+                           and "light" in quarantine.kinds
                            and bool(quarantine.dispatches)
                            and all(d in adapter._settled_at
                                    and self.clock().mono >= adapter._settled_at[d] + adapter.RELAXATION_WINDOW
                                    for d in quarantine.dispatches)
                            and (adapter._backoff_started is None or self.clock().mono >=
                                 adapter._backoff_started + adapter._relaxation_window()))
+                if quarantine.kinds - {"light"}:
+                    stream = self.bridge._stream
+                    ready = getattr(stream, "reconciliation_ready", None)
+                    if callable(ready):
+                        if not ready(quarantine.binding, dispatches=quarantine.dispatches):
+                            continue
+                        # Claim/stream proof is completed after the fresh reads.
+                        ordered = ordered or "light" not in quarantine.kinds
+                    else:
+                        barrier = getattr(stream, "reconciliation_fence", None)
+                        ordered = ordered and barrier is not None and barrier(
+                            quarantine.binding, dispatches=quarantine.dispatches) is True
+                        relaxed = False  # legacy seams retain their proof-only contract
                 if ordered or relaxed:
                     tickets[adapter] = (quarantine, serial, "proof" if ordered else "relaxation")
             except Exception:
                 pass  # unsupported ordering evidence never turns into success
         return tickets
 
-    def _observe_lights(self, deadline, *, tickets, renew_health=False):
+    def _observe_lights(self, deadline, *, tickets, renew_health=False, authoritative_epoch=None):
         with self.bridge._lock:
             observations = {a: (a._write_serial, a.binding, a._topology_epoch) for a in self.bridge._adapters}
-            guard_epoch = self.bridge._guard_epoch
+            guard_epoch = self.bridge._guard_epoch if authoritative_epoch is None else authoritative_epoch
         lights = self.bridge._read("light", deadline, fence=self._context_current)
         # A collection read observes every configured area's actual outputs;
         # clearance requires that area's explicit matching-epoch ticket.
@@ -2937,7 +2958,7 @@ class HueAdapter(Adapter):
             try:
                 if not self._context_current():
                     raise AdapterError("deadline-exceeded")
-                ticket = (*tickets[adapter], guard_epoch) if adapter in tickets else None
+                ticket = (*tickets[adapter], guard_epoch, authoritative_epoch is not None) if adapter in tickets else None
                 if ticket is not None and adapter._is_binding_current() is not True:
                     ticket = None
                 if adapter._is_binding_current() is True:
@@ -3000,14 +3021,20 @@ class HueAdapter(Adapter):
         deadline, topology_epoch = context.deadline, self._topology_epoch
         try:
             self._poll_recovery()
-            # Ordering proof must precede BOTH ownership/configuration and
-            # member observations, including for uncertain claim/release work.
+            # Light ordering and stream settlement/window gates precede BOTH
+            # reads. The stream ownership proof completes against these reads.
             tickets = self._reconciliation_tickets(epoch) if epoch is not None else {}
-            areas = self.bridge._read_areas(deadline, fence=self._context_current)
+            stream = self.bridge._stream
+            if (epoch is not None and self._quarantine is not None and self._quarantine.kinds - {"light"}
+                    and callable(getattr(stream, "reconciliation_ready", None))):
+                # Authenticate first: the area's optional identity discovery
+                # must not hide a failed auth read with a retry in this pass.
+                stream.identify(deadline, fence=self._context_current, refresh=True)
+            areas, guard_epoch = self.bridge._read_areas(deadline, fence=self._context_current, with_epoch=True)
             with self.bridge._lock:
                 self.bridge._paired = True
             if surface in ("health", "current"):
-                self._observe_lights(deadline, tickets=tickets, renew_health=True)
+                self._observe_lights(deadline, tickets=tickets, renew_health=True, authoritative_epoch=guard_epoch)
                 self.bridge._due_current.discard(self)
                 if self._is_binding_current() is not True:
                     raise AdapterError("deadline-exceeded")
@@ -3021,7 +3048,7 @@ class HueAdapter(Adapter):
                 membership = self._member_signature(area)
                 if self._membership is not None and membership != self._membership:
                     raise AdapterError("bad-request")
-                lights = self._observe_lights(deadline, tickets=tickets)
+                lights = self._observe_lights(deadline, tickets=tickets, authoritative_epoch=guard_epoch)
                 services = self.bridge._read("entertainment", deadline, fence=self._context_current)
                 devices = self.bridge._read("device", deadline, fence=self._context_current)
                 geometry, path = build_layout(self.binding, area, lights, services, devices)
@@ -3042,7 +3069,8 @@ class HueAdapter(Adapter):
                         for kind, resources, attribute in (("light", lights, "light"),
                             ("device", devices, "device"), ("entertainment", services, "service"))
                         for identity in {getattr(e, attribute) for e in self.binding.elements}}
-            self.bridge.finish_releases(deadline)
+            if epoch is None:
+                self.bridge.finish_releases(deadline)
         except AdapterError as error:
             with self.bridge._lock:
                 # Local contention/backoff/deadline never falsifies observations.
@@ -3079,8 +3107,9 @@ class HueAdapter(Adapter):
     def reconcile(self, *, epoch, context=None):
         """Scheduler hook: run under shared budgets even while stopped/offline.
 
-        Production ordering must be established by a reviewed transport fence;
-        HueHTTPS intentionally supplies none for unresolved timed-out requests.
+        Light ordering needs a reviewed transport fence or named relaxation.
+        Claim/stream proof additionally checks settlement, time and fresh owner
+        evidence; this pass never flushes deferred looks or resumes playback.
         """
         if not _integer(epoch, 1, 2**63 - 1):
             raise AdapterError("bad-request")
@@ -3142,6 +3171,16 @@ class HueAdapter(Adapter):
         require_fits(dict(contract_version=3, light=self.config.light, frame=result))
         return result
 
+    def _settle_stream_write(self, dispatch, kind):
+        # Only uncertain local outcomes need settlement evidence. HTTPS claims
+        # retain their exchange's existing closure/drain proof instead.
+        with self.bridge._lock:
+            if (str(dispatch) in self._pending_work and dispatch not in self._exchanges
+                    and (kind in ("stream", "release")
+                         or not isinstance(self.bridge._transport, HueHTTPS))):
+                self._settled_at[dispatch] = self.clock().mono
+                self._pending_work[str(dispatch)]["closed"] = True
+
     def _stream_write(self, kind, deadline, token, invoke):
         self.bridge._serve_current(deadline)
         with self.bridge._lane(deadline, mutation=True):
@@ -3157,6 +3196,7 @@ class HueAdapter(Adapter):
                 self._retire(dispatch)
                 raise AdapterError("deadline-exceeded" if self.clock().mono >= deadline else
                                    "syncing" if external else "sync-unknown")
+            previous_exchange = getattr(self.bridge._transport, "_exchange", None)
             try:
                 if kind in ("claim", "release"):
                     with self.bridge._lock:
@@ -3179,12 +3219,17 @@ class HueAdapter(Adapter):
                     self.bridge._cancel(self)
                     raise AdapterError(error.word) from None
                 exchange = getattr(error, "exchange", None)
+                if exchange is None and kind == "claim" and isinstance(self.bridge._transport, HueHTTPS):
+                    candidate = self.bridge._transport._exchange
+                    if candidate is not previous_exchange:
+                        exchange = candidate  # a completed but unclassified Start reply still has custody
                 if exchange is not None:
                     self._drain_until[dispatch] = deadline + 30
                     self._exchanges[dispatch] = exchange
                     self.bridge._draining = (self, dispatch, exchange)
                 self._record_write("uncertain")
                 self.bridge._cancel(self, ambiguous=True, kind=kind)
+                self._settle_stream_write(dispatch, kind)
                 self._persist_uncertainty()
                 raise AdapterError("ambiguous-command") from None
             finally:
@@ -3206,6 +3251,7 @@ class HueAdapter(Adapter):
                     self._active_writes.add(dispatch)
                 self.bridge._cancel(self, ambiguous=True, kind=kind)
                 self._write_finished(dispatch)
+                self._settle_stream_write(dispatch, kind)
                 self._persist_uncertainty()
                 raise AdapterError("ambiguous-command")
             if kind in ("claim", "release"):
