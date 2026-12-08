@@ -39,23 +39,26 @@ _REPLY_RTYPES = frozenset((
     "wifi_connectivity", "zgp_connectivity", "zigbee_connectivity",
     "zigbee_device_discovery", "zone",
 ))
-_PRIVATE_REPLY_TEXT = re.compile(
-    r"(?<![a-z0-9_-])(?:(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}"
-    r"|\[?(?:[0-9a-f]{0,4}:){2,}[0-9a-f:.]*(?:%[a-z0-9_.-]+)?\]?"
-    r"|[\w.+-]+@[\w.-]+|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+"
-    r"|[0-9a-z]{8}(?:-[0-9a-z]{4}){3}-[0-9a-z]{12}"
-    r"|[a-z0-9_-]{12,}|[0-9a-f]{6,}|\d{4,})", re.IGNORECASE)
-_QUOTED_REPLY_TEXT = re.compile(r'''"[^"]*(?:"|$)|'[^']*(?:'|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)''')
-_NAMED_REPLY_TEXT = re.compile(r"(\b(?:of|for|named)\s+).*", re.IGNORECASE | re.DOTALL)
-_REPLY_KEY = re.compile(r"[a-z_][a-z0-9_]{0,31}")
+_REPLY_ID = re.compile(r"[0-9a-f]{6,}|\d{4,}", re.IGNORECASE)
+_REPLY_KEY_RUN = re.compile(r"[a-z0-9]{12,}", re.IGNORECASE)
+_PRIVATE_REPLY_TOKEN = re.compile(r"[\w-]{12,}")
+_REPLY_TOKENS = re.compile(r"\S+")
+_QUOTED_REPLY_TEXT = re.compile(
+    r'''"[^"]*(?:"|$)|'[^']*(?:'|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)'''
+    r'''|”[^”]*(?:”|$)|’[^’]*(?:’|$)|\([^)]*(?:\)|$)|\[[^\]]*(?:\]|$)|«[^»]*(?:»|$)|`[^`]*(?:`|$)''')
+_POSSESSIVE_REPLY_TEXT = re.compile(r"(?<=\w)['’]s\b", re.IGNORECASE)
+_NAMED_REPLY_TEXT = re.compile(r"(\b(?:of|for|named|by|von|from)\s+).*", re.IGNORECASE | re.DOTALL)
+_REPLY_KEY = re.compile(r"[a-z_][a-z0-9_]{0,23}")
 
 
 def start_reply(reply, area, private):
     """Project a decoded reply; no body values survive except masked errors.
 
-    Keys must be short lowercase protocol words. Descriptions mask quoted
-    substrings and everything after 'of', 'for' or 'named', as well as address,
-    hostname, email, identifier and known authority values. Plain words remain.
+    Keys must be short lowercase protocol words without identifier-like runs.
+    Descriptions mask quoted/bracketed substrings and everything after 'of',
+    'for', 'named', 'by', 'von' or 'from'. Possessives mask the whole description.
+    Whitespace tokens containing addresses, hostnames, emails or identifiers
+    are masked in linear passes, as are known authority values. Plain words remain.
     Depth, node, entry, text and serialized-size limits bound hostile replies.
     Non-JSON wire bodies arrive from HueHTTPS as None; never reread the wire.
     """
@@ -63,11 +66,20 @@ def start_reply(reply, area, private):
     truncated, nodes = False, 0
 
     def mask(value):
-        value = _QUOTED_REPLY_TEXT.sub("<x>", value)
+        if _POSSESSIVE_REPLY_TEXT.search(value):
+            return "<x>"
         value = _NAMED_REPLY_TEXT.sub(r"\1<x>", value)
+        value = _QUOTED_REPLY_TEXT.sub("<x>", value)
         for secret in secrets:
             value = value.replace(secret, "<x>")
-        return _PRIVATE_REPLY_TEXT.sub("<x>", value)
+
+        def token(match):
+            word = match.group()
+            return "<x>" if (_REPLY_ID.search(word) or _PRIVATE_REPLY_TOKEN.search(word)
+                or any(mark in word for mark in ("@", ":", "%"))
+                or "." in word and any(char.isalnum() for char in word)) else word
+
+        return _REPLY_TOKENS.sub(token, value)
 
     def tree(value, depth=0):
         nonlocal truncated, nodes
@@ -80,6 +92,7 @@ def start_reply(reply, area, private):
                     truncated = True
                     break
                 safe = (isinstance(key, str) and _REPLY_KEY.fullmatch(key)
+                    and not _REPLY_ID.search(key) and not _REPLY_KEY_RUN.search(key)
                     and not any(secret in key for secret in secrets))
                 keys.append(dict(key=key if safe else "<x>", value=tree(child, depth + 1)))
             return dict(type="object", keys=keys)
@@ -106,7 +119,7 @@ def start_reply(reply, area, private):
                 truncated |= len(description) > 160
                 descriptions.append(description[:160])
     evidence["data"] = [dict(rtype=(d.get("rtype") if isinstance(d.get("rtype"), str)
-        and d["rtype"] in _REPLY_RTYPES else "<x>"),
+        and d["rtype"] in _REPLY_RTYPES and not _REPLY_ID.search(d["rtype"]) else "<x>"),
         rid_matches_area=d.get("rid") == area) for d in body.get("data", [])[:8] if isinstance(d, dict)
         ] if isinstance(body.get("data"), list) else []
     truncated |= isinstance(body.get("data"), list) and len(body["data"]) > 8
@@ -128,6 +141,8 @@ def _start_failure(error, evidence):
     if isinstance(error, hue_stream.StreamRefusal):
         return "rejected"
     if isinstance(error, AdapterError) and error.word == "ambiguous-command":
+        if evidence.get("invalid_reply"):
+            return "invalid-reply"
         return "unclassified-reply" if "http_status" in evidence else "no-reply"
     if isinstance(error, (TimeoutError, OSError, HTTPException)):
         return "no-reply"
@@ -136,6 +151,41 @@ def _start_failure(error, evidence):
 
 class _CheckScope(tuple):
     """The unchanged production scope with its original timeout for evidence."""
+
+
+class _CheckTransport:
+    """Observe returned Start replies before the stream's validation gate."""
+
+    def __init__(self, transport, stream):
+        self._transport, self._stream = transport, stream
+
+    def __getattr__(self, name):
+        return getattr(self._transport, name)
+
+    def stream_request(self, method, path, body, **kwargs):
+        reply = self._transport.stream_request(method, path, body, **kwargs)
+        if body == dict(action="start"):
+            self._stream.capture_start_reply(reply)
+        return reply
+
+
+class _CheckBridge(hue.HueBridge):
+    """Keep production guard invalidation, then distinguish parsed anomalies."""
+
+    def _read(self, kind, *args, **kwargs):
+        resources = super()._read(kind, *args, **kwargs)
+        if kind == "entertainment_configuration":
+            self._area_read_succeeded = True
+        return resources
+
+    def _read_areas(self, *args, **kwargs):
+        self._area_read_succeeded = False
+        try:
+            return super()._read_areas(*args, **kwargs)
+        except AdapterError as error:
+            if self._area_read_succeeded and error.word == "bad-request":
+                raise Refused("binding-mismatch") from None
+            raise
 
 
 class _CheckStream(hue_stream.HueEntertainment):
@@ -147,21 +197,32 @@ class _CheckStream(hue_stream.HueEntertainment):
     def __init__(self, *args, check, authority, **kwargs):
         super().__init__(*args, **kwargs)
         self._check, self._authority, self._start_reply = check, authority, None
+        self._transport = _CheckTransport(self._transport, self)
 
     def _scope(self, area, timeout):
         scope = _CheckScope(super()._scope(area, timeout))
         scope.budget_seconds = timeout
         return scope
 
+    def capture_start_reply(self, reply):
+        if self._start_reply is not None:
+            # This flag survives a production validation failure. A returned
+            # value is evidence of a reply, even if it is not a valid ClipReply.
+            self._start_reply["invalid_reply"] = True
+            try:
+                if isinstance(reply, hue.ClipReply):
+                    self._start_reply.update(start_reply(reply, self._check.adapter.binding.area,
+                        (*self._authority.values(), self._identity, self._check.adapter.binding.area)))
+            except Exception:
+                # Observation must never replace a production result/exception.
+                self._start_reply["capture_failed"] = True
+                if type(reply.status) is int:
+                    self._start_reply["http_status"] = reply.status
+
     def _request(self, method, path, body, scope, **kwargs):
         reply = super()._request(method, path, body, scope, **kwargs)
         if method == "PUT" and body == dict(action="start") and self._start_reply is not None:
-            try:
-                self._start_reply.update(start_reply(reply, self._check.adapter.binding.area,
-                    (*self._authority.values(), self._identity, self._check.adapter.binding.area)))
-            except Exception:
-                # Observation must never replace a production result/exception.
-                self._start_reply.update(http_status=reply.status, capture_failed=True)
+            self._start_reply.pop("invalid_reply", None)  # production validation passed
         if method == "GET" and isinstance(reply.body, dict) and isinstance(reply.body.get("data"), list):
             for area in reply.body["data"]:
                 if isinstance(area, dict) and area.get("id") == self._check.adapter.binding.area:
@@ -536,6 +597,8 @@ class Check:
             raise Refused("start-unconfirmed")
         if http == "unclassified-reply":
             raise Refused("foreign-preserved-start-unclassified")
+        if http == "invalid-reply":
+            raise Refused("foreign-preserved-start-invalid-reply")
         if http == "no-reply":
             raise Refused("foreign-preserved-start-no-reply")
         if http not in ("accepted", "rejected"):
@@ -655,10 +718,11 @@ class Check:
             raise Refused("start-not-sent")
         replies = self.output["evidence"].get("start_reply", [])
         if (not self.interrupted() and result.error == "ambiguous-command" and len(replies) > starts
-                and replies[-1]["outcome"] in ("unclassified-reply", "no-reply")):
+                and replies[-1]["outcome"] in ("unclassified-reply", "invalid-reply", "no-reply")):
             outcome = replies[-1]["outcome"]
             self.step("start", outcome, setup, exception=replies[-1]["exception"])
-            raise Refused("start-unclassified" if outcome == "unclassified-reply" else "start-no-reply")
+            raise Refused({"unclassified-reply": "start-unclassified", "invalid-reply": "start-invalid-reply",
+                "no-reply": "start-no-reply"}[outcome])
         self.result(result)
         started, frames = self.clock().mono, 1
         self.last_frame_at = started
@@ -1047,7 +1111,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
                 bridge_id=row.options["bridge_id"], bridge_mac=row.options["bridge_mac"],
                 load_credentials=lambda: authority)
             recovery_directory = None if identifying else row.options["recovery_directory"]
-            bridge = hue.HueBridge(transport, owner=owner, clock=clock,
+            bridge = _CheckBridge(transport, owner=owner, clock=clock,
                 recovery=hue.HueRecoveryJournal(recovery_directory) if recovery_directory is not None else None,
                 **({"wait": wait} if wait else {}))
             try:
@@ -1103,7 +1167,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             "codec-unavailable", "unsafe-runtime-lock", "v3-runtime-must-be-off", "not-foreign-active",
             "binding-mismatch", "ownership-unknown", "stolen", "owner-not-preserved", "start-unconfirmed",
             "foreign-preserved-start-unclassified", "foreign-preserved-start-no-reply",
-            "start-unclassified", "start-no-reply",
+            "foreign-preserved-start-invalid-reply", "start-invalid-reply", "start-unclassified", "start-no-reply",
             "area-active", "snapshot-not-restorable", "interrupted", "release-timeout", "foreign-active",
             "phase-all-needs-operator-transition", "start-not-sent", "channel-count-mismatch",
             "candidate-invalid", "candidate-area-mismatch", "binding-overlap", "restore-failed", "cleanup-failed",

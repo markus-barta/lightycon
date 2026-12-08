@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -190,7 +191,30 @@ class ReplyEvidence(unittest.TestCase):
             ["errors"] + ["<x>"] * (len(private) + 3))
         keys = self.project({"safe_key": None, "_field2": False, "a" * 32: 1})
         self.assertEqual([entry["key"] for entry in keys["body_key_tree"]["keys"]],
-            ["safe_key", "_field2", "a" * 32])
+            ["safe_key", "_field2", "<x>"])
+
+    def test_identifier_shaped_keys_and_rtypes_are_masked(self):
+        secret = "synthetic-authority-abcdefghijklmnopqrstuvwxyz"
+        keys = ("ecb5fafffe0a1b2c", "a028d66426293e821ecfd9ef1a0731df",
+            "bridge_ecb5fafffe0a1b2c", "x020000aabbcc", "abcdef012345", secret[:31],
+            "field_1234", "field_AbCdEf", "g" * 12, "g_" * 12 + "g")
+        body = {key: None for key in keys}
+        body["data"] = [dict(rtype=key) for key in (*keys, "light", "auth_v1")]
+        evidence = check.start_reply(hue.ClipReply(200, body), "synthetic-area", (secret,))
+        self.assertEqual([entry["key"] for entry in evidence["body_key_tree"]["keys"]],
+            ["<x>"] * len(keys) + ["data"])
+        self.assertEqual([entry["rtype"] for entry in evidence["data"]], ["<x>"] * 8)
+        # These are protocol-shaped boundaries, without hex/digit/long runs.
+        safe = ("g" * 11, "g_" * 12, "entertainment_configuration")
+        evidence = self.project({key: None for key in safe})
+        self.assertEqual([entry["key"] for entry in evidence["body_key_tree"]["keys"]],
+            list(safe[:2]) + ["<x>"])
+        # Even the fixed rtype vocabulary must pass the hex/digit filter.
+        with patch.object(check, "_REPLY_RTYPES", check._REPLY_RTYPES | {"abcdef", "field_1234"}):
+            evidence = self.project(dict(data=[dict(rtype=value) for value in
+                ("abcdef", "field_1234", "light", "auth_v1", "entertainment_configuration")]))
+        self.assertEqual([entry["rtype"] for entry in evidence["data"]],
+            ["<x>", "<x>", "light", "auth_v1", "entertainment_configuration"])
 
     def test_quoted_names_and_names_after_markers_are_masked(self):
         descriptions = ('denied "Kitchen TV of Somebody"', "denied 'Kitchen TV of Somebody'",
@@ -200,6 +224,42 @@ class ReplyEvidence(unittest.TestCase):
         self.assertEqual(evidence["error_descriptions"], ["denied <x>"] * 3 +
             ["Kitchen TV of <x>", "Kitchen TV for <x>", "Kitchen TV named <x>", "denied <x>"])
         self.assertNotIn("Somebody", json.dumps(evidence))
+
+    def test_gate_quote_name_markers_and_possessives_are_masked(self):
+        for opening, closing in (("(", ")"), ("[", "]"), ("«", "»"), ("`", "`"),
+                ("“", "”"), ("‘", "’"), ("”", "”"), ("’", "’")):
+            for suffix in (closing + " busy", ""):
+                with self.subTest(opening=opening, suffix=suffix):
+                    evidence = self.project(dict(errors=[dict(description=
+                        "device " + opening + "Somebody Phone" + suffix)]))
+                    self.assertEqual(evidence["error_descriptions"],
+                        ["device <x>" + (" busy" if suffix else "")])
+        for marker in ("of", "for", "named", "by", "von", "from", "OF"):
+            for space in (" ", "\u00a0", "\n"):
+                with self.subTest(marker=marker, space=space):
+                    evidence = self.project(dict(errors=[dict(description=
+                        "device " + marker + space + "Somebody Else\nstill private")]))
+                    self.assertEqual(evidence["error_descriptions"], ["device " + marker + space + "<x>"])
+        for description in ("Somebody's iPhone", "Somebody’s iPhone", "device Somebody'S iPhone",
+                "owned by Somebody's iPhone"):
+            with self.subTest(description=description):
+                self.assertEqual(self.project(dict(errors=[dict(description=description)]))
+                    ["error_descriptions"], ["<x>"])
+
+    def test_masking_eight_maximum_descriptions_takes_under_fifty_ms(self):
+        # Gate ReDoS probes: no unbounded email/address pattern may rescan a token.
+        descriptions = ("." * 4096, "+" * 4096, ".a" * 2048, ":" * 4096, "a:" * 2048,
+            "%a" * 2048, "-" * 4096, "é." * 2048, "é" * 4096, ".+" * 2048,
+            "[" + "a:" * 2047)
+        for description in descriptions:
+            with self.subTest(prefix=description[:8]):
+                body = dict(errors=[dict(description=description)] * 8, data=[])
+                started = time.perf_counter()
+                evidence = self.project(body)
+                elapsed = time.perf_counter() - started
+                self.assertLess(elapsed, .05)
+                self.assertLess(len(json.dumps(evidence).encode()), 4096)
+                self.assertTrue(all(len(value) <= 160 for value in evidence["error_descriptions"]))
 
     def test_large_wide_and_thousand_deep_replies_have_bounded_evidence(self):
         nested = "private scalar"
@@ -415,7 +475,9 @@ class Commissioning(Fixture, unittest.TestCase):
     def test_gate_probe_successful_read_anomalies_remain_failure_after_recovery(self):
         # Gate round 1 probe: read 2 is anomalous, read 3 restores the owner.
         for kind in ("malformed-owner", "rtype-device", "inactive-with-owner", "status-weird",
-                "binding-mismatch", "channel-count-mismatch"):
+                "binding-mismatch", "channel-count-mismatch", "empty-channels", "null-channels",
+                "object-channels", "malformed-channel", "missing-channel-id", "empty-members",
+                "duplicate-channel-id", "malformed-member", "malformed-service", "owner-other-uuid"):
             with self.subTest(kind=kind):
                 self.foreign()
                 self.model.actions.clear()
@@ -438,6 +500,26 @@ class Commissioning(Fixture, unittest.TestCase):
                                 area["channels"][0]["channel_id"] = 255
                             elif kind == "channel-count-mismatch":
                                 area["channels"].pop()
+                            elif kind == "empty-channels":
+                                area["channels"] = []
+                            elif kind == "null-channels":
+                                area["channels"] = None
+                            elif kind == "object-channels":
+                                area["channels"] = {}
+                            elif kind == "malformed-channel":
+                                area["channels"] = [None]
+                            elif kind == "missing-channel-id":
+                                area["channels"][0].pop("channel_id")
+                            elif kind == "empty-members":
+                                area["channels"][0]["members"] = []
+                            elif kind == "duplicate-channel-id":
+                                area["channels"][1]["channel_id"] = area["channels"][0]["channel_id"]
+                            elif kind == "malformed-member":
+                                area["channels"][0]["members"] = [None]
+                            elif kind == "malformed-service":
+                                area["channels"][0]["members"][0]["service"] = None
+                            elif kind == "owner-other-uuid":
+                                area["active_streamer"]["rid"] = "0f0e0d0c-0b0a-4908-8706-050403020100"
                         elif len(reads) == 3:
                             area.clear()
                             area.update(deepcopy(baseline))
@@ -456,7 +538,8 @@ class Commissioning(Fixture, unittest.TestCase):
 
     def test_foreign_transport_read_failures_are_uncertain_but_programming_errors_propagate(self):
         for error in (hue.AdapterError("device-unreachable"), hue_stream.StreamRefusal("deadline-exceeded"),
-                TimeoutError(), OSError(), RemoteDisconnected(), ValueError("synthetic bug")):
+                hue.AdapterError("bad-request"), TimeoutError(), OSError(), RemoteDisconnected(),
+                ValueError("synthetic bug")):
             with self.subTest(error=type(error).__name__):
                 self.foreign()
                 self.model.actions.clear()
@@ -473,6 +556,50 @@ class Commissioning(Fixture, unittest.TestCase):
                 if not isinstance(error, ValueError):
                     self.assertIsNone(output["evidence"]["owner_preserved"])
                     self.assertGreater(output["evidence"]["observation_read_errors"], 0)
+
+    def test_start_replies_rejected_by_production_validation_are_invalid_not_missing(self):
+        exact = dict(errors=[], data=[dict(rid=self.model.binding.area,
+            rtype="entertainment_configuration")])
+        responses = (hue.ClipReply(99, exact), hue.ClipReply(600, exact), hue.ClipReply("200", exact),
+            hue.ClipReply(True, exact), hue.ClipReply(200, dict(exact, blob="x" * (1024 * 1024 + 1))), None)
+        for foreign in (True, False):
+            for response in responses:
+                with self.subTest(foreign=foreign, status=getattr(response, "status", None)):
+                    Fixture.setUp(self)  # fresh journal; keep real quarantine checks enabled
+                    if foreign:
+                        self.foreign()
+                    else:
+                        self.model.end_state = "restored"
+                    self.model.actions.clear()
+                    original = self.model.request
+                    def request(method, path, body=None, **kwargs):
+                        result = original(method, path, body, **kwargs)
+                        if method == "PUT" and path.startswith(ROOT + "/"):
+                            if not foreign:
+                                self.model.release_at = self.model.clock().mono + 2.5
+                            return response
+                        return result
+                    with patch.object(self.model, "request", request):
+                        output, code = self.run_check()
+                    self.assertEqual((code, output["steps"][-1]["message"]),
+                        (1, "foreign-preserved-start-invalid-reply" if foreign else "start-invalid-reply"))
+                    evidence, = output["evidence"]["start_reply"]
+                    self.assertEqual(evidence["outcome"], "invalid-reply")
+                    self.assertEqual(evidence["exception"], "AdapterError")
+                    self.assertEqual(evidence["budget_seconds"], 1)
+                    if isinstance(response, hue.ClipReply) and type(response.status) is int:
+                        self.assertEqual(evidence["http_status"], response.status)
+                    else:
+                        self.assertNotIn("http_status", evidence)
+                    self.assertLess(len(json.dumps(evidence).encode()), 4096)
+                    if foreign:
+                        self.assertIs(output["evidence"]["owner_preserved"], True)
+                    else:
+                        self.assertTrue(output["evidence"]["own_active_observed"])
+                        self.assertEqual(output["evidence"]["restore"], "confirmed")
+                    self.assertEqual(self.model.actions, ["start"])
+                    self.assertEqual(self.library.sessions, [])
+                    self.assertEqual(self.model.commands, [])
 
     def test_foreign_sent_start_without_reply_fails_with_preserved_owner(self):
         self.foreign()
