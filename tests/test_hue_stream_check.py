@@ -71,6 +71,30 @@ class Bridge(ClipModel):
         return result
 
 
+class QuantisingBridge(Bridge):
+    """Native readbacks drift from writes; acknowledgements remain truthful."""
+
+    def __init__(self):
+        super().__init__()
+        for index, row in enumerate(self.resources["light"]):
+            if index != 1:
+                row["color"]["xy"] = dict(x=.4059, y=.3342)
+                row["color_temperature"].update(mirek=None, mirek_valid=False)
+
+    def request(self, method, path, body=None, **kwargs):
+        result = super().request(method, path, body, **kwargs)
+        if method == "PUT" and "/light/" in path:
+            row = next(r for r in self.resources["light"] if r["id"] == path.rsplit("/", 1)[1])
+            if "dimming" in body:
+                row["dimming"]["brightness"] = round(body["dimming"]["brightness"] * 254 / 100) * 100 / 254
+            if "color" in body:
+                xy = body["color"]["xy"]
+                row["color"]["xy"] = dict(x=min(.408, round(xy["x"], 2)), y=round(xy["y"], 2))
+            if "color_temperature" in body:
+                row["color_temperature"]["mirek"] = round(body["color_temperature"]["mirek"] / 4) * 4
+        return result
+
+
 class Session:
     def __init__(self, bridge):
         self.bridge, self.frames, self.closed, self.notified = bridge, [], False, False
@@ -126,7 +150,8 @@ class Fixture:
         self.authority.write_text(json.dumps(dict(application_key="synthetic-test-only", client_key=TEST_PSK)))
         self.authority.chmod(0o600)
         self.args = argparse.Namespace(config=str(self.files.path), state_directory=str(self.files.state),
-            light="area", phase="own-release", operator_confirmed_sync_on=False, candidate=None, seconds=4)
+            light="area", phase="own-release", operator_confirmed_sync_on=False, candidate=None, seconds=4,
+            item=None, hold=120)
 
     def identify(self, *, seconds=.5, binding=None):
         candidate = self.files.root / "binding-candidates.json"
@@ -136,8 +161,10 @@ class Fixture:
         return candidate
 
     def run_check(self, **kwargs):
-        return check.execute(self.args, environ={}, clock=self.model.clock, wait=self.model.clock.advance,
-            transport_factory=lambda *a, **k: self.model, library_loader=lambda: self.library, **kwargs)
+        options = dict(environ={}, clock=self.model.clock, wait=self.model.clock.advance,
+            transport_factory=lambda *a, **k: self.model, library_loader=lambda: self.library)
+        options.update(kwargs)
+        return check.execute(self.args, **options)
 
     def outcome(self, output, step):
         return [s["outcome"] for s in output["steps"] if s["step"] == step]
@@ -1238,6 +1265,9 @@ class Commissioning(Fixture, unittest.TestCase):
         self.assertEqual(output["evidence"]["restore"], "confirmed")
         self.assertEqual(self.outcome(output, "element"), [])
         self.assertEqual(self.library.sessions, [])
+        self.assertEqual(self.outcome(output, "readback"), ["mismatch"])
+        self.assertLess(next(i for i, s in enumerate(output["steps"]) if s["step"] == "readback"),
+                        next(i for i, s in enumerate(output["steps"]) if s["step"] == "restore"))
 
     def test_identify_foreign_takeover_in_channel_pass_closes_without_further_frames(self):
         self.identify(seconds=2)
@@ -1384,6 +1414,258 @@ class Commissioning(Fixture, unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn(b"--operator-confirmed-sync-on", result.stdout)
         self.assertEqual(result.stderr, b"")
+
+
+class Interactive(Fixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(patch.stopall)
+        patch.object(socket, "socket", side_effect=AssertionError("sockets forbidden")).start()
+        patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS forbidden")).start()
+
+    def prepare(self, phase="identify-item", *, item=1, hold=1, quantising=False):
+        if quantising:
+            self.model = QuantisingBridge()
+            self.library = Library(self.model)
+        candidate = self.identify()
+        self.args.phase, self.args.item, self.args.hold = phase, item if phase == "identify-item" else None, hold
+        self.row["options"].pop("binding")
+        self.files.write()
+        return candidate
+
+    def test_auto_identify_quantising_gamut_bridge_regression(self):
+        self.prepare("identify", quantising=True)
+        before = deepcopy(self.model.resources["light"])
+        observations, step = [], check.Check.step
+        def observe(probe, name, *args, **kwargs):
+            if name == "element":
+                observations.append(probe.read_members()[kwargs["ordinal"] - 1])
+            return step(probe, name, *args, **kwargs)
+        with patch.object(check.Check, "step", observe):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertEqual(self.outcome(output, "element"), ["shown"] * 3)
+        # Both former checks would reject this truthful native readback.
+        neutral = hue._xy(dict(hue=0, sat=0))
+        self.assertGreater(abs(observations[0]["brightness"] - 10), .1)
+        self.assertTrue(any(abs(observations[0]["xy"][k] - neutral[k]) > .0001 for k in ("x", "y")))
+        self.assertNotEqual(self.model.resources["light"], before)
+        for actual, expected in zip(self.model.resources["light"], before):
+            self.assertEqual(actual["on"], expected["on"])
+            self.assertLessEqual(abs(actual["dimming"]["brightness"] - expected["dimming"]["brightness"]), 1)
+
+    def item_expiry(self, item, hold):
+        self.prepare(item=item, hold=hold, quantising=True)
+        observed, step = [], check.Check.step
+        def observe(probe, name, *args, **kwargs):
+            if name == "element":
+                observed.append([i + 1 for i, row in enumerate(self.model.resources["light"]) if row["on"]["on"]])
+            return step(probe, name, *args, **kwargs)
+        with patch.object(check.Check, "step", observe):
+            output, code = self.run_check()
+        self.assertEqual((code, output["verdict"], output["evidence"]["restore"]), (0, "passed", "confirmed"), output)
+        self.assertEqual(observed, [[item]])
+        self.assertEqual([(s["ordinal"], s["seconds"]) for s in output["steps"] if s["step"] == "element"], [(item, hold)])
+        self.assertEqual(self.outcome(output, "channel"), [])
+        self.assertEqual(self.model.actions, [])
+        self.assertEqual(self.library.sessions, [])
+        self.assertIsNone(output["light"])
+        self.assertFalse((self.files.state / "tools" / "hue-identify").exists())
+        for private in (str(self.files.root), self.model.binding.area, *(e.light for e in self.model.binding.elements)):
+            self.assertNotIn(private, json.dumps(output))
+
+    def test_item_first_hold_expiry_and_quantised_restore(self):
+        self.item_expiry(1, 1)
+
+    def test_item_last_default_hold_and_quantised_restore(self):
+        self.item_expiry(len(self.model.binding.elements), 120)
+
+    def test_item_and_hold_invalid_before_network(self):
+        self.prepare()
+        for item in (None, 0, -1, 4, 1.5, True):
+            with self.subTest(item=item):
+                self.args.item = item
+                output, code = self.run_check()
+                self.assertEqual((code, output["steps"][-1]["message"]), (2, "invalid-arguments"))
+        self.args.item = 1
+        for hold in (0, -1, .9, 600.1, float("nan"), float("inf"), True):
+            with self.subTest(hold=hold):
+                self.args.hold = hold
+                self.assertEqual(self.run_check()[1], 2)
+        self.assertEqual(self.model.http, [])
+        self.assertEqual(self.model.commands, [])
+
+    def signal_hold(self, phase, number, *, fail_restore=False):
+        self.prepare(phase, hold=600, quantising=True)
+        stop, signalled = threading.Event(), []
+        advance = self.model.clock.advance
+        def wait(seconds):
+            advance(seconds)
+            showing = bool(self.library.sessions) if phase == "identify-strip" else len(self.model.commands) == 3
+            if showing and not signalled:
+                signalled.append(self.model.clock().mono)
+                self.model.fail_restore = fail_restore
+                signal.raise_signal(number)
+        with check.termination(stop):
+            output, code = self.run_check(stop=stop, wait=wait)
+        self.assertEqual(stop.signal, number)
+        self.assertEqual(code, 1 if fail_restore else 0, output)
+        self.assertEqual(output["verdict"], "failed" if fail_restore else "passed", output)
+        self.assertEqual(output["evidence"]["restore"], "failed" if fail_restore else "confirmed", output)
+        self.assertLess(output["timings"]["total_seconds"], 30)
+        self.assertFalse(any(s.get("message") == "interrupted" for s in output["steps"]))
+        for session in self.library.sessions:
+            self.assertTrue(session.closed and session.notified)
+            self.assertTrue(all(at <= signalled[0] for at, _ in session.frames))
+        if not fail_restore:
+            self.assertFalse((self.files.state / "tools" / "hue-identify").exists())
+
+    def test_item_sigint_is_normal_and_restores(self):
+        self.signal_hold("identify-item", signal.SIGINT)
+
+    def test_item_sigterm_is_normal_and_restores(self):
+        self.signal_hold("identify-item", signal.SIGTERM)
+
+    def test_normal_signal_cannot_hide_restore_failure(self):
+        self.signal_hold("identify-item", signal.SIGINT, fail_restore=True)
+
+    def test_strip_sigint_is_normal_and_closes(self):
+        self.signal_hold("identify-strip", signal.SIGINT)
+
+    def test_strip_sigterm_is_normal_and_closes(self):
+        self.signal_hold("identify-strip", signal.SIGTERM)
+
+    def test_strip_signal_during_frame_receipt_is_a_normal_hold_end(self):
+        self.prepare("identify-strip", hold=120)
+        for target in (1, 3):
+            with self.subTest(frame=target):
+                self.model.ends.clear()
+                self.library.sessions.clear()
+                stop = threading.Event()
+                connect = self.library.connect
+                def signal_from_write(*args, **kwargs):
+                    session = connect(*args, **kwargs)
+                    write = session.write
+                    def send(*a, **k):
+                        write(*a, **k)
+                        if len(session.frames) == target:
+                            signal.raise_signal(signal.SIGINT)
+                    session.write = send
+                    return session
+                with check.termination(stop), patch.object(self.library, "connect", signal_from_write):
+                    output, code = self.run_check(stop=stop)
+                self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+                session, = self.library.sessions
+                self.assertEqual(len(session.frames), target)
+                self.assertTrue(session.closed and session.notified)
+                self.assertEqual(self.outcome(output, "first-channel"), ["shown"])
+
+    def test_strip_expiry_first_candidate_channel_only(self):
+        path = self.prepare("identify-strip", hold=2)
+        candidate = json.loads(path.read_text())["bindings"][0]
+        candidate["strip_order"].reverse()
+        path.write_text(json.dumps(dict(bindings=[candidate])))
+        output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertEqual(self.outcome(output, "first-channel"), ["shown"])
+        self.assertEqual(self.outcome(output, "element") + self.outcome(output, "channel"), [])
+        self.assertFalse(any("ordinal" in s for s in output["steps"]))
+        self.assertEqual(self.model.actions, ["start"])
+        session, = self.library.sessions
+        self.assertTrue(session.closed and session.notified)
+        wire = {local: wire for wire, local in candidate["channels"]}[candidate["strip_order"][0]]
+        for at, frame in session.frames:
+            self.assertEqual([(w, (r, g, b)) for w, r, g, b in struct.iter_unpack("!BHHH", frame[52:]) if r or g or b],
+                             [(wire, hue_dtls.rgb16(dict(hue=0, sat=0), 10))])
+        shown, = [s for s in output["steps"] if s["step"] == "first-channel"]
+        self.assertEqual(shown["seconds"], 2)
+
+    def test_interactive_preconditions_and_live_candidate_verification(self):
+        path = self.prepare()
+        for phase in ("identify-item", "identify-strip"):
+            self.args.phase, self.args.item = phase, 1 if phase == "identify-item" else None
+            path.chmod(0o644)
+            self.assertEqual(self.run_check()[1], 2)
+            self.assertEqual(self.model.http, [])
+            path.chmod(0o600)
+            self.model.external()
+            output, code = self.run_check()
+            self.assertEqual((code, output["steps"][-1]["message"]), (2, "area-active"))
+            self.model.idle()
+            self.model.resources["entertainment"][0]["owner"] = ref("device", 99)
+            output, code = self.run_check()
+            self.assertEqual((code, output["steps"][-1]["message"]), (2, "binding-mismatch"))
+            self.assertIn("rejected", self.outcome(output, "candidate"))
+            self.model.resources["entertainment"] = deepcopy(Bridge().resources["entertainment"])
+            self.model.http.clear()
+        self.assertEqual(self.model.commands + self.model.actions + self.library.sessions, [])
+
+    def test_item_command_rejection_is_recorded_before_failure(self):
+        self.prepare()
+        self.model.fail_restore = True
+        output, code = self.run_check()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(self.outcome(output, "command"), ["rejected"])
+        self.assertEqual(self.outcome(output, "element"), [])
+
+    def test_own_release_tolerates_quantised_end_state_and_skips_restore(self):
+        self.model.end_state = "restored"
+        end = self.model.end
+        def quantise(lost):
+            for row in self.model.resources["light"]:
+                row["dimming"]["brightness"] = round(row["dimming"]["brightness"] * 254 / 100) * 100 / 254
+            end(lost)
+        with patch.object(self.model, "end", quantise):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["end_state"]), (0, "restored"), output)
+        self.assertEqual(self.model.commands, [])
+        self.assertEqual(self.outcome(output, "restore"), ["skipped"])
+        self.assertTrue(all(s["behavior"] == "reverts-to-pre-stream" and not any(s["baseline_changed"])
+                            for s in output["steps"] if s["step"] == "end-state"))
+
+    def test_restore_writes_only_members_outside_tolerance(self):
+        self.model.end_state = "restored"
+        end = self.model.end
+        def quantise_and_change_one(lost):
+            for index, row in enumerate(self.model.resources["light"]):
+                row["dimming"]["brightness"] = 5 if index == 0 else row["dimming"]["brightness"] + .25
+                row["color_temperature"]["mirek"] += 1
+            end(lost)
+        with patch.object(self.model, "end", quantise_and_change_one):
+            output, code = self.run_check()
+        self.assertEqual((code, output["evidence"]["restore"]), (0, "confirmed"), output)
+        self.assertEqual([c.element for c in self.model.commands], [0])
+
+    def test_own_release_recognises_quantised_neutral_last_frame(self):
+        end = self.model.end
+        def keep_quantised_frame(lost):
+            for row in self.model.resources["light"]:
+                row["color"]["xy"] = dict(x=.31, y=.33)
+                row["color_temperature"].update(mirek=None, mirek_valid=False)
+            end(lost)
+        request = self.model.request
+        def quantised_readback(*args, **kwargs):
+            reply = request(*args, **kwargs)
+            for row in self.model.resources["light"]:
+                if row["dimming"]["brightness"] == 5:
+                    row["dimming"]["brightness"] = 5.1181
+            return reply
+        with patch.object(self.model, "end", keep_quantised_frame), patch.object(self.model, "request", quantised_readback):
+            output, code = self.run_check()
+        self.assertEqual(code, 0, output)
+        # Attempt two starts from the first attempt's retained neutral frame.
+        self.assertEqual([s["behavior"] for s in output["steps"] if s["step"] == "end-state"],
+                         ["keeps-last-frame", "reverts-to-pre-stream"])
+
+    def test_shared_tolerance_keeps_exact_power_and_bounded_colour(self):
+        expected = dict(on=True, brightness=10, xy=dict(x=.31, y=.33), ct=300)
+        self.assertTrue(check.state_matches(dict(on=True, brightness=11, xy=dict(x=.3199, y=.33), ct=302), expected))
+        for delta in (dict(on=False), dict(on=1), dict(brightness=11.01), dict(brightness=float("nan")),
+                      dict(xy=dict(x=.318, y=.338)), dict(xy=dict(x=.3201, y=.33)),
+                      dict(xy={}), dict(ct=303), dict(ct=None)):
+            with self.subTest(delta=delta):
+                self.assertFalse(check.state_matches(dict(expected, **delta), expected))
+        self.assertFalse(check.state_matches((expected,), (expected, expected)))
 
 
 class Loopback(Fixture, unittest.TestCase):
