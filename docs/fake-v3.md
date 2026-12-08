@@ -1,12 +1,24 @@
 # V3 loopback fake
 
-A12 brightness is projected on every light's capabilities. Default looks use
-saved brightness on a capable active route, and native-effect edits write
-brightness without selecting the effect again. The fixed `colour-frame` fixture
-uses the latest brightness on its next batch and preserves an existing run's
-phase, timer and house membership. It starts a run only when idle; it remains a
-typed QA fixture, without an alternate curve evaluator. The existing capture
-operation vocabulary and reader/fake rollout gates are unchanged.
+## A12 changes
+
+Every Light row always includes boolean `capabilities.brightness`, after
+`spatial`. It is false for state `listed-only`, `unsupported` or `unpaired`;
+true requires non-null `connection.active`. The fake uses the same enforced
+status projection as the runtime. Default looks use saved brightness on a
+capable active route, and native-effect brightness-only edits write brightness
+without selecting the effect again. Supplied brightness on an incapable route
+returns 400 `unsupported`, including v2-shaped pendant settings when unpaired
+or HA-unbound (listed-only keeps its earlier refusal).
+Direct Sky models A12 brightness as pixel gain for default looks and scenes;
+its display brightness and saved baseline change only through A8 off/restore.
+
+The QA-only `colour-frame` operation keeps its pre-A12 behaviour: it begins a
+fresh run, sends a fixed frame at phase zero and detaches house membership,
+even when already running. It captures the current saved brightness. A12 does not change this
+explicit QA operation into a scheduler tick; live cadence/phase/timer behaviour
+is verified through the real runtime with injected adapters. The existing
+capture operation vocabulary and reader-first rollout gates are unchanged.
 
 Run `PYTHONDONTWRITEBYTECODE=1 python3 tests/fakes/lights_fake_v3.py --port 0`.
 The first stdout line is `{contract_version:3,port:<bound port>}`. Bind accepts

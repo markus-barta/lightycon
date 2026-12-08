@@ -2150,26 +2150,21 @@ class LaMetricSkyAdapter(Adapter):
                 self._storage_recovery()
             raise
 
-    def _start_stream(self, generation, deadline, *, brightness_percent=None):
+    def _start_stream(self, generation, deadline):
         self._allow()
         if not fresh(self._stream_observed, self.clock().mono, 30) or self._stream is None:
             raise AdapterError("cache-stale")
         if self._session is not None:
-            if brightness_percent is not None:
-                self._write_display(brightness_percent, generation, deadline)
             return
         if self._stream["status"] != "stopped":
             raise AdapterError("syncing")
         saved = self._state.data["saved"]
-        if saved is not None or brightness_percent is not None:
+        if saved is not None:
             # Do neither write if even the nominal, start-spaced preparation
             # cannot leave room for stream/start and the response margin.
             if not self._budget.fits(3, deadline):
                 raise AdapterError("deadline-exceeded")
-            # A12 default look replaces the saved off baseline with its intended
-            # percentage in the same preparation, never a second restore/write.
-            self._write_display(saved["brightness"] if brightness_percent is None else brightness_percent,
-                generation, deadline, mode=saved["brightness_mode"] if brightness_percent is None else "manual")
+            self._write_display(saved["brightness"], generation, deadline, mode=saved["brightness_mode"])
         reply = self._request("PUT", "/api/v2/device/stream/start", deepcopy(START_BODY),
                               target={"status": "receiving"}, generation=generation, deadline=deadline)
         if saved is not None:
@@ -2388,10 +2383,10 @@ class LaMetricSkyAdapter(Adapter):
                 self._write_display(display["minimum"], generation, self._receipt().deadline, complete=True)
             else:
                 # Default look is uniform, independent of the public spatial cache.
-                self._start_stream(generation, self._receipt().deadline, brightness_percent=brightness_percent)
+                self._start_stream(generation, self._receipt().deadline)
                 stream = self._stream
                 data = rgb888(dict(colour) if colour else {"ct": 370},
-                              brightness / 254 * 100 if brightness_percent is None else 100) * (stream["width"] * stream["height"])
+                              brightness / 254 * 100 if brightness_percent is None else brightness_percent) * (stream["width"] * stream["height"])
                 if not self._current(generation) or not self._budget.datagram():
                     raise AdapterError("deadline-exceeded")
                 session, port = self._session

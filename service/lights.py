@@ -144,5 +144,10 @@ def build_light_entry(light: Light, playback: dict, *, at: Moment) -> dict:
                   connection=deepcopy(truth.connection), capabilities=adapter.capabilities(at=at).public(),
                   layout=adapter.read_layout(at=at).summary(), effects=adapter.read_effects(at=at).summary(),
                   playback=deepcopy(playback))
+    # A12 cross-field invariants use this row's truth, even if a later adapter
+    # capability snapshot observes a route change. Shared by runtime and fake.
+    result["capabilities"]["brightness"] = bool(result["capabilities"]["brightness"]
+        and truth.state not in ("listed-only", "unsupported", "unpaired")
+        and truth.connection["active"] is not None)
     require_fits(result)
     return result

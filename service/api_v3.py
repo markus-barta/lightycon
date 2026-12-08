@@ -1555,17 +1555,14 @@ class APIv3:
                 p["ends_at"] = p["started_at"] + settings["duration"] * 60 if settings["duration"] else None
                 try:
                     sent = p["now"]["sent"]
-                    effect = sent["effect"]["id"] if sent and sent.get("effect") and (
-                        p.get("playing") == "effect" or previous_program == settings["program"]) else None
+                    effect = sent["effect"]["id"] if p.get("playing") == "effect" and sent else None
                     self.preflight(light, effect=effect, scene=None if effect else settings["program"], at=at)
                 except AdapterError:
                     self.clear(light, at, "user")
                     if self.house:
                         self.house.detach(light)
                 else:
-                    if effect:
-                        self.update_effect_brightness(light, deadline=deadline)
-                    elif p.get("playing") != "effect" and light not in self.dispatching:
+                    if p.get("playing") != "effect" and light not in self.dispatching:
                         if self.house._owned(light) and previous_program == settings["program"]:
                             self.house.replan(light, deadline=deadline)
                             self.collect_house_intents(deadline=deadline)

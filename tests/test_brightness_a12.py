@@ -12,6 +12,7 @@ import socket
 from service import api_v3, farbspiel, v3_runtime
 from service.adapters.base import AdapterConfig, DispatchContext, DispatchResult
 from service.adapters.memory import ManualClock, MemoryAdapter
+from service.adapters.lametric_sky import rgb888
 from service.lights import DeviceRef, LightConfig, LightRegistry
 from test_api_v3 import fake, request
 from test_adapter_nanoleaf import adapter_fixture
@@ -132,8 +133,9 @@ class BrightnessA12(SkyFixture, unittest.TestCase):
                     elif family == "hue":
                         self.assertEqual([v["dimming"]["brightness"] for v in wire.resources["light"]], [percent] * 3)
                     elif family == "sky":
-                        self.assertEqual(wire.display["brightness"], percent)
+                        self.assertEqual(wire.display["brightness"], 67)
                         self.assertEqual(wire.display["brightness_mode"], "manual")
+                        self.assertEqual(wire.packets[-1][1][-3:], rgb888({"ct": 370}, percent))
                     else:
                         self.assertTrue(wire.calls)
                         self.assertEqual(wire.calls[-1].fields["brightness_pct"], percent)
@@ -238,6 +240,31 @@ class BrightnessA12(SkyFixture, unittest.TestCase):
         self.assertEqual(h.post("/api/stop", look="default"), (400, {"error": "unsupported"}))
         self.assertEqual(wire.calls, [])
 
+    def test_ha_requires_advertised_brightness_pct_service_field(self):
+        for kind in ("pendant", "hue", "nanoleaf", "lametric-sky", "wled"):
+            with self.subTest(kind=kind):
+                ha, client, wire, clock = ha_fixture(adapter=kind)
+                wire.services[0]["services"]["turn_on"]["fields"].pop("brightness_pct")
+                call(ha, "refresh", "health")
+                h = self.harness(ha)
+                self.assertTrue(ha.capabilities().on_off)
+                self.assertFalse(ha.capabilities().brightness)
+                self.assertEqual(h.post("/api/settings", brightness=30), (400, {"error": "unsupported"}))
+                self.assertEqual(wire.calls, [])
+
+    def test_pendant_brightness_refusal_includes_v2_shaped_settings(self):
+        direct = PendantFixture(self, ManualClock(), recovery_profile=False).adapter
+        ha, client, wire, clock = ha_fixture(adapter="pendant", reviewed=False)
+        for adapter in (direct, ha):
+            with self.subTest(route=adapter.config.mode):
+                h = self.harness(adapter)
+                before = deepcopy(h.playback)
+                self.assertFalse(adapter.capabilities().brightness)
+                self.assertEqual(h.api.handle(request("/api/settings", dict(brightness=30), counter=None)),
+                                 (400, {"error": "unsupported"}))
+                self.assertEqual(h.post("/api/settings", brightness=30), (400, {"error": "unsupported"}))
+                self.assertEqual(h.playback, before)
+
     def test_mapped_native_effect_keeps_scene_receipt_and_timer(self):
         for family, adapter, wire in self.adapters():
             if not adapter.capabilities().effects or adapter.config.light == "pendant":
@@ -261,11 +288,13 @@ class BrightnessA12(SkyFixture, unittest.TestCase):
                 self.assertEqual(adapter.read_frame()["frame"]["sent"], sent)
 
     def test_house_brightness_preserves_membership_and_next_batch(self):
-        runtime = fake.Runtime()
-        self.addCleanup(runtime.close)
-        api = runtime.api
+        fixture = PendantFixture(self, ManualClock(), recovery_profile=False).ready()
+        h = self.harness(fixture.adapter)
+        api = h.api
+        h.ok("/api/lights/participation", enabled=True)
         code, result = api.handle(request("/api/house/start", dict(contract_version=3, program="rainbow")))
         self.assertEqual(code, 200)
+        h.paint()
         before = deepcopy(api.house.status())
         origin = api.phase_at["pendant"]
         generation = api.generations["pendant"]
@@ -275,7 +304,8 @@ class BrightnessA12(SkyFixture, unittest.TestCase):
         self.assertEqual(api.house.status(), before)
         self.assertEqual(api.generations["pendant"], generation)
         self.assertEqual(api.phase_at["pendant"], origin)
-        runtime.colour_fixture("pendant")
+        h.clock.advance(max(0, h.runtime.next_frame["pendant"] - h.clock().mono))
+        h.paint()
         self.assertEqual(p["now"]["sent"]["brightness"], 30)
         self.assertEqual(api.house.status(), before)
 
@@ -310,7 +340,7 @@ class BrightnessA12(SkyFixture, unittest.TestCase):
                 self.assertEqual(h.playback, before)
         self.assertEqual(wire.commands, [])
 
-    def test_fake_next_colour_batch_preserves_run_and_timer(self):
+    def test_fake_colour_frame_keeps_explicit_restart_semantics(self):
         runtime = fake.Runtime()
         self.addCleanup(runtime.close)
         for lid in ("pendant", "area", "panels", "strip"):
@@ -324,11 +354,17 @@ class BrightnessA12(SkyFixture, unittest.TestCase):
                     light=lid, brightness=30), counter=None))
                 self.assertEqual(code, 200)
                 self.assertEqual(p["now"]["sent"], before["now"]["sent"])
-                runtime.colour_fixture(lid)
+                runtime.clock.advance(.25)
+                adapter = runtime.registry.get(lid).adapter
+                with patch.object(adapter, "apply_colours", wraps=adapter.apply_colours) as apply:
+                    runtime.colour_fixture(lid)
+                    self.assertEqual(apply.call_args.args[0].phase, 0)
+                p = runtime.api.playbacks[lid]
                 self.assertEqual(p["now"]["sent"]["brightness"], 30)
-                self.assertEqual((p["started_at"], p["ends_at"]), (before["started_at"], before["ends_at"]))
-                self.assertEqual(runtime.api.phase_at[lid], phase_at)
-                self.assertEqual(runtime.api.generations[lid], generation)
+                self.assertGreater(p["started_at"], before["started_at"])
+                self.assertGreater(runtime.api.phase_at[lid], phase_at)
+                self.assertGreater(runtime.api.generations[lid], generation)
+                self.assertFalse(runtime.api.house._owned(lid))
 
     def test_still_scene_brightness_schedules_one_new_batch(self):
         adapter, wire, clock = adapter_fixture(orientation_confirmed=True)
@@ -364,21 +400,151 @@ class BrightnessA12(SkyFixture, unittest.TestCase):
         self.assertFalse(ha.capabilities().brightness)
         self.assertEqual(h.post("/api/settings", brightness=30), (400, {"error": "unsupported"}))
 
-    def test_sky_default_uses_display_limits_without_double_scaling_pixels(self):
+    def test_sky_default_scales_pixels_leaving_display_and_a8_baseline_intact(self):
         adapter = self.make_adapter(ManualClock())
         self.fake.display["brightness_limit"] = dict(min=5, max=80)
         call(adapter, "refresh", "health")
         call(adapter, "refresh", "layout")
         h = self.harness(adapter)
-        packets = []
         for percent in (30, 100, 1):
             h.ok("/api/settings", brightness=percent)
             h.clock.advance(1.1)
             h.ok("/api/stop", look="default")
-            self.assertEqual(self.fake.display["brightness"], max(5, min(80, percent)))
-            packets.append(self.fake.packets[-1][1])
-        self.assertEqual(packets[0], packets[1])
-        self.assertEqual(packets[1], packets[2])
+            self.assertEqual(self.fake.display["brightness"], 67)
+            self.assertEqual(self.fake.packets[-1][1][-3:], rgb888({"ct": 370}, percent))
+            self.assertIsNone(adapter._state.data["saved"])
+        h.clock.advance(5)
+        h.ok("/api/stop", look="off")
+        baseline = dict(brightness=67, brightness_mode="manual")
+        self.assertEqual(adapter._state.data["saved"], baseline)
+        h.clock.advance(5)
+        h.ok("/api/settings", brightness=30)
+        h.ok("/api/stop", look="default")
+        self.assertEqual(self.fake.display["brightness"], baseline["brightness"])
+        self.assertEqual(self.fake.packets[-1][1][-3:], rgb888({"ct": 370}, 30))
+        h.ok("/api/settings", brightness=100)
+        h.clock.advance(1.1)
+        h.ok("/api/start")
+        h.paint()
+        self.assertEqual(self.fake.display["brightness"], 67)
+        self.assertEqual(h.playback["now"]["sent"]["brightness"], 100)
+        samples = {s["point"]: s["colour"] for s in adapter.read_frame()["frame"]["samples"]}
+        self.assertEqual(self.fake.packets[-1][1][-3:], rgb888(
+            samples["pixel:1:1"], 100))
+        self.assertIsNone(adapter._state.data["saved"])
+
+    def test_sky_light_on_retains_base_request_counts(self):
+        adapter = self.ready()
+        h = self.harness(adapter)
+        h.ok("/api/settings", brightness=30)
+        before = len(self.fake.commands)
+        h.ok("/api/stop", look="default")
+        self.assertEqual([c.operation for c in self.fake.commands[before:]], ["write-start"])
+        for percent in (100, 1):
+            h.clock.advance(1.1)
+            h.ok("/api/settings", brightness=percent)
+            before = len(self.fake.commands)
+            h.ok("/api/stop", look="default")
+            self.assertEqual(self.fake.commands[before:], [])
+        h.clock.advance(5)
+        h.ok("/api/stop", look="off")
+        h.clock.advance(5)
+        before = len(self.fake.commands)
+        h.ok("/api/stop", look="default")
+        self.assertEqual([c.operation for c in self.fake.commands[before:]],
+                         ["write-display", "read-display", "write-start"])
+
+    def test_fake_sky_pixel_gain_preserves_display_baseline(self):
+        runtime = fake.Runtime()
+        self.addCleanup(runtime.close)
+        self.assertEqual(runtime.handle(request("/__fake/control",
+            dict(action="fault", light="sky", kind="owner-key-provisioned")))[0], 200)
+        adapter = runtime.registry.get("sky").adapter
+        adapter._sky_display.update(brightness=67, brightness_mode="manual")
+        baseline = deepcopy(adapter._sky_display)
+        h = self.harness(adapter)
+        h.ok("/api/settings", brightness=30)
+        h.ok("/api/stop", look="default")
+        self.assertEqual(adapter._actual_state["pixel_brightness"], 30)
+        self.assertEqual(adapter._sky_display, baseline)
+        self.assertIsNone(adapter._sky_restore)
+        h.ok("/api/stop", look="off")
+        self.assertEqual(adapter._sky_restore, baseline)
+        h.ok("/api/stop", look="default")
+        self.assertEqual(adapter._sky_display, baseline)
+        self.assertEqual(adapter._actual_state["brightness"], 67)
+        self.assertEqual(adapter._actual_state["pixel_brightness"], 30)
+        h.ok("/api/settings", brightness=100)
+        h.ok("/api/start")
+        h.paint()
+        self.assertEqual(adapter._sky_display, baseline)
+        self.assertEqual(adapter._actual_state["pixel_brightness"], 100)
+        self.assertIsNone(adapter._sky_restore)
+
+    def test_sky_default_restore_preflights_complete_request_budget(self):
+        adapter = self.ready()
+        call(adapter, "set_power", False)
+        before = len(self.fake.commands)
+        saved = deepcopy(adapter._state.data["saved"])
+        result = adapter.set_power(True, brightness_percent=30,
+            context=DispatchContext(adapter.clock().mono + 1.5, lambda: True))
+        self.assertEqual(result.error, "deadline-exceeded")
+        self.assertEqual(len(self.fake.commands), before)
+        self.assertEqual(adapter._state.data["saved"], saved)
+
+    def test_mapped_effect_non_brightness_edits_requeue_scene(self):
+        for family, adapter, wire in self.adapters():
+            if not adapter.capabilities().effects or adapter.config.light == "pendant":
+                continue
+            with self.subTest(family=family):
+                h = self.harness(adapter)
+                effect = adapter.read_effects().items[0].id
+                h.ok("/api/scenes/target", id="rainbow", target=dict(source="effect", effect=effect))
+                h.ok("/api/start")
+                for edit in (dict(offset=90), dict(duration=5), dict(brightness=30, round=60)):
+                    with self.subTest(edit=edit), patch.object(h.api, "_queue_scene", wraps=h.api._queue_scene) as queue, \
+                            patch.object(adapter, "update_brightness", wraps=adapter.update_brightness) as live:
+                        h.clock.advance(1.1)
+                        call(adapter, "refresh", "health")
+                        h.ok("/api/settings", **edit)
+                        queue.assert_called_once()
+                        live.assert_not_called()
+                        self.assertEqual(h.api.intents[adapter.config.light]["recipe"],
+                                         {"source": "effect", "effect": effect})
+
+    def assert_brightness_projection(self, api, adapter):
+        """Sweep all public states/routes, including incoherent adapter snapshots."""
+        truth = adapter.truth()
+        caps = adapter.capabilities()
+        for state in ("ready", "offline", "syncing", "needs-secret", "listed-only", "unsupported", "unpaired"):
+            for active in (None, "direct", "home-assistant"):
+                with self.subTest(adapter=adapter.config.adapter, light=adapter.config.light, state=state, active=active):
+                    projected = replace(truth, state=state, paired=True,
+                        connection=dict(truth.connection, active=active))
+                    forbidden = state in ("listed-only", "unsupported", "unpaired") or active is None
+                    with patch.object(adapter, "truth", return_value=projected):
+                        if forbidden:
+                            self.assertFalse(adapter.capabilities().brightness)
+                        # Simulate capability/truth snapshots straddling a route
+                        # change: the published row must still be coherent.
+                        with patch.object(adapter, "capabilities", return_value=replace(caps, brightness=True)):
+                            row = next(r for r in api.status()["lights"] if r["id"] == adapter.config.light)
+                            self.assertIs(type(row["capabilities"]["brightness"]), bool)
+                            self.assertEqual(row["capabilities"]["brightness"], not forbidden)
+                            self.assertEqual(list(row["capabilities"]),
+                                ["on_off", "colour", "effects", "spatial", "brightness", "pairing", "transport"])
+
+    def test_runtime_every_adapter_state_brightness_invariants(self):
+        for family, adapter, wire in self.adapters():
+            with self.subTest(family=family):
+                h = self.harness(adapter)
+                self.assert_brightness_projection(h.api, adapter)
+
+    def test_fake_every_adapter_state_brightness_invariants(self):
+        runtime = fake.Runtime()
+        self.addCleanup(runtime.close)
+        for light in runtime.registry:
+            self.assert_brightness_projection(runtime.api, light.adapter)
 
     def test_superseded_brightness_failure_does_not_replace_a_new_stop(self):
         runtime = fake.Runtime()

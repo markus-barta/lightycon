@@ -1027,7 +1027,10 @@ class MemoryAdapter:
                 and any(s.colour != frame.samples[0].colour for s in frame.samples)):
             raise AdapterError("bad-request")
         result = self._publish(frame.samples, frame.settings)
-        self._before_write(dict(on=True, colour=[asdict(s) for s in frame.samples], effect=None),
+        state = dict(on=True, colour=[asdict(s) for s in frame.samples], effect=None)
+        if self.config.adapter == "lametric-sky" and self.route == "direct":
+            state["pixel_brightness"] = frame.settings.brightness
+        self._before_write(state,
                            count=len(frame.samples) if self.route == "home-assistant" else 1)
         self._sky_start()
         if self.route == "home-assistant":
@@ -1090,16 +1093,15 @@ class MemoryAdapter:
             raise AdapterError("bad-request")
         if brightness_percent is not None and not _integer(brightness_percent, 1, 100):
             raise AdapterError("bad-request")
-        self._before_write(dict(on=on, colour=dict(colour) if colour else None, effect=None,
-                                brightness=brightness))
+        state = dict(on=on, colour=dict(colour) if colour else None, effect=None, brightness=brightness)
+        if self.config.adapter == "lametric-sky" and self.route == "direct":
+            state.pop("brightness")  # A12 gain belongs to pixels, never the display.
+            if on:
+                state["pixel_brightness"] = brightness / 254 * 100 if brightness_percent is None else brightness_percent
+        self._before_write(state)
         if self.config.adapter == "lametric-sky" and self.route == "direct":
             if on:
                 self._sky_start()
-                if brightness_percent is not None:
-                    limits = self._sky_display.get("brightness_limit", self._sky_display["brightness_range"])
-                    self._sky_display.update(brightness=max(limits["min"], min(limits["max"], brightness_percent)),
-                                             brightness_mode="manual")
-                    self._actual_state.update(self._sky_display)
             else:
                 if self._sky_restore is None:
                     self._sky_restore = deepcopy(self._sky_display)

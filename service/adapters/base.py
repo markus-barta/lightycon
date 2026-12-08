@@ -417,7 +417,8 @@ class Capabilities:
     brightness: bool = False
 
     def public(self) -> dict:
-        return asdict(self)
+        return {key: getattr(self, key) for key in
+                ("on_off", "colour", "effects", "spatial", "brightness", "pairing", "transport")}
 
 
 def capabilities(config: AdapterConfig, truth: ConnectionTruth, support: Support,
@@ -436,7 +437,8 @@ def capabilities(config: AdapterConfig, truth: ConnectionTruth, support: Support
                           and config.adapter != "pendant", pairing,
                           transport if truth.connection["active"] else None)
     result = replace(result, brightness=bool(support.brightness and support.on_off
-        and truth.paired and truth.connection["active"]))
+        and truth.paired and truth.connection["active"] is not None
+        and truth.state not in ("listed-only", "unsupported", "unpaired")))
     if config.listed_only:
         result = Capabilities(False, False, False, False, "none", None)
     return result

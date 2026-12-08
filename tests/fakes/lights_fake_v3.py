@@ -90,7 +90,11 @@ class CaptureRing(list):
 
 
 class FixtureAdapter(MemoryAdapter):
-    """Explicit QA observations, with independently composable fault kinds."""
+    """Explicit QA observations, with independently composable fault kinds.
+
+    Shared A12 status projection always emits brightness, false for listed-only,
+    unsupported or unpaired rows; true requires connection.active non-null.
+    """
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.faults = set()
@@ -550,8 +554,7 @@ class Runtime:
             scene = self.api.playbacks[light]["settings"]["program"]
             self.api.scene(scene, visible=True)
             self.api.preflight(light, scene=scene)
-            if not self.api.playbacks[light]["running"]:
-                self.api.begin(light, self.clock(), scene=scene)
+            self.api.begin(light, self.clock(), scene=scene)
             if adapter.route == "home-assistant":
                 points = ["entity:0", "entity:1"] if light == "pendant" else ["entity:0"]
             else:
@@ -559,8 +562,7 @@ class Runtime:
             # Fixed normalized test samples; no alternate curve evaluator.
             samples = tuple(Sample(point, {"ct": 370}) for point in points)
             result = self.api.dispatch(light, lambda context: adapter.apply_colours(
-                ColourFrame(self.api.phase(light, self.clock()), self.api.play_settings(light), samples,
-                            adapter.read_layout().revision), context=context)).frame
+                ColourFrame(0, self.api.play_settings(light), samples, adapter.read_layout().revision), context=context)).frame
             if result is None:
                 raise AdapterError("internal")
             p = self.api.playbacks[light]
@@ -571,6 +573,7 @@ class Runtime:
             else:
                 p["now"]["sent"] = result["sent"]
             p["now"]["interval"] = 1
+            self.api.house.detach(light)
 
     def handle(self, request):
         path = request.get("path")

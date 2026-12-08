@@ -3415,7 +3415,7 @@ class HueAdapter(Adapter):
             self._expected_writes = len(commands) + int(self.bridge._leases.get(self.binding.area) is self)
             stream = self.bridge._stream
             if getattr(stream, "defer_look", None) is not None and stream.defer_look(self,
-                    dict(on=on, colour=colour, brightness=brightness)):
+                    dict(on=on, colour=colour, brightness=brightness, brightness_percent=brightness_percent)):
                 return self._result(cancelled=True)  # accepted local pending intent, no wire receipt
             self._dispatch_lights(commands, deadline, _LookToken(self._look_epoch))
 
