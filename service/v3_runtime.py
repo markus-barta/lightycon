@@ -2152,6 +2152,11 @@ class Runtime:
                 if previous and api.playbacks[lid]["running"] and previous["generation"] == api.generations[lid]:
                     layout_revision = api._layout(lid, self.clock()).revision
                     settings = api.playbacks[lid]["settings"]
+                    if all(previous["settings"][k] == settings[k] for k in settings if k != "brightness"):
+                        if previous["settings"]["brightness"] != settings["brightness"]:
+                            previous["settings"]["brightness"] = settings["brightness"]
+                            if math.isinf(self.next_frame.get(lid, 0)):
+                                self.next_frame[lid] = 0
                     if (layout_revision != previous["layout_revision"] or previous["settings"] != settings
                             or previous["recipe"] != api.recipe(lid, settings["program"])):
                         if api.house._owned(lid):
@@ -2181,6 +2186,7 @@ class Runtime:
                     try:
                         api.preflight(lid, stop=True, at=at)
                         options = {"owner_intent": False} if "owner_intent" in inspect.signature(adapter.set_power).parameters else {}
+                        options.update(api.look_brightness(lid))
                         api.dispatch(lid, lambda context: adapter.set_power(look == "default", stop=True, **options,
                             colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"] if look == "default" else None,
                             context=context))
@@ -2194,6 +2200,7 @@ class Runtime:
                         try:
                             api.preflight(lid, stop=True, at=at)
                             options = {"owner_intent": False} if "owner_intent" in inspect.signature(adapter.set_power).parameters else {}
+                            options.update(api.look_brightness(lid))
                             api.dispatch(lid, lambda context: adapter.set_power(intent["timer_look"] == "default", **options,
                                 stop=True, colour=intent["colour"] if intent["timer_look"] == "default" else None,
                                 context=context))
@@ -2202,6 +2209,7 @@ class Runtime:
                     return
                 if (not p["running"] or p.get("playing") == "effect" or not intent
                         or intent["generation"] != api.generations[lid]):
+                    api.update_effect_brightness(lid)
                     self.engine.pop(lid, None)
                     return
                 if at.mono < self.next_frame.get(lid, 0):

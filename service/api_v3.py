@@ -812,7 +812,7 @@ class APIv3:
                 truth = self._truth(entry["id"], at=at)
                 entry.update(state=truth.state, paired=truth.paired, reachable=truth.reachable,
                              connection=deepcopy(truth.connection))
-                entry["capabilities"].update(on_off=False, colour=False, effects=False,
+                entry["capabilities"].update(on_off=False, colour=False, effects=False, brightness=False,
                                              spatial=False, pairing="none", transport=None)
             entry["mode"] = config.mode
             entry["connection"]["fallback"] = config.fallback
@@ -852,7 +852,7 @@ class APIv3:
             e.update(paired=False, reachable=False, house_enabled=False)
             e["connection"] = dict(active="home-assistant", fallback=False, reason="direct-unavailable", checked_at=TIME_MAX,
                 direct_paired=False, ha_bound=False, ha_available=False, blocked="device-unreachable")
-            e["capabilities"] = dict(on_off=False, colour=False, effects=False, spatial=False, pairing="power-button", transport="hue-entertainment-v2")
+            e["capabilities"] = dict(on_off=False, colour=False, effects=False, spatial=False, brightness=False, pairing="power-button", transport="hue-entertainment-v2")
             e["layout"] = dict(status="unavailable", observed_at=TIME_MAX, revision="f" * 64, reason="orientation-unconfirmed")
             e["effects"] = dict(e["layout"], reason="device-unreachable", count=512)
             p = e["playback"]
@@ -1064,8 +1064,9 @@ class APIv3:
                 if intent.operation == "look":
                     options = ({"owner_intent": True}
                                if "owner_intent" in inspect.signature(adapter.set_power).parameters else {})
+                    options.update(self.look_brightness(light) or dict(brightness=intent.power_brightness))
                     self.dispatch(light, lambda context: adapter.set_power(intent.look == "default",
-                        colour=intent.colour, brightness=intent.power_brightness,
+                        colour=intent.colour,
                         transition=intent.power_transition, stop=True, **options, context=context), deadline=deadline)
                 elif intent.target["source"] == "effect":
                     settings = self.play_settings(light)
@@ -1138,6 +1139,41 @@ class APIv3:
     def play_settings(self, light):
         settings = self.playbacks[light]["settings"]
         return PlaySettings(**{key: settings[key] for key in PlaySettings.__dataclass_fields__})
+
+    def look_brightness(self, light):
+        adapter = self.registry.get(light).adapter
+        if light in self.restored_ha_unbound or not adapter.capabilities(at=self.clock()).brightness:
+            return {}
+        percent = self.playbacks[light]["settings"]["brightness"]
+        options = dict(brightness=max(1, round(percent * 254 / 100)))
+        if "brightness_percent" in inspect.signature(adapter.set_power).parameters:
+            options["brightness_percent"] = percent
+        return options
+
+    def update_effect_brightness(self, light, *, deadline=None):
+        p = self.playbacks[light]
+        sent = p["now"]["sent"]
+        if (not p["running"] or not sent or not sent.get("effect")
+                or sent["brightness"] == p["settings"]["brightness"]):
+            return
+        adapter = self.registry.get(light).adapter
+        settings = self.play_settings(light)
+        generation = self.generations[light]
+        try:
+            frame = self.dispatch(light, lambda context: adapter.update_brightness(
+                settings, context=context), deadline=deadline).frame
+            if frame is None:
+                raise AdapterError("internal")
+            if sent["program"] is not None:
+                frame["sent"]["program"] = sent["program"]
+                from .adapters.base import revision
+                frame["sent"].pop("frame")
+                frame["sent"]["frame"] = revision(frame)
+                self.local_result(adapter.publish_frame(frame, context=self.context(light, deadline)))
+            p["now"]["sent"] = frame["sent"]
+        except AdapterError as error:
+            if self.generations[light] == generation:
+                self.fail_playback(light, error.word)
 
     def _check_deadline(self, deadline, *, library=False):
         if self.clock().mono >= deadline:
@@ -1284,7 +1320,7 @@ class APIv3:
         if path == "/api/pairing/start":
             return word in {"listed-only", "unsupported", "ha-unbound", "needs-secret", "device-unreachable", "not-paired", "deadline-exceeded"}
         if path == "/api/settings":
-            return word == "listed-only"
+            return word in {"listed-only", "unsupported"}
         if path in LIBRARY_ROUTES:
             return word == "persistence-failed" or word == "listed-only" and path in {
                 "/api/favourites", "/api/chosen", "/api/lights/layout", "/api/lights/connection"} or word in {"unsupported", "ha-unbound"} and path in {"/api/lights/layout", "/api/lights/connection"}
@@ -1490,6 +1526,26 @@ class APIv3:
                 raise AdapterError("bad-request")
             previous_program = p["settings"]["program"]
             changed = settings != p["settings"]
+            if "brightness" in value and (light in self.restored_ha_unbound
+                    or not entry.adapter.capabilities(at=at).brightness):
+                raise AdapterError("unsupported")
+            brightness_only = "brightness" in value and all(settings[k] == p["settings"][k]
+                for k in PLAY_KEYS - {"brightness"})
+            if brightness_only:
+                p["settings"] = settings
+                # A12: keep the run, phase origin, lease and next-frame cadence.
+                # The scheduler samples these settings for its next complete batch.
+                sent = p["now"]["sent"]
+                if p["running"]:
+                    try:
+                        effect = sent.get("effect", {}).get("id") if sent and sent.get("effect") else None
+                        self.preflight(light, effect=effect, scene=None if effect else settings["program"], at=at)
+                    except AdapterError:
+                        self.clear(light, at, "user")
+                        self.house.detach(light)
+                        return 200, self.status(at=at)
+                self.update_effect_brightness(light, deadline=deadline)
+                return 200, self.status(at=at)
             self._freeze(light, at)
             p["settings"] = settings
             if changed and light not in self.dispatching and not self.house._owned(light):
@@ -1498,14 +1554,18 @@ class APIv3:
             if p["running"]:
                 p["ends_at"] = p["started_at"] + settings["duration"] * 60 if settings["duration"] else None
                 try:
-                    effect = p["now"]["sent"]["effect"]["id"] if p.get("playing") == "effect" and p["now"]["sent"] else None
+                    sent = p["now"]["sent"]
+                    effect = sent["effect"]["id"] if sent and sent.get("effect") and (
+                        p.get("playing") == "effect" or previous_program == settings["program"]) else None
                     self.preflight(light, effect=effect, scene=None if effect else settings["program"], at=at)
                 except AdapterError:
                     self.clear(light, at, "user")
                     if self.house:
                         self.house.detach(light)
                 else:
-                    if p.get("playing") != "effect" and light not in self.dispatching:
+                    if effect:
+                        self.update_effect_brightness(light, deadline=deadline)
+                    elif p.get("playing") != "effect" and light not in self.dispatching:
                         if self.house._owned(light) and previous_program == settings["program"]:
                             self.house.replan(light, deadline=deadline)
                             self.collect_house_intents(deadline=deadline)
@@ -1537,6 +1597,7 @@ class APIv3:
             colour = prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
             options = ({"owner_intent": True}
                        if "owner_intent" in inspect.signature(entry.adapter.set_power).parameters else {})
+            options.update(self.look_brightness(light))
             self.dispatch(light, lambda context: entry.adapter.set_power(look == "default", colour=colour if look == "default" else None,
                 stop=True, **options, context=context), deadline=deadline)
             return 200, self.status(at=at)

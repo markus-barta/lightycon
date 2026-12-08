@@ -197,7 +197,7 @@ class AdapterConformance(ErrorAssertions):
         self.assertEqual(adapter.truth().state, "listed-only")
         self.assertIsNone(adapter.truth().connection["active"])
         self.assertEqual(adapter.capabilities().public(), dict(on_off=False, colour=False,
-                         effects=False, spatial=False, pairing="none", transport=None))
+                         effects=False, spatial=False, brightness=False, pairing="none", transport=None))
         for action in (lambda: _call(adapter, 'set_power', False), lambda: _call(adapter, 'set_power', True),
                        adapter.pairing_start, lambda: _call(adapter, 'play_effect', "invalid", PlaySettings()),
                        lambda: _call(adapter, 'apply_colours', ColourFrame(0, PlaySettings(), ())),

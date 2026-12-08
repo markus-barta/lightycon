@@ -1987,7 +1987,21 @@ class WledAdapter(Adapter):
         return self._finish_dispatch(result, fence)
 
     @_mutation()
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, context=None):
+    def update_brightness(self, settings, *, context=None):
+        deadline = context.deadline
+        fence = self._begin(context)
+        self._allow()
+        _settings(settings)
+        _need(self.capabilities().brightness and self._frame is not None and self._frame["sent"]["effect"], "unsupported")
+        ref = EffectRef(**self._frame["sent"]["effect"])
+        self._publish((), settings, ref)
+        result = self._dispatch(dict(bri=round(settings.brightness*255/100),
+            seg=[dict(id=sid, bri=255) for sid in self.segment_ids]), fence, deadline,
+            effect_id=ref.id, complete=lambda write: self._complete((), settings, fence, effect=ref, write=write, deadline=deadline))
+        return self._finish_dispatch(result, fence)
+
+    @_mutation()
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, brightness_percent=None, context=None):
         deadline = context.deadline
         _need(type(stop) is bool)
         fence = self._begin(context, stop=True)  # A look replaces current output.
@@ -2005,7 +2019,9 @@ class WledAdapter(Adapter):
             if sid in self._owned_freezes:
                 seg["frz"] = False
             segments.append(seg)
-        result = self._dispatch(dict(on=on, **(dict(bri=round(brightness*255/254)) if on else {}),
+        _need(brightness_percent is None or _integer(brightness_percent, 1, 100))
+        result = self._dispatch(dict(on=on, **(dict(bri=round(brightness*255/254) if brightness_percent is None
+                                                         else round(brightness_percent*255/100)) if on else {}),
                             tt=round(transition*10), seg=segments),
                        fence, deadline)
         result = self._finish_dispatch(result, fence)

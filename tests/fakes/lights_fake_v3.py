@@ -440,7 +440,7 @@ class Runtime:
                         prefs = self.api._playback(lid, self.clock())
                         self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
                             look == "default", colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
-                            if look == "default" else None, stop=True, context=context))
+                            if look == "default" else None, stop=True, **self.api.look_brightness(lid), context=context))
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
 
@@ -464,6 +464,7 @@ class Runtime:
                 try:
                     lid = adapter.config.light
                     self.api.collect_house_intents(light=lid)
+                    self.api.update_effect_brightness(lid)
                     if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"
                             and self.api.playbacks[lid]["running"] and adapter._sky_restore is not None):
                         try:
@@ -549,7 +550,8 @@ class Runtime:
             scene = self.api.playbacks[light]["settings"]["program"]
             self.api.scene(scene, visible=True)
             self.api.preflight(light, scene=scene)
-            self.api.begin(light, self.clock(), scene=scene)
+            if not self.api.playbacks[light]["running"]:
+                self.api.begin(light, self.clock(), scene=scene)
             if adapter.route == "home-assistant":
                 points = ["entity:0", "entity:1"] if light == "pendant" else ["entity:0"]
             else:
@@ -557,7 +559,8 @@ class Runtime:
             # Fixed normalized test samples; no alternate curve evaluator.
             samples = tuple(Sample(point, {"ct": 370}) for point in points)
             result = self.api.dispatch(light, lambda context: adapter.apply_colours(
-                ColourFrame(0, self.api.play_settings(light), samples, adapter.read_layout().revision), context=context)).frame
+                ColourFrame(self.api.phase(light, self.clock()), self.api.play_settings(light), samples,
+                            adapter.read_layout().revision), context=context)).frame
             if result is None:
                 raise AdapterError("internal")
             p = self.api.playbacks[light]
@@ -568,7 +571,6 @@ class Runtime:
             else:
                 p["now"]["sent"] = result["sent"]
             p["now"]["interval"] = 1
-            self.api.house.detach(light)
 
     def handle(self, request):
         path = request.get("path")

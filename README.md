@@ -7,6 +7,12 @@ playback on restart.
 The existing Farbspiel filenames, HTTP headers, JSON keys and MQTT suffixes are
 retained for compatibility.
 
+In v3, **Light on** returns at the saved brightness (including the brightness
+suggested by the last selected scene). Brightness changes also apply to a running
+scene on its next frame, or to a supported native effect, without restarting its
+timer. Readers use `capabilities.brightness` to show the control only where the
+active route supports it. The agreed reader/fake rollout gates still apply.
+
 ## Run
 
 Use Python 3.12 or newer. The controller needs `paho-mqtt` 2.x installed in its

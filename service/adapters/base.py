@@ -6,7 +6,7 @@ See docs/adapter-interface.md before implementing a production adapter.
 """
 
 from abc import abstractmethod
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 import math
@@ -403,6 +403,7 @@ class Support:
     colour: bool = True
     effects: bool = False
     spatial: bool = False
+    brightness: bool = True
 
 
 @dataclass(frozen=True)
@@ -413,6 +414,7 @@ class Capabilities:
     spatial: bool
     pairing: Literal["link-button", "power-button", "owner-secret", "none"]
     transport: str | None
+    brightness: bool = False
 
     def public(self) -> dict:
         return asdict(self)
@@ -433,6 +435,8 @@ def capabilities(config: AdapterConfig, truth: ConnectionTruth, support: Support
                           support.spatial and layout_ready and route == "direct"
                           and config.adapter != "pendant", pairing,
                           transport if truth.connection["active"] else None)
+    result = replace(result, brightness=bool(support.brightness and support.on_off
+        and truth.paired and truth.connection["active"]))
     if config.listed_only:
         result = Capabilities(False, False, False, False, "none", None)
     return result

@@ -1,5 +1,13 @@
 # V3 loopback fake
 
+A12 brightness is projected on every light's capabilities. Default looks use
+saved brightness on a capable active route, and native-effect edits write
+brightness without selecting the effect again. The fixed `colour-frame` fixture
+uses the latest brightness on its next batch and preserves an existing run's
+phase, timer and house membership. It starts a run only when idle; it remains a
+typed QA fixture, without an alternate curve evaluator. The existing capture
+operation vocabulary and reader/fake rollout gates are unchanged.
+
 Run `PYTHONDONTWRITEBYTECODE=1 python3 tests/fakes/lights_fake_v3.py --port 0`.
 The first stdout line is `{contract_version:3,port:<bound port>}`. Bind accepts
 IPv4 loopback literals only. The process refuses inherited service environments,

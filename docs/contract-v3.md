@@ -68,7 +68,7 @@ Connection = {
              |"device-unreachable"|"unsupported"|"ambiguous-command"|"ha-unbound"
 }
 Capabilities = {
- on_off:boolean, colour:boolean, effects:boolean, spatial:boolean,
+ on_off:boolean, colour:boolean, effects:boolean, spatial:boolean, brightness:boolean,
  pairing:"link-button"|"power-button"|"owner-secret"|"none",
  transport:null|"mqtt"|"hue-entertainment-v2"|"nanoleaf-http"|"lmsp"|"wled-json"|"ha-rest"
 }
@@ -144,14 +144,14 @@ A direct fallback chooses eligible HA only before dispatch (§8); state/paired/c
 
 These are ceilings, reduced by validated firmware support, layout/effect validity, ownership and listed-only policy. Booleans describe supported route functions, not a promise that an offline route will work now; transport is null without a selected route. HA has no spatial capability or per-entity positions.
 
-| Adapter / selected route | on_off | colour | effects | spatial | pairing / transport |
-| --- | --- | --- | --- | --- | --- |
-| pendant / direct | yes | yes | no | no (fixed pair) | none / mqtt |
-| hue / direct | yes | yes | no | yes with validated area/claim gate | link-button / hue-entertainment-v2 |
-| nanoleaf / direct | yes | yes | catalogue-dependent | valid layout + firmware bulk gate | power-button / nanoleaf-http |
-| lametric-sky / direct (initial, §11 A8) | verified approximate off only | verified canvas only | no (`not-supported`) until a reviewed firmware fixture proves an effect surface | verified canvas only | owner-secret / lmsp |
-| wled / direct | yes | yes | catalogue-dependent | validated segments/map only | none / wled-json |
-| ANY adapter / home-assistant | explicit entities' intersection | supported colour intersection | effect-list intersection | no | none / ha-rest |
+| Adapter / selected route | on_off | colour | effects | spatial | brightness (§11 A12) | pairing / transport |
+| --- | --- | --- | --- | --- | --- | --- |
+| pendant / direct | yes | yes | no | no (fixed pair) | yes | none / mqtt |
+| hue / direct | yes | yes | no | yes with validated area/claim gate | yes when bound | link-button / hue-entertainment-v2 |
+| nanoleaf / direct | yes | yes | catalogue-dependent | valid layout + firmware bulk gate | yes | power-button / nanoleaf-http |
+| lametric-sky / direct (initial, §11 A8) | verified approximate off only | verified canvas only | no (`not-supported`) until a reviewed firmware fixture proves an effect surface | verified canvas only | validated display, within brightness_limit | owner-secret / lmsp |
+| wled / direct | yes | yes | catalogue-dependent | validated segments/map only | yes | none / wled-json |
+| ANY adapter / home-assistant | explicit entities' intersection | supported colour intersection | effect-list intersection | no | bound entities' brightness intersection | none / ha-rest |
 
 Pendant accepts explicit HA mode/fallback and retains upper/lower semantics. Other lights use whole-device HA approximation. Sky initially selects its direct route with an owner-provided device key (§11 A8); a reviewed HA Sky light binding only makes HA eligible, and selecting it requires an explicit connection write.
 
@@ -389,7 +389,7 @@ No inventory/add route. GET /api/capabilities and unknown routes are404 bad-requ
 | Route group | Allowed fixed-error sets / qualifications |
 | --- | --- |
 | All six GET routes | B + (503,deadline-exceeded); frame pendant also (400,unsupported). Detail unavailable/stale is normally a 200 typed envelope, not a transport error. |
-| Settings | B,S + (400,listed-only); no physical preflight errors because preferences may save offline. A running change that cannot safely dispatch ends/suspends output under §7 without claiming delivery. |
+| Settings | B,S + (400,listed-only),(400,unsupported) when brightness is supplied without capabilities.brightness; no physical preflight errors because preferences may save offline. A running change that cannot safely dispatch ends/suspends output under §7 without claiming delivery. |
 | Start, Stop, effects/play | B,S,C. A hidden settings.program is400 bad-request. layout-size-limit applies only to spatial Start; cache-stale only when that action needs the missing/expired cache. |
 | Root scene routes, target replace/patch | B,S,P; no physical preflight required. |
 | Favourites/chosen | B,S,P + (400,listed-only). |
@@ -399,7 +399,7 @@ No inventory/add route. GET /api/capabilities and unknown routes are404 bad-requ
 | Pairing | B,S + (400,listed-only),(400,unsupported),(400,ha-unbound),(503,needs-secret),(503,device-unreachable),(503,not-paired),(503,deadline-exceeded). Credential-save/job failure remains paired=false; no library P. Adapter-specific 200/202 table is §8. |
 | House start/stop | B + (503,deadline-exceeded) plus EXACTLY either 409 {error:stale} or409 HouseAction; never a different fixed 409 or fixed C error. Per-light route refusals use HouseAction results. Only Start accepts expect. |
 
-Settings resulting-state validation is atomic; program selection loads transition/plays/direction defaults for omitted fields, with explicit values winning. Round/brightness change only if supplied. Reader selection sends program, effective bri, transition/plays/direction, round only if non-null; preserves offset/duration/end. A missing map uses self for single-light. Create/update never select/Start. Existing phase and Start-based timer survive settings edits. Native effect settings update supported brightness/timer without rewriting selected program. Start resets the timer, preserves phase and clears old snapshots/end intents. Stop preserves phase, captures chosen default/off even idle; warm means default. Default uses chosen colour, brightness200/254 and two-second fade where supported; initial Warm is CT370. Foreign bare-ON fallback CT427 stays unchanged. Choosing a favourite never turns a lamp on. No prior-effect restoration promise.
+Settings resulting-state validation is atomic; program selection loads transition/plays/direction defaults for omitted fields, with explicit values winning. Round/brightness change only if supplied. Pressing a scene sets settings.brightness to the scene's suggested brightness (reader selection sends program, effective bri, transition/plays/direction, round only if non-null); preserves offset/duration/end. A later Light on therefore returns at that brightness. A missing map uses self for single-light. Create/update never select/Start. Existing phase and Start-based timer survive settings edits. A brightness edit during a scene applies from its next sent frame or batch (including the pendant's next MQTT batch); during a native effect it uses the adapter's supported brightness write without reselecting the effect. Brightness alone never restarts output or issues a new Start; timer, phase, started_at and ends_at are unchanged. Native effect settings update supported brightness/timer without rewriting selected program. Start resets the timer, preserves phase and clears old snapshots/end intents. Stop preserves phase, captures chosen default/off even idle; warm means default. Default (Light on / Stop with look default) uses chosen colour and settings.brightness (integer1..100 percent), mapped with the adapter's existing nearest-even native-scale rounding, wherever capabilities.brightness=true; otherwise it retains the previous brightness200/254 behaviour. It uses a two-second fade where supported; initial Warm is CT370. Foreign bare-ON fallback CT427 stays unchanged. Choosing a favourite never turns a lamp on. No prior-effect restoration promise.
 
 Connection writes save only mode/fallback. Omitted fallback preserves its current value. Pendant accepts both modes. Selecting HA OR requesting fallback=true without a complete reviewed HA binding is400 ha-unbound; unavailable token/device may still save a configured binding, but later Start must refuse safely. No entities/hosts/refs/credentials are accepted. Durable route change cancels/drains owned playback without a look, no auto-resume. A refusal has no route/lease effect.
 
@@ -646,3 +646,11 @@ Constraints:
 - **Detection.** A nonretained device state report of OFF for an owned lamp during a run ends the run as `{reason:"foreign", look:"none"}`. Reports before the first owned frame or while idle do not cancel work. Ignore OFF reports for a lamp until 1 s after each of the service's own OFF writes to it is handed off, plus that write's transition clamped to 1-2 s: 2 s for the correction OFF, 3 s for the 2 s OFF looks, never more than 3 s. A person's OFF inside this window is ignored. This is harmless: the window only follows the service's own OFF, and a /set from the person is still detected. This includes after a quick Start; a missing transition counts as 0.
 - **Pending correction.** A report alone publishes nothing and never resumes playback. Under M1, an OFF report suppresses that lamp's pending one-time correction (OFF or bare-ON) only if no later ON report for that lamp arrives before the correction is due. A later ON report within that window exposes a late-frame race and permits the single correction. Reports do not extend the debounce, record another end, or create another correction; at most one correction per lamp, never a loop. A person's later ON command still supersedes the OFF summary under M1.
 - **Detection only.** No wire change and no new reason word; this is one more trigger for the existing foreign stop.
+
+
+**A12. Default-look and live brightness.**
+- **Default look.** Stop with `look=default` ("Light on") uses the light's `settings.brightness`, integer 1..100 percent, wherever `capabilities.brightness=true`. Map to the active adapter's native scale with its existing nearest-even rounding; Hue/HA use percent, pendant uses 0..254, Nanoleaf 0..100, WLED 0..255. Direct Sky uses display brightness clamped within `brightness_limit` (else `brightness_range`), without scaling its default-look pixels a second time. Lights without brightness support retain their previous behaviour. Chosen colour, initial Warm CT370, supported two-second fade and foreign bare-ON fallback stay unchanged.
+- **Scene selection.** Pressing a scene sets `settings.brightness` to the scene's suggested brightness under the existing reader selection rule; a later Light on returns at that brightness.
+- **Live edits.** A POST `/api/settings` brightness change during a scene takes effect from the next sent frame or batch, including the pendant's next MQTT batch. A native effect uses its adapter's supported brightness write, without reselecting the effect. Timer, phase, `started_at` and `ends_at` are unchanged by brightness; no restart and no new Start.
+- **Capability.** `capabilities.brightness` is a boolean, always present on every `lights[]` row, including the pendant (whose capabilities live on its Light row, not the top-level playback aliases). It is true iff the ACTIVE route can set brightness: pendant MQTT, direct Nanoleaf, bound direct Hue, WLED, and validated direct Sky display; HA only when every bound entity supports brightness and the closed service surface accepts `brightness_pct`. Listed-only, unsupported and unpaired lights report false. An HA on/off-only entity reports false; direct support never leaks into an active HA route.
+- **Refusal and compatibility.** POST `/api/settings` supplying brightness when this capability is false returns 400 `unsupported` (listed-only retains its earlier 400 `listed-only` precedence). Other scene-start brightness semantics are unchanged. No other wire change; reader/fake rollout gates remain in force.

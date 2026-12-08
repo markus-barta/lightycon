@@ -499,7 +499,12 @@ class PairingDayTests(unittest.TestCase):
         runtime = self.runtime()
         for lid in ("area", "canvas"):
             self.assertEqual(self.pair(runtime, lid)[0], 202)
-            self.assertEqual(self.request(runtime, "POST", "/api/settings", light=lid, brightness=31)[0], 200)
+            # A12 rejects brightness until an active paired route supports it;
+            # another valid settings generation still cancels the pending job.
+            self.assertEqual(self.request(runtime, "POST", "/api/settings", light=lid, brightness=31),
+                             (400, {"error": "unsupported"}))
+            self.assertIsNotNone(self.pairing_deadline(runtime, lid))
+            self.assertEqual(self.request(runtime, "POST", "/api/settings", light=lid, offset=31)[0], 200)
         self.hue.button = True
         self.canvas.button()
         for lid in ("area", "canvas"):

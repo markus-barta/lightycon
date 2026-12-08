@@ -276,6 +276,7 @@ class FakeHACore:
         self.subscription_authorized = True
         self.denied_entities = set()
         self.calls: list[HACall] = []
+        self.brightness_supported = True
 
     def request(self, method, path, body=None):
         if method == "GET" and body is None:
@@ -830,6 +831,8 @@ class MemoryAdapter:
         classified = not (layout.geometry and layout.geometry.get("type") == "nanoleaf"
                           and any(p["shape"] == "unknown" for p in layout.geometry["panels"]))
         support = self._support
+        if self.route == "home-assistant":
+            support = replace(support, brightness=self.ha.brightness_supported)
         if self.config.adapter == "nanoleaf" and self.route == "direct" and not self.temporary_display_verified:
             support = replace(support, colour=False, spatial=False)
         if self.config.adapter == "lametric-sky" and self.route == "direct":
@@ -1032,7 +1035,9 @@ class MemoryAdapter:
                 colour = sample.colour
                 fields = (dict(hs_color=[colour["hue"], colour["sat"]]) if "hue" in colour
                           else dict(color_temp_kelvin=round(1000000 / colour["ct"])))
-                self._ha_call("turn_on", dict(entity_id=[entity], brightness_pct=frame.settings.brightness, **fields))
+                if self.capabilities().brightness:
+                    fields["brightness_pct"] = frame.settings.brightness
+                self._ha_call("turn_on", dict(entity_id=[entity], **fields))
         self.events.append(Capture(self.config.light, "colour", self.clock().mono, tuple(expected)))
         self._native_current = None
         return deepcopy(result)
@@ -1054,13 +1059,26 @@ class MemoryAdapter:
         self._before_write(dict(on=True, effect=asdict(ref), colour=None))
         if self.route == "home-assistant":
             self._ha_call("turn_on", dict(entity_id=list(self.ha._entities), effect=self._selectors[effect],
-                                         brightness_pct=settings.brightness))
+                **(dict(brightness_pct=settings.brightness) if self.capabilities().brightness else {})))
         self.events.append(Capture(self.config.light, "effect", self.clock().mono))
         self._native_current = self._selectors[effect]
         return deepcopy(result)
 
     @_mutation()
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False):
+    def update_brightness(self, settings: PlaySettings):
+        self._allow()
+        _settings(settings)
+        if not self.capabilities().brightness or not self._frame or not self._frame["sent"]["effect"]:
+            raise AdapterError("unsupported")
+        result = self._publish((), settings, EffectRef(**self._frame["sent"]["effect"]))
+        self._before_write(dict(brightness=settings.brightness))
+        if self.route == "home-assistant":
+            self._ha_call("turn_on", dict(entity_id=list(self.ha._entities), brightness_pct=settings.brightness))
+        self.events.append(Capture(self.config.light, "colour", self.clock().mono))
+        return deepcopy(result)
+
+    @_mutation()
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, brightness_percent=None):
         self._allow(recovery=self._ordered_recovery and stop is True and on is False)
         if on and self.config.adapter == "nanoleaf" and self.route == "direct" and not self.temporary_display_verified:
             raise AdapterError("unsupported")  # temporary-display path unverified
@@ -1070,11 +1088,18 @@ class MemoryAdapter:
                 or not _number(transition, 0, 3600)
                 or colour is not None and (not isinstance(colour, Mapping) or not _colour(dict(colour)))):
             raise AdapterError("bad-request")
+        if brightness_percent is not None and not _integer(brightness_percent, 1, 100):
+            raise AdapterError("bad-request")
         self._before_write(dict(on=on, colour=dict(colour) if colour else None, effect=None,
                                 brightness=brightness))
         if self.config.adapter == "lametric-sky" and self.route == "direct":
             if on:
                 self._sky_start()
+                if brightness_percent is not None:
+                    limits = self._sky_display.get("brightness_limit", self._sky_display["brightness_range"])
+                    self._sky_display.update(brightness=max(limits["min"], min(limits["max"], brightness_percent)),
+                                             brightness_mode="manual")
+                    self._actual_state.update(self._sky_display)
             else:
                 if self._sky_restore is None:
                     self._sky_restore = deepcopy(self._sky_display)
@@ -1090,7 +1115,8 @@ class MemoryAdapter:
         if self.route == "home-assistant":
             fields = dict(entity_id=list(self.ha._entities), transition=transition)
             if on:
-                fields["brightness_pct"] = brightness / 254 * 100
+                if self.capabilities().brightness:
+                    fields["brightness_pct"] = brightness / 254 * 100 if brightness_percent is None else brightness_percent
                 if colour:
                     if "hue" in colour:
                         fields["hs_color"] = [colour["hue"], colour["sat"]]

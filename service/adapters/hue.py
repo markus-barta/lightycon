@@ -3361,7 +3361,7 @@ class HueAdapter(Adapter):
             self.bridge._wait(due - self.clock().mono)
 
     @_mutation()
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, context=None):
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, brightness_percent=None, context=None):
         self._listed()
         if type(on) is not bool or type(stop) is not bool:
             raise AdapterError("bad-request")
@@ -3392,7 +3392,10 @@ class HueAdapter(Adapter):
                 raise AdapterError("unsupported")
             body = dict(on=dict(on=on), dynamics=dict(duration=round(transition * 1000)))
             if on:
-                body["dimming"] = dict(brightness=_rounded(brightness / 254 * 100))
+                if brightness_percent is not None and not _integer(brightness_percent, 1, 100):
+                    raise AdapterError("bad-request")
+                body["dimming"] = dict(brightness=_rounded(brightness / 254 * 100) if brightness_percent is None
+                                       else brightness_percent)
             commands = []
             for element in sorted(self.binding.elements, key=lambda e: e.id):
                 command = deepcopy(body)

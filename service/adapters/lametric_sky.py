@@ -2150,21 +2150,26 @@ class LaMetricSkyAdapter(Adapter):
                 self._storage_recovery()
             raise
 
-    def _start_stream(self, generation, deadline):
+    def _start_stream(self, generation, deadline, *, brightness_percent=None):
         self._allow()
         if not fresh(self._stream_observed, self.clock().mono, 30) or self._stream is None:
             raise AdapterError("cache-stale")
         if self._session is not None:
+            if brightness_percent is not None:
+                self._write_display(brightness_percent, generation, deadline)
             return
         if self._stream["status"] != "stopped":
             raise AdapterError("syncing")
         saved = self._state.data["saved"]
-        if saved is not None:
+        if saved is not None or brightness_percent is not None:
             # Do neither write if even the nominal, start-spaced preparation
             # cannot leave room for stream/start and the response margin.
             if not self._budget.fits(3, deadline):
                 raise AdapterError("deadline-exceeded")
-            self._write_display(saved["brightness"], generation, deadline, mode=saved["brightness_mode"])
+            # A12 default look replaces the saved off baseline with its intended
+            # percentage in the same preparation, never a second restore/write.
+            self._write_display(saved["brightness"] if brightness_percent is None else brightness_percent,
+                generation, deadline, mode=saved["brightness_mode"] if brightness_percent is None else "manual")
         reply = self._request("PUT", "/api/v2/device/stream/start", deepcopy(START_BODY),
                               target={"status": "receiving"}, generation=generation, deadline=deadline)
         if saved is not None:
@@ -2351,7 +2356,7 @@ class LaMetricSkyAdapter(Adapter):
     @_mutation()
     @_control_errors
     @_stop_control
-    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, context=None):
+    def set_power(self, on, *, colour=None, brightness=200, transition=2, stop=False, brightness_percent=None, context=None):
         """Approximate off/default under one receipt; SKY has no documented fade."""
         self._allow()
         if (type(on) is not bool or type(stop) is not bool or not _integer(brightness, 1, 254)
@@ -2360,6 +2365,8 @@ class LaMetricSkyAdapter(Adapter):
             raise AdapterError("bad-request")
         if self._display is None:
             raise AdapterError("unsupported")
+        if brightness_percent is not None and not _integer(brightness_percent, 1, 100):
+            raise AdapterError("bad-request")
         generation = self._generation
         if not self._operation.acquire(timeout=self._remaining(), priority=True):
             raise AdapterError("deadline-exceeded")
@@ -2381,10 +2388,10 @@ class LaMetricSkyAdapter(Adapter):
                 self._write_display(display["minimum"], generation, self._receipt().deadline, complete=True)
             else:
                 # Default look is uniform, independent of the public spatial cache.
-                self._start_stream(generation, self._receipt().deadline)
+                self._start_stream(generation, self._receipt().deadline, brightness_percent=brightness_percent)
                 stream = self._stream
                 data = rgb888(dict(colour) if colour else {"ct": 370},
-                              brightness / 254 * 100) * (stream["width"] * stream["height"])
+                              brightness / 254 * 100 if brightness_percent is None else 100) * (stream["width"] * stream["height"])
                 if not self._current(generation) or not self._budget.datagram():
                     raise AdapterError("deadline-exceeded")
                 session, port = self._session

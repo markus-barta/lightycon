@@ -97,7 +97,9 @@ class FakeControlsTests(unittest.TestCase):
             code, _ = (self.post("/api/start", light="sky") if restore == "start"
                        else self.post("/api/stop", light="sky", look="default"))
             self.assertEqual(code, 200)
-            self.assertEqual(adapter._sky_display, display)
+            expected = (dict(display, brightness=self.runtime.api.playbacks["sky"]["settings"]["brightness"],
+                             brightness_mode="manual") if restore == "default" else display)
+            self.assertEqual(adapter._sky_display, expected)  # A12 default uses saved percent in manual mode
             self.assertIsNone(adapter._sky_restore)
             adapter._sky_display.pop("brightness_limit", None)  # range minimum fallback
 
