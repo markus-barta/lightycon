@@ -78,12 +78,12 @@ class ClaimRecovery(unittest.TestCase):
         self.assertTrue(self.adapter.observe().ambiguous)
 
     def assert_cleared(self, *, relaxation=False):
-        with self.assertLogs("service.adapters.hue", level="INFO") as logs:
+        with self.assertLogs("service.adapters.hue", level="WARNING") as logs:
             self.reconcile()
         result = "cleared by relaxation" if relaxation else "cleared by proof"
-        expected = ["INFO:service.adapters.hue:hue-quarantine-" + result]
+        expected = ["WARNING:service.adapters.hue:hue-quarantine-" + result]
         if relaxation:
-            expected.insert(0, "INFO:service.adapters.hue:hue-claim-quarantine-cleared by proof")
+            expected.insert(0, "WARNING:service.adapters.hue:hue-claim-quarantine-cleared by proof")
         self.assertEqual(logs.output, expected)
         self.assertIsNone(self.adapter.snapshot().quarantine)
         self.assertFalse(self.adapter.observe().ambiguous)

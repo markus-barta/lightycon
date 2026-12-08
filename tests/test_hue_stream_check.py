@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import asdict
 import fcntl
+from http.client import RemoteDisconnected
 import io
 import json
 import logging
@@ -16,6 +17,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -170,6 +172,134 @@ class Fixture:
         return [s["outcome"] for s in output["steps"] if s["step"] == step]
 
 
+class ReplyEvidence(unittest.TestCase):
+    def project(self, body):
+        return check.start_reply(hue.ClipReply(200, body), "synthetic-area", ())
+
+    def test_hostile_keys_and_descriptions_are_masked(self):
+        private = ("fd00::abcd:1", "[fe80::2:3]", "2001:db8::1",
+            "02:00:00:00:10:01", "02-00-00-00-10-01",
+            "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1eF3hJ5kL7n",
+            "bridge.example.invalid", "somebody@example.invalid")
+        evidence = self.project(dict(errors=[dict(description="denied " + " ".join(private))],
+            **{value: None for value in (*private, "UpperCase", "1key", "a" * 33)}))
+        rendered = json.dumps(evidence)
+        for value in private:
+            self.assertNotIn(value, rendered)
+        self.assertEqual(evidence["error_descriptions"], ["denied " + " ".join(["<x>"] * len(private))])
+        self.assertEqual([entry["key"] for entry in evidence["body_key_tree"]["keys"]],
+            ["errors"] + ["<x>"] * (len(private) + 3))
+        keys = self.project({"safe_key": None, "_field2": False, "a" * 32: 1})
+        self.assertEqual([entry["key"] for entry in keys["body_key_tree"]["keys"]],
+            ["safe_key", "_field2", "<x>"])
+
+    def test_identifier_shaped_keys_and_rtypes_are_masked(self):
+        secret = "synthetic-authority-abcdefghijklmnopqrstuvwxyz"
+        keys = ("ecb5fafffe0a1b2c", "a028d66426293e821ecfd9ef1a0731df",
+            "bridge_ecb5fafffe0a1b2c", "x020000aabbcc", "abcdef012345", secret[:31],
+            "field_1234", "field_AbCdEf", "g" * 12, "g_" * 12 + "g")
+        body = {key: None for key in keys}
+        body["data"] = [dict(rtype=key) for key in (*keys, "light", "auth_v1")]
+        evidence = check.start_reply(hue.ClipReply(200, body), "synthetic-area", (secret,))
+        self.assertEqual([entry["key"] for entry in evidence["body_key_tree"]["keys"]],
+            ["<x>"] * len(keys) + ["data"])
+        self.assertEqual([entry["rtype"] for entry in evidence["data"]], ["<x>"] * 8)
+        # These are protocol-shaped boundaries, without hex/digit/long runs.
+        safe = ("g" * 11, "g_" * 12, "entertainment_configuration")
+        evidence = self.project({key: None for key in safe})
+        self.assertEqual([entry["key"] for entry in evidence["body_key_tree"]["keys"]],
+            list(safe[:2]) + ["<x>"])
+        # Even the fixed rtype vocabulary must pass the hex/digit filter.
+        with patch.object(check, "_REPLY_RTYPES", check._REPLY_RTYPES | {"abcdef", "field_1234"}):
+            evidence = self.project(dict(data=[dict(rtype=value) for value in
+                ("abcdef", "field_1234", "light", "auth_v1", "entertainment_configuration")]))
+        self.assertEqual([entry["rtype"] for entry in evidence["data"]],
+            ["<x>", "<x>", "light", "auth_v1", "entertainment_configuration"])
+
+    def test_quoted_names_and_names_after_markers_are_masked(self):
+        descriptions = ('denied "Kitchen TV of Somebody"', "denied 'Kitchen TV of Somebody'",
+            "denied “Kitchen TV of Somebody”", "Kitchen TV of Somebody",
+            "Kitchen TV for Somebody", "Kitchen TV named Somebody", 'denied "Kitchen TV')
+        evidence = self.project(dict(errors=[dict(description=value) for value in descriptions]))
+        self.assertEqual(evidence["error_descriptions"], ["denied <x>"] * 3 +
+            ["Kitchen TV of <x>", "Kitchen TV for <x>", "Kitchen TV named <x>", "denied <x>"])
+        self.assertNotIn("Somebody", json.dumps(evidence))
+
+    def test_gate_quote_name_markers_and_possessives_are_masked(self):
+        for opening, closing in (("(", ")"), ("[", "]"), ("«", "»"), ("`", "`"),
+                ("“", "”"), ("‘", "’"), ("”", "”"), ("’", "’")):
+            for suffix in (closing + " busy", ""):
+                with self.subTest(opening=opening, suffix=suffix):
+                    evidence = self.project(dict(errors=[dict(description=
+                        "device " + opening + "Somebody Phone" + suffix)]))
+                    self.assertEqual(evidence["error_descriptions"],
+                        ["device <x>" + (" busy" if suffix else "")])
+        for marker in ("of", "for", "named", "by", "von", "from", "OF"):
+            for space in (" ", "\u00a0", "\n"):
+                with self.subTest(marker=marker, space=space):
+                    evidence = self.project(dict(errors=[dict(description=
+                        "device " + marker + space + "Somebody Else\nstill private")]))
+                    self.assertEqual(evidence["error_descriptions"], ["device " + marker + space + "<x>"])
+        for description in ("Somebody's iPhone", "Somebody’s iPhone", "device Somebody'S iPhone",
+                "owned by Somebody's iPhone"):
+            with self.subTest(description=description):
+                self.assertEqual(self.project(dict(errors=[dict(description=description)]))
+                    ["error_descriptions"], ["<x>"])
+
+    def test_masking_eight_maximum_descriptions_takes_under_fifty_ms(self):
+        # Gate ReDoS probes: no unbounded email/address pattern may rescan a token.
+        descriptions = ("." * 4096, "+" * 4096, ".a" * 2048, ":" * 4096, "a:" * 2048,
+            "%a" * 2048, "-" * 4096, "é." * 2048, "é" * 4096, ".+" * 2048,
+            "[" + "a:" * 2047)
+        for description in descriptions:
+            with self.subTest(prefix=description[:8]):
+                body = dict(errors=[dict(description=description)] * 8, data=[])
+                started = time.perf_counter()
+                evidence = self.project(body)
+                elapsed = time.perf_counter() - started
+                self.assertLess(elapsed, .05)
+                self.assertLess(len(json.dumps(evidence).encode()), 4096)
+                self.assertTrue(all(len(value) <= 160 for value in evidence["error_descriptions"]))
+
+    def test_large_wide_and_thousand_deep_replies_have_bounded_evidence(self):
+        nested = "private scalar"
+        for _ in range(1000):
+            nested = dict(child=nested)
+        data = [dict(rid="synthetic-area", rtype="entertainment_configuration")] * 10000
+        cases = (
+            dict(payload="x" * (600 * 1024), errors=[dict(description="denied " * 100)] * 10000, data=data),
+            nested,
+            {"key_" + str(i): None for i in range(10000)},
+            dict(errors=[dict(description="\u2603 " * 100)] * 8, data=data),
+            dict(errors=[dict(description="aB-" * (200 * 1024))]),
+            dict(errors=[dict(description="." * (600 * 1024))]),
+            [nested] * 10000,
+        )
+        for body in cases:
+            with self.subTest(kind=type(body).__name__):
+                evidence = self.project(body)
+                evidence.update(budget_seconds=1, elapsed_seconds=1, outcome="unclassified-reply",
+                    exception="AdapterError")
+                self.assertLess(len(json.dumps(evidence).encode()), 4096)
+                self.assertLessEqual(len(evidence["error_descriptions"]), 8)
+                self.assertTrue(all(len(value) <= 160 for value in evidence["error_descriptions"]))
+                self.assertLessEqual(len(evidence["data"]), 8)
+                self.assertIs(type(evidence["truncated"]), bool)
+                pending, count = [(evidence["body_key_tree"], 0)], 0
+                while pending:
+                    node, depth = pending.pop()
+                    count += 1
+                    self.assertLessEqual(depth, 6)
+                    if node["type"] == "object":
+                        pending.extend((entry["value"], depth + 1) for entry in node["keys"])
+                    if node["type"] == "array":
+                        self.assertEqual(set(node), {"type", "length"})
+                self.assertLessEqual(count, 64)
+                if isinstance(body, dict):
+                    self.assertTrue(evidence["truncated"])
+        self.assertFalse(self.project(dict(errors=[], data=[]))["truncated"])
+
+
 class Commissioning(Fixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -204,6 +334,369 @@ class Commissioning(Fixture, unittest.TestCase):
         self.assertEqual(self.outcome(output, "foreign-start"), ["rejected"])
         self.assertEqual(self.outcome(output, "foreign-owner"), ["refused"])
         self.assertEqual(self.model.actions, ["start"])
+
+    def test_start_reply_shapes_are_value_free_and_keep_production_classification(self):
+        area = self.model.binding.area
+        data = dict(rid=area, rtype="entertainment_configuration")
+        exact = dict(errors=[], data=[data])
+        description = (f"denied {area} abcDEF1234 192.0.2.77 12345 "
+            "synthetic-test-only")
+        cases = (
+            ("exact", hue.ClipReply(200, exact), "accepted", None),
+            ("extra-top", hue.ClipReply(200, dict(exact, extra=dict(
+                nested=[True, None, 17, "private-value-only"]))), "accepted", None),
+            ("extra-data", hue.ClipReply(200, dict(errors=[], data=[dict(data,
+                extra="private-value-only")])), "unclassified-reply", "AdapterError"),
+            ("multi-status", hue.ClipReply(207, dict(errors=[], data=[dict(data, status=200)],
+                responses=[dict(status=200, body=exact)])), "unclassified-reply", "AdapterError"),
+            ("error", hue.ClipReply(403, dict(errors=[dict(description=description)], data=[],
+                **{f"/resource/{area}": dict(application_id=IDENTITY)})), "rejected", None),
+            # HueHTTPS discards a non-JSON wire body, returning None unchanged.
+            ("non-json", hue.ClipReply(502, None), "unclassified-reply", "AdapterError"),
+            ("timeout", TimeoutError("private-value-only"), "no-reply", "TimeoutError"),
+            ("sent-no-reply", hue.AdapterError("ambiguous-command"), "no-reply", "AdapterError"),
+            ("bad-rtype", hue.ClipReply(200, dict(errors=[], data=[dict(data,
+                rtype=dict(private="private-value-only"))])), "unclassified-reply", "AdapterError"),
+        )
+        for name, response, outcome, exception in cases:
+            with self.subTest(shape=name):
+                def reply(*args, **kwargs):
+                    if isinstance(response, Exception):
+                        raise response
+                    return deepcopy(response)
+                # Exercise the unchanged classifier independently of capture.
+                production = SimpleNamespace(admitted=True, _request=reply)
+                try:
+                    accepted = hue_stream.HueEntertainment._start(production, area, None)
+                except Exception as error:
+                    self.assertEqual(type(error).__name__, exception)
+                    if isinstance(error, hue.AdapterError):
+                        self.assertEqual(error.word, "ambiguous-command")
+                else:
+                    self.assertIsNone(exception)
+                    self.assertEqual(accepted, outcome == "accepted")
+                self.foreign()
+                self.model.actions.clear()
+                original = self.model.request
+                def request(method, path, body=None, **kwargs):
+                    result = original(method, path, body, **kwargs)
+                    if method == "PUT" and path.startswith(ROOT + "/"):
+                        self.model.clock.advance(.125)
+                        return reply()
+                    return result
+                with patch.object(self.model, "request", request):
+                    output, code = self.run_check()
+                self.assertEqual(self.outcome(output, "foreign-start"), [outcome])
+                self.assertEqual(code, 0 if outcome in ("accepted", "rejected") else 1)
+                evidence, = output["evidence"]["start_reply"]
+                self.assertEqual(evidence["outcome"], outcome)
+                self.assertEqual(evidence.get("exception"), exception)
+                self.assertEqual(evidence["budget_seconds"], 1)
+                # The ordinary REST pacing adds .125 before the .125 reply.
+                self.assertEqual(evidence["elapsed_seconds"], .25)
+                self.assertEqual(self.model.actions, ["start"])
+                self.assertEqual(self.library.sessions, [])
+                self.assertEqual(self.model.commands, [])
+                if isinstance(response, Exception):
+                    self.assertNotIn("http_status", evidence)
+                    self.assertNotIn("body_key_tree", evidence)
+                else:
+                    self.assertEqual(evidence["http_status"], response.status)
+                    self.assertIn("body_key_tree", evidence)
+                if name == "exact":
+                    self.assertEqual(evidence["body_key_tree"], dict(type="object", keys=[
+                        dict(key="errors", value=dict(type="array", length=0)),
+                        dict(key="data", value=dict(type="array", length=1))]))
+                    self.assertEqual(evidence["data"], [dict(
+                        rtype="entertainment_configuration", rid_matches_area=True)])
+                if name == "error":
+                    self.assertEqual(evidence["error_descriptions"], ["denied <x> <x> <x> <x> <x>"])
+                if name == "non-json":
+                    self.assertEqual(evidence["body_key_tree"], dict(type="null"))
+                rendered = json.dumps(output)
+                for private in (area, IDENTITY, self.model.area()["active_streamer"]["rid"],
+                        "abcDEF1234", "192.0.2.77", "12345", "synthetic-test-only", TEST_PSK,
+                        "private-value-only", '"rid":'):
+                    self.assertNotIn(private, rendered)
+
+    def test_unclassified_start_with_flaky_reads_preserves_honest_owner_evidence(self):
+        for readable in ("some", "only-after", "none"):
+            with self.subTest(readable=readable):
+                self.foreign()
+                self.model.actions.clear()
+                original, reads, started = self.model.request, [], []
+                def request(method, path, body=None, **kwargs):
+                    if method == "GET" and path == ROOT and started:
+                        reads.append(self.model.clock().mono)
+                        if readable == "none" or (readable == "some" and len(reads) % 2
+                                or readable == "only-after" and reads[-1] < started[0] + 3):
+                            raise hue.AdapterError("device-unreachable")
+                    result = original(method, path, body, **kwargs)
+                    if method == "PUT" and path.startswith(ROOT + "/"):
+                        started.append(self.model.clock().mono)
+                        return hue.ClipReply(204, None)
+                    return result
+                with patch.object(self.model, "request", request):
+                    output, code = self.run_check()
+                evidence = output["evidence"]
+                self.assertEqual((code, output["verdict"]), (1, "failed"))
+                self.assertEqual(output["steps"][-1]["message"], "start-unconfirmed" if readable == "none"
+                    else "foreign-preserved-start-unclassified")
+                self.assertIs(evidence["owner_preserved"], None if readable == "none" else True)
+                self.assertEqual(evidence["readable_samples"], 0 if readable == "none" else
+                    1 if readable == "only-after" else 3)
+                self.assertGreater(evidence["observation_read_errors"], 0)
+                self.assertEqual(self.outcome(output, "foreign-start"), ["unclassified-reply"])
+                self.assertEqual(evidence["start_reply"][0]["exception"], "AdapterError")
+                self.assertEqual(reads[-1], started[0] + 3)
+                self.assertEqual(self.model.actions, ["start"])
+                self.assertEqual(self.library.sessions, [])
+                self.assertEqual(self.model.commands, [])
+
+    def test_positive_foreign_owner_change_remains_failure_after_owner_returns(self):
+        self.foreign()
+        original, reads = self.model.request, []
+        def request(method, path, body=None, **kwargs):
+            if method == "GET" and path == ROOT and self.model.actions:
+                reads.append(self.model.clock().mono)
+                if len(reads) == 1:
+                    self.model.area()["active_streamer"] = ref("auth_v1", 702)
+                else:
+                    self.model.external()
+            return original(method, path, body, **kwargs)
+        with patch.object(self.model, "request", request):
+            output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (1, "owner-not-preserved"))
+        self.assertFalse(output["evidence"]["owner_preserved"])
+        self.assertGreater(output["evidence"]["readable_samples"], 1)
+        self.assertEqual(self.library.sessions, [])
+        self.assertEqual(self.model.commands, [])
+
+    def test_gate_probe_successful_read_anomalies_remain_failure_after_recovery(self):
+        # Gate round 1 probe: read 2 is anomalous, read 3 restores the owner.
+        for kind in ("malformed-owner", "rtype-device", "inactive-with-owner", "status-weird",
+                "binding-mismatch", "channel-count-mismatch", "empty-channels", "null-channels",
+                "object-channels", "malformed-channel", "missing-channel-id", "empty-members",
+                "duplicate-channel-id", "malformed-member", "malformed-service", "owner-other-uuid"):
+            with self.subTest(kind=kind):
+                self.foreign()
+                self.model.actions.clear()
+                baseline = deepcopy(self.model.area())
+                original, reads = self.model.request, []
+                def request(method, path, body=None, **kwargs):
+                    if method == "GET" and path == ROOT and self.model.actions:
+                        reads.append(1)
+                        area = self.model.area()
+                        if len(reads) == 2:
+                            if kind == "malformed-owner":
+                                area["active_streamer"] = dict(rid="not-a-uuid", rtype="auth_v1")
+                            elif kind == "rtype-device":
+                                area["active_streamer"]["rtype"] = "device"
+                            elif kind == "inactive-with-owner":
+                                area["status"] = "inactive"
+                            elif kind == "status-weird":
+                                area["status"] = "starting"
+                            elif kind == "binding-mismatch":
+                                area["channels"][0]["channel_id"] = 255
+                            elif kind == "channel-count-mismatch":
+                                area["channels"].pop()
+                            elif kind == "empty-channels":
+                                area["channels"] = []
+                            elif kind == "null-channels":
+                                area["channels"] = None
+                            elif kind == "object-channels":
+                                area["channels"] = {}
+                            elif kind == "malformed-channel":
+                                area["channels"] = [None]
+                            elif kind == "missing-channel-id":
+                                area["channels"][0].pop("channel_id")
+                            elif kind == "empty-members":
+                                area["channels"][0]["members"] = []
+                            elif kind == "duplicate-channel-id":
+                                area["channels"][1]["channel_id"] = area["channels"][0]["channel_id"]
+                            elif kind == "malformed-member":
+                                area["channels"][0]["members"] = [None]
+                            elif kind == "malformed-service":
+                                area["channels"][0]["members"][0]["service"] = None
+                            elif kind == "owner-other-uuid":
+                                area["active_streamer"]["rid"] = "0f0e0d0c-0b0a-4908-8706-050403020100"
+                        elif len(reads) == 3:
+                            area.clear()
+                            area.update(deepcopy(baseline))
+                    return original(method, path, body, **kwargs)
+                with patch.object(self.model, "request", request):
+                    output, code = self.run_check()
+                evidence = output["evidence"]
+                self.assertEqual((code, output["steps"][-1]["message"]), (1, "owner-not-preserved"))
+                self.assertIs(evidence["owner_preserved"], False)
+                self.assertEqual(evidence["observation_read_errors"], 0)
+                self.assertGreater(evidence["readable_samples"], 2)
+                self.assertEqual(self.model.area(), baseline)
+                self.assertEqual(self.model.actions, ["start"])
+                self.assertEqual(self.library.sessions, [])
+                self.assertEqual(self.model.commands, [])
+
+    def test_foreign_transport_read_failures_are_uncertain_but_programming_errors_propagate(self):
+        for error in (hue.AdapterError("device-unreachable"), hue_stream.StreamRefusal("deadline-exceeded"),
+                hue.AdapterError("bad-request"), TimeoutError(), OSError(), RemoteDisconnected(),
+                ValueError("synthetic bug")):
+            with self.subTest(error=type(error).__name__):
+                self.foreign()
+                self.model.actions.clear()
+                original = check.Check.areas
+                def areas(instance, deadline=None):
+                    if self.model.actions:
+                        raise error
+                    return original(instance, deadline)
+                with patch.object(check.Check, "areas", areas):
+                    output, code = self.run_check()
+                self.assertEqual(code, 1)
+                self.assertEqual(output["steps"][-1]["message"], "operation-failed"
+                    if isinstance(error, ValueError) else "start-unconfirmed")
+                if not isinstance(error, ValueError):
+                    self.assertIsNone(output["evidence"]["owner_preserved"])
+                    self.assertGreater(output["evidence"]["observation_read_errors"], 0)
+
+    def test_start_replies_rejected_by_production_validation_are_invalid_not_missing(self):
+        exact = dict(errors=[], data=[dict(rid=self.model.binding.area,
+            rtype="entertainment_configuration")])
+        responses = (hue.ClipReply(99, exact), hue.ClipReply(600, exact), hue.ClipReply("200", exact),
+            hue.ClipReply(True, exact), hue.ClipReply(200, dict(exact, blob="x" * (1024 * 1024 + 1))), None)
+        for foreign in (True, False):
+            for response in responses:
+                with self.subTest(foreign=foreign, status=getattr(response, "status", None)):
+                    Fixture.setUp(self)  # fresh journal; keep real quarantine checks enabled
+                    if foreign:
+                        self.foreign()
+                    else:
+                        self.model.end_state = "restored"
+                    self.model.actions.clear()
+                    original = self.model.request
+                    def request(method, path, body=None, **kwargs):
+                        result = original(method, path, body, **kwargs)
+                        if method == "PUT" and path.startswith(ROOT + "/"):
+                            if not foreign:
+                                self.model.release_at = self.model.clock().mono + 2.5
+                            return response
+                        return result
+                    with patch.object(self.model, "request", request):
+                        output, code = self.run_check()
+                    self.assertEqual((code, output["steps"][-1]["message"]),
+                        (1, "foreign-preserved-start-invalid-reply" if foreign else "start-invalid-reply"))
+                    evidence, = output["evidence"]["start_reply"]
+                    self.assertEqual(evidence["outcome"], "invalid-reply")
+                    self.assertEqual(evidence["exception"], "AdapterError")
+                    self.assertEqual(evidence["budget_seconds"], 1)
+                    if isinstance(response, hue.ClipReply) and type(response.status) is int:
+                        self.assertEqual(evidence["http_status"], response.status)
+                    else:
+                        self.assertNotIn("http_status", evidence)
+                    self.assertLess(len(json.dumps(evidence).encode()), 4096)
+                    if foreign:
+                        self.assertIs(output["evidence"]["owner_preserved"], True)
+                    else:
+                        self.assertTrue(output["evidence"]["own_active_observed"])
+                        self.assertEqual(output["evidence"]["restore"], "confirmed")
+                    self.assertEqual(self.model.actions, ["start"])
+                    self.assertEqual(self.library.sessions, [])
+                    self.assertEqual(self.model.commands, [])
+
+    def test_foreign_sent_start_without_reply_fails_with_preserved_owner(self):
+        self.foreign()
+        original = self.model.request
+        def request(method, path, body=None, **kwargs):
+            result = original(method, path, body, **kwargs)
+            if method == "PUT" and path.startswith(ROOT + "/"):
+                raise hue.AdapterError("ambiguous-command")
+            return result
+        with patch.object(self.model, "request", request):
+            output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (1, "foreign-preserved-start-no-reply"))
+        self.assertIs(output["evidence"]["owner_preserved"], True)
+        evidence, = output["evidence"]["start_reply"]
+        self.assertEqual((evidence["outcome"], evidence["budget_seconds"]), ("no-reply", 1))
+        self.assertNotIn("http_status", evidence)
+        self.assertEqual(self.model.actions, ["start"])
+        self.assertEqual(self.library.sessions, [])
+        self.assertEqual(self.model.commands, [])
+
+    def test_own_sent_start_without_reply_observes_inactive_and_restores_without_retry(self):
+        self.model.end_state = "restored"
+        original = self.model.request
+        def request(method, path, body=None, **kwargs):
+            result = original(method, path, body, **kwargs)
+            if method == "PUT" and path.startswith(ROOT + "/"):
+                self.model.release_at = self.model.clock().mono + 2.5
+                raise hue.AdapterError("ambiguous-command")
+            return result
+        with patch.object(self.model, "request", request):
+            output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (1, "start-no-reply"))
+        self.assertEqual(self.outcome(output, "start"), ["no-reply"])
+        self.assertTrue(output["evidence"]["own_active_observed"])
+        self.assertEqual(output["evidence"]["restore"], "confirmed")
+        self.assertEqual(output["timings"]["cleanup_to_inactive_seconds"], 2.5)
+        evidence, = output["evidence"]["start_reply"]
+        self.assertEqual(evidence["outcome"], "no-reply")
+        self.assertEqual(evidence["budget_seconds"], 1)
+        self.assertNotIn("http_status", evidence)
+        self.assertEqual(self.model.actions, ["start"])
+        self.assertEqual(self.library.sessions, [])
+        self.assertEqual(self.model.commands, [])
+
+    def own_unclassified(self, active):
+        self.model.end_state = "restored"
+        original = self.model.request
+        def request(method, path, body=None, **kwargs):
+            result = original(method, path, body, **kwargs)
+            if method == "PUT" and path.startswith(ROOT + "/"):
+                self.model.release_at = self.model.clock().mono + (2.5 if active else 0)
+                return hue.ClipReply(200, dict(errors=[], data=[dict(
+                    rid=self.model.binding.area, rtype="entertainment_configuration", extra=True)]))
+            return result
+        with patch.object(self.model, "request", request):
+            output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (1, "start-unclassified"), output)
+        self.assertEqual(self.outcome(output, "start"), ["unclassified-reply"])
+        # Even an already-inactive read waits for the ordinary REST slot.
+        self.assertEqual(output["timings"]["cleanup_to_inactive_seconds"], 2.5 if active else .125)
+        self.assertIs(output["evidence"]["own_active_observed"], active)
+        self.assertEqual(output["evidence"]["restore"], "confirmed")
+        evidence, = output["evidence"]["start_reply"]
+        self.assertEqual((evidence["http_status"], evidence["outcome"], evidence["exception"]),
+            (200, "unclassified-reply", "AdapterError"))
+        self.assertEqual(self.model.actions, ["start"])
+        self.assertEqual(self.library.sessions, [])
+        self.assertEqual(self.model.commands, [])
+
+    def test_own_unclassified_start_observes_inactive_and_restores_without_retry(self):
+        self.own_unclassified(True)
+
+    def test_own_unclassified_start_does_not_infer_our_ownership_without_active_read(self):
+        self.own_unclassified(False)
+
+    def test_non_json_start_wire_reply_keeps_status_and_discards_body(self):
+        self.foreign()
+        class NoSocket(socket.SocketType):
+            def __init__(self, *args, **kwargs):
+                raise AssertionError("sockets forbidden")
+        with HueTLSFake() as fake, patch.object(socket, "socket", NoSocket):
+            fake.payload, fake.content_type = b"private-value-only 192.0.2.77", "text/plain"
+            transport = fake.attach(hue.HueHTTPS(fake.endpoint, bridge_id=fake.bridge_id,
+                bridge_mac=fake.bridge_mac, context=fake.context, load_credentials=self.model._load))
+            def start(*args, **kwargs):
+                self.model.actions.append("start")
+                return transport.stream_request(*args, **kwargs)
+            with patch.object(self.model, "stream_request", start):
+                output, code = self.run_check()
+        self.assertEqual((code, output["steps"][-1]["message"]), (1, "foreign-preserved-start-unclassified"))
+        evidence, = output["evidence"]["start_reply"]
+        self.assertEqual((evidence["http_status"], evidence["body_key_tree"], evidence["exception"]),
+            (200, dict(type="null"), "AdapterError"))
+        self.assertNotIn("private-value-only", json.dumps(output))
+        self.assertNotIn("192.0.2.77", json.dumps(output))
+        self.assertEqual(self.model.actions, ["start"])
+        self.assertEqual(self.library.sessions, [])
 
     def test_steal_immediately_releases_without_frames_handshake_or_stop(self):
         self.foreign("steal")
@@ -254,6 +747,7 @@ class Commissioning(Fixture, unittest.TestCase):
         output, code = self.run_check()
         self.assertEqual((code, output["verdict"]), (0, "passed"), output)
         self.assertEqual(self.model.actions, ["start", "start"])
+        self.assertEqual([r["outcome"] for r in output["evidence"]["start_reply"]], ["accepted"] * 2)
         self.assertEqual([lost for lost, at in self.model.ends], [False, True])
         self.assertEqual(output["evidence"]["restore"], "confirmed")
         self.assertEqual(output["evidence"]["end_state"], "changed")
@@ -363,6 +857,9 @@ class Commissioning(Fixture, unittest.TestCase):
                 with patch.object(self.model, "request", request):
                     output, code = self.run_check()
                 self.assertEqual((code, output["verdict"]), (1, "failed"))
+                self.assertEqual(output["steps"][-1]["message"], "owner-not-preserved" if scenario in
+                    ("inactive", "other") else "start-unconfirmed" if scenario == "read-failure"
+                    else "foreign-preserved-start-unclassified")
                 self.assertEqual(self.model.actions, ["start"])
                 self.assertEqual(self.library.sessions, [])
                 self.assertEqual(self.model.commands, [])

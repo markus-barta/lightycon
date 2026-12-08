@@ -2819,8 +2819,8 @@ class HueAdapter(Adapter):
                     self._recovery_record = dict(epoch=quarantine.epoch, result=(
                         "cleared by relaxation" if clearance == "relaxation" else "cleared by proof"))
                     if quarantine.kinds - {"light"} and clearance == "relaxation":
-                        logging.getLogger(__name__).info("hue-claim-quarantine-cleared by proof")
-                    logging.getLogger(__name__).info("hue-quarantine-%s", self._recovery_record["result"])
+                        logging.getLogger(__name__).warning("hue-claim-quarantine-cleared by proof")
+                    logging.getLogger(__name__).warning("hue-quarantine-%s", self._recovery_record["result"])
                     self._reconciliation = replace(self._reconciliation,
                                                    cleared_by_relaxation=clearance == "relaxation")
                     self._dispatch_records = [replace(record, cleared_by_relaxation=clearance == "relaxation")
