@@ -1092,7 +1092,16 @@ flag records the person's action; the tool also requires an authoritative
 foreign-active observation. It sends exactly one active-area Start, opens no
 DTLS connection and sends no frames, then observes the original owner for up to
 three seconds, polling at most one second apart. `owner-preserved` and `refused`
-(a rejected Start with the original owner preserved) pass this phase. `stolen`
+(a rejected Start with the original owner preserved) pass this phase. A final
+read after that window has its own half-second bound. Failed reads are retried
+within the window; `readable_samples` and `observation_read_errors` count the
+evidence. `owner_preserved` is null if no sample was readable, true when every
+readable sample retained the original owner, and false only on a readable
+ownership change. `owner-not-preserved` requires that positive evidence.
+`foreign-preserved-start-unclassified` means the owner stayed active but the
+production classifier could not recognize the Start reply. `start-unconfirmed`
+means Start or ownership could not be confirmed. Both fail with non-zero exit
+status and keep commissioning blocked. `stolen`
 fails the phase and immediately uses the adapter's local-only release, then
 polls read-only for up to 30 seconds; `stolen_to_inactive_seconds` records a
 confirmed release, or its step reports timeout. The tool never sends CLIP Stop,
@@ -1100,6 +1109,23 @@ including after a steal. The Sync Box stops syncing in the stolen case and must
 be restarted by hand. Note privately whether its TV output visibly paused
 during the foreign-active check, even when the original owner was preserved.
 There is no Stop override flag.
+
+Every Start in every phase appends an object to `evidence.start_reply`, in send
+order. It contains `http_status` when a reply was returned, a recursive
+`body_key_tree` of JSON keys and value types (including array lengths), masked
+`error_descriptions`, and `data` entries containing only an allowlisted protocol
+`rtype` and the boolean `rid_matches_area`. `elapsed_seconds` measures the Start
+call; `outcome` records `accepted`, `rejected`, `unclassified-reply` or
+`unconfirmed`, and `exception` retains only the exception class name on failure
+(also when no reply was returned). These are value-free diagnostics: resource
+and application IDs, authority values, raw bodies and other body values are
+omitted. Descriptions and keys mask UUID-like strings, hex runs of six or more
+characters, IPv4 addresses, runs of four or more digits, and known authority
+values as `<x>`. Unknown rtypes are masked too. Non-JSON wire bodies appear as a
+null type because the production transport already discards their contents.
+Capture uses the existing production request lane and never broadens its Start
+classifier. A capture failure is marked `capture_failed`; it cannot replace the
+production result or exception.
 
 Next turn **TV sync off**, confirm the area has become inactive, and set every
 member to a plain static look first (preferably all members on in one colour).
@@ -1125,6 +1151,14 @@ compares against both that baseline and the original snapshot, distinguishing
 (`keeps-last-frame`), and other changes. Record the visible behavior too; native
 readback cannot prove what streamed pixels looked like. All members on before
 the run gives the clearest baseline.
+
+If Start raises `ambiguous-command`, the tool records `start-unclassified`,
+observes read-only until inactive (up to 30 seconds), and reports
+`cleanup_to_inactive_seconds` plus `own_active_observed`. That boolean compares
+the active streamer against the existing `/auth/v1` application identity; no
+identity is printed. The tool then attempts the usual restoration. It does not
+retry Start or continue streaming after an unclassified reply, and the result
+remains failed even if cleanup succeeds.
 
 It restores changed members' saved controls through the normal guarded look
 lane, with a fresh bounded operation per member command and a two-second fade,

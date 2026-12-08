@@ -1,7 +1,8 @@
 """Attended Hue commissioning one-shot. Importing performs no I/O.
 
 Uses stored service authority and the stopped-runtime lock. Only public light
-names, fixed words, counts, booleans and elapsed times leave this module.
+names, fixed words, counts, booleans, elapsed times and sanitized reply structure
+leave this module.
 Synthetic checks are never physical bridge/firmware commissioning evidence.
 """
 
@@ -26,6 +27,99 @@ from .ha_route_check import Parser, Refused, configuration_message, stopped_runt
 
 
 IDENTIFY_PHASES = ("identify", "identify-item", "identify-strip")
+
+# Retain protocol vocabulary, never arbitrary strings supplied as an rtype.
+_REPLY_RTYPES = frozenset((
+    "auth_v1", "behavior_instance", "behavior_script", "bridge", "bridge_home",
+    "button", "camera_motion", "contact", "device", "device_power", "entertainment",
+    "entertainment_configuration", "geofence_client", "geolocation", "grouped_light",
+    "homekit", "light", "light_level", "matter", "matter_fabric", "motion",
+    "relative_rotary", "room", "scene", "smart_scene", "tamper", "temperature",
+    "wifi_connectivity", "zgp_connectivity", "zigbee_connectivity",
+    "zigbee_device_discovery", "zone",
+))
+_PRIVATE_REPLY_TEXT = re.compile(
+    r"[0-9a-z]{8}(?:-[0-9a-z]{4}){3}-[0-9a-z]{12}"
+    r"|(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{6,}|\d{4,}", re.IGNORECASE)
+
+
+def start_reply(reply, area, private):
+    """Project a decoded reply; no body values survive except masked errors.
+
+    Keys may themselves contain identifiers (e.g. legacy path-keyed replies).
+    Mask those too, as well as known authority values that need not be hex.
+    Non-JSON wire bodies arrive from HueHTTPS as None; never reread the wire.
+    """
+    def mask(value):
+        for secret in sorted({s for s in private if isinstance(s, str) and s}, key=len, reverse=True):
+            value = value.replace(secret, "<x>")
+        return _PRIVATE_REPLY_TEXT.sub("<x>", value)
+
+    def tree(value):
+        if isinstance(value, dict):
+            # A list preserves keys even when several redact to the same word.
+            return dict(type="object", keys=[dict(key=mask(k) if isinstance(k, str) else "<x>",
+                value=tree(v)) for k, v in value.items()])
+        if isinstance(value, list):
+            return dict(type="array", length=len(value), items=[tree(v) for v in value])
+        return dict(type=("null" if value is None else "boolean" if type(value) is bool else
+            "number" if type(value) in (int, float) else "string" if isinstance(value, str) else "unknown"))
+
+    evidence = dict(body_key_tree=tree(reply.body))
+    if type(reply.status) is int:
+        evidence["http_status"] = reply.status
+    body = reply.body if isinstance(reply.body, dict) else {}
+    evidence["error_descriptions"] = [mask(e["description"]) for e in body.get("errors", [])
+        if isinstance(e, dict) and isinstance(e.get("description"), str)] if isinstance(body.get("errors"), list) else []
+    evidence["data"] = [dict(rtype=(d.get("rtype") if isinstance(d.get("rtype"), str)
+        and d["rtype"] in _REPLY_RTYPES else "<x>"),
+        rid_matches_area=d.get("rid") == area) for d in body.get("data", []) if isinstance(d, dict)
+        ] if isinstance(body.get("data"), list) else []
+    return evidence
+
+
+class _CheckStream(hue_stream.HueEntertainment):
+    """Observe the ordinary production lane only in this tool's instance.
+
+    Neither the classifier nor the transport changes. The runtime has no hook,
+    allocation or extra work when this tool-only subclass is not in use.
+    """
+    def __init__(self, *args, check, authority, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._check, self._authority, self._start_reply = check, authority, None
+
+    def _request(self, method, path, body, scope, **kwargs):
+        reply = super()._request(method, path, body, scope, **kwargs)
+        if method == "PUT" and body == dict(action="start") and self._start_reply is not None:
+            try:
+                self._start_reply.update(start_reply(reply, self._check.adapter.binding.area,
+                    (*self._authority.values(), self._identity, self._check.adapter.binding.area)))
+            except Exception:
+                # Observation must never replace a production result/exception.
+                self._start_reply.update(http_status=reply.status, capture_failed=True)
+        if method == "GET" and isinstance(reply.body, dict) and isinstance(reply.body.get("data"), list):
+            for area in reply.body["data"]:
+                if isinstance(area, dict) and area.get("id") == self._check.adapter.binding.area:
+                    self._check.observe_own(area)
+        return reply
+
+    def _start(self, area, scope):
+        started = self._check.clock().mono
+        evidence = self._start_reply = {}
+        self._check.output["evidence"].setdefault("start_reply", []).append(evidence)
+        try:
+            accepted = super()._start(area, scope)
+            evidence["outcome"] = "accepted" if accepted else "rejected"
+            return accepted
+        except Exception as error:
+            evidence["exception"] = type(error).__name__
+            evidence["outcome"] = ("rejected" if isinstance(error, hue_stream.StreamRefusal) else
+                "unclassified-reply" if isinstance(error, AdapterError) and error.word == "ambiguous-command"
+                else "unconfirmed")
+            raise
+        finally:
+            evidence["elapsed_seconds"] = round(self._check.clock().mono - started, 6)
+            self._start_reply = None
 
 
 def state_matches(actual, expected):
@@ -296,7 +390,13 @@ class Check:
                         or owner.keys() != {"rid", "rtype"} or owner["rtype"] != "auth_v1"
                         or not hue._rid(owner["rid"]))):
                 raise Refused("ownership-unknown")
+        self.observe_own(area)
         return area
+
+    def observe_own(self, area):
+        if ("own_active_observed" in self.output["evidence"] and area.get("status") == "active"
+                and self.stream.own_identity(area.get("active_streamer"))):
+            self.output["evidence"]["own_active_observed"] = True
 
     def foreign(self):
         bridge, stream, area_id = self.adapter.bridge, self.stream, self.adapter.binding.area
@@ -314,29 +414,34 @@ class Check:
         # Reuse the production Start classifier, budgets and fenced CLIP lane.
         bridge._leases[area_id] = self.adapter
         started = self.clock().mono
+        exception = None
         try:
             accepted = stream._start(area_id, stream._scope(area_id, 1))
             http = "accepted" if accepted else "rejected"
         except hue_stream.StreamRefusal as error:
             http = "rejected" if error.outcome == "definitely-rejected" else "not-sent"
-        except Exception:
-            http = "unknown"
+            exception = type(error).__name__
+        except Exception as error:
+            http = ("unclassified-reply" if isinstance(error, AdapterError)
+                    and error.word == "ambiguous-command" else "unconfirmed")
+            exception = type(error).__name__
         finally:
             bridge._leases.pop(area_id, None)
         self.changed = http != "not-sent"
-        self.step("foreign-start", http, started)
+        self.step("foreign-start", http, started, **({"exception": exception} if exception else {}))
         if http == "not-sent":
             raise Refused("interrupted" if self.interrupted() else "start-not-sent")
         end = self.clock().mono + 3
-        preserved, readable = True, False
-        while self.clock().mono < end:
+        preserved, readable, read_errors = True, 0, 0
+        while True:
             at = self.clock().mono
+            after_window = at >= end
             try:
-                observed = self.areas(min(end, at + .5))
+                observed = self.areas(at + .5 if after_window else min(end, at + .5))
             except Exception:
-                preserved = False
+                read_errors += 1  # unreadable is uncertainty, never ownership loss
             else:
-                readable = True
+                readable += 1
                 if observed["status"] == "active" and stream.own_identity(observed.get("active_streamer")):
                     # Before a wait, any DTLS handshake, frame or light command.
                     stream.release_if_owned(area_id, timeout=1)
@@ -352,11 +457,20 @@ class Check:
                 preserved &= observed["status"] == "active" and observed.get("active_streamer") == original
             if self.interrupted():
                 raise Refused("interrupted")
+            if after_window:
+                break
             self.wait(max(0, min(.5 - (self.clock().mono - at), end - self.clock().mono)))
         self.output["timings"]["foreign_observation_seconds"] = round(self.clock().mono - started, 6)
-        self.output["evidence"]["owner_preserved"] = bool(readable and preserved)
-        if not readable or not preserved or http not in ("accepted", "rejected"):
-            raise Refused("owner-not-preserved" if readable and not preserved else "start-unconfirmed")
+        self.output["evidence"].update(owner_preserved=preserved if readable else None,
+            readable_samples=readable, observation_read_errors=read_errors)
+        if not preserved:
+            raise Refused("owner-not-preserved")
+        if not readable:
+            raise Refused("start-unconfirmed")
+        if http == "unclassified-reply":
+            raise Refused("foreign-preserved-start-unclassified")
+        if http not in ("accepted", "rejected"):
+            raise Refused("start-unconfirmed")
         self.step("foreign-owner", "refused" if http == "rejected" else "owner-preserved", started)
 
     def read_members(self, *, require_static=False):
@@ -465,10 +579,16 @@ class Check:
         if self.interrupted():
             raise Refused("interrupted")
         setup = self.clock().mono
+        starts = len(self.output["evidence"].get("start_reply", []))
         result = self.adapter.apply_colours(frame, start=start, context=self.context())
         self.changed |= result.outcome != "not-sent"
         if result.outcome == "not-sent" and not self.changed and not self.interrupted():
             raise Refused("start-not-sent")
+        replies = self.output["evidence"].get("start_reply", [])
+        if (not self.interrupted() and result.error == "ambiguous-command" and len(replies) > starts
+                and replies[-1]["outcome"] == "unclassified-reply"):
+            self.step("start", "unclassified-reply", setup, exception=replies[-1]["exception"])
+            raise Refused("start-unclassified")
         self.result(result)
         started, frames = self.clock().mono, 1
         self.last_frame_at = started
@@ -562,6 +682,7 @@ class Check:
         self.result(self.adapter.refresh("layout", context=self.context()))
         snapshot = self.read_members(require_static=True)
         self.step("snapshot", "captured", count=len(snapshot), on_count=sum(s["on"] for s in snapshot))
+        self.output["evidence"]["own_active_observed"] = False
         polled, restored = False, False
         try:
             for attempt, seconds in enumerate((3, 1), 1):
@@ -862,7 +983,8 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             try:
                 # Local capability for this attended experiment only. Never set
                 # the process environment or the production class attestation.
-                stream = bridge._stream = hue_stream.HueEntertainment(bridge, transport, library, port=port)
+                stream = bridge._stream = _CheckStream(bridge, transport, library, port=port,
+                    check=check, authority=authority)
                 stream.commissioned = True
                 adapter = hue.HueAdapter(replace(row.public.adapter, mode="direct", credential_owner=owner),
                     bridge=bridge, binding=binding)
@@ -910,6 +1032,7 @@ def execute(args, *, environ=None, stop=None, clock=v3.clock, wait=None,
             "listed-only", "not-bound", "too-many-channels", "direct-bridge-required", "not-paired",
             "codec-unavailable", "unsafe-runtime-lock", "v3-runtime-must-be-off", "not-foreign-active",
             "binding-mismatch", "ownership-unknown", "stolen", "owner-not-preserved", "start-unconfirmed",
+            "foreign-preserved-start-unclassified", "start-unclassified",
             "area-active", "snapshot-not-restorable", "interrupted", "release-timeout", "foreign-active",
             "phase-all-needs-operator-transition", "start-not-sent", "channel-count-mismatch",
             "candidate-invalid", "candidate-area-mismatch", "binding-overlap", "restore-failed", "cleanup-failed",
