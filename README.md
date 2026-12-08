@@ -1051,6 +1051,11 @@ diagnostic and persists the journal; it sends no Stop or other write and leaves
 playback stopped. A mixed clearance using light relaxation retains that label
 and its late-write monitoring.
 
+After a restart with a rotated application key, an area still active under the
+old application reads as foreign and can clear quarantine through this proof.
+This accepted behaviour is safe: recovery sends no write, Start remains refused
+with `syncing`, and playback stays stopped.
+
 On pairing day, keep `reviewed_nonstealing=False`. Only after recording physical
 evidence that Start on an active area preserves its owner, close_notify and
 lost-session timeout lead to inactive (with measured durations), and the lights'

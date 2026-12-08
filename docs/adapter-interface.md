@@ -1108,6 +1108,11 @@ diagnostic and monitors. Reconciliation sends no remote write, flushes no deferr
 look and never resumes playback. Restart custody proves the previous process
 has exited and starts a fresh monotonic window; it does not prove device state.
 
+After a restart with a rotated application key, an area still active under the
+old application reads as foreign and can clear quarantine through this proof.
+This accepted behaviour is safe: reconciliation sends no write, Start remains
+refused with `syncing`, and playback never resumes automatically.
+
 - **HA echoes.** HA may update state optimistically right after a command. A newer event or REST read alone is therefore not proof of a device observation, and the absence of `assumed_state` does not prove provenance.
   - Identify self-echoes through verified integration/context semantics and pending-command correlation. Equality or timestamps alone are insufficient.
   - A self-echo never triggers foreign cancellation, and its arrival alone does not reconcile physical state.

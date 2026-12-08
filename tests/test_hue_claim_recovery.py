@@ -121,6 +121,50 @@ class ClaimRecovery(unittest.TestCase):
         self.assertTrue(self.codec.clients[0].closed)
         self.assertEqual(self.codec.clients[0].frames, [])
 
+    def test_successful_frames_do_not_retain_settlement_times(self):
+        frame = frame_for(self.adapter)
+        for index in range(200):
+            self.model.clock.advance(self.bridge.STREAM_INTERVAL)
+            result = self.adapter.apply_colours(frame, start=index == 0,
+                context=DispatchContext(self.model.clock().mono + 3, lambda: True))
+            self.assertIsNone(result.error)
+        self.assertEqual(len(self.codec.clients[0].frames), 200)
+        self.assertEqual(self.adapter._pending_work, {})
+        self.assertEqual(self.adapter._settled_at, {})
+
+    def assert_stream_settled(self, **options):
+        result = self.adapter.apply_colours(frame_for(self.adapter), start=True,
+            context=DispatchContext(self.model.clock().mono + 3, lambda: True))
+        self.assertIsNone(result.error)
+        self.model.clock.advance(self.bridge.STREAM_INTERVAL)
+        with patch.object(self.stream, "send", **options):
+            result = self.adapter.apply_colours(frame_for(self.adapter),
+                context=DispatchContext(self.model.clock().mono + 3, lambda: True))
+        self.assertEqual(result.error, "ambiguous-command")
+        self.assertEqual(self.adapter._quarantine.kinds, frozenset({"stream"}))
+        dispatch = self.adapter._write_serial
+        self.assertEqual(self.adapter._settled_at, {dispatch: self.model.clock().mono})
+        self.assertEqual(self.adapter._active_writes, set())
+        saved = self.bridge._recovery.load(self.adapter._recovery_key, outputs=self.adapter._output_keys)
+        self.assertTrue(saved["pending"][str(dispatch)]["closed"])
+
+    def test_stream_error_retains_its_settlement_time(self):
+        self.assert_stream_settled(side_effect=TimeoutError("synthetic"))
+
+    def test_stream_false_result_retains_its_settlement_time(self):
+        self.assert_stream_settled(return_value=False)
+
+    def test_stream_unknown_result_retains_its_settlement_time(self):
+        self.assert_stream_settled(return_value=None)
+
+    def test_retirement_removes_settlement_time(self):
+        dispatch = self.adapter._write_started(kind="stream")
+        self.adapter._settled_at[dispatch] = self.model.clock().mono
+        self.adapter._write_finished(dispatch)
+        self.adapter._retire(dispatch)
+        self.assertEqual(self.adapter._pending_work, {})
+        self.assertEqual(self.adapter._settled_at, {})
+
     def test_foreign_owner_clears_claim_but_remains_syncing(self):
         self.ambiguous_claim()
         self.model.external()
@@ -243,6 +287,29 @@ class ClaimRecovery(unittest.TestCase):
                     return request(method, path, body, **kwargs)
                 with patch.object(self.model, "request", side_effect=failure):
                     self.assert_blocked()
+        self.assert_cleared()
+
+    def test_429_or_timeout_area_read_with_fresh_cached_guard_never_clears(self):
+        for reply in (ClipReply(429, {}), "timeout"):
+            with self.subTest(reply=reply):
+                if not self.model.actions:
+                    self.ambiguous_claim()
+                    self.model.idle()
+                    self.wait_window()
+                call(self.adapter, "refresh", "health")  # fresh cached inactive guard
+                self.assertIsNotNone(self.bridge._guard_at)
+                request = self.model.request
+                def failure(method, path, body=None, **kwargs):
+                    if path == ROOT:
+                        if reply == "timeout":
+                            self.model.clock.advance(2.5)
+                            raise TimeoutError("synthetic")
+                        return reply
+                    return request(method, path, body, **kwargs)
+                with patch.object(self.model, "request", side_effect=failure):
+                    self.assert_blocked()
+                self.bridge._backoff_until = 0
+        self.model.clock.advance(1)
         self.assert_cleared()
 
     def test_guard_epoch_change_during_light_read_never_clears(self):

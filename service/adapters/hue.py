@@ -2206,6 +2206,7 @@ class HueAdapter(Adapter):
     def _retire(self, dispatch, *, accepted=False):
         with self.bridge._lock:
             work = self._pending_work.pop(str(dispatch), None)
+            self._settled_at.pop(dispatch, None)
             if accepted and work is not None:
                 for monitor in self._monitors:
                     if monitor["work"]["element"] == work["element"]:
@@ -3170,6 +3171,16 @@ class HueAdapter(Adapter):
         require_fits(dict(contract_version=3, light=self.config.light, frame=result))
         return result
 
+    def _settle_stream_write(self, dispatch, kind):
+        # Only uncertain local outcomes need settlement evidence. HTTPS claims
+        # retain their exchange's existing closure/drain proof instead.
+        with self.bridge._lock:
+            if (str(dispatch) in self._pending_work and dispatch not in self._exchanges
+                    and (kind in ("stream", "release")
+                         or not isinstance(self.bridge._transport, HueHTTPS))):
+                self._settled_at[dispatch] = self.clock().mono
+                self._pending_work[str(dispatch)]["closed"] = True
+
     def _stream_write(self, kind, deadline, token, invoke):
         self.bridge._serve_current(deadline)
         with self.bridge._lane(deadline, mutation=True):
@@ -3218,16 +3229,11 @@ class HueAdapter(Adapter):
                     self.bridge._draining = (self, dispatch, exchange)
                 self._record_write("uncertain")
                 self.bridge._cancel(self, ambiguous=True, kind=kind)
+                self._settle_stream_write(dispatch, kind)
                 self._persist_uncertainty()
                 raise AdapterError("ambiguous-command") from None
             finally:
                 self._write_finished(dispatch)
-                with self.bridge._lock:
-                    if (str(dispatch) in self._pending_work and dispatch not in self._exchanges
-                            and (kind in ("stream", "release")
-                                 or not isinstance(self.bridge._transport, HueHTTPS))):
-                        self._settled_at[dispatch] = self.clock().mono
-                        self._pending_work[str(dispatch)]["closed"] = True
             if result is not True:
                 if kind in ("claim", "release"):
                     self._mode_command = None
@@ -3245,6 +3251,7 @@ class HueAdapter(Adapter):
                     self._active_writes.add(dispatch)
                 self.bridge._cancel(self, ambiguous=True, kind=kind)
                 self._write_finished(dispatch)
+                self._settle_stream_write(dispatch, kind)
                 self._persist_uncertainty()
                 raise AdapterError("ambiguous-command")
             if kind in ("claim", "release"):
