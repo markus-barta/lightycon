@@ -969,7 +969,17 @@ owner. Reconnect and fresh guard reads never resume output. An explicit newly
 accepted Start uses the adapter-internal `apply_colours(..., start=True)` handoff;
 ordinary frame ticks cannot re-arm a cancelled run. The controller must discard
 old waiters when consuming `on_cancel`. Sparse events/heartbeats never renew complete
-guard freshness. CLIP light echoes correlate against at most 256 converted
+guard freshness. SSE comments (including `: hi`), event-only frames and empty or
+whitespace-only `data:` frames count as transport activity; they neither become
+JSON updates nor establish ordered event health. A complete area read superseded
+by an epoch change is discarded and retried once, using a new GET within the
+original deadline, shared REST budget and caller fence. A second race, cancelled
+command, failed read or exhausted deadline still refuses; reconnect never replays
+commands. `hue-guard-lapse reason=...` WARNING diagnostics distinguish
+`events-stale` (EOF/idle loss), `read-failed:<ExceptionClass>`, `auth`,
+`epoch-changed` and `deadline`, at most once per reason/minute per bridge, without
+endpoints, payloads or exception messages. An epoch diagnostic can describe a
+race recovered by that bounded reread. CLIP light echoes correlate against at most 256 converted
 commands, registered before transport entry and retained through each command's
 transition plus a bounded two-second reporting allowance. Matching uses the exact
 bound resource and all observed light-state fields from one still-plausible

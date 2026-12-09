@@ -378,6 +378,10 @@ Per-light scheduler refusals and exceptions use `v3-scheduler-refused` and
 at most once per minute per light/code. The Hue event pump has its own per-bridge
 minute budget. Actual tick results still control retry timing; a deadline refusal
 does not establish freshness.
+Hue also emits value-free `hue-guard-lapse reason=...` warnings, limited to once
+per reason/minute per bridge. They distinguish event loss, read failure class,
+auth, epoch races and deadline exhaustion. A superseded area reply gets one fresh
+GET within its original budget; empty SSE keepalives do not invalidate the guard.
 
 State layout is `runtime.lock`, then `lights/<id>/binding.json` and
 `lights/<id>/routes/<direct|ha>/<name>.json` with a matching `.lock`;

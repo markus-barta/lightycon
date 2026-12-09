@@ -509,6 +509,16 @@ class _TransportError(AdapterError):
         self.exchange = exchange
 
 
+class _EventStreamError(AdapterError):
+    def __init__(self, reason):
+        super().__init__("sync-unknown")
+        self.reason = reason  # fixed word / exception class only, never wire values
+
+
+class _GuardEpochChanged(AdapterError):
+    pass
+
+
 class HueHTTPS:
     """Direct HTTPS only; verified TLS, no proxies, redirects or protocol logs.
 
@@ -817,13 +827,15 @@ class HueHTTPS:
         try:
             key = application_key if application_key is not None else self._key()
             if key is None:
-                raise ValueError()
+                raise _EventStreamError("auth")
             connection = self._connection(timeout)
             connection.connect()
             socket_guard = self._hold_socket(connection)
             connection.request("GET", "/eventstream/clip/v2", headers={
                 "Accept": "text/event-stream", "hue-application-key": key})
             response = connection.getresponse()
+            if response.status in (401, 403):
+                raise _EventStreamError("auth")
             if response.status != 200 or response.getheader("Content-Type", "").split(";")[0] != "text/event-stream":
                 raise ValueError()
             if not _number(idle_timeout, 1, 120):
@@ -841,8 +853,9 @@ class HueHTTPS:
                     raise ValueError()
                 line = line.rstrip(b"\r\n")
                 if not line:
-                    if data:
-                        yield event_id, _decode(b"\n".join(data))
+                    payload = b"\n".join(data)
+                    if payload.strip():
+                        yield event_id, _decode(payload)
                     data, event_id, size = [], None, 0
                 elif line.startswith(b"id:"):
                     event_id = line[3:].strip().decode("ascii")
@@ -850,8 +863,11 @@ class HueHTTPS:
                         raise ValueError()
                 elif line.startswith(b"data:"):
                     data.append(line[5:].lstrip(b" "))
-        except Exception:
-            raise AdapterError("sync-unknown") from None
+        except _EventStreamError:
+            raise
+        except Exception as error:
+            reason = "events-stale" if isinstance(error, TimeoutError) else "read-failed:" + type(error).__name__
+            raise _EventStreamError(reason) from None
         finally:
             if connection is not None:
                 self._close_connection(connection, response, socket_guard, completed)
@@ -1230,6 +1246,7 @@ class HueBridge:
         self._events_healthy = False
         self._event_reader = None
         self._guard_epoch = 0
+        self._lapse_after = {}
         self._pending_observations = set()
         if self._stream is None and isinstance(transport, HueHTTPS):
             from .hue_stream import HueEntertainment
@@ -1614,6 +1631,24 @@ class HueBridge:
             return False, False
 
     def _read_areas(self, deadline, *, fence=lambda: True, with_epoch=False):
+        # SSE loss or another complete observation can supersede an in-flight
+        # reply. Discard it and try one NEW collection read in the ORIGINAL
+        # budget. Never reuse that reply or override a cancelled command fence.
+        for attempt in range(2):
+            try:
+                return self._read_areas_once(deadline, fence=fence, with_epoch=with_epoch)
+            except _GuardEpochChanged:
+                self._warn_lapse("epoch-changed")
+                if attempt or not fence():
+                    raise AdapterError("sync-unknown") from None
+            except AdapterError as error:
+                reason = ("auth" if error.word == "not-paired" else
+                          "deadline" if error.word == "deadline-exceeded" else
+                          "read-failed:" + type(error).__name__)
+                self._warn_lapse(reason)
+                raise
+
+    def _read_areas_once(self, deadline, *, fence, with_epoch):
         if getattr(self._stream, "expire", None) is not None:
             self._stream.expire()  # the release bound also runs through read failures
         epoch = [None]
@@ -1645,7 +1680,7 @@ class HueBridge:
             raise AdapterError("deadline-exceeded")
         with self._lock:
             if epoch[0] != self._guard_epoch:
-                raise AdapterError("sync-unknown")
+                raise _GuardEpochChanged("sync-unknown")
             self._guard_epoch += 1
             self._guard_moment = observed_at
             self._areas, self._guard_at = areas, self._guard_moment.mono
@@ -1703,13 +1738,26 @@ class HueBridge:
         if not known or not adapter._current(token):
             raise AdapterError("sync-unknown")
 
-    def event_lost(self):
+    def _warn_lapse(self, reason):
+        # One value-free diagnostic per reason/minute, shared by bridge jobs.
+        with self._lock:
+            now = self.clock().mono
+            if now < self._lapse_after.get(reason, -math.inf):
+                return
+            self._lapse_after[reason] = now + 60
+        try:
+            logging.getLogger(__name__).warning("hue-guard-lapse reason=%s", reason)
+        except Exception:
+            pass  # diagnostics must not interrupt cancellation or guard recovery
+
+    def event_lost(self, *, reason="events-stale"):
         with self._lock:
             self._events_healthy = False
             self._guard_at = None
             self._last_event = None
             self._guard_epoch += 1
             self._cancel_all()
+        self._warn_lapse(reason)
         # Local cancellation never releases the remote lease. Its existence is
         # not permission to resume after a reconnect or a fresh guard read.
         if not self._lock._is_owned():
@@ -1842,14 +1890,17 @@ class HueBridge:
                 except AdapterError:
                     pass
             return
-        except Exception:
+        except Exception as error:
             reader, self._event_reader = self._event_reader, None
             try:
                 if hasattr(reader, "close"):
                     reader.close()
             except Exception:
                 pass  # cleanup errors must not defeat guard reconciliation
-            self.event_lost()
+            reason = (error.reason if isinstance(error, _EventStreamError) else
+                      "events-stale" if isinstance(error, (StopIteration, TimeoutError)) else
+                      "read-failed:" + type(error).__name__)
+            self.event_lost(reason=reason)
         try:
             self._read_areas(self.clock().mono + 2)
         except AdapterError:
