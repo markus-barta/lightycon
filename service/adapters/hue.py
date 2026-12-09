@@ -512,7 +512,7 @@ class _TransportError(AdapterError):
 class _EventStreamError(AdapterError):
     def __init__(self, reason):
         super().__init__("sync-unknown")
-        self.reason = reason  # fixed word / exception class only, never wire values
+        self.reason = reason  # fixed reason / adapter word / exception class, never wire values
 
 
 class _GuardEpochChanged(AdapterError):
@@ -855,7 +855,11 @@ class HueHTTPS:
                 if not line:
                     payload = b"\n".join(data)
                     if payload.strip():
-                        yield event_id, _decode(payload)
+                        try:
+                            envelope = _decode(payload)
+                        except AdapterError:
+                            raise _EventStreamError("events-malformed") from None
+                        yield event_id, envelope
                     data, event_id, size = [], None, 0
                 elif line.startswith(b"id:"):
                     event_id = line[3:].strip().decode("ascii")
@@ -865,8 +869,11 @@ class HueHTTPS:
                     data.append(line[5:].lstrip(b" "))
         except _EventStreamError:
             raise
+        except ValueError:
+            raise _EventStreamError("events-malformed") from None
         except Exception as error:
-            reason = "events-stale" if isinstance(error, TimeoutError) else "read-failed:" + type(error).__name__
+            reason = ("events-idle" if isinstance(error, TimeoutError) else
+                      "read-failed:" + (error.word if isinstance(error, AdapterError) else type(error).__name__))
             raise _EventStreamError(reason) from None
         finally:
             if connection is not None:
@@ -1638,13 +1645,14 @@ class HueBridge:
             try:
                 return self._read_areas_once(deadline, fence=fence, with_epoch=with_epoch)
             except _GuardEpochChanged:
-                self._warn_lapse("epoch-changed")
-                if attempt or not fence():
+                current = fence()
+                self._warn_lapse("epoch-changed" if current else "fence-cancelled")
+                if attempt or not current:
                     raise AdapterError("sync-unknown") from None
             except AdapterError as error:
                 reason = ("auth" if error.word == "not-paired" else
-                          "deadline" if error.word == "deadline-exceeded" else
-                          "read-failed:" + type(error).__name__)
+                          "fence-cancelled" if error.word == "sync-unknown" and not fence() else
+                          "read-failed:" + error.word)
                 self._warn_lapse(reason)
                 raise
 
@@ -1740,12 +1748,12 @@ class HueBridge:
 
     def _warn_lapse(self, reason):
         # One value-free diagnostic per reason/minute, shared by bridge jobs.
-        with self._lock:
-            now = self.clock().mono
-            if now < self._lapse_after.get(reason, -math.inf):
-                return
-            self._lapse_after[reason] = now + 60
         try:
+            with self._lock:
+                now = self.clock().mono
+                if now < self._lapse_after.get(reason, -math.inf):
+                    return
+                self._lapse_after[reason] = now + 60
             logging.getLogger(__name__).warning("hue-guard-lapse reason=%s", reason)
         except Exception:
             pass  # diagnostics must not interrupt cancellation or guard recovery
@@ -1757,10 +1765,10 @@ class HueBridge:
             self._last_event = None
             self._guard_epoch += 1
             self._cancel_all()
-        self._warn_lapse(reason)
         # Local cancellation never releases the remote lease. Its existence is
         # not permission to resume after a reconnect or a fresh guard read.
         if not self._lock._is_owned():
+            self._warn_lapse(reason)
             for adapter in self._adapters:
                 self._notify_cancellation(adapter)
 
@@ -1771,11 +1779,19 @@ class HueBridge:
         IDs fail closed. Discontinuity/EOF invalidates the guard; a serialized
         collection read is required before dispatch, even with healthy events.
         """
+        lapses = []
+        def lose(reason):
+            # Invalidate immediately under the RLock; log after releasing it.
+            lapses.append(reason)
+            self.event_lost(reason=reason)
         try:
             with self._lock:
                 if (not isinstance(event_id, str) or not event_id or len(event_id) > 256
-                        or event_id == self._last_event or not isinstance(envelope, list)):
-                    self.event_lost()
+                        or not isinstance(envelope, list)):
+                    lose("events-malformed")
+                    return
+                if event_id == self._last_event:
+                    lose("events-replayed")
                     return
                 self._last_event = event_id
                 try:
@@ -1791,14 +1807,14 @@ class HueBridge:
                             if kind == "entertainment_configuration":
                                 if identity not in self._areas:
                                     # A new area may overlap. Never enroll it or assume it is safe.
-                                    self.event_lost()
+                                    lose("area-unknown")
                                     continue
                                 self._guard_epoch += 1
                                 old = self._areas[identity]
                                 relevant = [a for a in self._adapters if
                                             {e.service for e in a.binding.elements}.intersection(_services(old))]
                                 if event.get("type") != "update":
-                                    self.event_lost()
+                                    lose("events-malformed")
                                     continue
                                 self._areas[identity] = dict(old, **deepcopy(update))
                                 if update.get("status") == "inactive" and "active_streamer" not in update:
@@ -1847,8 +1863,10 @@ class HueBridge:
                     if self._last_event == event_id:
                         self._events_healthy = True
                 except Exception:
-                    self.event_lost()
+                    lose("events-malformed")
         finally:
+            for reason in lapses:
+                self._warn_lapse(reason)
             for adapter in self._adapters:
                 self._notify_cancellation(adapter)
 
@@ -1898,8 +1916,10 @@ class HueBridge:
             except Exception:
                 pass  # cleanup errors must not defeat guard reconciliation
             reason = (error.reason if isinstance(error, _EventStreamError) else
-                      "events-stale" if isinstance(error, (StopIteration, TimeoutError)) else
-                      "read-failed:" + type(error).__name__)
+                      "events-eof" if isinstance(error, StopIteration) else
+                      "events-idle" if isinstance(error, TimeoutError) else
+                      "auth" if isinstance(error, AdapterError) and error.word == "not-paired" else
+                      "read-failed:" + (error.word if isinstance(error, AdapterError) else type(error).__name__))
             self.event_lost(reason=reason)
         try:
             self._read_areas(self.clock().mono + 2)

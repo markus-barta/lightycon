@@ -975,11 +975,24 @@ JSON updates nor establish ordered event health. A complete area read superseded
 by an epoch change is discarded and retried once, using a new GET within the
 original deadline, shared REST budget and caller fence. A second race, cancelled
 command, failed read or exhausted deadline still refuses; reconnect never replays
-commands. `hue-guard-lapse reason=...` WARNING diagnostics distinguish
-`events-stale` (EOF/idle loss), `read-failed:<ExceptionClass>`, `auth`,
-`epoch-changed` and `deadline`, at most once per reason/minute per bridge, without
-endpoints, payloads or exception messages. An epoch diagnostic can describe a
-race recovered by that bounded reread. CLIP light echoes correlate against at most 256 converted
+commands. `hue-guard-lapse reason=...` WARNING diagnostics emit at most once per
+reason/minute per bridge, after releasing the bridge lock, without endpoints,
+payloads or exception messages:
+
+| Reason | Meaning |
+| --- | --- |
+| `events-eof` / `events-idle` | Event transport reached EOF / its idle timeout. |
+| `events-stale` | Event continuity was lost without a more specific cause. |
+| `events-malformed` | Nonempty invalid JSON, malformed framing or an invalid event envelope/update. |
+| `events-replayed` | Duplicate/replayed event ID. |
+| `area-unknown` | An event references an unobserved area that may overlap. |
+| `auth` | Missing application key or authentication refusal. |
+| `epoch-changed` | An area read was superseded; this can describe a race recovered by the bounded reread. |
+| `fence-cancelled` | A `sync-unknown` refusal with the caller fence cancelled. |
+| `read-failed:<error.word>` | Safe `AdapterError` word, e.g. `device-unreachable`, `sync-unknown` or `deadline-exceeded`. |
+| `read-failed:<ExceptionClass>` | Non-adapter failure class; the exception value is excluded. |
+
+CLIP light echoes correlate against at most 256 converted
 commands, registered before transport entry and retained through each command's
 transition plus a bounded two-second reporting allowance. Matching uses the exact
 bound resource and all observed light-state fields from one still-plausible

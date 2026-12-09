@@ -379,8 +379,9 @@ at most once per minute per light/code. The Hue event pump has its own per-bridg
 minute budget. Actual tick results still control retry timing; a deadline refusal
 does not establish freshness.
 Hue also emits value-free `hue-guard-lapse reason=...` warnings, limited to once
-per reason/minute per bridge. They distinguish event loss, read failure class,
-auth, epoch races and deadline exhaustion. A superseded area reply gets one fresh
+per reason/minute per bridge. They distinguish event loss causes, safe adapter
+error words (or other failure classes), auth, epoch races and cancelled fences.
+A superseded area reply gets one fresh
 GET within its original budget; empty SSE keepalives do not invalidate the guard.
 
 State layout is `runtime.lock`, then `lights/<id>/binding.json` and

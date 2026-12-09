@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from service.adapters import hue
-from fakes.hue_bridge_fake import HueTLSFake
+from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake
 from test_adapter_hue import frame_for
 from test_hue_binding_readout import HueFixture
 
@@ -100,7 +100,11 @@ class HueGuardLivenessTests(HueFixture, unittest.TestCase):
                 self.model.after_request = None
                 bridge.event_lost()
         self.model.after_request = lose_once
-        self.assertEqual(adapter.set_power(False, context=self.context()).error, "sync-unknown")
+        before_calls = len(self.model.calls)
+        with self.assertLogs(hue.__name__, level="WARNING") as logs:
+            self.assertEqual(adapter.set_power(False, context=self.context()).error, "sync-unknown")
+        self.assertEqual(len(self.model.calls) - before_calls, 1)
+        self.assertTrue(any("reason=fence-cancelled" in line for line in logs.output))
         self.assertEqual(self.model.commands, [])
         before = self.clock().mono
         bridge._read_areas(self.context().deadline)
@@ -124,7 +128,95 @@ class HueGuardLivenessTests(HueFixture, unittest.TestCase):
         self.assertEqual(len(self.model.calls) - before, 1)  # retry cannot fit 1/8 s slot
         self.assertEqual(self.clock().mono, started)
         self.assertFalse(adapter.observe().guard_known)
-        self.assertTrue(any("reason=deadline" in line for line in logs.output))
+        self.assertTrue(any("reason=read-failed:deadline-exceeded" in line for line in logs.output))
+
+    def test_area_read_failures_report_adapter_words_without_retry(self):
+        _, _, bridge = self.bound()
+        for word in ("device-unreachable", "sync-unknown", "deadline-exceeded"):
+            with self.subTest(word=word):
+                with patch.object(bridge, "_read", side_effect=hue.AdapterError(word)) as read:
+                    with self.assertLogs(hue.__name__, level="WARNING") as logs:
+                        with self.assertRaises(hue.AdapterError) as failure:
+                            bridge._read_areas(self.context().deadline)
+                self.assertEqual(failure.exception.word, word)
+                read.assert_called_once()
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("reason=read-failed:" + word, logs.output[0])
+
+    def test_epoch_collision_with_cancelled_fence_does_not_retry(self):
+        _, _, bridge = self.bound()
+        with patch.object(bridge, "_read_areas_once", side_effect=hue._GuardEpochChanged("sync-unknown")) as read:
+            with self.assertLogs(hue.__name__, level="WARNING") as logs:
+                with self.assertRaises(hue.AdapterError) as failure:
+                    bridge._read_areas(self.context().deadline, fence=lambda: False)
+        self.assertEqual(failure.exception.word, "sync-unknown")
+        read.assert_called_once()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("reason=fence-cancelled", logs.output[0])
+
+    def test_event_invalidations_log_specific_reasons_after_unlock(self):
+        _, adapter, bridge = self.bound()
+        cases = (
+            ("events-malformed", "malformed", {}),
+            ("events-replayed", "repeated", []),
+            ("area-unknown", "unknown", [dict(type="update", data=[dict(
+                type="entertainment_configuration", id="00000000-0000-0000-0000-000000000999")])]),
+            ("events-malformed", "deleted", [dict(type="delete", data=[dict(
+                type="entertainment_configuration", id=adapter.binding.area)])]),
+        )
+        for reason, event_id, envelope in cases:
+            with self.subTest(reason=reason, event_id=event_id):
+                self.clock.advance(61)
+                bridge._read_areas(self.context().deadline)
+                bridge.ingest_event("repeated", [])
+                epoch, generation = bridge._guard_epoch, adapter._generation
+                warnings = []
+                def warning(message, *args):
+                    warnings.append((bridge._lock._is_owned(), message % args))
+                with patch.object(hue.logging.getLogger(hue.__name__), "warning", side_effect=warning):
+                    bridge.ingest_event(event_id, envelope)
+                self.assertEqual(warnings, [(False, "hue-guard-lapse reason=" + reason)])
+                self.assertIsNone(bridge._guard_at)
+                self.assertGreater(bridge._guard_epoch, epoch)
+                self.assertGreater(adapter._generation, generation)
+                self.assertFalse(bridge._events_healthy)
+
+    def test_pump_transport_loss_reasons_and_adapter_words(self):
+        _, _, bridge = self.bound()
+        cases = ((StopIteration(), "events-eof"), (TimeoutError(), "events-idle"),
+                 (hue.AdapterError("device-unreachable"), "read-failed:device-unreachable"),
+                 (hue.AdapterError("sync-unknown"), "read-failed:sync-unknown"),
+                 (hue.AdapterError("deadline-exceeded"), "read-failed:deadline-exceeded"))
+        for error, reason in cases:
+            with self.subTest(reason=reason):
+                with patch.object(bridge._transport, "events", side_effect=error):
+                    with patch.object(bridge, "_read_areas", side_effect=hue.AdapterError("device-unreachable")):
+                        with self.assertLogs(hue.__name__, level="WARNING") as logs:
+                            bridge.pump_events(limit=1)
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("reason=" + reason, logs.output[0])
+
+    def test_missing_event_key_logs_auth_and_invalidates_guard(self):
+        _, adapter, bridge = self.bound()
+        epoch, generation = bridge._guard_epoch, adapter._generation
+        with patch.object(bridge._transport, "_key", return_value=None):
+            with patch.object(bridge._transport, "events") as events:
+                with self.assertLogs(hue.__name__, level="WARNING") as logs:
+                    bridge.pump_events(limit=1)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("reason=auth", logs.output[0])
+        events.assert_not_called()
+        self.assertIsNone(bridge._guard_at)
+        self.assertGreater(bridge._guard_epoch, epoch)
+        self.assertGreater(adapter._generation, generation)
+
+    def test_diagnostic_clock_or_lock_failure_does_not_escape(self):
+        _, _, bridge = self.bound()
+        with patch.object(bridge, "clock", side_effect=RuntimeError("synthetic-clock-failure")):
+            bridge._warn_lapse("events-stale")
+        with patch.object(bridge, "_lock") as lock:
+            lock.__enter__.side_effect = RuntimeError("synthetic-lock-failure")
+            bridge._warn_lapse("events-stale")
 
     def test_lapse_diagnostics_are_value_free_and_limited_per_reason(self):
         _, adapter, bridge = self.bound()
@@ -154,6 +246,82 @@ class HueGuardLivenessTests(HueFixture, unittest.TestCase):
 
 
 class HueSSELivenessTests(unittest.TestCase):
+    def transport(self, fake):
+        fake.chunked, fake.content_type = True, "text/event-stream"
+        return fake.attach(hue.HueHTTPS(fake.endpoint, context=fake.context,
+            bridge_id=fake.bridge_id, bridge_mac=fake.bridge_mac,
+            load_credentials=lambda: dict(application_key="synthetic-test-only", client_key="00" * 16)))
+
+    def malformed_transport(self, fake, frame):
+        # A following valid event must never hide the malformed frame.
+        fake.payload = frame + b'\n\nid: later\ndata: [{"type":"update","data":[]}]\n\n'
+        return self.transport(fake)
+
+    def test_nonempty_malformed_data_fails_closed_in_transport(self):
+        for frame in (b"data: {", b"data: [1,", b"data: not-json"):
+            with self.subTest(frame=frame), HueTLSFake() as fake:
+                transport = self.malformed_transport(fake, frame)
+                with self.assertRaises(hue.AdapterError) as failure:
+                    list(transport.events())
+                self.assertEqual(failure.exception.word, "sync-unknown")
+                self.assertEqual(failure.exception.reason, "events-malformed")
+
+    def test_nonempty_malformed_data_fails_closed_through_pump(self):
+        for frame in (b"data: {", b"data: [1,", b"data: not-json"):
+            with self.subTest(frame=frame), HueTLSFake() as fake:
+                bridge = hue.HueBridge(self.malformed_transport(fake, frame))
+                try:
+                    bridge._guard_at, bridge._events_healthy = 1, True
+                    epoch = bridge._guard_epoch
+                    with patch.object(bridge, "event_lost", wraps=bridge.event_lost) as lost:
+                        with patch.object(bridge, "_read_areas", side_effect=hue.AdapterError("device-unreachable")) as read:
+                            with self.assertLogs(hue.__name__, level="WARNING") as logs:
+                                bridge.pump_events(limit=1)
+                    lost.assert_called_once_with(reason="events-malformed")
+                    read.assert_called_once()
+                    self.assertIsNone(bridge._guard_at)
+                    self.assertEqual(bridge._guard_epoch, epoch + 1)
+                    self.assertFalse(bridge._events_healthy)
+                    self.assertIsNone(bridge._event_reader)
+                    self.assertIn("reason=events-malformed", logs.output[0])
+                finally:
+                    bridge.close()
+
+    def test_whitespace_frame_next_to_real_event_is_applied_without_guard_renewal(self):
+        model = HueBridgeFake()
+        with HueTLSFake() as fake:
+            update = dict(id=model.binding.area, type="entertainment_configuration", status="active")
+            fake.payload = (b'data: \t \n\nid: real\ndata: ' +
+                            json.dumps([dict(type="update", data=[update])]).encode() + b'\n\ndata: \t\n\n')
+            bridge = hue.HueBridge(self.transport(fake), clock=model.clock)
+            try:
+                bridge._areas = {area["id"]: area for area in model.resources["entertainment_configuration"]}
+                bridge._guard_at = model.clock().mono
+                epoch, guard_at = bridge._guard_epoch, bridge._guard_at
+                with patch.object(bridge, "event_lost", wraps=bridge.event_lost) as lost:
+                    with patch.object(bridge, "_read_areas") as read:
+                        bridge.pump_events(limit=1)
+                lost.assert_not_called()
+                read.assert_not_called()
+                self.assertEqual(bridge._areas[model.binding.area]["status"], "active")
+                self.assertEqual(bridge._guard_epoch, epoch + 1)
+                self.assertEqual(bridge._guard_at, guard_at)
+                self.assertTrue(bridge._events_healthy)
+            finally:
+                bridge.close()
+
+    def test_transport_timeout_and_adapter_failures_keep_value_free_reasons(self):
+        with HueTLSFake() as fake:
+            transport = self.transport(fake)
+            for error, reason in ((TimeoutError("synthetic-private-timeout"), "events-idle"),
+                                  (hue.AdapterError("device-unreachable"), "read-failed:device-unreachable")):
+                with self.subTest(reason=reason):
+                    with patch.object(transport, "_connection", side_effect=error):
+                        with self.assertRaises(hue.AdapterError) as failure:
+                            list(transport.events())
+                    self.assertEqual(failure.exception.word, "sync-unknown")
+                    self.assertEqual(failure.exception.reason, reason)
+
     def test_hi_comments_and_empty_frames_are_not_bad_json_or_guard_authority(self):
         with HueTLSFake() as fake:
             fake.chunked, fake.content_type = True, "text/event-stream"
