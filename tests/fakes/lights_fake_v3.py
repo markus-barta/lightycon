@@ -18,7 +18,7 @@ import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
-from threading import RLock
+from threading import Lock, RLock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -295,6 +295,30 @@ class FakeLibrary(MemoryLibrary):
         self.state = staged
 
 
+class A13Looks:
+    """A13, fake only: the timer looks keyed Starts' final steps leave, from
+    settlement until dispatched or refused. advance() treats any as due work.
+    A queued look whose intent a later Start or Stop superseded is dropped.
+    Guarded by its own lock, never api.lock."""
+
+    def __init__(self):
+        self.lock, self.state = Lock(), {}
+
+    def mark(self, light, state):
+        with self.lock:
+            if state is None:
+                self.state.pop(light, None)
+            else:
+                self.state[light] = state
+
+    def busy(self, intents):
+        with self.lock:
+            for light, state in list(self.state.items()):
+                if state == "queued" and "timer_look" not in intents.get(light, ()):
+                    del self.state[light]  # superseded: no look left to send
+            return bool(self.state)
+
+
 class Runtime:
     def __init__(self, *, allowed_hosts=("127.0.0.1", "localhost")):
         guards.guard_environment()
@@ -344,12 +368,18 @@ class Runtime:
                          read_guard=lambda light, *, at: getattr(self.registry.get(light).adapter, "guard_observation", None),
                          allowed_hosts=self.allowed_hosts, id_factory=lambda: "mine-" + format(next(identifiers), "016x"))
         # A13: record the run (by run epoch) a keyed Start's final step ends, so
-        # a timer scan still holding that run's row never ends it again.
+        # a timer scan still holding that run's row never ends it again; and
+        # track its look from settlement to dispatch (A13Looks) for advance().
         self.a13_ended, settle, api = {}, self.api._settle_timer, self.api
+        api.a13_looks = looks = A13Looks()
 
         def settle_timer(light, at, *, ended=self.a13_ended):
             epoch = api.run_epochs[light]
-            settle(light, at)
+            looks.mark(light, "settling")  # before the end becomes visible
+            try:
+                settle(light, at)
+            finally:
+                looks.mark(light, "queued" if api.run_epochs[light] != epoch else None)
             if api.run_epochs[light] != epoch:
                 ended[light] = epoch
         self.api._settle_timer = settle_timer
@@ -412,19 +442,20 @@ class Runtime:
             # Observations in an idle interval have no intermediate consumer.
             # Keep the last observation of each surface plus the complete read
             # retention window before the next timer/end. Never skip due work
-            # or reconciliation, whose first eligible tick matters. A pending
-            # A13 timer look (only ever left by a keyed Start's final step) is
-            # due work, read like self.due, without api.lock; list() copies the
-            # values in one step.
-            if (not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry)
-                    and not any("timer_look" in intent for intent in list(self.api.intents.values()))):
+            # or reconciliation, whose first eligible tick matters.
+            if not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry):
                 timers = [self.clock().mono + p["ends_at"] - self.clock().wall
                           for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
-                cutoff = min([end] + timers) - 60
-                for name, period in (("next_health", 10), ("next_static", 300), ("next_guard", 1)):
-                    due = getattr(self, name)
-                    if due < cutoff:
-                        setattr(self, name, due + math.floor((cutoff - due) / period) * period)
+                # A13: read after the timers. A timer an A13 final step ends is
+                # either still running above, or its look is in flight here
+                # until dispatched or refused: due work either way. Only a keyed
+                # Start's final step starts one, without api.lock.
+                if not self.api.a13_looks.busy(self.api.intents):
+                    cutoff = min([end] + timers) - 60
+                    for name, period in (("next_health", 10), ("next_static", 300), ("next_guard", 1)):
+                        due = getattr(self, name)
+                        if due < cutoff:
+                            setattr(self, name, due + math.floor((cutoff - due) / period) * period)
             target = min(self.next_health, self.next_static, self.next_guard)
             self.clock.advance(target - self.clock().mono)
             if self.next_static == target:
@@ -491,17 +522,22 @@ class Runtime:
                     if intent and "timer_look" in intent:
                         # A13: the look a conditional Start's final step left,
                         # coloured at expiry; once, generation-fenced, no retry.
-                        del api.intents[lid]
-                        if intent["generation"] == api.generations[lid]:
-                            try:
-                                api.preflight(lid, stop=True)
-                                brightness = api.look_brightness(lid)  # under api.lock, as Runtime.paint()
-                                api.dispatch(lid, lambda context: adapter.set_power(
-                                    intent["timer_look"] == "default", colour=intent["colour"]
-                                    if intent["timer_look"] == "default" else None, stop=True,
-                                    **brightness, context=context))
-                            except AdapterError:
-                                pass  # no retry/replay
+                        # In flight from before its dequeue until this ends.
+                        api.a13_looks.mark(lid, "dispatching")
+                        try:
+                            del api.intents[lid]
+                            if intent["generation"] == api.generations[lid]:
+                                try:
+                                    api.preflight(lid, stop=True)
+                                    brightness = api.look_brightness(lid)  # under api.lock, as Runtime.paint()
+                                    api.dispatch(lid, lambda context: adapter.set_power(
+                                        intent["timer_look"] == "default", colour=intent["colour"]
+                                        if intent["timer_look"] == "default" else None, stop=True,
+                                        **brightness, context=context))
+                                except AdapterError:
+                                    pass  # no retry/replay
+                        finally:
+                            api.a13_looks.mark(lid, None)
                     api.collect_house_intents(light=lid)
                     api.update_effect_brightness(lid)
                     if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"
