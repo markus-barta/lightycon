@@ -553,10 +553,10 @@ class APIv3:
         self.run_epochs = {}  # lifecycle only; settings/layout/replans keep it
         self.intents = {}
         self.restored_ha_unbound = set()
-        # A13: a host that owns timer or foreign end sources installs an
-        # I/O-free callable(at) here; see _settle_ends.
+        # A13: a host that owns timer or foreign end sources installs a
+        # callable(light, at) here, local and non-dispatching; see _settle_ends.
         self.settle_ends = None
-        self._a13 = local()  # per request thread: the provisional controller waiter
+        self._a13 = local()  # per request thread: this request's provisional waiter
         self.library.bind(lock=self.lock, capture=self._runtime_capture, saved=self._runtime_saved)
         view = library.view()
         self._validate_catalogue(view)
@@ -1207,33 +1207,39 @@ class APIv3:
         if expect is not None and self._playback_tuple(light) != expect:
             raise AdapterError("stale")
 
-    def _settle_ends(self, at):
-        """A13 hook, called with self.lock held: apply, without I/O or releasing
-        the lock, every timer end due at `at` and every foreign end already
-        received. The base controller owns neither source; hosts that do
-        install settle_ends (fake) or override this method (runtime)."""
+    def _settle_ends(self, light, at):
+        """A13 hook, called with self.lock held: apply the addressed light's
+        timer end if due at `at` and its foreign ends received before `at`.
+        Local end processing only (as periodic maintenance does under this
+        lock): no device dispatch, no blocking I/O, no other light. The base
+        controller owns neither source; hosts install settle_ends."""
         if self.settle_ends is not None:
-            self.settle_ends(at)
+            self.settle_ends(light, at)
 
     def _settle_and_compare(self, light, expect):
-        """A13 final, I/O-free step; the caller holds self.lock.
-
-        Settles every timer end due now and every foreign end already
-        received, then compares. Ends applied here keep their normal effects
-        whatever the outcome. It never promotes a waiter or drops a look:
-        callers do that only where an unconditional Start would. Returns the
-        acceptance moment, or None without an expectation.
-        """
+        """A13 final step; the caller holds self.lock. Ends applied here keep
+        their normal effects whatever the outcome. Returns the acceptance
+        moment, or None without an expectation."""
         if expect is None:
             return None
         at = self.clock()
-        self._settle_ends(at)
+        self._settle_ends(light, at)
         self._compare_playback(light, expect)
         return at
 
+    def _matched(self, light, *, checked):
+        """After a matching final comparison: the coalescing an unconditional
+        Start performed on entry, and, if it would have reached its preflight
+        (`checked`), that preflight's look cancellation. Stale never gets here."""
+        self._promote_waiter()
+        drop = getattr(self.registry.get(light).adapter, "drop_start_look", None)
+        if checked and callable(drop):
+            drop()
+
     def _promote_waiter(self):
-        """A13: a provisional waiter that matched now supersedes older waiters."""
-        waiter = getattr(self._a13, "waiter", None)
+        """A13: this request's provisional waiter now supersedes older waiters."""
+        request = getattr(self._a13, "request", None)
+        waiter = request.get("waiter") if request is not None else None
         if waiter is None:
             return
         state, ticket = waiter
@@ -1256,7 +1262,8 @@ class APIv3:
         try:
             self.scene(program, visible=True)
         except AdapterError:
-            self._settle_and_compare(light, expect)  # a mismatch wins over the hidden 400
+            if self._settle_and_compare(light, expect) is not None:  # a mismatch wins over the hidden 400
+                self._matched(light, checked=True)  # the pre-admission check passed
             raise
         held = None
         try:
@@ -1267,14 +1274,11 @@ class APIv3:
                 raise
             held = refusal
         accepted = self._settle_and_compare(light, expect)  # a mismatch wins over set C
-        drop = getattr(self.registry.get(light).adapter, "drop_start_look", None)
-        if callable(drop):
-            drop()  # the look cancellation the unconditional preflight performs
+        self._matched(light, checked=True)
         try:
             if held is not None:
                 raise held
             self._check_deadline(deadline)
-            self._promote_waiter()
             recipe = self.recipe(light, self.playbacks[light]["settings"]["program"])
             self.begin(light, accepted, effect=recipe.get("effect"), mapped=True, deadline=deadline)
             if self.house:
@@ -1335,6 +1339,10 @@ class APIv3:
             state = self.controller_waiters.setdefault(owner, dict(output=0, look=0, pending_look=0))
             if not provisional:
                 state["output"] = ticket
+            else:
+                request = getattr(self._a13, "request", None)
+                if request is not None:
+                    request["waiter"] = (state, ticket)
             if look:
                 state["look"] = state["pending_look"] = ticket
 
@@ -1369,12 +1377,7 @@ class APIv3:
                 if superseded():
                     raise AdapterError("deadline-exceeded")
             self._check_deadline(deadline)
-            previous = getattr(self._a13, "waiter", None)
-            self._a13.waiter = (state, ticket) if provisional else None
-            try:
-                yield
-            finally:
-                self._a13.waiter = previous
+            yield
         finally:
             with self.waiter_lock:
                 if look and state["pending_look"] == ticket:
@@ -1416,6 +1419,13 @@ class APIv3:
         it. A later GET can observe that subsequent dispatch.
         """
         path, method = request.get("path", ""), request.get("method", "")
+        previous, self._a13.request = getattr(self._a13, "request", None), {}  # A13 per-request context
+        try:
+            return self._handle_reply(request, path, method)
+        finally:
+            self._a13.request = previous
+
+    def _handle_reply(self, request, path, method):
         try:
             code, value = self._handle(request)
             received = request.get("received_at")
@@ -1548,6 +1558,9 @@ class APIv3:
         # It remains independent of state admission, including refused writes.
         with self.operation_lock:
             self.operations.consume(operation, lane)
+        if path != "/api/start" and "expect_playback" in value:
+            # A13: light Start only; before listed-only or revision checks.
+            raise AdapterError("bad-request")
         # A13: a conditional Start defers its deadline check past validation and
         # the first compare, so an observable mismatch answers 409, not 503.
         conditional = path == "/api/start" and "expect_playback" in value
@@ -1564,10 +1577,11 @@ class APIv3:
                 # Repeat these pure checks after admission before dispatch.
                 light = value.get("light", "pendant")
                 if conditional:
-                    # A13 envelope before listed-only; listed-only still precedes
-                    # the tuple comparison for a valid shape.
+                    # A13: the whole conditional envelope before listed-only;
+                    # listed-only still precedes the tuple comparison.
                     if not isinstance(light, str):
                         raise AdapterError("bad-request")
+                    self._keys(value, {"light", "expect_playback"})
                     self._expect_playback(value)
                 self.registry.require_control(light)
                 expect = None
@@ -1582,16 +1596,18 @@ class APIv3:
                     self._compare_playback(light, expect)
                 scene = self.playbacks[light]["settings"]["program"]
                 self.scene(scene, visible=True)
+                checked = False
                 try:
                     if conditional:
                         self._check_deadline(deadline)  # deferred past the first compare
-                    # The first compare just matched under this lock, so the
-                    # ordinary preflight (and its look cancellation) applies.
+                    checked = True
+                    # A conditional preflight is read-only; its look
+                    # cancellation follows only a matching final comparison.
                     self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
-                                   owner_intent=path == "/api/start")
+                                   owner_intent=path == "/api/start", keep_look=conditional)
                 except AdapterError as refusal:
-                    if refusal.word in CONTROL_ERRORS:
-                        self._settle_and_compare(light, expect)  # a mismatch wins over set C
+                    if refusal.word in CONTROL_ERRORS and self._settle_and_compare(light, expect) is not None:
+                        self._matched(light, checked=checked)  # a mismatch (stale) wins over set C
                     raise
             if path == "/api/stop":
                 legacy_stop = "contract_version" not in value
@@ -1629,7 +1645,9 @@ class APIv3:
                     or not self.lock.acquire(timeout=max(0, deadline - self.clock().mono))):
                 raise
             try:
-                self._settle_and_compare(value.get("light", "pendant"), self._expect_playback(value))
+                light = value.get("light", "pendant")
+                if self._settle_and_compare(light, self._expect_playback(value)) is not None:
+                    self._matched(light, checked=True)  # the pre-admission check passed
             finally:
                 self.lock.release()
             raise

@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 from threading import RLock
@@ -347,7 +348,7 @@ class Runtime:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
         self.timer_looks = []
-        self.api.settle_ends = self.settle_ends
+        self.api.settle_ends = lambda light, at: self.settle_ends(at, light)  # A13: addressed light only
         self.faults = {}
         self.disk_faults = {}
         self.next_health, self.next_static, self.next_guard = 10, 300, 1
@@ -434,19 +435,22 @@ class Runtime:
         self.clock.advance(end - self.clock().mono)
         self.timers()
 
-    def settle_ends(self, at):
-        """Under api.lock, I/O-free: end every timer due at `at` (A13 hook too).
+    def settle_ends(self, at, light=None):
+        """Under api.lock, I/O-free: end the timers due at `at`, of `light` only
+        when given (the A13 final step settles just the addressed light).
 
         As production, the look's colour is captured at expiry. The look is
         queued for timer_look_dispatch(); a later Start or Stop supersedes it.
         """
         for lid, p in self.api.playbacks.items():
+            if light is not None and lid != light:
+                continue
             if p["running"] and p["ends_at"] is not None and at.wall >= p["ends_at"]:
                 look = p["settings"]["end"]
                 prefs = self.api._playback(lid, at)
                 colour = deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]) if look == "default" else None
                 self.api.clear(lid, at, "timer", look)
-                self.timer_looks.append((lid, look, self.api.generations[lid], colour))
+                self.timer_looks.append((self.api, lid, look, self.api.generations[lid], colour))
 
     def timers(self):
         self.drain_intents()
@@ -454,36 +458,59 @@ class Runtime:
             self.settle_ends(self.clock())
         self.timer_look_dispatch()
 
-    def timer_look_dispatch(self):
+    def timer_look_dispatch(self, *, budget=None):
         """Send queued timer looks as runtime paint() does: try the owner's
         controller permit without blocking (a busy owner keeps its look for a
         later tick), recheck the generation under api.lock and hold the permit
-        through dispatch. Never nest api.lock: dispatch() must release it."""
-        with self.api.lock:
-            looks, self.timer_looks = self.timer_looks, []
+        through dispatch. Never nest api.lock: dispatch() must release it.
+
+        The drain is pinned to the API, registry and look list it started
+        with; work queued by a replaced fixture is discarded. With a reply
+        `budget` (seconds), it never waits for the state lock beyond it and
+        leaves the look queued instead.
+        """
+        api, registry, queue = self.api, self.registry, self.timer_looks
+        expires = None if budget is None else time.monotonic() + max(0, budget)
+
+        def state_lock():
+            if expires is None:
+                return api.lock.acquire()
+            return api.lock.acquire(timeout=max(0, expires - time.monotonic()))
+
+        if not state_lock():
+            return
+        try:
+            looks = [entry for entry in queue if entry[0] is api]
+            queue.clear()
+        finally:
+            api.lock.release()
         kept = []
         for entry in looks:
-            lid, look, generation, colour = entry
-            permit = self.api.controller_permits[self.registry.get(lid).config.adapter.credential_owner]
+            _, lid, look, generation, colour = entry
+            permit = api.controller_permits[registry.get(lid).config.adapter.credential_owner]
             if not permit.acquire(blocking=False):
                 kept.append(entry)
                 continue
             try:
-                with self.api.lock:
-                    if self.api.generations[lid] != generation:
-                        continue  # superseded by a later Start or Stop
+                if not state_lock():
+                    kept.append(entry)
+                    continue
+                try:
+                    if api is not self.api or api.generations[lid] != generation:
+                        continue  # superseded by a later Start or Stop, or a reset
                     try:
-                        self.api.preflight(lid, stop=True)
-                        self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
-                            look == "default", colour=colour, stop=True, **self.api.look_brightness(lid),
+                        api.preflight(lid, stop=True)
+                        api.dispatch(lid, lambda context: registry.get(lid).adapter.set_power(
+                            look == "default", colour=colour, stop=True, **api.look_brightness(lid),
                             context=context))
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
+                finally:
+                    api.lock.release()
             finally:
                 permit.release()
-        if kept:
-            with self.api.lock:
-                self.timer_looks[:0] = kept
+        if kept and api is self.api:
+            queue[:0] = kept  # same list object: a reset replaced it otherwise
 
     def drain_intents(self):
         """Synthetic engine: guarded looks/effect joins after POST and each tick.
@@ -617,8 +644,11 @@ class Runtime:
         if path not in ("/__fake/control", "/__fake/capture"):
             if request.get("method") == "POST" and path in ("/api/start", "/api/stop", "/api/effects/play", "/api/pairing/start"):
                 try:
-                    light = parse_body(request.get("body", b"{}"), empty=True).get("light", "pendant")
-                    if (isinstance(light, str) and "deadline-exceeded" in self.faults.get(light, set())
+                    body = parse_body(request.get("body", b"{}"), empty=True)
+                    light = body.get("light", "pendant")
+                    if path == "/api/start" and "expect_playback" in body and not isinstance(light, str):
+                        pass  # A13: the API refuses a malformed conditional light (400)
+                    elif ("deadline-exceeded" in self.faults.get(light, set())
                             and not self.registry.get(light).config.adapter.listed_only):
                         request = dict(request, received_at=self.clock().mono - 3)
                 except AdapterError:
@@ -629,7 +659,10 @@ class Runtime:
                 # commit-time snapshot. A subsequent GET sees this dispatch.
                 self.drain_intents()
                 if self.timer_looks:
-                    self.timer_look_dispatch()  # timer ends applied by an A13 final step
+                    # Timer ends applied by an A13 final step, within the reply budget.
+                    received = request.get("received_at", self.clock().mono)
+                    self.timer_look_dispatch(budget=received + 3 - self.clock().mono
+                                             if type(received) in (int, float) else 0)
             return reply
         headers = self.api._boundary(request)
         if not headers:
