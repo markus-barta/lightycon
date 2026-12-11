@@ -141,15 +141,13 @@ class FakeA13(unittest.TestCase):
         self.assertEqual((self.snapshot(), self.runtime.capture()), (before, capture))
 
     def due_during_preparation(self, refusal=None):
-        """Advance past the timer inside the first preflight, as if it ran long."""
+        """Inside the first preflight, the timer becomes due (within the deadline)."""
         original, fired = self.api.preflight, []
 
         def preflight(light, **kwargs):
             if kwargs.get("scene") and not fired:
                 fired.append(True)
-                self.runtime.clock.advance(15 * 60 + 1)
-                for surface in ("health", "current"):  # observations stay fresh meanwhile
-                    self.runtime._refresh(self.runtime.registry.get(light).adapter, surface)
+                self.runtime.clock.advance(1.5)
                 if refusal:
                     raise AdapterError(refusal)
             return original(light, **kwargs)
@@ -160,8 +158,10 @@ class FakeA13(unittest.TestCase):
             with self.subTest(refusal=refusal):
                 self.control(dict(action="reset"))
                 self.api, self.counters = self.runtime.api, {}
-                self.ok("/api/settings", light="strip", duration=15)
+                self.ok("/api/settings", light="strip", duration=1)
                 self.ok("/api/start", light="strip")
+                self.runtime.advance(59)
+                self.assertTrue(self.api.playbacks["strip"]["running"])  # the client's read
                 self.assertEqual(self.writes("strip", 0), [])
                 with self.due_during_preparation(refusal):
                     self.assertEqual(self.start("strip", SCENE), STALE)
@@ -260,6 +260,28 @@ class FakeA13(unittest.TestCase):
         self.assertNotEqual(unconditional[0], 200)
         self.assertEqual(self.start("strip", SCENE), STALE)
         self.assertEqual(self.start("strip", STOPPED), unconditional)
+
+    def test_mismatch_beats_an_admission_refusal(self):
+        # A coalesced or expired controller wait is a set-C refusal prepared
+        # before the final step; it still compares first.
+        for change, expected in ((True, STALE), (False, (503, {"error": "deadline-exceeded"}))):
+            with self.subTest(change=change):
+                self.control(dict(action="reset"))
+                self.api, self.counters, fired = self.runtime.api, {}, []
+
+                @contextmanager
+                def refused(*args, **kwargs):
+                    if not fired:
+                        fired.append(True)
+                        if change:
+                            self.assertEqual(self.start("strip", client="fedcba9876543210")[0], 200)
+                        raise AdapterError("deadline-exceeded")
+                    yield
+
+                with patch.object(self.api, "_controller_permit", refused):
+                    self.assertEqual(self.start("strip", STOPPED), expected)
+                self.assertEqual(fired, [True])
+                self.assertEqual(self.api.playbacks["strip"]["running"], change)
 
     def test_counter_is_consumed_on_mismatch_and_on_equality_with_set_c(self):
         client = "00000000000000aa"
@@ -437,11 +459,17 @@ class RuntimeA13(unittest.TestCase):
 
     def test_runtime_final_step_settles_due_timer_without_io(self):
         runtime, adapter, client = self.playing()
-        self.assertEqual(self.post(runtime, "/api/settings", duration=15)[0], 200)
+        self.assertEqual(self.post(runtime, "/api/settings", duration=1)[0], 200)
         self.assertEqual(self.post(runtime, "/api/start")[0], 200)
-        self.paint_no_profile_frames(runtime, adapter, client, 2)
+        ends = runtime.api.playbacks["pendant"]["ends_at"]
+        while self.clock().wall < ends - 2:  # keep painting, and health fresh, until near the end
+            self.paint_no_profile_frames(runtime, adapter, client, 1)
+        self.clock.advance(ends - 1 - self.clock().wall)
+        self.assertEqual(adapter.truth().state, "ready")
+        self.assertTrue(runtime.api.playbacks["pendant"]["running"])
         before = len(client.calls)
-        with self.during_preparation(runtime, lambda: self.clock.advance(15 * 60 + 1)):
+        # Becomes due during preparation, within the request's three-second deadline.
+        with self.during_preparation(runtime, lambda: self.clock.advance(1.5)):
             reply = self.bounded(lambda: self.post(runtime, "/api/start", expect_playback=SCENE))
         self.assertEqual(reply, STALE)
         self.assertEqual(len(client.calls), before)  # no transport call in the final step
