@@ -7,14 +7,18 @@ and the final step without the state lock held.
 
 from contextlib import contextmanager
 from copy import deepcopy
+import hashlib
 import json
+import time
 import threading
 import unittest
 from unittest.mock import patch
 
+from service.adapters.base import DispatchContext
 from service.api_v3 import AdapterError, encode_response
 from service.lights import OTHER_PLAYBACK_KEYS, PENDANT_PLAYBACK_KEYS
 from test_api_v3 import fake, request
+import test_hue_stream as hue_stream
 import test_pendant_no_profile as no_profile
 import test_v3_runtime_convergence as convergence
 
@@ -228,13 +232,18 @@ class FakeA13(unittest.TestCase):
                 self.ok("/api/scenes/target", id="rainbow", light="strip", target={"source": "self"})
                 if name == "house-stop":
                     self.ok("/api/house/start", program="rainbow")
-                with self.between(action):
-                    before = self.snapshot()
-                    self.assertEqual(self.start("strip", playback), STALE)
-                    # Only the interleaved action changed state.
-                    self.assertNotEqual(self.snapshot(), before)
-                self.assertNotEqual(self.api._playback_tuple("strip"),
-                                    (playback["running"], playback["playing"], playback["program"]))
+                expected = []
+
+                def interleaved(action=action):
+                    action()
+                    expected.append((self.snapshot(), self.runtime.capture()))  # after it, before the final step
+
+                with self.between(interleaved):
+                    self.assertEqual(self.api.handle(request("/api/start", dict(
+                        contract_version=3, light="strip", expect_playback=playback), counter=1,
+                        client="0000000000000abc")), STALE)
+                # Exactly the interleaved action's state: the refusal changed nothing.
+                self.assertEqual((self.snapshot(), self.runtime.capture()), expected[0])
 
     def test_tuple_preserving_changes_and_away_and_back_are_not_stale(self):
         def away_and_back():
@@ -323,6 +332,44 @@ class FakeA13(unittest.TestCase):
         self.assertEqual(self.start("strip", SCENE)[0], 200)
 
     # compatibility
+    # Frozen from the pre-A13 tree (7a6448d): (code, sha256 of the encoded body,
+    # sha256 of the fake capture) for each absent-key exchange below.
+    ABSENT_KEY_BASELINE = (
+        (200, "fd0aa49aa895ab8178271b9e09c325c1a7b684029a9af0f4fb04d942f03c6ad4",
+         "9fd7d937ca188b9c3339206583f5951f305f44687ae041100d8524732d8399c9"),
+        (200, "728d31c47542bce0357f6c9787740d6a5c4998a8d56c0ebe77b39902b9ed3b87",
+         "9fd7d937ca188b9c3339206583f5951f305f44687ae041100d8524732d8399c9"),
+        (200, "a59d21654555257be465a7cd39a6b3fc507efd2dab7a5af882ebe3618490af92",
+         "9fd7d937ca188b9c3339206583f5951f305f44687ae041100d8524732d8399c9"),
+        (200, "5982cb887dcc7e0cbc49df34335403f8355b680072828e02c1a5aa0f32f69786",
+         "9fd7d937ca188b9c3339206583f5951f305f44687ae041100d8524732d8399c9"),
+        (200, "2eb8fedd5b0d12e179a856051e93b3c916a028e7aa6888324636552d4e155fe8",
+         "9fd7d937ca188b9c3339206583f5951f305f44687ae041100d8524732d8399c9"),
+        (200, "a488deff69c9b63b16b1a0db27d2436792d36205ef89be83cfdb208cf2069dfb",
+         "9fd7d937ca188b9c3339206583f5951f305f44687ae041100d8524732d8399c9"),
+        (400, "f0b65abcde5089549adc9a53e2b9e0781ccfb3559f3fcc2f628c0b40ea32020e",
+         "9fd7d937ca188b9c3339206583f5951f305f44687ae041100d8524732d8399c9"),
+        (200, "cde9be79468e2f38d6df6e9c0c2d3c519f0d2517130d483dea5f79bf11ce3c10",
+         "39a87005d9718c4780d0523aa6b387a3b2c63f5c2386f84c849e0fb6651b0e15"))
+
+    def test_absent_key_matches_the_frozen_pre_a13_baseline(self):
+        steps = (("/api/start", dict(contract_version=3, light="strip"), None),
+                 ("/api/start", dict(contract_version=3, light="strip"), None),
+                 ("/api/start", dict(contract_version=3, light="pendant"), None),
+                 ("/api/start", dict(contract_version=3, light="area"), None),
+                 ("/api/start", None, b"{}"),
+                 ("/api/start", None, b""),
+                 ("/api/start", dict(contract_version=3, light="panels-listed"), None),
+                 ("/api/stop", dict(contract_version=3, light="strip", look="off"), None))
+        for counter, ((path, value, raw), expected) in enumerate(zip(steps, self.ABSENT_KEY_BASELINE), 1):
+            with self.subTest(step=counter):
+                self.runtime.clock.advance(1.25)
+                code, body = self.runtime.handle(request(path, value, counter=counter) if raw is None
+                                                 else request(path, raw=raw, counter=counter))
+                capture = json.dumps(self.runtime.capture(), sort_keys=True).encode()
+                self.assertEqual((code, hashlib.sha256(encode_response(body)).hexdigest(),
+                                  hashlib.sha256(capture).hexdigest()), expected)
+
     def test_absent_key_is_byte_identical_to_an_equal_conditional_start(self):
         other = fake.Runtime()
         self.addCleanup(other.close)
@@ -428,6 +475,237 @@ class FakeA13(unittest.TestCase):
                 self.assertEqual(self.start("strip", STOPPED), refused)
 
 
+    # gate g1028i round 1 regressions
+    def mapped_strip(self, **settings):
+        self.ok("/api/scenes/target", id="rainbow", light="strip", target={"source": "effect", "effect": "wled:0"})
+        if settings:
+            self.ok("/api/settings", light="strip", **settings)
+
+    def test_f1_settings_during_mapped_effect_dispatch_never_splits_selection_and_receipt(self):
+        self.mapped_strip()
+        adapter, original, fired = self.runtime.registry.get("strip").adapter, None, []
+        original = adapter.play_effect
+
+        def play_effect(*args, **kwargs):
+            if not fired:  # a settings commit lands while the effect is in flight
+                fired.append(self.post("/api/settings", light="strip", program="sea", client="fedcba9876543210"))
+            return original(*args, **kwargs)
+
+        with patch.object(adapter, "play_effect", play_effect):
+            self.assertEqual(self.start("strip", STOPPED)[0], 200)
+        self.assertEqual(fired[0][0], 200)
+        p = self.api.playbacks["strip"]
+        self.assertEqual(p["settings"]["program"], "sea")
+        self.assertTrue(p["now"]["sent"] is None or p["now"]["sent"]["program"] == "sea", p["now"]["sent"])
+        frame = adapter.read_frame()["frame"]
+        self.assertTrue(frame is None or frame["sent"]["program"] != "rainbow" or p["now"]["sent"] is None)
+
+    def test_f1_mapped_effect_commits_at_acceptance_and_a_stop_supersedes_it(self):
+        self.mapped_strip()
+        adapter, seen = self.runtime.registry.get("strip").adapter, []
+        original = adapter.play_effect
+
+        def play_effect(*args, **kwargs):
+            # Committed before dispatch, under the comparison lock.
+            seen.append((self.api.playbacks["strip"]["running"], self.api.playbacks["strip"]["playing"]))
+            with self.api.lock:  # a Stop's pre-admission commit (it then waits for this permit)
+                self.api.clear("strip", self.runtime.clock(), "user", "off")
+            return original(*args, **kwargs)
+
+        with patch.object(adapter, "play_effect", play_effect):
+            self.assertEqual(self.start("strip", STOPPED)[0], 200)
+        self.assertEqual(seen, [(True, "scene")])
+        p = self.api.playbacks["strip"]
+        self.assertFalse(p["running"])
+        self.assertIsNone(p["now"]["sent"])
+
+    def test_f1_dispatch_failure_after_acceptance_fails_the_committed_run(self):
+        self.mapped_strip()
+        adapter = self.runtime.registry.get("strip").adapter
+        with patch.object(adapter, "play_effect", return_value=fake.DispatchResult("not-sent", error="device-unreachable")):
+            self.assertEqual(self.start("strip", STOPPED), (503, {"error": "device-unreachable"}))
+        p = self.api.playbacks["strip"]
+        self.assertFalse(p["running"])
+        self.assertIsNone(p["now"]["sent"])
+
+    def test_f2_a_rejected_conditional_waiter_supersedes_no_older_waiter(self):
+        owner = self.runtime.registry.get("strip").config.adapter.credential_owner
+        permit, results = self.api.controller_permits[owner], {}
+
+        def client(name, value):
+            results[name] = self.api.handle(request("/api/start", dict(contract_version=3, light="strip", **value),
+                                                     counter=1, client=name))
+
+        def queued(count):
+            deadline = time.monotonic() + 2
+            while self.api.waiter_sequence < count and time.monotonic() < deadline:
+                time.sleep(.005)
+            self.assertGreaterEqual(self.api.waiter_sequence, count)
+
+        permit.acquire()  # the controller is busy
+        base = self.api.waiter_sequence
+        try:
+            older = threading.Thread(target=client, args=("00000000000000a1", {}), daemon=True)
+            older.start()
+            queued(base + 1)
+            newer = threading.Thread(target=client, args=("00000000000000b2", dict(expect_playback=STOPPED)), daemon=True)
+            newer.start()
+            queued(base + 2)
+            self.ok("/api/settings", light="strip", program="sea")  # the conditional one is now stale
+        finally:
+            permit.release()
+        for thread in (older, newer):
+            thread.join(10)
+        self.assertEqual(results["00000000000000b2"], STALE)
+        self.assertEqual(results["00000000000000a1"][0], 200)
+        self.assertTrue(self.api.playbacks["strip"]["running"])
+
+    def test_f3_pending_look_is_dropped_only_after_the_expectation_matches(self):
+        adapter, calls = self.runtime.registry.get("strip").adapter, []
+
+        def check_start(*, drop_look=True):
+            calls.append("check+drop" if drop_look else "check")
+
+        with patch.object(adapter, "check_start", check_start, create=True), \
+                patch.object(adapter, "drop_start_look", lambda: calls.append("drop"), create=True):
+            self.assertEqual(self.start("strip", SCENE), STALE)
+            self.assertEqual(calls, [])  # the first compare precedes preflight
+            with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
+                self.assertEqual(self.start("strip", STOPPED), STALE)
+            self.assertNotIn("drop", calls)
+            self.assertNotIn("check+drop", calls)
+            calls.clear()
+            self.assertEqual(self.start("strip", expect(False, None, "sea"))[0], 200)
+            self.assertEqual(calls, ["check", "check", "drop"])
+
+    def test_f5_transport_close_requested_while_settling_runs_outside_the_lock(self):
+        self.ok("/api/settings", light="strip", duration=1)
+        self.ok("/api/start", light="strip")
+        self.runtime.advance(59)
+        adapter, closed = self.runtime.registry.get("strip").adapter, []
+        original = adapter.cancel
+
+        def cancel(*args, **kwargs):
+            from service.adapters.base import defer_close
+            close = lambda: closed.append(self.api.lock._is_owned())
+            if not defer_close(close):
+                close()
+            return original(*args, **kwargs)
+
+        with patch.object(adapter, "cancel", cancel), self.due_during_preparation():
+            self.assertEqual(self.start("strip", SCENE), STALE)
+        self.assertEqual(closed, [False])
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+
+    def test_f6_expired_conditional_start_still_reports_an_observable_mismatch(self):
+        self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
+        self.assertEqual(self.start("strip"), (503, {"error": "deadline-exceeded"}))
+        self.assertEqual(self.start("strip", SCENE), STALE)
+        self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+
+    def test_f6_never_commits_after_the_deadline_passes_during_the_final_step(self):
+        original = self.runtime.settle_ends
+
+        def slow(at):
+            self.runtime.clock.advance(3.1)
+            original(at)
+
+        self.api.settle_ends = slow
+        self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+
+    def test_f6_preparation_ends_early_to_reserve_the_final_comparison(self):
+        original, fired = self.api.preflight, []
+
+        def preflight(light, **kwargs):
+            if kwargs.get("scene") and not fired:
+                fired.append(True)
+                self.runtime.clock.advance(2.8)  # inside the reserve: no admission
+            return original(light, **kwargs)
+
+        with patch.object(self.api, "preflight", preflight), patch.object(
+                self.api, "_controller_permit", side_effect=AssertionError("admitted inside the reserve")):
+            self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
+
+    def test_f7_a_newly_hidden_selection_does_not_mask_a_mismatch(self):
+        programs = [p["id"] for p in self.api._view()["programs"]]
+        last = programs[-1]
+        for sid in programs[:-1]:
+            self.ok("/api/scenes/hide", id=sid)
+        self.ok("/api/settings", light="strip", program=last)
+        self.ok("/api/start", light="strip")
+        with self.between(lambda: self.ok("/api/scenes/hide", id=last, client="fedcba9876543210")):
+            self.assertEqual(self.start("strip", expect(True, "scene", last)), STALE)
+        p = self.api.playbacks["strip"]
+        self.assertEqual((p["running"], p["settings"]["program"]), (False, last))  # retained, hidden
+        self.assertEqual(self.start("strip", expect(False, None, last)), BAD)  # equal: still 400
+
+    def test_f8_conditional_start_uses_the_acceptance_moment(self):
+        self.ok("/api/settings", light="strip", duration=1)
+        original, fired = self.api.preflight, []
+
+        def preflight(light, **kwargs):
+            if kwargs.get("scene") and not fired:
+                fired.append(True)
+                self.runtime.clock.advance(2)
+            return original(light, **kwargs)
+
+        entered = self.runtime.clock()
+        with patch.object(self.api, "preflight", preflight):
+            code, status = self.start("strip", STOPPED)
+        self.assertEqual(code, 200)
+        accepted = self.runtime.clock()
+        self.assertEqual(accepted.wall, entered.wall + 2)
+        p = self.api.playbacks["strip"]
+        self.assertEqual((p["started_at"], p["ends_at"]), (accepted.wall, accepted.wall + 60))
+        self.assertEqual(self.api.intents["strip"]["at"], accepted.mono)
+        self.assertEqual(status["server_time"], accepted.wall)
+        row = next(l for l in status["lights"] if l["id"] == "strip")["playback"]
+        self.assertEqual(row["started_at"], accepted.wall)
+
+    def test_f9_fake_timer_look_holds_the_controller_permit_through_dispatch(self):
+        self.mapped_strip(duration=1)
+        self.ok("/api/start", light="strip")
+        adapter = self.runtime.registry.get("strip").adapter
+        entered, release, original = threading.Event(), threading.Event(), adapter.set_power
+
+        def set_power(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return original(*args, **kwargs)
+
+        results = {}
+        with patch.object(adapter, "set_power", set_power):
+            ticker = threading.Thread(target=lambda: self.runtime.advance(60), daemon=True)
+            ticker.start()
+            self.assertTrue(entered.wait(5))
+            starter = threading.Thread(target=lambda: results.setdefault("start", self.runtime.handle(request(
+                "/api/start", dict(contract_version=3, light="strip"), counter=1, client="fedcba9876543210"))),
+                daemon=True)
+            starter.start()
+            time.sleep(.2)  # the Start must wait for the permit the look holds
+            self.assertNotIn("start", results)
+            release.set()
+            ticker.join(10)
+            starter.join(10)
+        self.assertEqual(results["start"][0], 200)
+        p, frame = self.api.playbacks["strip"], adapter.read_frame()["frame"]
+        self.assertTrue(p["running"])
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame["sent"], p["now"]["sent"])
+
+    def test_f10_malformed_light_is_bad_request(self):
+        cases = (("/api/start", dict(light=[])), ("/api/start", dict(light=[], expect_playback=STOPPED)),
+                 ("/api/start", dict(light={})), ("/api/effects/play", dict(light=[], effect="wled:0")),
+                 ("/api/stop", dict(light=[], look="off")), ("/api/settings", dict(light=[], brightness=40)))
+        for counter, (path, value) in enumerate(cases, 1):
+            with self.subTest(path=path, value=value):
+                self.assertEqual(self.post(path, **value), BAD)  # the fake's own handler
+                self.assertEqual(self.api.handle(request(path, dict(contract_version=3, **value), counter=counter,
+                                                         client="0000000000000f10")), BAD)  # the producer API
+
+
 class RuntimeA13(unittest.TestCase):
     """The real Runtime/RuntimeAPI with a no-profile pendant on fake MQTT."""
     setUp = convergence.RuntimeConvergence.setUp
@@ -447,15 +725,66 @@ class RuntimeA13(unittest.TestCase):
         self.assertFalse(thread.is_alive(), "A13 final step deadlocked")
         return result[0]
 
-    def during_preparation(self, runtime, action):
-        original, fired = runtime.api.preflight, []
+    def during_preparation(self, runtime, action, *, call=1):
+        """Run `action` inside the call-th Start preflight (2: after admission)."""
+        original, calls = runtime.api.preflight, []
 
         def preflight(light, **kwargs):
-            if kwargs.get("scene") and not fired:
-                fired.append(True)
-                action()
+            if kwargs.get("scene"):
+                calls.append(True)
+                if len(calls) == call:
+                    action()
             return original(light, **kwargs)
         return patch.object(runtime.api, "preflight", preflight)
+
+    def test_f4_profiled_pendant_detection_waiting_for_the_lock_is_merged(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=True)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        client = mqtt.clients[-1]
+        for _ in range(3):
+            self.clock.advance(1)
+            runtime.paint("pendant")
+        self.assertTrue(adapter._owned)
+        self.clock.advance(1.5)  # outside the own-output window
+        paho = []
+
+        def arrives():
+            # Delivered on its own thread, which then waits for api.lock.
+            thread = threading.Thread(target=lambda: self.command(adapter, client, dict(state="OFF")), daemon=True)
+            thread.start()
+            paho.append(thread)
+            deadline = time.monotonic() + 2
+            while not getattr(runtime, "profiled_foreign", None) and time.monotonic() < deadline:
+                time.sleep(.005)
+
+        with self.during_preparation(runtime, arrives, call=2):
+            reply = self.bounded(lambda: self.post(runtime, "/api/start", expect_playback=SCENE))
+        paho[0].join(5)
+        self.assertFalse(paho[0].is_alive())
+        self.assertEqual(reply, STALE)
+        ended = runtime.api.playbacks["pendant"]["last_end"]
+        self.assertFalse(runtime.api.playbacks["pendant"]["running"])
+        self.assertEqual((ended["reason"], ended["look"]), ("foreign", "none"))
+        self.assertFalse(runtime.profiled_foreign)
+
+    def test_f6_final_step_merges_only_events_already_received(self):
+        runtime, adapter, client = self.playing()
+        house, later = runtime.api.house, []
+        ended = house.ended
+
+        def ended_and_more(*args, **kwargs):
+            if not later:  # a further foreign end arrives while the first merges
+                later.append(True)
+                runtime.events.put(("pendant", runtime.api.generations["pendant"] + 1))
+            return ended(*args, **kwargs)
+
+        runtime.foreign("pendant")
+        with patch.object(house, "ended", ended_and_more), runtime.api.lock:
+            runtime.api.settle_ends(self.clock())
+        self.assertFalse(runtime.api.playbacks["pendant"]["running"])
+        self.assertEqual(runtime.events.qsize(), 1)  # left for the next ordinary drain
+        runtime.process_events()
+        self.assertEqual(runtime.events.qsize(), 0)
 
     def test_runtime_final_step_settles_due_timer_without_io(self):
         runtime, adapter, client = self.playing()
@@ -505,6 +834,42 @@ class RuntimeA13(unittest.TestCase):
         self.assertEqual(self.post(runtime, "/api/start", expect_playback=STOPPED)[0], 200)
         self.assertEqual(self.post(runtime, "/api/start")[0], 200)
         self.assertNotIn("playing", runtime.api.status())
+
+
+class HueA13(unittest.TestCase):
+    """The Hue stream seam: look cancellation and deferred DTLS close."""
+
+    def seam(self):
+        adapter, model, bridge, stream, codec = hue_stream.make_stream_seam(self)
+        context = lambda: DispatchContext(model.clock().mono + 3, lambda: True)
+        self.assertIsNone(adapter.apply_colours(hue_stream.frame_for(adapter), start=True, context=context()).error)
+        return adapter, stream, codec, context
+
+    def test_f3_read_only_start_check_keeps_a_pending_look_until_dropped(self):
+        adapter, stream, codec, context = self.seam()
+        self.assertIsNone(adapter.set_power(False, stop=True, context=context()).error)
+        self.assertIn(hue_stream.AREA, stream._looks)
+        self.assertTrue(stream.releasing(adapter.binding))
+        with self.assertRaises(AdapterError):
+            adapter.check_start(drop_look=False)
+        self.assertIn(hue_stream.AREA, stream._looks)  # a stale conditional Start keeps the off look
+        adapter.drop_start_look()
+        self.assertNotIn(hue_stream.AREA, stream._looks)
+
+    def test_f5_deferred_close_detaches_now_and_blocks_a_replacement_session(self):
+        from service.adapters.base import deferred_close
+        adapter, stream, codec, context = self.seam()
+        session, sink = stream._sessions[hue_stream.AREA], []
+        with deferred_close(sink):
+            stream.cancel(hue_stream.AREA)
+        self.assertFalse(session.closed)
+        self.assertNotIn(hue_stream.AREA, stream._sessions)
+        self.assertIn(hue_stream.AREA, stream._provisioning)  # no new handshake for this area yet
+        self.assertEqual(len(sink), 1)
+        sink[0]()
+        self.assertTrue(session.closed)
+        self.assertNotIn(hue_stream.AREA, stream._provisioning)
+        stream.cancel(hue_stream.AREA)  # outside a final step: unchanged inline close
 
 
 if __name__ == "__main__":
