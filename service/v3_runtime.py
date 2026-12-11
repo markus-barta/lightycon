@@ -1730,8 +1730,8 @@ class Scheduler:
 
 
 class RuntimeAPI(api_v3.APIv3):
-    def _expire_timers(self):
-        at = self.clock()
+    def _expire_timers(self, at=None):
+        at = at or self.clock()
         for lid, playback in self.playbacks.items():
             if playback["running"] and playback["ends_at"] is not None and at.wall >= playback["ends_at"]:
                 look = playback["settings"]["end"]
@@ -1741,6 +1741,14 @@ class RuntimeAPI(api_v3.APIv3):
                 # the engine rechecks generation and guards before this look.
                 self.intents[lid] = dict(generation=self.generations[lid], timer_look=look,
                     colour=deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]))
+
+    def _settle_ends(self, at):
+        # A13 final step, under the held (reentrant) api.lock: first merge the
+        # foreign ends already queued (Runtime.process_events, the order
+        # Runtime.handle uses), then every timer end due at `at`. Both are
+        # local: clear() plus a recorded look intent; no transport call.
+        super()._settle_ends(at)
+        self._expire_timers(at)
 
     def _runtime_capture(self):
         self._expire_timers()
@@ -1870,6 +1878,10 @@ class Runtime:
                                   layouts=library_v3.Layouts(), read_guard=self.house_guard,
                                   request_boundary=lambda peer, headers: (
                                       producer.allowed_peer(peer) and producer.allowed_request(headers)))
+            # A13: already-received foreign ends merge at the final step. The
+            # merge re-enters the RLock it is called under and takes only
+            # adapter-local locks, the order process_events already uses.
+            self.api.settle_ends = lambda at: self.process_events()
             self.adapter_generations = {entry.config.adapter.light: entry.adapter.snapshot().generation
                                         for entry in self.registry}
             self.scheduler = Scheduler(self, workers=workers)

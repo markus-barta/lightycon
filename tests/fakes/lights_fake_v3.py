@@ -346,6 +346,8 @@ class Runtime:
         for light in self.registry:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
+        self.timer_looks = []
+        self.api.settle_ends = self.settle_ends
         self.faults = {}
         self.disk_faults = {}
         self.next_health, self.next_static, self.next_guard = 10, 300, 1
@@ -432,21 +434,38 @@ class Runtime:
         self.clock.advance(end - self.clock().mono)
         self.timers()
 
+    def settle_ends(self, at):
+        """Under api.lock, I/O-free: end every timer due at `at` (A13 hook too).
+
+        The look is queued for timers(); a later Start or Stop supersedes it.
+        """
+        for lid, p in self.api.playbacks.items():
+            if p["running"] and p["ends_at"] is not None and at.wall >= p["ends_at"]:
+                look = p["settings"]["end"]
+                self.api.clear(lid, at, "timer", look)
+                self.timer_looks.append((lid, look, self.api.generations[lid]))
+
     def timers(self):
         self.drain_intents()
         with self.api.lock:
-            for lid, p in self.api.playbacks.items():
-                if p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]:
-                    look = p["settings"]["end"]
-                    self.api.clear(lid, self.clock(), "timer", look)
-                    try:
-                        self.api.preflight(lid, stop=True)
-                        prefs = self.api._playback(lid, self.clock())
-                        self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
-                            look == "default", colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
-                            if look == "default" else None, stop=True, **self.api.look_brightness(lid), context=context))
-                    except AdapterError:
-                        pass  # no retry/replay; the timer remains locally ended
+            self.settle_ends(self.clock())
+        self.timer_look_dispatch()
+
+    def timer_look_dispatch(self):
+        # Never nest api.lock here: dispatch() must fully release it for I/O.
+        with self.api.lock:
+            looks, self.timer_looks = self.timer_looks, []
+            for lid, look, generation in looks:
+                if self.api.generations[lid] != generation:
+                    continue  # superseded by a later Start or Stop
+                try:
+                    self.api.preflight(lid, stop=True)
+                    prefs = self.api._playback(lid, self.clock())
+                    self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
+                        look == "default", colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
+                        if look == "default" else None, stop=True, **self.api.look_brightness(lid), context=context))
+                except AdapterError:
+                    pass  # no retry/replay; the timer remains locally ended
 
     def drain_intents(self):
         """Synthetic engine: guarded looks/effect joins after POST and each tick.
@@ -590,6 +609,8 @@ class Runtime:
                 # The engine may advance now, but the reply remains the API's
                 # commit-time snapshot. A subsequent GET sees this dispatch.
                 self.drain_intents()
+                if self.timer_looks:
+                    self.timer_look_dispatch()  # timer ends applied by an A13 final step
             return reply
         headers = self.api._boundary(request)
         if not headers:

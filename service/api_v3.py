@@ -51,6 +51,8 @@ DETAIL = re.compile(r"/api/(?:lights/([a-z0-9-]{1,24})/(layout|effects|frame)|sc
 CONTROL_ERRORS = {"listed-only", "unsupported", "ha-unbound", "layout-size-limit", "syncing",
     "sync-unknown", "cache-stale", "not-paired", "needs-secret", "device-unreachable",
     "ambiguous-command", "mqtt-disconnected", "deadline-exceeded"}
+# A13: bounded state-lock wait to compare before returning an admission refusal.
+A13_SETTLE_SECONDS = 1
 
 
 def integer(value, low, high):
@@ -553,6 +555,9 @@ class APIv3:
         self.run_epochs = {}  # lifecycle only; settings/layout/replans keep it
         self.intents = {}
         self.restored_ha_unbound = set()
+        # A13: a host that owns timer or foreign end sources installs an
+        # I/O-free callable(at) here; see _settle_ends.
+        self.settle_ends = None
         self.library.bind(lock=self.lock, capture=self._runtime_capture, saved=self._runtime_saved)
         view = library.view()
         self._validate_catalogue(view)
@@ -1175,6 +1180,51 @@ class APIv3:
             if self.generations[light] == generation:
                 self.fail_playback(light, error.word)
 
+    @staticmethod
+    def _expect_playback(value):
+        """A13: the validated optional expect_playback tuple, or None if absent."""
+        if "expect_playback" not in value:
+            return None
+        expect = value["expect_playback"]
+        playing = expect.get("playing") if type(expect) is dict else None
+        if (type(expect) is not dict or expect.keys() != {"running", "playing", "program"}
+                or type(expect["running"]) is not bool
+                or not (playing is None or type(playing) is str and playing in ("scene", "effect"))
+                or not identifier(expect["program"])
+                or expect["running"] != (playing is not None)):
+            raise AdapterError("bad-request")
+        return expect["running"], playing, expect["program"]
+
+    def _playback_tuple(self, light):
+        """A13 compared tuple on local state; the pendant's playing is derived."""
+        p = self.playbacks[light]
+        playing = ("scene" if p["running"] else None) if light == "pendant" else p["playing"]
+        return p["running"], playing, p["settings"]["program"]
+
+    def _compare_playback(self, light, expect):
+        if expect is not None and self._playback_tuple(light) != expect:
+            raise AdapterError("stale")
+
+    def _settle_ends(self, at):
+        """A13 hook, called with self.lock held: apply, without I/O or releasing
+        the lock, every timer end due at `at` and every foreign end already
+        received. The base controller owns neither source; hosts that do
+        install settle_ends (fake) or override this method (runtime)."""
+        if self.settle_ends is not None:
+            self.settle_ends(at)
+
+    def _accept_playback(self, light, expect):
+        """A13 final, I/O-free acceptance step; the caller holds self.lock.
+
+        It runs in the critical section that commits the Start, or immediately
+        before a prepared set-C refusal is returned, so a mismatch wins. Ends
+        applied here keep their normal effects whatever the outcome.
+        """
+        if expect is None:
+            return
+        self._settle_ends(self.clock())
+        self._compare_playback(light, expect)
+
     def _check_deadline(self, deadline, *, library=False):
         if self.clock().mono >= deadline:
             raise AdapterError("persistence-failed" if library else "deadline-exceeded")
@@ -1425,15 +1475,25 @@ class APIv3:
                 # Repeat these pure checks after admission before dispatch.
                 light = value.get("light", "pendant")
                 self.registry.require_control(light)
+                expect = None
                 if path == "/api/effects/play":
                     self._keys(value, {"light", "effect"}, {"light", "effect"})
                     self._effect_id(value["effect"])
                 else:
-                    self._keys(value, {"light"})
+                    self._keys(value, {"light", "expect_playback"})
+                    # A13 first compare: after body validation and listed-only,
+                    # before the hidden-selection check and set-C preparation.
+                    expect = self._expect_playback(value)
+                    self._compare_playback(light, expect)
                 scene = self.playbacks[light]["settings"]["program"]
                 self.scene(scene, visible=True)
-                self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
-                               owner_intent=path == "/api/start")
+                try:
+                    self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
+                                   owner_intent=path == "/api/start")
+                except AdapterError as refusal:
+                    if refusal.word in CONTROL_ERRORS:
+                        self._accept_playback(light, expect)  # a mismatch wins over set C
+                    raise
             if path == "/api/stop":
                 legacy_stop = "contract_version" not in value
                 if legacy_stop:
@@ -1456,10 +1516,25 @@ class APIv3:
                     deadline=deadline, clock=self.clock, transaction=transaction)
                 return transaction.response
         # Never wait for controller/transport admission with the state lock held.
-        with self._actions(path, value, deadline):
-            # Build the response under the action's state lock, before a host
-            # can drain queued work. Do not rebuild status after releasing it.
-            return self._execute_post(path, value, at, deadline)
+        admitted = False
+        try:
+            with self._actions(path, value, deadline):
+                admitted = True
+                # Build the response under the action's state lock, before a host
+                # can drain queued work. Do not rebuild status after releasing it.
+                return self._execute_post(path, value, at, deadline)
+        except AdapterError as refusal:
+            # A13: an admission refusal (controller wait, coalescing, deadline)
+            # is a set-C refusal prepared before the final step; a mismatch
+            # still wins. Bounded: no permit or other lock is held here.
+            if (admitted or path != "/api/start" or "expect_playback" not in value
+                    or refusal.word not in CONTROL_ERRORS or not self.lock.acquire(timeout=A13_SETTLE_SECONDS)):
+                raise
+            try:
+                self._accept_playback(value.get("light", "pendant"), self._expect_playback(value))
+            finally:
+                self.lock.release()
+            raise
 
     def _execute_post(self, path, value, at, deadline):
         self._check_deadline(deadline, library=path in LIBRARY_ROUTES)
@@ -1610,10 +1685,20 @@ class APIv3:
             if self.house:
                 self.house.detach(light)
             return 200, self.status(at=at)
-        self._keys(value, {"light"})
+        self._keys(value, {"light", "expect_playback"})
+        expect = self._expect_playback(value)
         self.scene(p["settings"]["program"], visible=True)
-        self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
-        self._check_deadline(deadline)
+        try:
+            self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
+            self._check_deadline(deadline)
+        except AdapterError as refusal:
+            if refusal.word in CONTROL_ERRORS:
+                self._accept_playback(light, expect)  # a mismatch wins over set C
+            raise
+        # A13 final step: same lock, same controller permit, no I/O until the
+        # commit below. Accepted, the Start proceeds exactly as unconditional.
+        self._accept_playback(light, expect)
+        p = self.playbacks[light]
         recipe = self.recipe(light, p["settings"]["program"])
         self.begin(light, at, effect=recipe.get("effect"), mapped=True, deadline=deadline)
         if self.house:
