@@ -853,6 +853,7 @@ class FakeA13(unittest.TestCase):
             self.ok("/api/settings", light="strip", duration=1)
             self.ok("/api/start", light="strip")
             self.assertLess(self.api.playbacks["strip"]["ends_at"], old_clock().wall)
+            self.runtime.clock.advance(61)  # the new run is due too, awaiting its own tick
             started.append(self.snapshot())
 
         with self.between(reset_and_start):
@@ -861,7 +862,7 @@ class FakeA13(unittest.TestCase):
         self.assertEqual(reply[0], 200)  # within the old fixture
         self.assertIsNot(self.runtime.api, old_api)
         self.assertEqual(self.snapshot(), started[0])  # the new run, timer and queue untouched
-        self.assertTrue(self.api.playbacks["strip"]["running"])
+        self.assertTrue(self.api.playbacks["strip"]["running"])  # due, left to the new fixture's tick
         self.assertEqual(self.runtime.timer_looks, [])
         self.assertEqual([op for op in self.writes("strip", 0) if op != "effect"], [])
 
@@ -1255,24 +1256,25 @@ class RuntimeA13(unittest.TestCase):
                 self.assertEqual(queued, [("other", 3), ("other", 7), ("pendant", generation + 1)])
 
     def deliver_at_the_boundary(self, runtime, deliver, *, after):
-        """Deliver an end 0.25 s after the time the final step captures: just
-        before its boundary (in the second preflight) or just after it (once
-        the boundary is taken). Returns the captured acceptance time."""
+        """Deliver an end just before the final step's boundary (in the second
+        preflight) or just after it (the boundary taken, the light's earlier
+        ends still being merged), 0.25 s after the boundary's clock reading.
+        Returns the clock reading at the boundary."""
         captured = []
         if not after:
             def before():
                 deliver()
                 captured.append(self.clock())
             return self.during_preparation(runtime, before, call=2), captured
-        original = runtime.api._expire_timers
+        original = runtime._drain_profiled_foreign
 
-        def expire(at=None, **kwargs):
-            if kwargs.get("lights") and not captured:  # inside the final step, after its boundary
-                captured.append(at)
+        def drain(**kwargs):
+            if "limit" in kwargs and not captured:  # inside the final step, after its boundary
+                captured.append(self.clock())
                 self.clock.advance(.25)
                 deliver()
-            return original(at, **kwargs)
-        return patch.object(runtime.api, "_expire_timers", expire), captured
+            return original(**kwargs)
+        return patch.object(runtime, "_drain_profiled_foreign", drain), captured
 
     def test_an_end_just_before_the_boundary_is_stale_and_just_after_ends_the_accepted_run(self):
         for source in ("generic", "profiled"):
@@ -1327,40 +1329,51 @@ class RuntimeA13(unittest.TestCase):
     def test_a_refused_conditional_start_binds_no_detection(self):
         # The reviewer's case: the OFF summary is processed while idle, its
         # generic notification is paused, a conditional Start is refused at its
-        # final step, then an unconditional Start runs. As without the refusal.
+        # final step, then an unconditional Start runs ("before"). Also the
+        # refusal of a conditional restart of that run ("after"). Either way,
+        # exactly as without the refused Start.
         for profile in (True, False):
-            outcomes = []
-            for conditional in (False, True):
-                with self.subTest(profile=profile, conditional=conditional):
-                    runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=profile)
-                    thread, resume = self.paused_detection(runtime, profile)
-                    try:
-                        runtime.process_events()  # the summary, processed while idle
-                        self.assertFalse(runtime.api.playbacks["pendant"]["running"])
-                        if conditional:
-                            original, compared = runtime.api._compare_playback, []
+            for order in ("before", "after"):
+                outcomes = []
+                for conditional in (False, True):
+                    with self.subTest(profile=profile, order=order, conditional=conditional):
+                        outcomes.append(self.refused_with_paused_detection(profile, order, conditional))
+                self.assertEqual(outcomes[1], outcomes[0])
+                self.assertEqual(outcomes[0], (False, "foreign"))  # the existing absent-key effect
 
-                            def compare(light, expect):
-                                if expect is not None:
-                                    compared.append(expect)
-                                    if len(compared) == 2:  # equal first, different at the final step
-                                        raise AdapterError("stale")
-                                return original(light, expect)
+    def refused_with_paused_detection(self, profile, order, conditional):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=profile)
+        thread, resume = self.paused_detection(runtime, profile)
+        try:
+            runtime.process_events()  # the summary, processed while idle
+            self.assertFalse(runtime.api.playbacks["pendant"]["running"])
+            if order == "after":
+                self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+            if conditional:
+                original, compared = runtime.api._compare_playback, []
 
-                            with patch.object(runtime.api, "_compare_playback", compare):
-                                self.assertEqual(self.post(runtime, "/api/start", expect_playback=STOPPED), STALE)
-                            self.assertEqual(len(compared), 2)
-                        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
-                    finally:
-                        resume.set()
-                        thread.join(5)
-                    self.assertFalse(thread.is_alive())
-                    runtime.process_events()
-                    p = runtime.api.playbacks["pendant"]
-                    outcomes.append((p["running"], (p["last_end"] or {}).get("reason")))
-                    runtime.close()
-            self.assertEqual(outcomes[1], outcomes[0])
-            self.assertEqual(outcomes[0], (False, "foreign"))  # the existing absent-key effect
+                def compare(light, expect):
+                    if expect is not None:
+                        compared.append(expect)
+                        if len(compared) == 2:  # equal first, different at the final step
+                            raise AdapterError("stale")
+                    return original(light, expect)
+
+                with patch.object(runtime.api, "_compare_playback", compare):
+                    playback = SCENE if order == "after" else STOPPED
+                    self.assertEqual(self.post(runtime, "/api/start", expect_playback=playback), STALE)
+                self.assertEqual(len(compared), 2)
+            if order == "before":
+                self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        finally:
+            resume.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        runtime.process_events()
+        p = runtime.api.playbacks["pendant"]
+        outcome = (p["running"], (p["last_end"] or {}).get("reason"))
+        runtime.close()
+        return outcome
 
     def test_runtime_final_step_settles_due_timer_without_io(self):
         runtime, adapter, client = self.playing()
