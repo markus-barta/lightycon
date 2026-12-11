@@ -6,6 +6,7 @@ See docs/fake-v3.md for scope, integration limits and the QA protocol.
 """
 
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
 import importlib.util
@@ -18,7 +19,7 @@ import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
-from threading import Lock, RLock
+from threading import RLock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -295,30 +296,6 @@ class FakeLibrary(MemoryLibrary):
         self.state = staged
 
 
-class A13Looks:
-    """A13, fake only: the timer looks keyed Starts' final steps leave, from
-    settlement until dispatched or refused. advance() treats any as due work.
-    A queued look whose intent a later Start or Stop superseded is dropped.
-    Guarded by its own lock, never api.lock."""
-
-    def __init__(self):
-        self.lock, self.state = Lock(), {}
-
-    def mark(self, light, state):
-        with self.lock:
-            if state is None:
-                self.state.pop(light, None)
-            else:
-                self.state[light] = state
-
-    def busy(self, intents):
-        with self.lock:
-            for light, state in list(self.state.items()):
-                if state == "queued" and "timer_look" not in intents.get(light, ()):
-                    del self.state[light]  # superseded: no look left to send
-            return bool(self.state)
-
-
 class Runtime:
     def __init__(self, *, allowed_hosts=("127.0.0.1", "localhost")):
         guards.guard_environment()
@@ -367,22 +344,6 @@ class Runtime:
         self.api = APIv3(self.registry, self.library, clock=self.clock,
                          read_guard=lambda light, *, at: getattr(self.registry.get(light).adapter, "guard_observation", None),
                          allowed_hosts=self.allowed_hosts, id_factory=lambda: "mine-" + format(next(identifiers), "016x"))
-        # A13: record the run (by run epoch) a keyed Start's final step ends, so
-        # a timer scan still holding that run's row never ends it again; and
-        # track its look from settlement to dispatch (A13Looks) for advance().
-        self.a13_ended, settle, api = {}, self.api._settle_timer, self.api
-        api.a13_looks = looks = A13Looks()
-
-        def settle_timer(light, at, *, ended=self.a13_ended):
-            epoch = api.run_epochs[light]
-            looks.mark(light, "settling")  # before the end becomes visible
-            try:
-                settle(light, at)
-            finally:
-                looks.mark(light, "queued" if api.run_epochs[light] != epoch else None)
-            if api.run_epochs[light] != epoch:
-                ended[light] = epoch
-        self.api._settle_timer = settle_timer
         for light in self.registry:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
@@ -442,20 +403,19 @@ class Runtime:
             # Observations in an idle interval have no intermediate consumer.
             # Keep the last observation of each surface plus the complete read
             # retention window before the next timer/end. Never skip due work
-            # or reconciliation, whose first eligible tick matters.
-            if not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry):
+            # or reconciliation, whose first eligible tick matters. A13: a look
+            # a keyed Start's final step left queued (its light was busy) is due
+            # work too. Keyed Starts never overlap this (control_permit), and
+            # only they create such a look, in the current api.intents.
+            if (not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry)
+                    and not self.a13_look_queued()):
                 timers = [self.clock().mono + p["ends_at"] - self.clock().wall
                           for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
-                # A13: read after the timers. A timer an A13 final step ends is
-                # either still running above, or its look is in flight here
-                # until dispatched or refused: due work either way. Only a keyed
-                # Start's final step starts one, without api.lock.
-                if not self.api.a13_looks.busy(self.api.intents):
-                    cutoff = min([end] + timers) - 60
-                    for name, period in (("next_health", 10), ("next_static", 300), ("next_guard", 1)):
-                        due = getattr(self, name)
-                        if due < cutoff:
-                            setattr(self, name, due + math.floor((cutoff - due) / period) * period)
+                cutoff = min([end] + timers) - 60
+                for name, period in (("next_health", 10), ("next_static", 300), ("next_guard", 1)):
+                    due = getattr(self, name)
+                    if due < cutoff:
+                        setattr(self, name, due + math.floor((cutoff - due) / period) * period)
             target = min(self.next_health, self.next_static, self.next_guard)
             self.clock.advance(target - self.clock().mono)
             if self.next_static == target:
@@ -477,13 +437,18 @@ class Runtime:
         self.clock.advance(end - self.clock().mono)
         self.timers()
 
+    def a13_look_queued(self):
+        """A13: whether a timer look a keyed Start's final step left is queued
+        in the current api.intents for its light's current generation."""
+        api = self.api
+        return any("timer_look" in intent and intent["generation"] == api.generations[lid]
+                   for lid, intent in list(api.intents.items()))
+
     def timers(self):
         self.drain_intents()
         with self.api.lock:
-            epochs = dict(self.api.run_epochs)  # A13: the run each row represents
             for lid, p in self.api.playbacks.items():
-                if (p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]
-                        and self.a13_ended.get(lid) != epochs[lid]):
+                if p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]:
                     look = p["settings"]["end"]
                     self.api.clear(lid, self.clock(), "timer", look)
                     try:
@@ -522,22 +487,17 @@ class Runtime:
                     if intent and "timer_look" in intent:
                         # A13: the look a conditional Start's final step left,
                         # coloured at expiry; once, generation-fenced, no retry.
-                        # In flight from before its dequeue until this ends.
-                        api.a13_looks.mark(lid, "dispatching")
-                        try:
-                            del api.intents[lid]
-                            if intent["generation"] == api.generations[lid]:
-                                try:
-                                    api.preflight(lid, stop=True)
-                                    brightness = api.look_brightness(lid)  # under api.lock, as Runtime.paint()
-                                    api.dispatch(lid, lambda context: adapter.set_power(
-                                        intent["timer_look"] == "default", colour=intent["colour"]
-                                        if intent["timer_look"] == "default" else None, stop=True,
-                                        **brightness, context=context))
-                                except AdapterError:
-                                    pass  # no retry/replay
-                        finally:
-                            api.a13_looks.mark(lid, None)
+                        del api.intents[lid]
+                        if intent["generation"] == api.generations[lid]:
+                            try:
+                                api.preflight(lid, stop=True)
+                                brightness = api.look_brightness(lid)  # under api.lock, as Runtime.paint()
+                                api.dispatch(lid, lambda context: adapter.set_power(
+                                    intent["timer_look"] == "default", colour=intent["colour"]
+                                    if intent["timer_look"] == "default" else None, stop=True,
+                                    **brightness, context=context))
+                            except AdapterError:
+                                pass  # no retry/replay
                     api.collect_house_intents(light=lid)
                     api.update_effect_brightness(lid)
                     if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"
@@ -649,10 +609,12 @@ class Runtime:
     def handle(self, request):
         path = request.get("path")
         if path not in ("/__fake/control", "/__fake/capture"):
+            keyed = False
             if request.get("method") == "POST" and path in ("/api/start", "/api/stop", "/api/effects/play", "/api/pairing/start"):
                 try:
                     body = parse_body(request.get("body", b"{}"), empty=True)
                     light = body.get("light", "pendant")
+                    keyed = path == "/api/start" and "expect_playback" in body
                     if "expect_playback" in body and not isinstance(light, str):
                         pass  # A13: the API refuses it (400), consuming its counter
                     elif ("deadline-exceeded" in self.faults.get(light, set())
@@ -660,11 +622,14 @@ class Runtime:
                         request = dict(request, received_at=self.clock().mono - 3)
                 except AdapterError:
                     pass
-            reply = self.api.handle(request)
-            if request.get("method") == "POST":
-                # The engine may advance now, but the reply remains the API's
-                # commit-time snapshot. A subsequent GET sees this dispatch.
-                self.drain_intents()
+            # A13: a keyed Start never overlaps a control action (advance or
+            # reset): it holds control_permit across the API and its drain.
+            with (self.control_permit if keyed else nullcontext()):
+                reply = self.api.handle(request)
+                if request.get("method") == "POST":
+                    # The engine may advance now, but the reply remains the API's
+                    # commit-time snapshot. A subsequent GET sees this dispatch.
+                    self.drain_intents()
             return reply
         headers = self.api._boundary(request)
         if not headers:

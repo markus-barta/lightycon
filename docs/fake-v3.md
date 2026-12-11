@@ -195,9 +195,11 @@ An A13 conditional Start's final step applies the addressed light's due timer
 end as the producer does and leaves its look, coloured at expiry, as an engine
 intent. The fake's synthetic engine drain sends that look once, after the POST
 or at the next tick if the light is busy, under the controller permit and the
-generation fence, without retry; a later Start supersedes it. The fake records
-the run (by run epoch) that step ended, and a timer tick still holding that
-run's row never ends it again; no run without the key is affected.
+generation fence, without retry; a later Start supersedes it. While such a
+look is queued, advance never skips its tick. A keyed Start never overlaps a
+control action in the fake: it holds the control permit across its request and
+the drain after it, so an advance or a reset waits for it, and it waits for
+them. Requests without the key never take that permit.
 Reset clears fake runtime/capture/operation history only. Disk faults exercise
 real file-fsync/replace/directory-fsync in an isolated private temporary directory
 and repair the prior committed image after refusal.
