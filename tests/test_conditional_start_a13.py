@@ -144,22 +144,27 @@ class FakeA13(unittest.TestCase):
         self.assertEqual(self.start("strip", SCENE), STALE)
         self.assertEqual((self.snapshot(), self.runtime.capture()), (before, capture))
 
-    def due_during_preparation(self, refusal=None):
-        """Inside the first preflight, the timer becomes due (within the deadline)."""
-        original, fired = self.api.preflight, []
+    def due_during_preparation(self, refusal=None, *, call=1):
+        """Inside the call-th Start preflight (1: admission, 2: after it), the
+        timer becomes due (within the deadline); that preflight may refuse."""
+        original, calls = self.api.preflight, []
 
         def preflight(light, **kwargs):
-            if kwargs.get("scene") and not fired:
-                fired.append(True)
-                self.runtime.clock.advance(1.5)
-                if refusal:
-                    raise AdapterError(refusal)
+            if kwargs.get("scene"):
+                calls.append(True)
+                if len(calls) == call:
+                    self.runtime.clock.advance(1.5)
+                    if refusal:
+                        raise AdapterError(refusal)
             return original(light, **kwargs)
         return patch.object(self.api, "preflight", preflight)
 
     def test_timer_end_due_during_preparation_is_stale_and_keeps_its_effects(self):
-        for refusal in (None, "device-unreachable"):
-            with self.subTest(refusal=refusal):
+        # A refusal prepared after admission is held for the final step, which
+        # settles the due timer: the mismatch wins. An admission refusal is
+        # returned before the final step and settles nothing (see below).
+        for refusal, call in ((None, 1), (None, 2), ("device-unreachable", 2)):
+            with self.subTest(refusal=refusal, call=call):
                 self.control(dict(action="reset"))
                 self.api, self.counters = self.runtime.api, {}
                 self.ok("/api/settings", light="strip", duration=1)
@@ -167,13 +172,30 @@ class FakeA13(unittest.TestCase):
                 self.runtime.advance(59)
                 self.assertTrue(self.api.playbacks["strip"]["running"])  # the client's read
                 self.assertEqual(self.writes("strip", 0), [])
-                with self.due_during_preparation(refusal):
+                with self.due_during_preparation(refusal, call=call):
                     self.assertEqual(self.start("strip", SCENE), STALE)
                 p = self.api.playbacks["strip"]
                 self.assertFalse(p["running"])
                 self.assertEqual((p["last_end"]["reason"], p["last_end"]["look"]), ("timer", "default"))
+                # Its look keeps its own path: queued, never sent on the reply.
+                self.assertEqual(len(self.runtime.timer_looks), 1)
+                self.assertEqual(self.writes("strip", 0), [])
+                self.runtime.timers()  # the next tick
                 self.assertEqual(self.runtime.timer_looks, [])
-                self.assertEqual(self.writes("strip", 0), ["colour"])  # its look, once, after the reply
+                self.assertEqual(self.writes("strip", 0), ["colour"])  # once, at the next tick
+
+    def test_admission_refusal_with_a_due_timer_settles_nothing(self):
+        self.ok("/api/settings", light="strip", duration=1)
+        self.ok("/api/start", light="strip")
+        self.runtime.advance(59)
+        with self.due_during_preparation("device-unreachable", call=1):
+            self.assertEqual(self.start("strip", SCENE), (503, {"error": "device-unreachable"}))
+        self.assertTrue(self.api.playbacks["strip"]["running"])  # due, but left to its own timer path
+        self.assertEqual((self.runtime.timer_looks, self.writes("strip", 0)), ([], []))
+        self.runtime.timers()  # the next tick
+        p = self.api.playbacks["strip"]
+        self.assertEqual((p["running"], p["last_end"]["reason"]), (False, "timer"))
+        self.assertEqual(self.writes("strip", 0), ["colour"])
 
     # concurrency
     def test_two_clients_expecting_stopped_give_exactly_one_acceptance(self):
@@ -209,10 +231,10 @@ class FakeA13(unittest.TestCase):
         self.assertFalse(any(thread.is_alive() for thread in threads))
         codes = sorted(code for code, _ in results.values())
         self.assertEqual(codes.count(200), 1, results)
-        # The loser is the final-step stale, or a coalesced waiter refused
-        # before admission (existing rule) when the winner had not committed.
+        # Conditional waiters never coalesce: the loser waits its turn and is
+        # stale at its final step.
         loser = next(value for value in results.values() if value[0] != 200)
-        self.assertIn(loser, (STALE, (503, {"error": "deadline-exceeded"})))
+        self.assertEqual(loser, STALE)
 
     def test_two_clients_expecting_the_same_running_tuple_may_both_be_accepted(self):
         self.ok("/api/start", light="strip")
@@ -270,27 +292,40 @@ class FakeA13(unittest.TestCase):
         self.assertEqual(self.start("strip", SCENE), STALE)
         self.assertEqual(self.start("strip", STOPPED), unconditional)
 
-    def test_mismatch_beats_an_admission_refusal(self):
-        # A coalesced or expired controller wait is a set-C refusal prepared
-        # before the final step; it still compares first.
-        for change, expected in ((True, STALE), (False, (503, {"error": "deadline-exceeded"}))):
-            with self.subTest(change=change):
+    def test_a_refusal_before_the_final_step_compares_once_and_settles_nothing(self):
+        # A coalesced or expired controller wait refuses before the final step:
+        # that refusal follows the first comparison only, and settles nothing.
+        refused = (503, {"error": "deadline-exceeded"})
+        for case in ("unchanged", "changed", "timer-due"):
+            with self.subTest(case=case):
                 self.control(dict(action="reset"))
                 self.api, self.counters, fired = self.runtime.api, {}, []
+                if case == "timer-due":
+                    self.ok("/api/settings", light="strip", duration=1)
+                    self.ok("/api/start", light="strip")
+                    self.runtime.advance(59)
+                playback = SCENE if case == "timer-due" else STOPPED
 
                 @contextmanager
-                def refused(*args, **kwargs):
+                def wait(*args, **kwargs):
                     if not fired:
                         fired.append(True)
-                        if change:
+                        if case == "changed":
                             self.assertEqual(self.start("strip", client="fedcba9876543210")[0], 200)
+                        elif case == "timer-due":
+                            self.runtime.clock.advance(1.5)
                         raise AdapterError("deadline-exceeded")
                     yield
 
-                with patch.object(self.api, "_controller_permit", refused):
-                    self.assertEqual(self.start("strip", STOPPED), expected)
+                before = self.snapshot()
+                with patch.object(self.api, "_controller_permit", wait):
+                    self.assertEqual(self.start("strip", playback), refused)
                 self.assertEqual(fired, [True])
-                self.assertEqual(self.api.playbacks["strip"]["running"], change)
+                self.assertEqual(self.api.playbacks["strip"]["running"], case != "unchanged")
+                if case == "timer-due":
+                    self.assertEqual(self.snapshot(), before)  # the due timer was not settled
+                    self.runtime.timers()  # the next tick
+                    self.assertEqual(self.api.playbacks["strip"]["last_end"]["reason"], "timer")
 
     def test_counter_is_consumed_on_mismatch_and_on_equality_with_set_c(self):
         client = "00000000000000aa"
@@ -546,7 +581,7 @@ class FakeA13(unittest.TestCase):
                 if name == "definite-refusal":
                     self.assertEqual(unconditional[1], 503)
 
-    def test_expired_or_refused_admission_drops_and_promotes_only_where_unconditional_does(self):
+    def test_a_refused_conditional_start_never_drops_a_look(self):
         adapter, calls = self.runtime.registry.get("strip").adapter, []
         with patch.object(adapter, "check_start", lambda *, drop_look=True: calls.append(
                 "check+drop" if drop_look else "check"), create=True), \
@@ -557,23 +592,34 @@ class FakeA13(unittest.TestCase):
                     self.assertEqual(self.start("strip", playback), (503, {"error": "deadline-exceeded"}))
                     self.assertEqual(calls, [])  # neither reaches the ordinary preflight
             self.control(dict(action="fault", light="strip", kind="none"))
-            # An admission refusal: the unconditional Start had checked (and
-            # dropped) before admission; the equal conditional one checks
-            # read-only and drops only after its final match.
+            # A controller-wait refusal: the unconditional Start had checked
+            # (and dropped) before admission; the conditional one only checked.
             refused = (503, {"error": "deadline-exceeded"})
-            for playback, reply, expected in ((None, refused, ["check+drop"]),
-                                              (STOPPED, refused, ["check", "drop"])):
+            for playback, expected in ((None, ["check+drop"]), (STOPPED, ["check"])):
                 with self.subTest(admission=playback):
                     calls.clear()
                     with patch.object(self.api, "_controller_permit", side_effect=AdapterError("deadline-exceeded")):
-                        self.assertEqual(self.start("strip", playback), reply)
+                        self.assertEqual(self.start("strip", playback), refused)
                     self.assertEqual(calls, expected)
-            calls.clear()  # a mismatch only observable at the final step drops nothing
+            calls.clear()  # changed while waiting: still that refusal, still no drop
             changed = lambda *a, **k: (self.ok("/api/settings", light="strip", program="sea"),
                                        (_ for _ in ()).throw(AdapterError("deadline-exceeded")))
             with patch.object(self.api, "_controller_permit", side_effect=changed):
-                self.assertEqual(self.start("strip", STOPPED), STALE)
+                self.assertEqual(self.start("strip", STOPPED), refused)
             self.assertEqual(calls, ["check"])
+            calls.clear()  # a refusal held for the final step, after a match: no drop
+            original = self.api.preflight
+
+            def preflight(light, **kwargs):
+                result = original(light, **kwargs)
+                if kwargs.get("scene") and len(calls) == 2:
+                    raise AdapterError("device-unreachable")
+                return result
+
+            with patch.object(self.api, "preflight", preflight):
+                self.assertEqual(self.start("strip", expect(False, None, "sea")), (503, {"error": "device-unreachable"}))
+            self.assertEqual(calls, ["check", "check"])
+            self.assertFalse(self.api.playbacks["strip"]["running"])
 
     def test_equal_conditional_start_succeeds_wherever_the_unconditional_one_does(self):
         for playback in (None, STOPPED):
@@ -591,7 +637,7 @@ class FakeA13(unittest.TestCase):
                 with patch.object(self.api, "preflight", preflight):
                     self.assertEqual(self.start("strip", playback)[0], 200)
 
-    def test_a_deadline_refusal_after_admission_still_compares_first(self):
+    def test_a_deadline_refusal_before_the_final_step_compares_once(self):
         original, fired = self.api._execute_post, []
 
         def late(path, value, at, deadline):
@@ -602,8 +648,9 @@ class FakeA13(unittest.TestCase):
             return original(path, value, at, deadline)
 
         with patch.object(self.api, "_execute_post", late):
-            self.assertEqual(self.start("strip", STOPPED), STALE)
+            self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
         self.assertEqual(fired, [True])
+        self.assertFalse(self.api.playbacks["strip"]["running"])
 
     def test_malformed_conditional_envelope_precedes_listed_only(self):
         for shape in (None, expect(1, "scene"), [], "scene"):
@@ -687,41 +734,62 @@ class FakeA13(unittest.TestCase):
         self.assertTrue(self.api.playbacks["pendant"]["running"])  # left to its own timer path
         self.assertEqual(self.runtime.timer_looks, [])
 
-    def test_matching_conditional_start_coalesces_like_an_unconditional_one(self):
-        def older_waiter(runtime):
-            owner = runtime.registry.get("strip").config.adapter.credential_owner
-            with runtime.api.waiter_lock:
-                runtime.api.waiter_sequence += 1
-                state = runtime.api.controller_waiters.setdefault(owner, dict(output=0, look=0, pending_look=0))
-                state["output"] = ticket = runtime.api.waiter_sequence
-            return state, ticket
+    def queued_behind_busy_controller(self, light, *requests):
+        """Queue `requests` (client, value) in order behind a busy controller,
+        then release it; returns each client's reply."""
+        owner = self.runtime.registry.get(light).config.adapter.credential_owner
+        permit, results, threads = self.api.controller_permits[owner], {}, []
 
-        outcomes = {}
-        for name, playback in (("unconditional", None), ("equal", STOPPED), ("stale", SCENE)):
-            for refusal in (None, "device-unreachable"):
-                runtime = fake.Runtime()
-                self.addCleanup(runtime.close)
-                state, older = older_waiter(runtime)
-                original, calls = runtime.api.preflight, []
+        def client(name, value):
+            results[name] = self.api.handle(request("/api/start", dict(contract_version=3, light=light, **value),
+                                                     counter=1, client=name))
 
-                def preflight(light, *, refusal=refusal, original=original, calls=calls, **kwargs):
-                    if kwargs.get("scene"):
-                        calls.append(True)
-                        if refusal and len(calls) == 2:  # the second, after admission
-                            raise AdapterError(refusal)
-                    return original(light, **kwargs)
+        permit.acquire()  # the controller is busy
+        try:
+            for name, value in requests:
+                count = self.api.waiter_sequence + 1
+                threads.append(threading.Thread(target=client, args=(name, value), daemon=True))
+                threads[-1].start()
+                deadline = time.monotonic() + 2
+                while self.api.waiter_sequence < count and time.monotonic() < deadline:
+                    time.sleep(.005)
+                self.assertGreaterEqual(self.api.waiter_sequence, count)
+        finally:
+            permit.release()
+        for thread in threads:
+            thread.join(10)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        return results
 
-                value = dict(contract_version=3, light="strip")
-                if playback is not None:
-                    value["expect_playback"] = playback
-                with patch.object(runtime.api, "preflight", preflight):
-                    code = runtime.handle(request("/api/start", value, counter=1, client="00000000000000e5"))[0]
-                outcomes[name, refusal] = (code, state["output"] > older)
-        for refusal in (None, "device-unreachable"):
-            with self.subTest(refusal=refusal):
-                self.assertEqual(outcomes["equal", refusal], outcomes["unconditional", refusal])
-                self.assertTrue(outcomes["unconditional", refusal][1])  # the older waiter is superseded
-                self.assertEqual(outcomes["stale", refusal], (409, False))  # a stale one supersedes nothing
+    def test_a_conditional_waiter_neither_supersedes_nor_is_superseded(self):
+        older, newer = "00000000000000a1", "00000000000000b2"
+        refused = (503, {"error": "deadline-exceeded"})
+        # Existing rule, for reference: a newer unconditional Start supersedes.
+        results = self.queued_behind_busy_controller("strip", (older, {}), (newer, {}))
+        self.assertEqual((results[older], results[newer][0]), (refused, 200))
+        # A newer equal conditional Start leaves the older one its outcome.
+        self.control(dict(action="reset"))
+        self.api = self.runtime.api
+        results = self.queued_behind_busy_controller("strip", (older, {}), (newer, dict(expect_playback=STOPPED)))
+        self.assertEqual(results[older][0], 200)
+        self.assertEqual(results[newer], STALE)  # it waited its turn and compared then
+        # A newer unconditional Start does not supersede an older conditional one.
+        self.control(dict(action="reset"))
+        self.api = self.runtime.api
+        results = self.queued_behind_busy_controller("strip", (older, dict(expect_playback=STOPPED)), (newer, {}))
+        self.assertEqual(results[newer][0], 200)
+        self.assertIn(results[older][0], (200, 409))
+        self.assertNotEqual(results[older], refused)
+
+    def test_equal_conditional_starts_each_keep_their_own_outcome(self):
+        self.mapped_strip()
+        self.ok("/api/start", light="strip")
+        since = self.runtime.clock().mono
+        self.assertEqual(self.writes("strip", since), ["effect"])  # that Start's own effect
+        results = self.queued_behind_busy_controller(
+            "strip", ("00000000000000a1", dict(expect_playback=SCENE)), ("00000000000000b2", dict(expect_playback=SCENE)))
+        self.assertEqual([code for code, _ in results.values()], [200, 200])
+        self.assertEqual(self.writes("strip", since), ["effect"] * 3)  # each sent its own
 
     def test_conditional_envelope_and_other_routes_refuse_before_listed_only_or_revision(self):
         self.assertEqual(self.post("/api/start", light="strip-listed", expect_playback=STOPPED, extra=1), BAD)
@@ -739,17 +807,26 @@ class FakeA13(unittest.TestCase):
     def test_fake_drain_is_pinned_to_its_fixture(self):
         self.ok("/api/settings", light="strip", duration=1)
         self.ok("/api/start", light="strip")
+        self.runtime.advance(59)
+        self.runtime.clock.advance(1.5)  # due; the tick below ends it
         old_api = self.api
-        paused, resume, original = threading.Event(), threading.Event(), old_api.preflight
+        paused, resume, original, errors = threading.Event(), threading.Event(), old_api.preflight, []
 
         def preflight(light, **kwargs):
             if kwargs.get("stop"):
                 paused.set()
-                self.assertTrue(resume.wait(5))
+                if not resume.wait(5):
+                    raise AssertionError("never resumed")
             return original(light, **kwargs)
 
+        def tick():
+            try:
+                self.runtime.timers()
+            except BaseException as error:  # asserted on the test thread
+                errors.append(error)
+
         with patch.object(old_api, "preflight", preflight):
-            ticker = threading.Thread(target=lambda: self.runtime.advance(60), daemon=True)
+            ticker = threading.Thread(target=tick, daemon=True)
             ticker.start()
             self.assertTrue(paused.wait(5))  # the old look is mid-drain
             self.control(dict(action="reset"))
@@ -761,38 +838,95 @@ class FakeA13(unittest.TestCase):
             resume.set()
             ticker.join(10)
         self.assertFalse(ticker.is_alive())
+        self.assertEqual(errors, [])
         self.assertTrue(self.api.playbacks["strip"]["running"])
         after = [e for e in self.runtime.capture()["events"] if e["light"] == "strip" and e["operation"] != "read"]
         self.assertEqual(after, before)  # nothing reached the replaced fixture's strip
 
-    def test_fake_drain_never_waits_for_the_state_lock_past_its_budget(self):
+    def test_a_request_outliving_a_reset_settles_nothing(self):
+        self.runtime.advance(120)  # the old fixture's clock will be past the new run's end
+        old_api, old_clock, started = self.api, self.runtime.clock, []
+
+        def reset_and_start():
+            self.control(dict(action="reset"))
+            self.api, self.counters = self.runtime.api, {}
+            self.ok("/api/settings", light="strip", duration=1)
+            self.ok("/api/start", light="strip")
+            self.assertLess(self.api.playbacks["strip"]["ends_at"], old_clock().wall)
+            started.append(self.snapshot())
+
+        with self.between(reset_and_start):
+            reply = old_api.handle(request("/api/start", dict(contract_version=3, light="strip",
+                                                              expect_playback=STOPPED), counter=1, client="00000000000000f6"))
+        self.assertEqual(reply[0], 200)  # within the old fixture
+        self.assertIsNot(self.runtime.api, old_api)
+        self.assertEqual(self.snapshot(), started[0])  # the new run, timer and queue untouched
+        self.assertTrue(self.api.playbacks["strip"]["running"])
+        self.assertEqual(self.runtime.timer_looks, [])
+        self.assertEqual([op for op in self.writes("strip", 0) if op != "effect"], [])
+
+    def test_concurrent_drains_never_lose_a_timer_look(self):
+        owner = self.runtime.registry.get("strip").config.adapter.credential_owner
+        a_took, a_go, b_in, b_go, threads = (threading.Event(), threading.Event(), threading.Event(),
+                                             threading.Event(), {})
+
+        class Busy:  # the strip's controller is busy; drain A pauses after taking its batch
+            def acquire(self, blocking=True):
+                if threading.current_thread() is threads.get("a"):
+                    a_took.set()
+                    a_go.wait(5)
+                return False
+
+        class Looks(list):  # drain B pauses between copying and clearing the queue
+            def __delitem__(self, key):
+                if threading.current_thread() is threads.get("b"):
+                    b_in.set()
+                    b_go.wait(5)
+                super().__delitem__(key)
+
         self.ok("/api/settings", light="strip", duration=1)
         self.ok("/api/start", light="strip")
-        self.runtime.clock.advance(61)
-        with self.api.lock:
-            self.runtime.settle_ends(self.runtime.clock())
-        self.assertEqual(len(self.runtime.timer_looks), 1)
-        held, release = threading.Event(), threading.Event()
-
-        def holder():
-            with self.api.lock:
-                held.set()
-                release.wait(5)
-
-        thread = threading.Thread(target=holder, daemon=True)
-        thread.start()
-        self.assertTrue(held.wait(5))
-        try:
-            started = time.monotonic()
-            self.runtime.timer_look_dispatch(budget=.05)
-            self.assertLess(time.monotonic() - started, .5)
-            self.assertEqual(len(self.runtime.timer_looks), 1)  # left queued
-        finally:
-            release.set()
-            thread.join(5)
+        self.runtime.advance(59)
+        self.runtime.timer_looks = looks = Looks()
+        with patch.dict(self.api.controller_permits, {owner: Busy()}):
+            self.runtime.clock.advance(1.5)
+            self.runtime.timers()
+            self.assertEqual(len(looks), 1)  # kept for a later tick
+            threads["a"] = threading.Thread(target=self.runtime.timer_look_dispatch, daemon=True)
+            threads["b"] = threading.Thread(target=self.runtime.timer_look_dispatch, daemon=True)
+            threads["a"].start()
+            self.assertTrue(a_took.wait(5))
+            threads["b"].start()
+            self.assertTrue(b_in.wait(5))
+            a_go.set()  # A reinserts its kept look while B is mid-removal
+            threads["a"].join(.3)
+            b_go.set()
+            for thread in threads.values():
+                thread.join(5)
+            self.assertFalse(any(thread.is_alive() for thread in threads.values()))
+        self.assertEqual(len(looks), 1)
         self.runtime.timer_look_dispatch()
-        self.assertEqual(self.runtime.timer_looks, [])
+        self.assertEqual(self.writes("strip", 0), ["colour"])
 
+    def test_a_reply_never_dispatches_a_timer_look(self):
+        self.ok("/api/settings", light="strip", duration=1)
+        self.ok("/api/start", light="strip")
+        self.runtime.advance(59)
+        self.runtime.clock.advance(1.5)  # due; no tick has run
+        adapter, sent = self.runtime.registry.get("strip").adapter, []
+        original = adapter.set_power
+        with patch.object(adapter, "set_power", lambda *a, **k: sent.append(True) or original(*a, **k)):
+            started = time.monotonic()
+            self.assertEqual(self.start("strip", SCENE), STALE)  # its final step ended the timer
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual((sent, len(self.runtime.timer_looks)), ([], 1))  # left for the tick
+            # Even with the reply's budget spent, nothing is sent on a reply.
+            self.control(dict(action="fault", light="pendant", kind="deadline-exceeded"))
+            self.assertEqual(self.start("pendant"), (503, {"error": "deadline-exceeded"}))
+            self.assertEqual((sent, len(self.runtime.timer_looks)), ([], 1))
+        self.runtime.timers()  # the next tick
+        self.assertEqual(self.runtime.timer_looks, [])
+        self.assertEqual(self.writes("strip", 0), ["colour"])
 
     def test_f2_a_rejected_conditional_waiter_supersedes_no_older_waiter(self):
         owner = self.runtime.registry.get("strip").config.adapter.credential_owner
@@ -852,13 +986,15 @@ class FakeA13(unittest.TestCase):
         self.assertFalse(self.api.playbacks["strip"]["running"])
 
     def test_f6_never_commits_after_the_deadline_passes_during_the_final_step(self):
-        original = self.runtime.settle_ends
+        original = self.api.acceptance
 
-        def slow(light, at):
+        @contextmanager
+        def slow(light):
             self.runtime.clock.advance(3.1)
-            original(at, light)
+            with original(light) as at:
+                yield at
 
-        self.api.settle_ends = slow
+        self.api.acceptance = slow
         self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
         self.assertFalse(self.api.playbacks["strip"]["running"])
 
@@ -1083,30 +1219,148 @@ class RuntimeA13(unittest.TestCase):
                     finally:
                         runtime.close()
 
-    def test_final_step_merges_only_its_light_before_one_cutoff(self):
-        runtime, adapter, client = self.playing()
-        generation = runtime.api.generations["pendant"]
-        merged, original = [], runtime._process_event
+    def test_final_step_merges_only_its_light_before_one_boundary(self):
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                runtime, adapter, client = self.playing()
+                generation = runtime.api.generations["pendant"]
+                merged, original = [], runtime._process_event
 
-        def process(event):
-            merged.append(event)
-            result = original(event)
-            if len(merged) == 1:  # arrivals during the settlement, after the cutoff
-                runtime.events.put(("pendant", runtime.api.generations["pendant"]))
-                runtime.events.put(("other", 7))
-            return result
+                def process(event):
+                    merged.append(event)
+                    result = original(event)
+                    if len(merged) == 1:  # arrivals during the settlement, after the boundary
+                        runtime.events.put(("other", 7))
+                        runtime.foreign("pendant")  # its fence waits for the outcome
+                    return result
 
-        runtime.events.put(("other", 3))  # another light: never settled here
-        runtime.foreign("pendant")
-        with patch.object(runtime, "_process_event", process), runtime.api.lock:
-            runtime.api.settle_ends("pendant", self.clock())
-        self.assertEqual(merged, [("pendant", generation)])
-        self.assertFalse(runtime.api.playbacks["pendant"]["running"])
-        # Left in arrival order, each with its own generation fence.
-        queued = list(runtime.pending_events)
-        while not runtime.events.empty():
-            queued.append(runtime.events.get_nowait())
-        self.assertEqual(queued, [("other", 3), ("pendant", generation + 1), ("other", 7)])
+                runtime.events.put(("other", 3))  # another light: never settled here
+                runtime.foreign("pendant")
+                with patch.object(runtime, "_process_event", process), runtime.api.lock:
+                    try:
+                        with runtime.acceptance("pendant") as at:
+                            self.assertEqual(at, self.clock())
+                            self.assertEqual(merged, [("pendant", generation)])
+                            self.assertEqual(runtime.boundaries["pendant"], [(None, None)])  # deferred
+                            if not accepted:
+                                raise AdapterError("stale")
+                    except AdapterError:
+                        self.assertFalse(accepted)
+                self.assertEqual(runtime.boundaries, {})
+                self.assertFalse(runtime.api.playbacks["pendant"]["running"])
+                # Left in arrival order, each with its own generation fence.
+                queued = list(runtime.pending_events)
+                while not runtime.events.empty():
+                    queued.append(runtime.events.get_nowait())
+                self.assertEqual(queued, [("other", 3), ("other", 7), ("pendant", generation + 1)])
+
+    def deliver_at_the_boundary(self, runtime, deliver, *, after):
+        """Deliver an end 0.25 s after the time the final step captures: just
+        before its boundary (in the second preflight) or just after it (once
+        the boundary is taken). Returns the captured acceptance time."""
+        captured = []
+        if not after:
+            def before():
+                deliver()
+                captured.append(self.clock())
+            return self.during_preparation(runtime, before, call=2), captured
+        original = runtime.api._expire_timers
+
+        def expire(at=None, **kwargs):
+            if kwargs.get("lights") and not captured:  # inside the final step, after its boundary
+                captured.append(at)
+                self.clock.advance(.25)
+                deliver()
+            return original(at, **kwargs)
+        return patch.object(runtime.api, "_expire_timers", expire), captured
+
+    def test_an_end_just_before_the_boundary_is_stale_and_just_after_ends_the_accepted_run(self):
+        for source in ("generic", "profiled"):
+            for after in (False, True):
+                with self.subTest(source=source, after=after):
+                    if source == "generic":
+                        runtime, adapter, client = self.playing()
+                        deliver = lambda: runtime.foreign("pendant")
+                    else:
+                        if getattr(self, "active_runtime", None) is not None:
+                            self.active_runtime.close()
+                        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=True)
+                        self.active_runtime = runtime  # closed by the next subtest or the cleanup
+                        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                        for _ in range(3):
+                            self.clock.advance(1)
+                            runtime.paint("pendant")
+                        self.clock.advance(1.5)  # outside the own-output window
+                        paho = []
+
+                        def deliver():
+                            from service.adapters.pendant import ForeignSummary
+
+                            def detection():
+                                runtime.pendant_foreign_summary(ForeignSummary("up", "OFF", False, self.clock().mono))
+                                runtime.foreign("pendant")
+                            paho.append(threading.Thread(target=detection, daemon=True))
+                            paho[-1].start()
+                            deadline = time.monotonic() + 2
+                            while not runtime.profiled_foreign and time.monotonic() < deadline:
+                                time.sleep(.005)
+                    self.assertTrue(runtime.api.playbacks["pendant"]["running"])
+                    injected, captured = self.deliver_at_the_boundary(runtime, deliver, after=after)
+                    with injected:
+                        reply = self.bounded(lambda: self.post(runtime, "/api/start", expect_playback=SCENE))
+                    if source == "profiled":
+                        paho[0].join(5)
+                        self.assertFalse(paho[0].is_alive())
+                    runtime.process_events()
+                    p = runtime.api.playbacks["pendant"]
+                    if after:
+                        # Accepted at the captured time; the later end applies to that run.
+                        self.assertEqual(reply[0], 200)
+                        self.assertEqual(reply[1]["server_time"], captured[0].wall)
+                        self.assertEqual((reply[1]["running"], reply[1]["started_at"]), (True, captured[0].wall))
+                    else:
+                        self.assertEqual(reply, STALE)
+                    self.assertFalse(p["running"])
+                    self.assertEqual(p["last_end"]["reason"], "foreign")
+                    self.assertEqual(runtime.boundaries, {})
+
+    def test_a_refused_conditional_start_binds_no_detection(self):
+        # The reviewer's case: the OFF summary is processed while idle, its
+        # generic notification is paused, a conditional Start is refused at its
+        # final step, then an unconditional Start runs. As without the refusal.
+        for profile in (True, False):
+            outcomes = []
+            for conditional in (False, True):
+                with self.subTest(profile=profile, conditional=conditional):
+                    runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=profile)
+                    thread, resume = self.paused_detection(runtime, profile)
+                    try:
+                        runtime.process_events()  # the summary, processed while idle
+                        self.assertFalse(runtime.api.playbacks["pendant"]["running"])
+                        if conditional:
+                            original, compared = runtime.api._compare_playback, []
+
+                            def compare(light, expect):
+                                if expect is not None:
+                                    compared.append(expect)
+                                    if len(compared) == 2:  # equal first, different at the final step
+                                        raise AdapterError("stale")
+                                return original(light, expect)
+
+                            with patch.object(runtime.api, "_compare_playback", compare):
+                                self.assertEqual(self.post(runtime, "/api/start", expect_playback=STOPPED), STALE)
+                            self.assertEqual(len(compared), 2)
+                        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                    finally:
+                        resume.set()
+                        thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                    runtime.process_events()
+                    p = runtime.api.playbacks["pendant"]
+                    outcomes.append((p["running"], (p["last_end"] or {}).get("reason")))
+                    runtime.close()
+            self.assertEqual(outcomes[1], outcomes[0])
+            self.assertEqual(outcomes[0], (False, "foreign"))  # the existing absent-key effect
 
     def test_runtime_final_step_settles_due_timer_without_io(self):
         runtime, adapter, client = self.playing()
