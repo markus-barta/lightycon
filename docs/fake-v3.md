@@ -231,7 +231,8 @@ fixed QA fixture. `APIv3.take_intents()` gives
 the latest unsent scene per light with generation, captured recipe/settings,
 unrounded phase, route and layout revision, and removes what it returns. A
 timer look left by an A13 conditional Start's final step is neither returned
-nor removed; it stays for that light's own tick. The engine rechecks generation,
+nor removed: the fake's engine drain after that POST sends it under the light's
+controller permit, or the next tick does if the light is busy. The engine rechecks generation,
 route, caches and guards before dispatch and completion; consuming an intent
 is not a handoff. Native effects/default/off
 use the memory adapters now. The stand-in library has no production migration,

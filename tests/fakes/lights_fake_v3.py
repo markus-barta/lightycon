@@ -350,6 +350,7 @@ class Runtime:
         self.disk_faults = {}
         self.next_health, self.next_static, self.next_guard = 10, 300, 1
         self.due = set()
+        self.a13_looks = {}  # A13: light -> generation whose settled look was sent
 
     def close(self):
         self.state_directory.cleanup()
@@ -401,24 +402,18 @@ class Runtime:
         while min(self.next_health, self.next_static, self.next_guard) <= end:
             # Observations in an idle interval have no intermediate consumer.
             # Keep the last observation of each surface plus the complete read
-            # retention window before the next timer/end. Never skip due work,
-            # reconciliation or a pending A13 timer look, whose first eligible
-            # tick matters. The state lock spans the look and timer checks and
-            # the clock step, so no request settles a timer in between; adapter
-            # snapshots are read before it, and it is released before any
-            # refresh or dispatch.
-            idle = not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry)
-            with self.api.lock:
-                if idle and not any("timer_look" in intent for intent in self.api.intents.values()):
-                    timers = [self.clock().mono + p["ends_at"] - self.clock().wall
-                              for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
-                    cutoff = min([end] + timers) - 60
-                    for name, period in (("next_health", 10), ("next_static", 300), ("next_guard", 1)):
-                        due = getattr(self, name)
-                        if due < cutoff:
-                            setattr(self, name, due + math.floor((cutoff - due) / period) * period)
-                target = min(self.next_health, self.next_static, self.next_guard)
-                self.clock.advance(target - self.clock().mono)
+            # retention window before the next timer/end. Never skip due work
+            # or reconciliation, whose first eligible tick matters.
+            if not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry):
+                timers = [self.clock().mono + p["ends_at"] - self.clock().wall
+                          for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
+                cutoff = min([end] + timers) - 60
+                for name, period in (("next_health", 10), ("next_static", 300), ("next_guard", 1)):
+                    due = getattr(self, name)
+                    if due < cutoff:
+                        setattr(self, name, due + math.floor((cutoff - due) / period) * period)
+            target = min(self.next_health, self.next_static, self.next_guard)
+            self.clock.advance(target - self.clock().mono)
             if self.next_static == target:
                 self._observe_tick(True)
                 self.next_static += 300
@@ -442,7 +437,8 @@ class Runtime:
         self.drain_intents()
         with self.api.lock:
             for lid, p in self.api.playbacks.items():
-                if p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]:
+                if (p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]
+                        and not self._a13_settled(lid)):
                     look = p["settings"]["end"]
                     self.api.clear(lid, self.clock(), "timer", look)
                     try:
@@ -453,30 +449,41 @@ class Runtime:
                             if look == "default" else None, stop=True, **self.api.look_brightness(lid), context=context))
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
-            # A13: a conditional Start's final step ended a timer and left its
-            # look, coloured at expiry, for this tick. Stable light IDs (a look
-            # dispatch releases api.lock and a library commit may replace the
-            # table). Hold the light's controller permit through the dispatch,
-            # so no newer play can start in between; if busy, keep the look.
+            # A13 looks the post-POST drain could not send (controller busy).
             for lid in list(self.api.playbacks):
-                if "timer_look" not in self.api.intents.get(lid, ()):
-                    continue
                 permit = self.api.controller_permits[self.registry.get(lid).config.adapter.credential_owner]
-                if not permit.acquire(blocking=False):
-                    continue
-                try:
-                    intent = self.api.intents.pop(lid)
-                    if intent["generation"] == self.api.generations[lid]:
-                        try:
-                            self.api.preflight(lid, stop=True)
-                            self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
-                                intent["timer_look"] == "default", colour=intent["colour"]
-                                if intent["timer_look"] == "default" else None, stop=True,
-                                **self.api.look_brightness(lid), context=context))
-                        except AdapterError:
-                            pass  # no retry/replay
-                finally:
-                    permit.release()
+                if "timer_look" in self.api.intents.get(lid, ()) and permit.acquire(blocking=False):
+                    try:
+                        self._send_a13_look(lid)
+                    finally:
+                        permit.release()
+
+    def _a13_settled(self, lid):
+        """A13: whether a conditional Start's final step has settled the light's
+        current run (its look queued, or sent for the current generation). The
+        ordinary scan, resuming over a replaced table, then leaves it alone."""
+        return ("_a13_settled" in self.api.intents.get(lid, ())
+                or self.a13_looks.get(lid) == self.api.generations[lid])
+
+    def _send_a13_look(self, lid):
+        """A13: send the look a conditional Start's final step left, coloured at
+        expiry, under the light's controller permit and api.lock (both held by
+        the caller); never for a newer generation. No retry or replay."""
+        intent = self.api.intents.get(lid)
+        if not intent or "timer_look" not in intent:
+            return
+        del self.api.intents[lid]
+        if intent["generation"] != self.api.generations[lid]:
+            return
+        self.a13_looks[lid] = intent["generation"]
+        try:
+            self.api.preflight(lid, stop=True)
+            self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
+                intent["timer_look"] == "default", colour=intent["colour"]
+                if intent["timer_look"] == "default" else None, stop=True,
+                **self.api.look_brightness(lid), context=context))
+        except AdapterError:
+            pass
 
     def drain_intents(self):
         """Synthetic engine: guarded looks/effect joins after POST and each tick.
@@ -497,6 +504,7 @@ class Runtime:
                     continue
                 try:
                     lid = adapter.config.light
+                    self._send_a13_look(lid)  # A13; holds this light's permit and api.lock
                     self.api.collect_house_intents(light=lid)
                     self.api.update_effect_brightness(lid)
                     if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"

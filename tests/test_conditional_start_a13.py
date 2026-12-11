@@ -177,6 +177,25 @@ class FakeA13(unittest.TestCase):
             return original(light, **kwargs)
         return patch.object(self.api, "preflight", preflight)
 
+    @contextmanager
+    def engine_busy(self):
+        """The fake's post-POST engine drain finds the light busy (its controller
+        permit or api.lock taken), so a look the final step left stays queued
+        for a later tick."""
+        with patch.object(self.runtime, "drain_intents", lambda: None):
+            yield
+
+    def writes_at_reply(self):
+        """Patch the API's handler to record the strip's writes at the moment the
+        reply is computed, before the fake's post-POST engine drain."""
+        original, seen = self.api.handle, []
+
+        def handle(request):
+            reply = original(request)
+            seen.append(self.writes("strip", 0))
+            return reply
+        return patch.object(self.api, "handle", handle), seen
+
     def strip_near_its_timer_end(self):
         self.control(dict(action="reset"))
         self.api, self.counters = self.runtime.api, {}
@@ -275,17 +294,19 @@ class FakeA13(unittest.TestCase):
                     hooks.enter_context(self.at_admission(due))
                 if where == "admitted+set-c":
                     hooks.enter_context(self.refusing_second_preflight())
-                self.assertEqual(self.start("strip", SCENE), STALE)
+                recording, at_reply = self.writes_at_reply()
+                with recording:
+                    self.assertEqual(self.start("strip", SCENE), STALE)
                 p = self.api.playbacks["strip"]
                 self.assertFalse(p["running"])
                 self.assertEqual((p["last_end"]["reason"], p["last_end"]["look"]), ("timer", "default"))
-                # Its look keeps its own path: a local intent, never sent on the reply.
-                intent = self.api.intents["strip"]
-                self.assertEqual((intent["timer_look"], intent["generation"]), ("default", self.api.generations["strip"]))
-                self.assertEqual(self.writes("strip", 0), [])
-                self.runtime.timers()  # the next tick
+                # Its look keeps its own path: never sent on the reply; the
+                # engine drain after that POST sends it, once.
+                self.assertEqual(at_reply, [[]])
                 self.assertNotIn("strip", self.api.intents)
-                self.assertEqual(self.writes("strip", 0), ["colour"])  # once, at the next tick
+                self.assertEqual(self.writes("strip", 0), ["colour"])
+                self.runtime.timers()  # the next tick
+                self.assertEqual(self.writes("strip", 0), ["colour"])  # once
 
     def test_a_deadline_spent_before_the_final_step_settles_nothing(self):
         # The timer falls due and the deadline passes: at admission, or right
@@ -854,7 +875,7 @@ class FakeA13(unittest.TestCase):
                     contract_version=3, light=light, expect_playback=STOPPED), counter=counter,
                     client="0000000000000f10")), BAD)
 
-    def test_a_look_left_by_the_final_step_is_sent_once_at_the_next_tick_never_on_a_reply(self):
+    def test_a_look_left_by_the_final_step_is_sent_once_by_the_engine_never_on_a_reply(self):
         self.strip_near_its_timer_end()
         adapter = self.runtime.registry.get("strip").adapter
         prefs = self.api._playback("strip", self.runtime.clock())
@@ -867,26 +888,25 @@ class FakeA13(unittest.TestCase):
             sent.append(kwargs.get("colour"))
             return original(on, **kwargs)
 
+        recording, at_reply = self.writes_at_reply()
         with patch.object(adapter, "set_power", set_power):
-            with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+            with recording, self.at_admission(lambda: self.runtime.clock.advance(1.5)):
                 self.assertEqual(self.start("strip", SCENE), STALE)  # its final step ended the timer
-            self.assertEqual(self.api.intents["strip"], dict(generation=self.api.generations["strip"],
-                                                             timer_look="default", colour=chosen, _a13_settled=True))
-            self.assertEqual(sent, [])  # nothing is sent on that reply
+            self.assertEqual(at_reply, [[]])  # nothing was sent on that reply
+            self.assertEqual(sent, [chosen])  # the engine drain after it: coloured at expiry
             self.assertEqual(self.post("/api/chosen", light="strip", chosen=other)[0], 200)
             self.assertEqual(self.start("pendant")[0], 200)
-            self.assertEqual(sent, [])  # nor on any other reply
-            self.runtime.timers()  # the next tick
-            self.assertEqual(sent, [chosen])  # coloured at expiry, not recoloured
             self.runtime.timers()
-            self.assertEqual(sent, [chosen])  # once
+            self.runtime.timers()
+            self.assertEqual(sent, [chosen])  # once, never recoloured
         self.assertNotIn("strip", self.api.intents)
         self.assertEqual(self.writes("strip", 0), ["colour"])
 
     def test_a_fenced_look_left_by_the_final_step_is_never_sent(self):
         self.strip_near_its_timer_end()
-        with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+        with self.engine_busy(), self.at_admission(lambda: self.runtime.clock.advance(1.5)):
             self.assertEqual(self.start("strip", SCENE), STALE)
+        self.assertIn("timer_look", self.api.intents["strip"])
         with self.api.lock:  # any later generation fences the look, as in the engine
             self.api.generations["strip"] += 1
         self.runtime.timers()
@@ -895,7 +915,7 @@ class FakeA13(unittest.TestCase):
 
     def test_a_later_start_supersedes_a_look_left_by_the_final_step(self):
         self.strip_near_its_timer_end()
-        with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+        with self.engine_busy(), self.at_admission(lambda: self.runtime.clock.advance(1.5)):
             self.assertEqual(self.start("strip", SCENE), STALE)
         self.assertIn("timer_look", self.api.intents["strip"])
         self.assertEqual(self.start("strip", STOPPED)[0], 200)  # the reader re-read, then started
@@ -1086,22 +1106,21 @@ class FakeA13(unittest.TestCase):
                     return original(on, **kwargs)
 
                 with patch.object(adapter, "set_power", set_power):
-                    self.assertEqual(self.start("strip", SCENE), STALE)  # its final step ended the timer
-                    self.assertIn("timer_look", self.api.intents["strip"])
                     left = self.runtime.clock().mono
+                    self.assertEqual(self.start("strip", SCENE), STALE)  # its final step ended the timer
                     for seconds in steps:
                         self.control(dict(action="advance", seconds=seconds))
-                self.assertEqual(len(sent), 1)
-                self.assertLessEqual(sent[0], left + 1)  # at the first tick after the reply
+                self.assertEqual(sent, [left])  # once, by the engine drain right after the 409
                 self.assertNotIn("strip", self.api.intents)
 
     # gate g1028i round 7, finding 3
     def test_polling_scene_intents_leaves_a_look_left_by_the_final_step(self):
         self.strip_near_its_timer_end()
-        with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+        with self.engine_busy(), self.at_admission(lambda: self.runtime.clock.advance(1.5)):
             self.assertEqual(self.start("strip", SCENE), STALE)
         look = deepcopy(self.api.intents["strip"])
-        self.assertEqual(self.start("pendant")[0], 200)
+        with self.engine_busy():
+            self.assertEqual(self.start("pendant")[0], 200)
         intents = self.api.take_intents()
         self.assertEqual([i.get("light") for i in intents], ["pendant"])  # only the scene
         self.assertEqual(self.api.intents, {"strip": look})  # the look waits for its tick
@@ -1117,25 +1136,6 @@ class FakeA13(unittest.TestCase):
             self.runtime.timers()  # the strip's own tick
         self.assertEqual(sent, [look["colour"]])
         self.assertNotIn("strip", self.api.intents)
-
-    def scanning_intents(self, action, *, after):
-        """Run `action` once on the advancing thread while it scans api.intents
-        for pending looks: after the first value (`after="first"`) or once the
-        scan is complete (`after="scan"`)."""
-        advancing, fired = threading.current_thread(), []
-
-        class Scanned(dict):
-            def values(self):
-                for number, value in enumerate(super().values(), 1):
-                    yield value
-                    if after == "first" and number == 1 and not fired and threading.current_thread() is advancing:
-                        fired.append(True)
-                        action()
-                if after == "scan" and not fired and threading.current_thread() is advancing:
-                    fired.append(True)
-                    action()
-
-        return patch.object(self.api, "intents", Scanned(self.api.intents)), fired
 
     @contextmanager
     def watched_state_lock(self):
@@ -1186,47 +1186,32 @@ class FakeA13(unittest.TestCase):
             return original(on, **kwargs)
         return sent, patch.object(adapter, "set_power", set_power)
 
-    # gate g1028i round 8, finding 1; round 9, finding 3
-    def test_a_start_settling_the_timer_during_a_large_advance_still_gets_its_look_sent(self):
+    # gate g1028i round 8, finding 1 (adapted, round 17: advance() is origin/main's)
+    def test_a_conditional_start_during_a_large_advance_gets_its_look_sent_by_its_own_drain(self):
         self.ok("/api/start", light="strip")
         self.control(dict(action="advance", seconds=80))
         self.ok("/api/settings", light="strip", duration=1)  # its timer is due, not yet ended
         sent, recording = self.look_recorder(self.runtime.registry.get("strip").adapter)
         results, workers, checked = [], [], self.runtime.clock().mono
+        first = next(iter(self.runtime.registry)).adapter
+        snapshot, advancing, fired = first.snapshot, threading.current_thread(), []
         with self.watched_state_lock() as (seen, reached):
-            # The 600 s advance has just checked for pending looks; a
-            # conditional Start may now try to settle the due timer.
-            scanning, fired = self.scanning_intents(self.paused_with_a_worker(
-                lambda: self.start("strip", SCENE), results, workers, seen, reached), after="scan")
-            with scanning, recording:
+            action = self.paused_with_a_worker(lambda: self.start("strip", SCENE), results, workers, seen, reached)
+
+            def paused(*args, **kwargs):  # the 600 s advance reads its first snapshot
+                if not fired and threading.current_thread() is advancing:
+                    fired.append(True)
+                    action()
+                return snapshot(*args, **kwargs)
+
+            with patch.object(first, "snapshot", paused), recording:
                 self.control(dict(action="advance", seconds=600))
                 workers[0].join(5)
                 self.assertFalse(workers[0].is_alive())
-                self.assertNotIn("strip", self.api.intents)
-        self.assertEqual(fired, [True])
-        self.assertEqual(seen, {"lock": "held"})  # the scan excluded the Start
-        # The Start waits for the advance's clock step: it settles the timer at
-        # the first tick (409), meets the tick's own end (409), or has waited
-        # past its deadline while later ticks ran (503). Either way:
-        self.assertIn(results[0], (STALE, (503, {"error": "deadline-exceeded"})))
-        self.assertEqual(sent, [checked + 1])  # the look, once, at the first due tick
-
-    # gate g1028i round 8, finding 1; round 9, finding 3
-    def test_an_ordinary_start_during_the_look_scan_never_fails_the_advance(self):
-        self.ok("/api/start", light="strip")
-        self.assertIn("strip", self.api.intents)  # its scene intent: the scan has a value
-        results, workers = [], []
-        with self.watched_state_lock() as (seen, reached):
-            scanning, fired = self.scanning_intents(self.paused_with_a_worker(
-                lambda: self.start("pendant"), results, workers, seen, reached), after="first")
-            with scanning:
-                # One tick, so the waiting Start is still within its deadline.
-                self.control(dict(action="advance", seconds=1))  # 200, never 500
-                workers[0].join(5)
-                self.assertFalse(workers[0].is_alive())
-        self.assertEqual(fired, [True])
-        self.assertEqual(seen, {"lock": "held"})  # the scan excluded the Start
-        self.assertEqual(results[0][0], 200)
+        self.assertEqual((fired, seen), ([True], {"lock": "free"}))
+        self.assertEqual(results, [STALE])
+        self.assertEqual(sent, [checked])  # once, right after its 409, before the clock moved
+        self.assertNotIn("strip", self.api.intents)
 
     # gate g1028i round 9, finding 2
     def test_an_ordinary_start_during_the_adapter_snapshot_read_is_unaffected(self):
@@ -1482,7 +1467,7 @@ class FakeA13(unittest.TestCase):
 
     def strip_look_left_by_the_final_step(self):
         self.strip_near_its_timer_end()
-        with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+        with self.engine_busy(), self.at_admission(lambda: self.runtime.clock.advance(1.5)):
             self.assertEqual(self.start("strip", SCENE), STALE)
         self.assertIn("timer_look", self.api.intents["strip"])
 
@@ -1565,8 +1550,8 @@ class FakeA13(unittest.TestCase):
             self.ok("/api/settings", light=light, duration=1)
             self.ok("/api/start", light=light)
         self.runtime.advance(59)
-        with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
-            self.assertEqual(self.start("panels", SCENE), STALE)  # the panels' A13 look
+        with self.engine_busy(), self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+            self.assertEqual(self.start("panels", SCENE), STALE)  # the panels' A13 look, queued
         self.assertIn("timer_look", self.api.intents["panels"])
         self.assertTrue(self.api.playbacks["strip"]["running"])  # due, not yet ended
         panels, strip, replies = self.runtime.registry.get("panels").adapter, self.runtime.registry.get("strip"), []
@@ -1591,9 +1576,7 @@ class FakeA13(unittest.TestCase):
         self.assertEqual([code for code, _ in replies], [200, 200])
         self.assertIsNot(tables[1], tables[0])  # the commit replaced the playback table
         p = self.api.playbacks["strip"]
-        # The tick's ordinary pass (origin/main's) ended the strip's old run
-        # first; the run restarted during the panels' A13 look keeps its timer.
-        self.assertEqual(p["last_end"]["reason"], "timer")
+        # The run restarted during the panels' A13 look keeps its new timer.
         self.assertTrue(p["running"])
         self.assertGreater(p["ends_at"], self.runtime.clock().wall)
 
@@ -1632,6 +1615,85 @@ class FakeA13(unittest.TestCase):
         p = self.api.playbacks["strip"]
         self.assertEqual((p["running"], (p["last_end"] or {}).get("reason")), (False, "timer"))
         self.assertEqual(self.writes("strip", since), ["colour"])
+
+    # gate g1028i round 16, finding 1
+    def test_an_ordinary_timer_scan_never_overwrites_a_look_settled_by_a13(self):
+        # The panels' and the strip's timers expire in one tick. During the
+        # panels' look another client changes the strip's favourite (replacing
+        # the playback table), sets its end look to off and restarts it
+        # conditionally: 409, its final step settles the strip with the off
+        # look, which the engine drain after that POST sends. The resumed
+        # ordinary scan leaves the settled strip alone.
+        self.control(dict(action="reset"))
+        self.api, self.counters = self.runtime.api, {}
+        for light in ("panels", "strip"):
+            self.ok("/api/settings", light=light, duration=1)
+            self.ok("/api/start", light=light)
+        self.runtime.advance(59)
+        self.runtime.clock.advance(1.5)  # both due, neither ended yet
+        panels, replies, since = self.runtime.registry.get("panels").adapter, [], self.runtime.clock().mono
+        set_power, other = panels.set_power, "fedcba9876543210"
+        prefs = self.api._playback("strip", self.runtime.clock())
+        chosen = next(str(i) for i in range(1, 7) if str(i) != prefs["chosen"])
+        program = self.api.playbacks["strip"]["settings"]["program"]
+
+        def look(on, **kwargs):
+            if not replies:
+                worker = threading.Thread(target=lambda: replies.extend((
+                    self.post("/api/chosen", light="strip", chosen=chosen, client=other),
+                    self.post("/api/settings", light="strip", end="off", client=other),
+                    self.post("/api/start", light="strip", client=other,
+                              expect_playback=expect(True, "scene", program)))), daemon=True)
+                worker.start()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(self.api.playbacks["strip"]["last_end"]["look"], "off")  # a GET now
+            return set_power(on, **kwargs)
+
+        with patch.object(panels, "set_power", look):
+            self.runtime.timers()
+        self.assertEqual([code for code, _ in replies], [200, 200, 409])
+        p = self.api.playbacks["strip"]
+        self.assertEqual((p["running"], p["last_end"]["reason"], p["last_end"]["look"]), (False, "timer", "off"))
+        self.assertEqual(self.writes("strip", since), ["off"])  # one OFF write, no colour
+
+    # gate g1028i round 16, finding 2: no keyed request at all
+    def test_an_ordinary_start_paused_during_a_large_advance_keeps_origin_mains_clock(self):
+        # An ordinary strip Start pauses right after its final preflight, under
+        # the state lock. A concurrent 600 s advance moves the clock (to its
+        # first coalesced tick) before it waits for that lock, as on origin/main:
+        # the Start then misses its deadline, 503, and the strip stays stopped.
+        original, calls, paused, resume = self.api.preflight, [], threading.Event(), threading.Event()
+
+        def preflight(light, **kwargs):
+            result = original(light, **kwargs)
+            if light == "strip" and kwargs.get("scene"):
+                calls.append(True)
+                if len(calls) == 2:  # the final preflight, inside the Start's critical section
+                    paused.set()
+                    resume.wait(10)
+            return result
+
+        entered, results = self.runtime.clock().mono, {}
+        with patch.object(self.api, "preflight", preflight):
+            starter = threading.Thread(target=lambda: results.update(start=self.start("strip")), daemon=True)
+            starter.start()
+            self.assertTrue(paused.wait(5))
+            advancer = threading.Thread(target=lambda: results.update(advance=self.runtime.handle(
+                request("/__fake/control", dict(action="advance", seconds=600), counter=None))), daemon=True)
+            advancer.start()
+            limit = time.monotonic() + 5
+            while self.runtime.clock().mono < entered + 3 and time.monotonic() < limit:
+                time.sleep(.005)
+            moved = self.runtime.clock().mono - entered
+            resume.set()
+            starter.join(5)
+            advancer.join(10)
+        self.assertFalse(starter.is_alive() or advancer.is_alive())
+        self.assertGreaterEqual(moved, 3)  # the clock moved while the Start held the lock
+        self.assertEqual(results["start"], (503, {"error": "deadline-exceeded"}))
+        self.assertEqual(results["advance"], (200, {"ok": True}))
+        self.assertFalse(self.api.playbacks["strip"]["running"])
 
     def final_mismatch(self):
         with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
