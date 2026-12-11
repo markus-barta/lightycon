@@ -95,7 +95,7 @@ class LightRegistry:
             raise AdapterError("bad-request")
 
     def get(self, light="pendant") -> Light:
-        if not isinstance(light, str) or light not in self._lights:  # never hash a malformed JSON value
+        if light not in self._lights:
             raise AdapterError("bad-request")
         return self._lights[light]
 

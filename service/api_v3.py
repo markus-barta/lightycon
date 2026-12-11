@@ -28,7 +28,7 @@ from time import monotonic
 from typing import Callable, Protocol
 
 from .adapters.base import (AdapterError, DispatchContext, DispatchResult, EffectRef, Effects, Layout, Moment, PlaySettings,
-                            MAX_RESPONSE_BYTES, connection_truth, deferred_close, public_times, valid_text)
+                            MAX_RESPONSE_BYTES, connection_truth, public_times, valid_text)
 from .lights import LightRegistry
 from .house import DispatchDecision, House, Intent, LibraryView
 from .layout_overlay import ControllerLayouts, stage_layout_write
@@ -51,10 +51,6 @@ DETAIL = re.compile(r"/api/(?:lights/([a-z0-9-]{1,24})/(layout|effects|frame)|sc
 CONTROL_ERRORS = {"listed-only", "unsupported", "ha-unbound", "layout-size-limit", "syncing",
     "sync-unknown", "cache-stale", "not-paired", "needs-secret", "device-unreachable",
     "ambiguous-command", "mqtt-disconnected", "deadline-exceeded"}
-# A13: part of a conditional Start's deadline reserved for its final step.
-# Preparation and admission end this much earlier, so a mismatch observable
-# within the original deadline still answers 409, and commit rechecks it.
-A13_RESERVE_SECONDS = .25
 
 
 def integer(value, low, high):
@@ -560,7 +556,7 @@ class APIv3:
         # A13: a host that owns timer or foreign end sources installs an
         # I/O-free callable(at) here; see _settle_ends.
         self.settle_ends = None
-        self._a13 = local()  # per request thread: deferred closes, provisional waiter
+        self._a13 = local()  # per request thread: the provisional controller waiter
         self.library.bind(lock=self.lock, capture=self._runtime_capture, saved=self._runtime_saved)
         view = library.view()
         self._validate_catalogue(view)
@@ -1219,27 +1215,20 @@ class APIv3:
         if self.settle_ends is not None:
             self.settle_ends(at)
 
-    def _accept_playback(self, light, expect, *, drop_look=True):
-        """A13 final, I/O-free acceptance step; the caller holds self.lock.
+    def _settle_and_compare(self, light, expect):
+        """A13 final, I/O-free step; the caller holds self.lock.
 
-        It runs in the critical section that commits the Start, or immediately
-        before a prepared refusal is returned, so a mismatch wins. Ends applied
-        here keep their normal effects whatever the outcome. Transport closes
-        they request are deferred until the request releases the lock. Only a
-        matching Start then supersedes older waiters and drops a pending look,
-        as an unconditional Start does at those points. Returns the acceptance
-        moment, or None without an expectation.
+        Settles every timer end due now and every foreign end already
+        received, then compares. Ends applied here keep their normal effects
+        whatever the outcome. It never promotes a waiter or drops a look:
+        callers do that only where an unconditional Start would. Returns the
+        acceptance moment, or None without an expectation.
         """
         if expect is None:
             return None
         at = self.clock()
-        with deferred_close(getattr(self._a13, "closes", None)):
-            self._settle_ends(at)
+        self._settle_ends(at)
         self._compare_playback(light, expect)
-        self._promote_waiter()
-        drop = getattr(self.registry.get(light).adapter, "drop_start_look", None)
-        if drop_look and callable(drop):
-            drop()
         return at
 
     def _promote_waiter(self):
@@ -1254,82 +1243,45 @@ class APIv3:
             self.waiter_changed.notify_all()
 
     def _conditional_start(self, light, expect, at, deadline):
-        """A13 Start after admission, under self.lock and the controller permit."""
-        p = self.playbacks[light]
+        """A13 Start after admission, under self.lock and the controller permit.
+
+        After a matching final comparison it runs exactly the unconditional
+        Start's remaining steps: the same deadline check, begin(), detach and
+        response. Nothing between the comparison and begin() releases the lock,
+        so no compared-state mutation can interleave before this Start becomes
+        the light's current operation (its generation, intent or dispatching
+        marker), the same point an unconditional Start reaches.
+        """
+        program = self.playbacks[light]["settings"]["program"]
         try:
-            self.scene(p["settings"]["program"], visible=True)
+            self.scene(program, visible=True)
         except AdapterError:
-            # A mismatch wins over the hidden-selection 400; an equal hidden
-            # selection keeps it. No look is dropped on this path.
-            self._accept_playback(light, expect, drop_look=False)
+            self._settle_and_compare(light, expect)  # a mismatch wins over the hidden 400
             raise
         held = None
         try:
-            self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True, keep_look=True)
-            self._check_deadline(deadline - A13_RESERVE_SECONDS)
+            # Read-only: a stale Start must not cancel a newer pending look.
+            self.preflight(light, scene=program, at=at, owner_intent=True, keep_look=True)
         except AdapterError as refusal:
             if refusal.word not in CONTROL_ERRORS:
                 raise
             held = refusal
-        accepted = self._accept_playback(light, expect)  # final step: a mismatch wins over set C
-        if held is not None:
-            raise held
-        self._check_deadline(deadline)  # never commit past the original deadline
-        recipe = self.recipe(light, self.playbacks[light]["settings"]["program"])
-        if recipe.get("effect") is None:
-            self.begin(light, accepted, mapped=True, deadline=deadline)
-        else:
-            self._begin_committed_effect(light, accepted, recipe["effect"], deadline)
-        if self.house:
-            self.house.detach(light)
-        return 200, self.status(at=accepted)
-
-    def _begin_committed_effect(self, light, at, effect, deadline):
-        """A13 mapped-effect Start: commit first, then dispatch under its fences.
-
-        Generation, lease, playback and run epoch commit with the acceptance,
-        under the same lock. The effect is then sent against that committed
-        generation, outside the lock and untracked by `dispatching`, so any
-        later settings, library, Stop or end commit supersedes it normally.
-        """
-        adapter = self.registry.get(light).adapter
-        p = deepcopy(self.playbacks[light])
-        p["now"]["phase"] = self.phase(light, at)
-        p.update(running=True, started_at=at.wall, playing="scene",
-                 ends_at=at.wall + p["settings"]["duration"] * 60 if p["settings"]["duration"] else None)
-        p["now"].update(sent=None, interval=None)
-        self.house.detach(light)
-        self.playbacks[light] = p
-        self.phase_at[light] = at.mono
-        self.generations[light] += 1
-        self.run_epochs[light] += 1
-        self.intents.pop(light, None)
-        generation, program, settings = self.generations[light], p["settings"]["program"], self.play_settings(light)
-        context = self.context(light, deadline)
-        self.lock.release()
+        accepted = self._settle_and_compare(light, expect)  # a mismatch wins over set C
+        drop = getattr(self.registry.get(light).adapter, "drop_start_look", None)
+        if callable(drop):
+            drop()  # the look cancellation the unconditional preflight performs
         try:
-            result = adapter.play_effect(effect, settings, context=context)
-        finally:
-            self.lock.acquire()
-        if self.generations[light] != generation:
-            return  # superseded after acceptance; the accepted Start stands
-        try:
-            if not isinstance(result, DispatchResult):
-                raise AdapterError("internal")
-            if result.error:
-                raise AdapterError(result.error)
-            if not context.is_current() or result.frame is None:
-                raise AdapterError("deadline-exceeded" if result.frame is not None else "internal")
-            frame = result.frame
-            frame["sent"]["program"] = program
-            from .adapters.base import revision
-            frame["sent"].pop("frame")
-            frame["sent"]["frame"] = revision(frame)
-            self.local_result(adapter.publish_frame(frame, context=self.context(light, deadline)))
-            self.playbacks[light]["now"]["sent"] = frame["sent"]
+            if held is not None:
+                raise held
+            self._check_deadline(deadline)
+            self._promote_waiter()
+            recipe = self.recipe(light, self.playbacks[light]["settings"]["program"])
+            self.begin(light, accepted, effect=recipe.get("effect"), mapped=True, deadline=deadline)
+            if self.house:
+                self.house.detach(light)
+            return 200, self.status(at=accepted)
         except AdapterError as error:
-            if self.generations[light] == generation:
-                self.fail_playback(light, error.word)
+            error.a13_decided = True  # compared already; never settle again
             raise
 
     def _check_deadline(self, deadline, *, library=False):
@@ -1464,20 +1416,6 @@ class APIv3:
         it. A later GET can observe that subsequent dispatch.
         """
         path, method = request.get("path", ""), request.get("method", "")
-        previous, closes = getattr(self._a13, "closes", None), []
-        self._a13.closes = closes
-        try:
-            return self._handle_reply(request, path, method)
-        finally:
-            self._a13.closes = previous
-            # A13: transport closes detached by a final step, now outside the lock.
-            for close in closes:
-                try:
-                    close()
-                except Exception:
-                    pass
-
-    def _handle_reply(self, request, path, method):
         try:
             code, value = self._handle(request)
             received = request.get("received_at")
@@ -1625,6 +1563,12 @@ class APIv3:
                 # Only a valid, eligible intent can supersede an unsent waiter.
                 # Repeat these pure checks after admission before dispatch.
                 light = value.get("light", "pendant")
+                if conditional:
+                    # A13 envelope before listed-only; listed-only still precedes
+                    # the tuple comparison for a valid shape.
+                    if not isinstance(light, str):
+                        raise AdapterError("bad-request")
+                    self._expect_playback(value)
                 self.registry.require_control(light)
                 expect = None
                 if path == "/api/effects/play":
@@ -1640,12 +1584,14 @@ class APIv3:
                 self.scene(scene, visible=True)
                 try:
                     if conditional:
-                        self._check_deadline(deadline - A13_RESERVE_SECONDS)
+                        self._check_deadline(deadline)  # deferred past the first compare
+                    # The first compare just matched under this lock, so the
+                    # ordinary preflight (and its look cancellation) applies.
                     self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
-                                   owner_intent=path == "/api/start", keep_look=expect is not None)
+                                   owner_intent=path == "/api/start")
                 except AdapterError as refusal:
                     if refusal.word in CONTROL_ERRORS:
-                        self._accept_playback(light, expect)  # a mismatch wins over set C
+                        self._settle_and_compare(light, expect)  # a mismatch wins over set C
                     raise
             if path == "/api/stop":
                 legacy_stop = "contract_version" not in value
@@ -1669,24 +1615,21 @@ class APIv3:
                     deadline=deadline, clock=self.clock, transaction=transaction)
                 return transaction.response
         # Never wait for controller/transport admission with the state lock held.
-        admitted = False
         try:
-            with self._actions(path, value, deadline - A13_RESERVE_SECONDS if conditional else deadline,
-                               provisional=conditional):
-                admitted = True
+            with self._actions(path, value, deadline, provisional=conditional):
                 # Build the response under the action's state lock, before a host
                 # can drain queued work. Do not rebuild status after releasing it.
                 return self._execute_post(path, value, at, deadline)
         except AdapterError as refusal:
-            # A13: an admission refusal (controller wait, coalescing, deadline)
-            # is a set-C refusal prepared before the final step; a mismatch
-            # still wins. The lock wait uses the reserved rest of the original
-            # deadline; no permit or other lock is held here.
-            if (admitted or not conditional or refusal.word not in CONTROL_ERRORS
+            # A13: any precommit refusal not already decided by the final step
+            # (controller wait, coalescing, a deadline before _press) still
+            # settles and compares first. The lock wait never extends past the
+            # original deadline; no permit or other lock is held here.
+            if (not conditional or refusal.word not in CONTROL_ERRORS or getattr(refusal, "a13_decided", False)
                     or not self.lock.acquire(timeout=max(0, deadline - self.clock().mono))):
                 raise
             try:
-                self._accept_playback(value.get("light", "pendant"), self._expect_playback(value))
+                self._settle_and_compare(value.get("light", "pendant"), self._expect_playback(value))
             finally:
                 self.lock.release()
             raise

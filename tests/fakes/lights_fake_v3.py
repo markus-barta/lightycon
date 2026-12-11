@@ -437,13 +437,16 @@ class Runtime:
     def settle_ends(self, at):
         """Under api.lock, I/O-free: end every timer due at `at` (A13 hook too).
 
-        The look is queued for timers(); a later Start or Stop supersedes it.
+        As production, the look's colour is captured at expiry. The look is
+        queued for timer_look_dispatch(); a later Start or Stop supersedes it.
         """
         for lid, p in self.api.playbacks.items():
             if p["running"] and p["ends_at"] is not None and at.wall >= p["ends_at"]:
                 look = p["settings"]["end"]
+                prefs = self.api._playback(lid, at)
+                colour = deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]) if look == "default" else None
                 self.api.clear(lid, at, "timer", look)
-                self.timer_looks.append((lid, look, self.api.generations[lid]))
+                self.timer_looks.append((lid, look, self.api.generations[lid], colour))
 
     def timers(self):
         self.drain_intents()
@@ -452,24 +455,35 @@ class Runtime:
         self.timer_look_dispatch()
 
     def timer_look_dispatch(self):
-        """Send queued timer looks as runtime paint() does: under the owner's
-        controller permit, generation rechecked under api.lock, permit held
+        """Send queued timer looks as runtime paint() does: try the owner's
+        controller permit without blocking (a busy owner keeps its look for a
+        later tick), recheck the generation under api.lock and hold the permit
         through dispatch. Never nest api.lock: dispatch() must release it."""
         with self.api.lock:
             looks, self.timer_looks = self.timer_looks, []
-        for lid, look, generation in looks:
+        kept = []
+        for entry in looks:
+            lid, look, generation, colour = entry
             permit = self.api.controller_permits[self.registry.get(lid).config.adapter.credential_owner]
-            with permit, self.api.lock:
-                if self.api.generations[lid] != generation:
-                    continue  # superseded by a later Start or Stop
-                try:
-                    self.api.preflight(lid, stop=True)
-                    prefs = self.api._playback(lid, self.clock())
-                    self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
-                        look == "default", colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
-                        if look == "default" else None, stop=True, **self.api.look_brightness(lid), context=context))
-                except AdapterError:
-                    pass  # no retry/replay; the timer remains locally ended
+            if not permit.acquire(blocking=False):
+                kept.append(entry)
+                continue
+            try:
+                with self.api.lock:
+                    if self.api.generations[lid] != generation:
+                        continue  # superseded by a later Start or Stop
+                    try:
+                        self.api.preflight(lid, stop=True)
+                        self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
+                            look == "default", colour=colour, stop=True, **self.api.look_brightness(lid),
+                            context=context))
+                    except AdapterError:
+                        pass  # no retry/replay; the timer remains locally ended
+            finally:
+                permit.release()
+        if kept:
+            with self.api.lock:
+                self.timer_looks[:0] = kept
 
     def drain_intents(self):
         """Synthetic engine: guarded looks/effect joins after POST and each tick.

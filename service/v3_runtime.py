@@ -1826,8 +1826,10 @@ class Runtime:
         self.engine, self.next_frame, self.adapter_generations = {}, {}, {}
         self.owned_generations = {}
         self.pendant_foreign = None
-        # A13: profiled-pendant detections, recorded before api.lock is awaited.
+        # A13: profiled-pendant detections, recorded before api.lock is awaited,
+        # and the source generation a final step merged one at, per callback thread.
         self.profiled_foreign, self.profiled_lock = deque(), threading.Lock()
+        self.profiled_source = threading.local()
         self.shutdown_errors = 0
         self.hue_jobs, self.hue_lights = {}, set()
         self.scheduler, self.library = None, None
@@ -1913,6 +1915,14 @@ class Runtime:
 
     def foreign(self, light, *, adapter_generation=None):
         if self.api is not None and not self.closing:
+            source = getattr(self.profiled_source, "generation", None)
+            if source is not None and light == "pendant" and adapter_generation is None:
+                # A13: this detection's summary was already merged by a final
+                # step. Its generic notification shares that source generation,
+                # so it cannot end a Start accepted after the merge.
+                self.profiled_source.generation = None
+                self.events.put((light, source))
+                return
             owned = self.owned_generations.get(light)
             if adapter_generation is not None and (not owned or owned[1] != adapter_generation):
                 return
@@ -1935,9 +1945,14 @@ class Runtime:
             return
         # A13: record before waiting, so a conditional Start's final step that
         # holds the lock applies it first, exactly as this thread then would.
+        # Each record is applied exactly once; [summary, generation after it].
+        record = [summary, None]
+        self.profiled_source.generation = None
         with self.profiled_lock:
-            self.profiled_foreign.append(summary)
+            self.profiled_foreign.append(record)
         with self.api.lock:
+            if record[1] is not None:
+                self.profiled_source.generation = record[1]  # merged by a final step
             self._drain_profiled_foreign()
 
     def _drain_profiled_foreign(self, *, limit=None):
@@ -1946,8 +1961,9 @@ class Runtime:
             with self.profiled_lock:
                 if not self.profiled_foreign:
                     return
-                summary = self.profiled_foreign.popleft()
-            self._apply_profiled_foreign(summary)
+                record = self.profiled_foreign.popleft()
+            self._apply_profiled_foreign(record[0])
+            record[1] = self.api.generations["pendant"]
             if limit is not None:
                 limit -= 1
 

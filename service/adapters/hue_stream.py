@@ -9,7 +9,7 @@ import os
 import threading
 import time
 
-from .base import AdapterError, MAX_RAW_BYTES, canonical_bytes, defer_close
+from .base import AdapterError, MAX_RAW_BYTES, canonical_bytes
 from .hue_dtls import OpenSSL, encode_frame, rgb16
 
 _ROOT = "/clip/v2/resource/entertainment_configuration"
@@ -478,16 +478,4 @@ class HueEntertainment:
             if claimed or session is not None:
                 self._releasing.setdefault(area, [self._bridge.clock().mono, False])
             if session is not None:
-                if defer_close(lambda: self._close_detached(area, session)):
-                    # A13 final step: detached now, closed after the controller
-                    # lock is released; no replacement session before then.
-                    self._provisioning.add(area)
-                else:
-                    session.close()  # one nonblocking close_notify, then free
-
-    def _close_detached(self, area, session):
-        try:
-            session.close()
-        finally:
-            with self._lock:
-                self._provisioning.discard(area)
+                session.close()  # one nonblocking close_notify, then free
