@@ -441,10 +441,7 @@ class Runtime:
     def timers(self):
         self.drain_intents()
         with self.api.lock:
-            # Stable IDs, each playback read from the current table: a dispatch
-            # below releases api.lock, and a library commit may replace the table.
-            for lid in list(self.api.playbacks):
-                p = self.api.playbacks[lid]
+            for lid, p in self.api.playbacks.items():
                 if p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]:
                     look = p["settings"]["end"]
                     self.api.clear(lid, self.clock(), "timer", look)
@@ -456,27 +453,30 @@ class Runtime:
                             if look == "default" else None, stop=True, **self.api.look_brightness(lid), context=context))
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
-                elif "timer_look" in self.api.intents.get(lid, ()):
-                    # A13: a conditional Start's final step ended this timer and
-                    # left its look, coloured at expiry, for this tick. Hold the
-                    # light's controller permit through the dispatch, so no newer
-                    # play can start in between; if busy, keep it for a later tick.
-                    permit = self.api.controller_permits[self.registry.get(lid).config.adapter.credential_owner]
-                    if not permit.acquire(blocking=False):
-                        continue
-                    try:
-                        intent = self.api.intents.pop(lid)
-                        if intent["generation"] == self.api.generations[lid]:
-                            try:
-                                self.api.preflight(lid, stop=True)
-                                self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
-                                    intent["timer_look"] == "default", colour=intent["colour"]
-                                    if intent["timer_look"] == "default" else None, stop=True,
-                                    **self.api.look_brightness(lid), context=context))
-                            except AdapterError:
-                                pass  # no retry/replay
-                    finally:
-                        permit.release()
+            # A13: a conditional Start's final step ended a timer and left its
+            # look, coloured at expiry, for this tick. Stable light IDs (a look
+            # dispatch releases api.lock and a library commit may replace the
+            # table). Hold the light's controller permit through the dispatch,
+            # so no newer play can start in between; if busy, keep the look.
+            for lid in list(self.api.playbacks):
+                if "timer_look" not in self.api.intents.get(lid, ()):
+                    continue
+                permit = self.api.controller_permits[self.registry.get(lid).config.adapter.credential_owner]
+                if not permit.acquire(blocking=False):
+                    continue
+                try:
+                    intent = self.api.intents.pop(lid)
+                    if intent["generation"] == self.api.generations[lid]:
+                        try:
+                            self.api.preflight(lid, stop=True)
+                            self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
+                                intent["timer_look"] == "default", colour=intent["colour"]
+                                if intent["timer_look"] == "default" else None, stop=True,
+                                **self.api.look_brightness(lid), context=context))
+                        except AdapterError:
+                            pass  # no retry/replay
+                finally:
+                    permit.release()
 
     def drain_intents(self):
         """Synthetic engine: guarded looks/effect joins after POST and each tick.

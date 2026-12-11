@@ -1355,16 +1355,18 @@ class FakeA13(unittest.TestCase):
         hue, model, bridge, stream, codec = hue_stream.make_stream_seam(self)
         context = lambda: DispatchContext(model.clock().mono + 3, lambda: True)
 
-        def queue_look():
+        def queue_look(released=True):  # without `released`, the release stays pending
             self.assertIsNone(hue.apply_colours(hue_stream.frame_for(hue), start=True, context=context()).error)
             self.assertIsNone(hue.set_power(False, stop=True, context=context()).error)
-            model.idle()
-            stream.observe({hue_stream.AREA: dict(status="inactive", active_streamer=None)})
-            self.assertFalse(stream.releasing(hue.binding))
+            if released:
+                model.idle()
+                stream.observe({hue_stream.AREA: dict(status="inactive", active_streamer=None)})
+            self.assertEqual(stream.releasing(hue.binding), not released)
             self.assertIn(hue_stream.AREA, stream._looks)
 
         def flush():
             before = len(model.commands)
+            model.idle()  # the area is (or becomes) inactive; the release completes
             hue_stream.call(hue, "refresh", "health")
             return len(model.commands) - before
 
@@ -1424,6 +1426,29 @@ class FakeA13(unittest.TestCase):
                     self.assertEqual(outcomes[1], outcomes[0])
                 else:  # refused at its final step, after the preflight that cancelled the look
                     self.assertEqual(outcomes[1], (conditional_reply, True, False, 0))
+
+    # gate g1028i round 15, finding 1 (contract A13 as clarified in 23d91b2)
+    def test_a_final_mismatch_never_reaches_the_preflight_that_would_cancel_a_newer_look(self):
+        # A restart matching a running scene; during its controller wait another
+        # client stops the light, queuing an off look with its release pending.
+        # The ordinary restart reaches its post-admission preflight, cancels the
+        # look and refuses sync-unknown; the conditional one is refused at its
+        # final comparison and never reaches that preflight, so the look stays.
+        outcomes = []
+        for conditional in (False, True):
+            selection, queue_look, look_pending, flush = self.strip_on_hue(look=False)
+            self.ok("/api/start", light="strip")
+            other = "fedcba9876543210"
+
+            def stop():
+                self.ok("/api/stop", light="strip", look="off", client=other)
+                queue_look(released=False)
+
+            with self.between(stop):
+                reply = self.start("strip", expect(True, "scene", selection) if conditional else None)
+            outcomes.append((reply, self.api.playbacks["strip"]["running"], look_pending(), flush()))
+        self.assertEqual(outcomes[0], ((503, {"error": "sync-unknown"}), False, False, 0))
+        self.assertEqual(outcomes[1], (STALE, False, True, self.writes_per_look))
 
     # gate g1028i round 14 (contract A13 as amended in f29100c)
     def test_a_first_comparison_mismatch_leaves_the_look_untouched(self):
@@ -1566,9 +1591,47 @@ class FakeA13(unittest.TestCase):
         self.assertEqual([code for code, _ in replies], [200, 200])
         self.assertIsNot(tables[1], tables[0])  # the commit replaced the playback table
         p = self.api.playbacks["strip"]
-        self.assertTrue(p["running"])  # its new run keeps its new timer
+        # The tick's ordinary pass (origin/main's) ended the strip's old run
+        # first; the run restarted during the panels' A13 look keeps its timer.
+        self.assertEqual(p["last_end"]["reason"], "timer")
+        self.assertTrue(p["running"])
         self.assertGreater(p["ends_at"], self.runtime.clock().wall)
-        self.assertNotEqual((p["last_end"] or {}).get("reason"), "timer")
+
+    # gate g1028i round 15, finding 4: pre-existing fake behaviour, unchanged
+    def test_an_ordinary_timer_tick_keeps_origin_mains_behaviour_over_a_replaced_table(self):
+        # No A13 request at all. The panels' and the strip's timers expire in one
+        # tick; during the panels' look another client changes the strip's chosen
+        # favourite (a library commit replaces the playback table) and restarts
+        # the strip. As on origin/main, the tick continues over the table it
+        # started with and ends the restarted strip, with one colour write.
+        self.control(dict(action="reset"))
+        self.api, self.counters = self.runtime.api, {}
+        for light in ("panels", "strip"):
+            self.ok("/api/settings", light=light, duration=1)
+            self.ok("/api/start", light=light)
+        self.runtime.advance(59)
+        self.runtime.clock.advance(1.5)  # both due, neither ended yet
+        panels, replies, since = self.runtime.registry.get("panels").adapter, [], self.runtime.clock().mono
+        set_power = panels.set_power
+        prefs = self.api._playback("strip", self.runtime.clock())
+        other = next(str(i) for i in range(1, 7) if str(i) != prefs["chosen"])
+
+        def look(on, **kwargs):
+            if not replies:
+                worker = threading.Thread(target=lambda: replies.extend((
+                    self.post("/api/chosen", light="strip", chosen=other, client="fedcba9876543210"),
+                    self.post("/api/start", light="strip", client="fedcba9876543210"))), daemon=True)
+                worker.start()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+            return set_power(on, **kwargs)
+
+        with patch.object(panels, "set_power", look):
+            self.runtime.timers()
+        self.assertEqual([code for code, _ in replies], [200, 200])
+        p = self.api.playbacks["strip"]
+        self.assertEqual((p["running"], p["last_end"]["reason"]), (False, "timer"))
+        self.assertEqual(self.writes("strip", since), ["colour"])
 
     def final_mismatch(self):
         with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
