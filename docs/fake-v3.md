@@ -123,7 +123,9 @@ Additional reader fixtures:
   spatial Start with 400 layout-size-limit, house with refused/size-limit.
 - `cache-stale` retains typed stale caches and refuses dependent Start with
   503 cache-stale (house refused/cache-stale). `deadline-exceeded` simulates an
-  expired control request before acceptance, giving 503 deadline-exceeded.
+  expired control request before acceptance, giving 503 deadline-exceeded; an
+  A13 conditional Start whose first comparison mismatches still gives 409 stale
+  (see the fault table below).
 - After saving `mode:direct,fallback:true`, `active-fallback` selects the
   synthetic eligible HA route before dispatch: active=home-assistant,
   reason=direct-unavailable. It never retries an ambiguous command. Status

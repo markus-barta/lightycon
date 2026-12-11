@@ -902,10 +902,10 @@ class APIv3:
         entry = self.registry.require_control(light)
         adapter = entry.adapter
         if not stop and callable(getattr(adapter, "check_start", None)):
-            if keep_look and callable(getattr(adapter, "drop_start_look", None)):
-                adapter.check_start(drop_look=False)  # A13: drop only once accepted
-            else:
+            if not keep_look:
                 adapter.check_start()
+            elif "drop_look" in inspect.signature(adapter.check_start).parameters:
+                adapter.check_start(drop_look=False)  # A13: read-only before the final comparison
         truth = self._truth(light, at=at)
         if owner_intent and callable(getattr(adapter, "owner_intent_truth", None)):
             truth = adapter.owner_intent_truth(at=at)
@@ -1520,8 +1520,9 @@ class APIv3:
                         self._check_deadline(deadline)  # the entry check, deferred to here
                 scene = self.playbacks[light]["settings"]["program"]
                 self.scene(scene, visible=True)
-                # A conditional preflight is read-only: only an accepted Start
-                # cancels a pending end look. Its refusal is final here.
+                # A conditional preflight is read-only: a pending end look is
+                # cancelled only after the final comparison has matched, by the
+                # unconditional preflight there. Its refusal is final here.
                 self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
                                owner_intent=path == "/api/start", keep_look=conditional)
             if path == "/api/stop":
@@ -1713,13 +1714,11 @@ class APIv3:
                 raise AdapterError("deadline-exceeded")  # nothing is settled past the deadline
             self._settle_timer(light, now)
             self._compare_playback(light, expect)  # a mismatch wins over every refusal below
+            # After a match, everything below, including the look cancellation in
+            # the preflight and a later deadline refusal, is the unconditional Start.
         self.scene(p["settings"]["program"], visible=True)
-        self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True, keep_look=expect is not None)
+        self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
         self._check_deadline(deadline)
-        if expect is not None and callable(getattr(entry.adapter, "drop_start_look", None)):
-            # Accepted: the cancellation an unconditional preflight makes, bounded
-            # by this deadline and rechecked under the adapter's lock.
-            entry.adapter.drop_start_look(deadline=deadline, clock=self.clock)
         recipe = self.recipe(light, p["settings"]["program"])
         self.begin(light, at, effect=recipe.get("effect"), mapped=True, deadline=deadline)
         if self.house:

@@ -752,8 +752,7 @@ class FakeA13(unittest.TestCase):
     def test_a_refused_conditional_start_never_drops_a_look(self):
         adapter, calls = self.runtime.registry.get("strip").adapter, []
         with patch.object(adapter, "check_start", lambda *, drop_look=True: calls.append(
-                "check+drop" if drop_look else "check"), create=True), \
-                patch.object(adapter, "drop_start_look", lambda **kwargs: calls.append("drop"), create=True):
+                "check+drop" if drop_look else "check"), create=True):
             self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
             for playback in (None, STOPPED):
                 with self.subTest(conditional=playback is not None):
@@ -775,7 +774,9 @@ class FakeA13(unittest.TestCase):
             with patch.object(self.api, "_controller_permit", side_effect=changed):
                 self.assertEqual(self.start("strip", STOPPED), refused)
             self.assertEqual(calls, ["check"])
-            calls.clear()  # a refusal held for the final step, after a match: no drop
+            # After a match, a set-C refusal behaves as for an unconditional
+            # Start: its preflight cancelled the look first (contract A13).
+            calls.clear()
             original = self.api.preflight
 
             def preflight(light, **kwargs):
@@ -786,7 +787,7 @@ class FakeA13(unittest.TestCase):
 
             with patch.object(self.api, "preflight", preflight):
                 self.assertEqual(self.start("strip", expect(False, None, "sea")), (503, {"error": "device-unreachable"}))
-            self.assertEqual(calls, ["check", "check"])
+            self.assertEqual(calls, ["check", "check+drop"])
             self.assertFalse(self.api.playbacks["strip"]["running"])
 
     def test_equal_conditional_start_succeeds_wherever_the_unconditional_one_does(self):
@@ -929,7 +930,7 @@ class FakeA13(unittest.TestCase):
             results[name] = self.api.handle(request("/api/start", dict(contract_version=3, light=light, **value),
                                                      counter=1, client=name))
 
-        permit.acquire()  # the controller is busy
+        self.assertTrue(permit.acquire(timeout=5))  # the controller is busy
         try:
             for name, value in requests:
                 count = self.api.waiter_sequence + 1
@@ -1029,7 +1030,7 @@ class FakeA13(unittest.TestCase):
                 time.sleep(.005)
             self.assertGreaterEqual(self.api.waiter_sequence, count)
 
-        permit.acquire()  # the controller is busy
+        self.assertTrue(permit.acquire(timeout=5))  # the controller is busy
         base = self.api.waiter_sequence
         try:
             older = threading.Thread(target=client, args=("00000000000000a1", {}), daemon=True)
@@ -1053,8 +1054,7 @@ class FakeA13(unittest.TestCase):
         def check_start(*, drop_look=True):
             calls.append("check+drop" if drop_look else "check")
 
-        with patch.object(adapter, "check_start", check_start, create=True), \
-                patch.object(adapter, "drop_start_look", lambda **kwargs: calls.append("drop"), create=True):
+        with patch.object(adapter, "check_start", check_start, create=True):
             self.assertEqual(self.start("strip", SCENE), STALE)
             self.assertEqual(calls, [])  # the first compare precedes preflight
             with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
@@ -1064,36 +1064,10 @@ class FakeA13(unittest.TestCase):
             self.assertEqual(calls, ["check"])
             calls.clear()
             self.assertEqual(self.start("strip", expect(False, None, "sea"))[0], 200)
-            self.assertEqual(calls, ["check", "check", "drop"])  # dropped once, when accepted
+            self.assertEqual(calls, ["check", "check+drop"])  # after the match, as unconditional
             calls.clear()  # unchanged without the key: both preflights check and drop
             self.assertEqual(self.start("strip")[0], 200)
             self.assertEqual(calls, ["check+drop", "check+drop"])
-
-    # gate g1028i round 7, finding 1
-    def test_the_accepted_look_drop_never_commits_after_the_deadline(self):
-        # The strip's look cancellation is the Hue seam's: an accepted Start
-        # waits for the stream lock only within its deadline and rechecks it
-        # under the lock, as the unconditional preflight's check does.
-        hue, stream, codec, context = HueA13.seam(self)
-        adapter, entered = self.runtime.registry.get("strip").adapter, threading.Event()
-
-        def drop_start_look(**kwargs):
-            entered.set()
-            return hue.drop_start_look(**kwargs)
-
-        with patch.object(adapter, "check_start", lambda *, drop_look=True: None, create=True), \
-                patch.object(adapter, "drop_start_look", drop_start_look, create=True):
-            self.assertIsNone(hue.set_power(False, stop=True, context=context()).error)
-            # Another holder of the stream lock spends this Start's remaining time.
-            release = HueA13.holding_the_stream_lock(self, stream, then=lambda: self.runtime.clock.advance(3.1))
-            threading.Thread(target=lambda: entered.wait(5) and (time.sleep(0.05), release.set()),
-                             daemon=True).start()
-            self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
-            self.assertTrue(entered.is_set())
-            self.assertFalse(self.api.playbacks["strip"]["running"])  # nothing committed
-            self.assertIn(hue_stream.AREA, stream._looks)  # the look is untouched
-            self.assertEqual(self.start("strip", STOPPED)[0], 200)  # within its deadline: accepted
-            self.assertNotIn(hue_stream.AREA, stream._looks)
 
     # gate g1028i round 7, finding 2
     def test_a_large_fake_clock_advance_still_sends_a_look_left_by_the_final_step(self):
@@ -1285,124 +1259,100 @@ class FakeA13(unittest.TestCase):
         self.assertEqual((p["running"], p["last_end"]["reason"]), (False, "timer"))
         self.assertEqual(sent, [started + 60])  # its one-minute timer's default look
 
-    # gate g1028i round 8, finding 2; round 9, finding 1
-    def test_a_matching_start_with_an_injected_stream_that_offers_only_drop_look(self):
-        class PlainStream:
-            """An injected stream: only the plain look operations."""
-            def __init__(self):
-                self.dropped = []
+    def strip_with_a_hue_look(self, kind):
+        """Reset, and give the strip a Hue check_start over a stream holding a
+        pending end look: the built-in stream, or an injected plain stream."""
+        self.control(dict(action="reset"))
+        self.api, self.counters = self.runtime.api, {}
+        if kind == "built-in":
+            hue, stream, codec, context = HueA13.seam(self)
+            with stream._lock:
+                stream._looks[hue_stream.AREA] = (hue, None)  # pending, not releasing
+            pending = lambda: hue_stream.AREA in stream._looks
+        else:
+            class PlainStream:
+                """An injected stream with only the plain look operations."""
+                def __init__(self):
+                    self.looks = {"pending"}
 
-            def drop_look(self, binding):
-                self.dropped.append(binding.area)
-
-            def releasing(self, binding):
-                return False
-
-        class NonblockingStream(PlainStream):
-            drop_look_nonblocking = True  # its drop_look() never waits
-
-        class OwnLockStream(PlainStream):
-            """Its drop_look takes the stream's own non-reentrant lock and can wait."""
-            def __init__(self):
-                super().__init__()
-                self.lock = threading.Lock()
-
-            def drop_look(self, binding):
-                with self.lock:
-                    super().drop_look(binding)
-
-        refused = (503, {"error": "deadline-exceeded"})
-        for kind, conditional in ((NonblockingStream, 200), (PlainStream, refused), (OwnLockStream, refused)):
-            with self.subTest(stream=kind.__name__):
-                stream = kind()
-                hue = HueA13.injected(self, stream)
-                adapter = self.runtime.registry.get("strip").adapter
-                with patch.object(adapter, "check_start", hue.check_start, create=True), \
-                        patch.object(adapter, "drop_start_look", hue.drop_start_look, create=True):
-                    # The ordinary Start is unchanged; the conditional one drops
-                    # only through a stream that cannot wait past its deadline.
-                    for playback, code, drops in ((None, 200, 2), (STOPPED, conditional, 1)):
-                        self.ok("/api/stop", light="strip", look="off")
-                        stream.dropped.clear()
-                        results = []
-                        worker = threading.Thread(target=lambda: results.append(self.start("strip", playback)),
-                                                  daemon=True)
-                        worker.start()
-                        worker.join(5)
-                        self.assertFalse(worker.is_alive(), "the look drop deadlocked")
-                        if code == 200:
-                            self.assertEqual(results[0][0], 200, results[0])
-                            self.assertEqual(stream.dropped, [hue.binding.area] * drops)
-                        else:
-                            self.assertEqual(results[0], code)
-                            self.assertEqual(stream.dropped, [])  # the look stays pending
-                        self.assertEqual(self.api.playbacks["strip"]["running"], code == 200)
-
-    # gate g1028i round 9, finding 1
-    def test_a_contended_injected_stream_never_drops_the_look_past_the_deadline(self):
-        class OwnLockStream:
-            """No drop_look_before and no nonblocking declaration: its
-            drop_look() waits for the stream's own lock."""
-            def __init__(self):
-                self.lock, self.looks, self.entered = threading.Lock(), {"pending"}, threading.Event()
-
-            def drop_look(self, binding):
-                self.entered.set()
-                with self.lock:
+                def drop_look(self, binding):
                     self.looks.clear()
 
-            def releasing(self, binding):
-                return False
+                def releasing(self, binding):
+                    return False
 
-        stream = OwnLockStream()
-        hue = HueA13.injected(self, stream)
-        adapter, results = self.runtime.registry.get("strip").adapter, []
-        with patch.object(adapter, "check_start", lambda *, drop_look=True: None, create=True), \
-                patch.object(adapter, "drop_start_look", hue.drop_start_look, create=True):
-            stream.lock.acquire()  # another holder, until after the Start's deadline
-            try:
-                worker = threading.Thread(target=lambda: results.append(self.start("strip", STOPPED)), daemon=True)
-                worker.start()
-                while worker.is_alive() and not stream.entered.wait(0.01):
-                    pass
-                if stream.entered.is_set():  # the Start waits in drop_look(): spend its time
-                    self.runtime.clock.advance(3.1)
-            finally:
-                stream.lock.release()
-            worker.join(5)
-            self.assertFalse(worker.is_alive())
-        self.assertEqual(results, [(503, {"error": "deadline-exceeded"})])
-        self.assertFalse(stream.entered.is_set())  # never called past the controller's last check
-        self.assertEqual(stream.looks, {"pending"})  # the look is still pending
-        self.assertFalse(self.api.playbacks["strip"]["running"])  # nothing committed
-
-    # gate g1028i round 9, finding 1
-    def test_a_nonblocking_injected_stream_is_not_called_once_the_deadline_has_passed(self):
-        class NonblockingStream:
-            drop_look_nonblocking = True
-
-            def __init__(self):
-                self.dropped = []
-
-            def drop_look(self, binding):
-                self.dropped.append(binding.area)
-
-            def releasing(self, binding):
-                return False
-
-        stream = NonblockingStream()
-        hue = HueA13.injected(self, stream)
+            stream = PlainStream()
+            hue = HueA13.injected(self, stream)
+            pending = lambda: bool(stream.looks)
         adapter = self.runtime.registry.get("strip").adapter
+        return stream, pending, patch.object(adapter, "check_start", hue.check_start, create=True)
 
-        def late(**kwargs):  # the deadline passes after the controller's last check
-            self.runtime.clock.advance(3.1)
-            return hue.drop_start_look(**kwargs)
+    def drop_crossing_the_deadline(self, kind, conditional, cross):
+        """One equal Start. With `cross`, the look drop of its final preflight
+        (inside the final critical section) ends past the request deadline."""
+        stream, pending, hue_check = self.strip_with_a_hue_look(kind)
+        armed, original = [], stream.drop_look
 
-        with patch.object(adapter, "check_start", lambda *, drop_look=True: None, create=True), \
-                patch.object(adapter, "drop_start_look", late, create=True):
-            self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
-        self.assertEqual(stream.dropped, [])
-        self.assertFalse(self.api.playbacks["strip"]["running"])
+        def drop_look(binding):
+            original(binding)
+            if armed == [True]:
+                armed.append("crossed")
+                self.runtime.clock.advance(3.1)
+
+        with hue_check, patch.object(stream, "drop_look", drop_look), \
+                self.at_admission(lambda: armed.append(True) if cross else None):
+            code, body = self.start("strip", STOPPED if conditional else None)
+        self.assertEqual(armed, [True, "crossed"] if cross else [])
+        return code, body if code != 200 else None, self.api.playbacks["strip"]["running"], pending()
+
+    # gate g1028i round 10, finding 1 (contract A13 as amended in 8e547e5)
+    def test_after_a_match_the_look_drop_and_deadline_equal_the_unconditional_start(self):
+        expected = {False: (200, None, True, False),
+                    True: (503, {"error": "deadline-exceeded"}, False, False)}  # look dropped, then 503
+        for kind in ("built-in", "injected"):
+            for cross in (False, True):
+                with self.subTest(stream=kind, crosses_deadline=cross):
+                    outcomes = [self.drop_crossing_the_deadline(kind, conditional, cross)
+                                for conditional in (False, True)]
+                    self.assertEqual(outcomes[1], outcomes[0])
+                    self.assertEqual(outcomes[0], expected[cross])
+
+    # gate g1028i round 10 (contract A13 as amended in 8e547e5)
+    def test_a_conditional_start_refused_before_or_at_its_comparisons_leaves_the_look_pending(self):
+        expired = (503, {"error": "deadline-exceeded"})
+        cases = {
+            "stale at the first comparison": lambda: self.start("strip", SCENE),
+            "stale at the final comparison": lambda: self.final_mismatch(),
+            "refused in the controller wait": lambda: self.refused_waiting(),
+            "expired at entry": lambda: self.expired(),
+        }
+        replies = {"stale at the first comparison": STALE, "stale at the final comparison": STALE,
+                   "refused in the controller wait": expired, "expired at entry": expired}
+        for kind in ("built-in", "injected"):
+            for name, call in cases.items():
+                with self.subTest(stream=kind, case=name):
+                    stream, pending, hue_check = self.strip_with_a_hue_look(kind)
+                    with hue_check:
+                        self.assertEqual(call(), replies[name])
+                    self.assertTrue(pending())  # untouched
+                    self.assertFalse(self.api.playbacks["strip"]["running"])
+        with self.subTest(reference="unconditional, refused in the controller wait"):
+            stream, pending, hue_check = self.strip_with_a_hue_look("built-in")
+            with hue_check, patch.object(self.api, "_controller_permit", side_effect=AdapterError("deadline-exceeded")):
+                self.assertEqual(self.start("strip"), expired)
+            self.assertFalse(pending())  # its admission preflight had cancelled the look
+
+    def final_mismatch(self):
+        with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
+            return self.start("strip", STOPPED)
+
+    def refused_waiting(self):
+        with patch.object(self.api, "_controller_permit", side_effect=AdapterError("deadline-exceeded")):
+            return self.start("strip", STOPPED)
+
+    def expired(self):
+        self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
+        return self.start("strip", STOPPED)
 
     def test_f6_expired_conditional_start_still_reports_an_observable_mismatch(self):
         self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
@@ -2069,8 +2019,8 @@ class HueA13(unittest.TestCase):
         with self.assertRaises(AdapterError):
             adapter.check_start(drop_look=False)
         self.assertIn(hue_stream.AREA, stream._looks)  # a stale conditional Start keeps the off look
-        clock = stream._bridge.clock
-        adapter.drop_start_look(deadline=clock().mono + 3, clock=clock)
+        with self.assertRaises(AdapterError):
+            adapter.check_start()  # after a match: the unconditional check cancels it
         self.assertNotIn(hue_stream.AREA, stream._looks)
 
     def injected(self, stream):
@@ -2084,59 +2034,6 @@ class HueA13(unittest.TestCase):
         self.addCleanup(bridge.close)
         return adapter
 
-    def holding_the_stream_lock(self, stream, *, then=lambda: None):
-        """Hold the stream lock on another thread until `release` is set, then
-        run `then` (still holding it) and release."""
-        held, release = threading.Event(), threading.Event()
-
-        def hold():
-            with stream._lock:
-                held.set()
-                release.wait(10)
-                then()
-        thread = threading.Thread(target=hold, daemon=True)
-        thread.start()
-        self.assertTrue(held.wait(5))
-        self.addCleanup(thread.join, 10)
-        self.addCleanup(release.set)
-        return release
-
-    def bounded_drop(self, adapter, deadline, clock):
-        outcome = []
-
-        def drop():
-            try:
-                adapter.drop_start_look(deadline=deadline, clock=clock)
-                outcome.append(None)
-            except AdapterError as error:
-                outcome.append(error.word)
-        thread = threading.Thread(target=drop, daemon=True)
-        thread.start()
-        thread.join(5)
-        self.assertFalse(thread.is_alive(), "the look drop waited past its deadline")
-        return outcome[0]
-
-    # gate g1028i round 7, finding 1
-    def test_the_accepted_look_drop_waits_for_the_stream_lock_only_until_the_deadline(self):
-        adapter, stream, codec, context = self.seam()
-        self.assertIsNone(adapter.set_power(False, stop=True, context=context()).error)
-        clock = stream._bridge.clock
-        release = self.holding_the_stream_lock(stream)
-        self.assertEqual(self.bounded_drop(adapter, clock().mono + 0.05, clock), "deadline-exceeded")
-        self.assertIn(hue_stream.AREA, stream._looks)  # untouched
-        release.set()
-
-    # gate g1028i round 7, finding 1
-    def test_the_accepted_look_drop_rechecks_the_deadline_under_the_stream_lock(self):
-        adapter, stream, codec, context = self.seam()
-        self.assertIsNone(adapter.set_power(False, stop=True, context=context()).error)
-        clock = stream._bridge.clock
-        deadline = clock().mono + 3
-        # The holder spends the remaining time and then releases the lock.
-        release = self.holding_the_stream_lock(stream, then=lambda: clock.advance(3.1))
-        threading.Timer(0.05, release.set).start()
-        self.assertEqual(self.bounded_drop(adapter, deadline, clock), "deadline-exceeded")
-        self.assertIn(hue_stream.AREA, stream._looks)  # untouched
 
 if __name__ == "__main__":
     unittest.main()
