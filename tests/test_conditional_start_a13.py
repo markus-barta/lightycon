@@ -491,9 +491,11 @@ class FakeA13(unittest.TestCase):
                     yield
 
                 before = self.snapshot()
-                with patch.object(self.api, "_controller_permit", wait):
+                counting, compared = self.counted_comparisons()
+                with counting, patch.object(self.api, "_controller_permit", wait):
                     self.assertEqual(self.start("strip", playback), refused)
                 self.assertEqual(fired, [True])
+                self.assertEqual(compared, ["strip"])  # exactly one comparison
                 self.assertEqual(self.api.playbacks["strip"]["running"], case != "unchanged")
                 if case == "timer-due":
                     self.assertEqual(self.snapshot(), before)  # the due timer was not settled
@@ -832,9 +834,11 @@ class FakeA13(unittest.TestCase):
                 self.runtime.clock.advance(3)  # admitted, then the deadline passes
             return original(path, value, at, deadline)
 
-        with patch.object(self.api, "_execute_post", late):
+        counting, compared = self.counted_comparisons()
+        with counting, patch.object(self.api, "_execute_post", late):
             self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
         self.assertEqual(fired, [True])
+        self.assertEqual(compared, ["strip"])  # exactly one comparison
         self.assertFalse(self.api.playbacks["strip"]["running"])
 
     def test_malformed_conditional_envelope_precedes_listed_only(self):
@@ -1015,29 +1019,67 @@ class FakeA13(unittest.TestCase):
         self.assertTrue(self.api.playbacks["strip"]["running"])
 
     # gate g1028i round 7, finding 2
+    def drain_while_the_lock_is_held(self):
+        """The post-request drain runs while a concurrent reader (a status GET)
+        holds api.lock, so it skips every light and the look stays queued."""
+        original, held, release, ran = self.runtime.drain_intents, threading.Event(), threading.Event(), []
+
+        def drain():
+            if ran:
+                return original()
+            ran.append(True)
+            api = self.runtime.api
+
+            def reader():
+                with api.lock:
+                    held.set()
+                    release.wait(5)
+            thread = threading.Thread(target=reader, daemon=True)
+            thread.start()
+            self.assertTrue(held.wait(5))
+            try:
+                return original()
+            finally:
+                release.set()
+                thread.join(5)
+        return patch.object(self.runtime, "drain_intents", drain)
+
+    # gate g1028i rounds 7, 17, 22
     def test_a_large_fake_clock_advance_never_loses_a_look_left_by_the_final_step(self):
-        for steps in ((1, 599), (600,)):
-            with self.subTest(steps=steps):
-                self.control(dict(action="reset"))
-                self.api, self.counters = self.runtime.api, {}
-                self.ok("/api/start", light="strip")
-                self.control(dict(action="advance", seconds=80))
-                self.ok("/api/settings", light="strip", duration=1)  # its timer is due, not yet ended
-                self.assertTrue(self.api.playbacks["strip"]["running"])
-                adapter, sent = self.runtime.registry.get("strip").adapter, []
-                original = adapter.set_power
+        for light in ("strip", "panels", "pendant"):
+            for steps in ((1, 599), (600,)):
+                with self.subTest(light=light, steps=steps):
+                    self.control(dict(action="reset"))
+                    self.api, self.counters = self.runtime.api, {}
+                    self.ok("/api/start", light=light)
+                    self.control(dict(action="advance", seconds=80))
+                    self.ok("/api/settings", light=light, duration=1)  # its timer is due, not yet ended
+                    self.assertTrue(self.api.playbacks[light]["running"])
+                    adapter, sent = self.runtime.registry.get(light).adapter, []
+                    original = adapter.set_power
 
-                def set_power(on, **kwargs):
-                    sent.append(self.runtime.clock().mono)
-                    return original(on, **kwargs)
+                    def set_power(on, **kwargs):
+                        sent.append(self.runtime.clock().mono)
+                        return original(on, **kwargs)
 
-                with patch.object(adapter, "set_power", set_power):
-                    left = self.runtime.clock().mono
-                    self.assertEqual(self.start("strip", SCENE), STALE)  # its final step ended the timer
-                    for seconds in steps:
-                        self.control(dict(action="advance", seconds=seconds))
-                self.assertEqual(sent, [left])  # once, by the engine drain right after the 409
-                self.assertNotIn("strip", self.api.intents)
+                    with patch.object(adapter, "set_power", set_power):
+                        left = self.runtime.clock().mono
+                        with self.drain_while_the_lock_is_held():
+                            self.assertEqual(self.start(light, SCENE), STALE)  # its final step ended the timer
+                        self.assertIn("timer_look", self.api.intents[light])  # held across the first drain
+                        for seconds in steps:
+                            self.control(dict(action="advance", seconds=seconds))
+                    self.assertEqual(sent, [left + 1])  # once, at the first tick
+                    self.assertNotIn(light, self.api.intents)
+
+    def counted_comparisons(self):
+        """Count the A13 tuple comparisons (_playback_tuple reads) on self.api."""
+        original, compared = self.api._playback_tuple, []
+
+        def counted(light):
+            compared.append(light)
+            return original(light)
+        return patch.object(self.api, "_playback_tuple", counted), compared
 
     @contextmanager
     def watched_state_lock(self):
