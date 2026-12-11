@@ -1164,60 +1164,129 @@ class FakeA13(unittest.TestCase):
 
         return patch.object(self.api, "intents", Scanned(self.api.intents)), fired
 
-    def concurrently(self, call, results):
-        """Start `call` on its own thread and give it 0.2 s before returning."""
-        worker = threading.Thread(target=lambda: results.append(call()), daemon=True)
-        worker.start()
-        worker.join(0.2)
-        return worker
+    @contextmanager
+    def watched_state_lock(self):
+        """Record how another thread's first blocking acquisition of api.lock
+        finds it: "free" (it then holds it) or "held" (it then waits)."""
+        lock, here, seen, reached = self.api.lock, threading.current_thread(), {}, threading.Event()
 
-    # gate g1028i round 8, finding 1
-    def test_a_start_settling_the_timer_during_a_large_advance_still_gets_its_look_sent(self):
-        self.ok("/api/start", light="strip")
-        self.control(dict(action="advance", seconds=80))
-        self.ok("/api/settings", light="strip", duration=1)  # its timer is due, not yet ended
-        adapter, sent, results, workers = self.runtime.registry.get("strip").adapter, [], [], []
-        original = adapter.set_power
+        class Watched:
+            def acquire(self, blocking=True, timeout=-1):
+                if blocking and threading.current_thread() is not here and not reached.is_set():
+                    free = lock.acquire(blocking=False)
+                    seen["lock"] = "free" if free else "held"
+                    reached.set()
+                    if free:
+                        return True
+                return lock.acquire(blocking, timeout)
+
+            def release(self):
+                lock.release()
+
+            def __enter__(self):
+                return self.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        with patch.object(self.api, "lock", Watched()):
+            yield seen, reached
+
+    def paused_with_a_worker(self, call, results, workers, seen, reached):
+        """An action for a paused advance: start `call` on a worker and wait
+        until it reaches the state lock. If it found the lock free, the pause
+        does not exclude it, so let it finish before the advance resumes."""
+        def action():
+            worker = threading.Thread(target=lambda: results.append(call()), daemon=True)
+            workers.append(worker)
+            worker.start()
+            self.assertTrue(reached.wait(5), "the worker never reached the state lock")
+            if seen["lock"] == "free":
+                worker.join(5)
+        return action
+
+    def look_recorder(self, adapter):
+        sent, original = [], adapter.set_power
 
         def set_power(on, **kwargs):
             sent.append(self.runtime.clock().mono)
             return original(on, **kwargs)
+        return sent, patch.object(adapter, "set_power", set_power)
 
-        checked = self.runtime.clock().mono
-        # The 600 s advance has just checked for pending looks; a conditional
-        # Start may now settle the due timer and leave its look.
-        scanning, fired = self.scanning_intents(lambda: workers.append(self.concurrently(
-            lambda: self.start("strip", SCENE), results)), after="scan")
-        with scanning, patch.object(adapter, "set_power", set_power):
-            self.control(dict(action="advance", seconds=600))
-            workers[0].join(5)
-            self.assertFalse(workers[0].is_alive())
-            self.assertNotIn("strip", self.api.intents)
+    # gate g1028i round 8, finding 1; round 9, finding 3
+    def test_a_start_settling_the_timer_during_a_large_advance_still_gets_its_look_sent(self):
+        self.ok("/api/start", light="strip")
+        self.control(dict(action="advance", seconds=80))
+        self.ok("/api/settings", light="strip", duration=1)  # its timer is due, not yet ended
+        sent, recording = self.look_recorder(self.runtime.registry.get("strip").adapter)
+        results, workers, checked = [], [], self.runtime.clock().mono
+        with self.watched_state_lock() as (seen, reached):
+            # The 600 s advance has just checked for pending looks; a
+            # conditional Start may now try to settle the due timer.
+            scanning, fired = self.scanning_intents(self.paused_with_a_worker(
+                lambda: self.start("strip", SCENE), results, workers, seen, reached), after="scan")
+            with scanning, recording:
+                self.control(dict(action="advance", seconds=600))
+                workers[0].join(5)
+                self.assertFalse(workers[0].is_alive())
+                self.assertNotIn("strip", self.api.intents)
         self.assertEqual(fired, [True])
+        self.assertEqual(seen, {"lock": "held"})  # the scan excluded the Start
         # The Start waits for the advance's clock step: it settles the timer at
         # the first tick (409), meets the tick's own end (409), or has waited
         # past its deadline while later ticks ran (503). Either way:
         self.assertIn(results[0], (STALE, (503, {"error": "deadline-exceeded"})))
-        self.assertEqual(len(sent), 1)  # the look, once
-        self.assertLessEqual(sent[0], checked + 1)  # at the first due tick
+        self.assertEqual(sent, [checked + 1])  # the look, once, at the first due tick
 
-    # gate g1028i round 8, finding 1
+    # gate g1028i round 8, finding 1; round 9, finding 3
     def test_an_ordinary_start_during_the_look_scan_never_fails_the_advance(self):
         self.ok("/api/start", light="strip")
         self.assertIn("strip", self.api.intents)  # its scene intent: the scan has a value
         results, workers = [], []
-        scanning, fired = self.scanning_intents(lambda: workers.append(self.concurrently(
-            lambda: self.start("pendant"), results)), after="first")
-        with scanning:
-            # One tick, so the waiting Start is still within its deadline.
-            self.control(dict(action="advance", seconds=1))  # 200, never 500
-            workers[0].join(5)
-            self.assertFalse(workers[0].is_alive())
+        with self.watched_state_lock() as (seen, reached):
+            scanning, fired = self.scanning_intents(self.paused_with_a_worker(
+                lambda: self.start("pendant"), results, workers, seen, reached), after="first")
+            with scanning:
+                # One tick, so the waiting Start is still within its deadline.
+                self.control(dict(action="advance", seconds=1))  # 200, never 500
+                workers[0].join(5)
+                self.assertFalse(workers[0].is_alive())
         self.assertEqual(fired, [True])
+        self.assertEqual(seen, {"lock": "held"})  # the scan excluded the Start
         self.assertEqual(results[0][0], 200)
 
-    # gate g1028i round 8, finding 2
-    def test_a_matching_start_works_with_an_injected_stream_that_offers_only_drop_look(self):
+    # gate g1028i round 9, finding 2
+    def test_an_ordinary_start_during_the_adapter_snapshot_read_is_unaffected(self):
+        # As on origin/main: adapter snapshots are read before the state lock.
+        self.ok("/api/settings", light="strip", duration=1)
+        adapter = self.runtime.registry.get("strip").adapter
+        sent, recording = self.look_recorder(adapter)
+        results, workers, started = [], [], self.runtime.clock().mono
+        first = next(iter(self.runtime.registry)).adapter
+        snapshot, advancing = first.snapshot, threading.current_thread()
+        with self.watched_state_lock() as (seen, reached):
+            action, fired = self.paused_with_a_worker(
+                lambda: self.start("strip"), results, workers, seen, reached), []
+
+            def paused(*args, **kwargs):
+                if not fired and threading.current_thread() is advancing:
+                    fired.append(True)
+                    action()  # a Start at virtual second 0, during the snapshot read
+                return snapshot(*args, **kwargs)
+
+            with patch.object(first, "snapshot", paused), recording:
+                self.control(dict(action="advance", seconds=600))
+                workers[0].join(5)
+                self.assertFalse(workers[0].is_alive())
+        self.assertEqual(fired, [True])
+        self.assertEqual(seen, {"lock": "free"})
+        self.assertEqual(results[0][0], 200)
+        p = self.api.playbacks["strip"]
+        self.assertEqual((p["running"], p["last_end"]["reason"]), (False, "timer"))
+        self.assertEqual(sent, [started + 60])  # its one-minute timer's default look
+
+    # gate g1028i round 8, finding 2; round 9, finding 1
+    def test_a_matching_start_with_an_injected_stream_that_offers_only_drop_look(self):
         class PlainStream:
             """An injected stream: only the plain look operations."""
             def __init__(self):
@@ -1229,33 +1298,83 @@ class FakeA13(unittest.TestCase):
             def releasing(self, binding):
                 return False
 
+        class NonblockingStream(PlainStream):
+            drop_look_nonblocking = True  # its drop_look() never waits
+
         class OwnLockStream(PlainStream):
-            """Its drop_look takes the stream's own non-reentrant lock."""
+            """Its drop_look takes the stream's own non-reentrant lock and can wait."""
             def __init__(self):
                 super().__init__()
-                self._lock = threading.Lock()
+                self.lock = threading.Lock()
 
             def drop_look(self, binding):
-                with self._lock:
+                with self.lock:
                     super().drop_look(binding)
 
-        for kind in (PlainStream, OwnLockStream):
+        refused = (503, {"error": "deadline-exceeded"})
+        for kind, conditional in ((NonblockingStream, 200), (PlainStream, refused), (OwnLockStream, refused)):
             with self.subTest(stream=kind.__name__):
                 stream = kind()
                 hue = HueA13.injected(self, stream)
                 adapter = self.runtime.registry.get("strip").adapter
                 with patch.object(adapter, "check_start", hue.check_start, create=True), \
                         patch.object(adapter, "drop_start_look", hue.drop_start_look, create=True):
-                    for playback, drops in ((None, 2), (STOPPED, 1)):  # ordinary, then conditional
+                    # The ordinary Start is unchanged; the conditional one drops
+                    # only through a stream that cannot wait past its deadline.
+                    for playback, code, drops in ((None, 200, 2), (STOPPED, conditional, 1)):
                         self.ok("/api/stop", light="strip", look="off")
                         stream.dropped.clear()
                         results = []
-                        worker = self.concurrently(lambda: self.start("strip", playback), results)
+                        worker = threading.Thread(target=lambda: results.append(self.start("strip", playback)),
+                                                  daemon=True)
+                        worker.start()
                         worker.join(5)
                         self.assertFalse(worker.is_alive(), "the look drop deadlocked")
-                        self.assertEqual(results[0][0], 200, results[0])
-                        self.assertTrue(self.api.playbacks["strip"]["running"])
-                        self.assertEqual(stream.dropped, [hue.binding.area] * drops)
+                        if code == 200:
+                            self.assertEqual(results[0][0], 200, results[0])
+                            self.assertEqual(stream.dropped, [hue.binding.area] * drops)
+                        else:
+                            self.assertEqual(results[0], code)
+                            self.assertEqual(stream.dropped, [])  # the look stays pending
+                        self.assertEqual(self.api.playbacks["strip"]["running"], code == 200)
+
+    # gate g1028i round 9, finding 1
+    def test_a_contended_injected_stream_never_drops_the_look_past_the_deadline(self):
+        class OwnLockStream:
+            """No drop_look_before and no nonblocking declaration: its
+            drop_look() waits for the stream's own lock."""
+            def __init__(self):
+                self.lock, self.looks, self.entered = threading.Lock(), {"pending"}, threading.Event()
+
+            def drop_look(self, binding):
+                self.entered.set()
+                with self.lock:
+                    self.looks.clear()
+
+            def releasing(self, binding):
+                return False
+
+        stream = OwnLockStream()
+        hue = HueA13.injected(self, stream)
+        adapter, results = self.runtime.registry.get("strip").adapter, []
+        with patch.object(adapter, "check_start", lambda *, drop_look=True: None, create=True), \
+                patch.object(adapter, "drop_start_look", hue.drop_start_look, create=True):
+            stream.lock.acquire()  # another holder, until after the Start's deadline
+            try:
+                worker = threading.Thread(target=lambda: results.append(self.start("strip", STOPPED)), daemon=True)
+                worker.start()
+                while worker.is_alive() and not stream.entered.wait(0.01):
+                    pass
+                if stream.entered.is_set():  # the Start waits in drop_look(): spend its time
+                    self.runtime.clock.advance(3.1)
+            finally:
+                stream.lock.release()
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(results, [(503, {"error": "deadline-exceeded"})])
+        self.assertFalse(stream.entered.is_set())  # never called past the controller's last check
+        self.assertEqual(stream.looks, {"pending"})  # the look is still pending
+        self.assertFalse(self.api.playbacks["strip"]["running"])  # nothing committed
 
     def test_f6_expired_conditional_start_still_reports_an_observable_mismatch(self):
         self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))

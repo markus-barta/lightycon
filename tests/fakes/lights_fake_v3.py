@@ -403,12 +403,13 @@ class Runtime:
             # Keep the last observation of each surface plus the complete read
             # retention window before the next timer/end. Never skip due work,
             # reconciliation or a pending A13 timer look, whose first eligible
-            # tick matters. The state lock spans these checks and the clock
-            # step, so no request settles a timer in between; it is released
-            # before any refresh or dispatch.
+            # tick matters. The state lock spans the look and timer checks and
+            # the clock step, so no request settles a timer in between; adapter
+            # snapshots are read before it, and it is released before any
+            # refresh or dispatch.
+            idle = not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry)
             with self.api.lock:
-                if (not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry)
-                        and not any("timer_look" in intent for intent in self.api.intents.values())):
+                if idle and not any("timer_look" in intent for intent in self.api.intents.values()):
                     timers = [self.clock().mono + p["ends_at"] - self.clock().wall
                               for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
                     cutoff = min([end] + timers) - 60

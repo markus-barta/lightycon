@@ -1206,6 +1206,12 @@ class HueBridge:
     internal ownership proof, cancel() local-only. release_if_owned must never
     release a different owner. Production provisions its codec only on Start;
     its separate commissioning flag defaults closed. Release is local only.
+    For an accepted A13 conditional Start, a stream with pending looks offers
+    drop_look_before(binding, *, deadline, clock): its lock wait is bounded by
+    the deadline, which it rechecks under that lock, keeping the look and
+    raising deadline-exceeded past it. Otherwise it sets the public class
+    attribute drop_look_nonblocking = True only if drop_look() never waits;
+    without either, such a Start refuses deadline-exceeded and keeps the look.
     """
 
     REST_INTERVAL = 1 / 8
@@ -3448,16 +3454,20 @@ class HueAdapter(Adapter):
     def drop_start_look(self, *, deadline, clock):
         """The look cancellation check_start() performs, on its own (A13).
 
-        An accepted conditional Start calls this after its last deadline check.
-        The built-in stream bounds its lock wait by `deadline` (on
-        `clock().mono`) and rechecks it under the lock: past it, the look is
-        kept and the Start refuses as deadline-exceeded. A stream that offers
-        only drop_look() gets the call check_start() makes.
+        An accepted conditional Start calls this after its last deadline check,
+        holding the controller lock. The built-in stream bounds its lock wait by
+        `deadline` (on `clock().mono`) and rechecks it under the lock: past it,
+        the look is kept and the Start refuses as deadline-exceeded. A stream
+        without drop_look_before() is called only if it declares
+        drop_look_nonblocking and time is left; any other could wait past the
+        deadline, so the Start refuses as deadline-exceeded and keeps the look.
         """
         stream = self.bridge._stream
         if callable(getattr(stream, "drop_look_before", None)):
             stream.drop_look_before(self.binding, deadline=deadline, clock=clock)
         elif getattr(stream, "drop_look", None) is not None:
+            if getattr(stream, "drop_look_nonblocking", False) is not True or clock().mono >= deadline:
+                raise AdapterError("deadline-exceeded")
             stream.drop_look(self.binding)
 
     @_mutation()
