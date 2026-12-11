@@ -467,9 +467,10 @@ class Runtime:
         owners stay due without making a library request wait for transport.
         """
         # One fixture for the whole drain (a concurrent reset replaces self.api
-        # and self.registry): permits, lock, dispatch and looks stay its own.
-        api, registry = self.api, self.registry
-        for entry in registry:
+        # and self.registry): its API and that API's own registry, so permits,
+        # lock, dispatch and looks stay one fixture's.
+        api = self.api
+        for entry in api.registry:
             adapter = entry.adapter
             permit = api.controller_permits[adapter.config.credential_owner]
             if not permit.acquire(blocking=False):
@@ -490,10 +491,11 @@ class Runtime:
                         if intent["generation"] == api.generations[lid]:
                             try:
                                 api.preflight(lid, stop=True)
+                                brightness = api.look_brightness(lid)  # under api.lock, as Runtime.paint()
                                 api.dispatch(lid, lambda context: adapter.set_power(
                                     intent["timer_look"] == "default", colour=intent["colour"]
                                     if intent["timer_look"] == "default" else None, stop=True,
-                                    **api.look_brightness(lid), context=context))
+                                    **brightness, context=context))
                             except AdapterError:
                                 pass  # no retry/replay
                     api.collect_house_intents(light=lid)

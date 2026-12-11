@@ -1514,6 +1514,33 @@ class FakeA13(unittest.TestCase):
                 self.assertEqual((p["running"], p["last_end"]["reason"], p["last_end"]["look"]),
                                  (False, "timer", "default"))
 
+    # gate g1028i round 21, finding 2
+    def test_the_expiry_look_brightness_is_read_before_the_dispatch_releases_the_lock(self):
+        # A brightness edit from 80 % to 20 % completes while the look's dispatch
+        # has released the lock: the look keeps the brightness read before it,
+        # as production's engine (Runtime.paint) does.
+        self.strip_near_its_timer_end()
+        self.assertEqual(self.api.playbacks["strip"]["settings"]["brightness"], 80)
+        adapter, sent, edits = self.runtime.registry.get("strip").adapter, [], []
+        set_power = adapter.set_power
+
+        def look(on, **kwargs):
+            if not edits:
+                worker = threading.Thread(target=lambda: edits.append(self.post(
+                    "/api/settings", light="strip", brightness=20, client="fedcba9876543210")), daemon=True)
+                worker.start()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+            sent.append(kwargs.get("brightness"))
+            return set_power(on, **kwargs)
+
+        with patch.object(adapter, "set_power", look), \
+                self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+            self.assertEqual(self.start("strip", SCENE), STALE)
+        self.assertEqual(edits[0][0], 200)
+        self.assertEqual(self.api.playbacks["strip"]["settings"]["brightness"], 20)
+        self.assertEqual(sent, [round(80 * 254 / 100)])  # 203, read under the lock before dispatch
+
     # gate g1028i round 16, finding 2: no keyed request at all
     def test_an_ordinary_start_paused_during_a_large_advance_keeps_origin_mains_clock(self):
         # An ordinary strip Start pauses right after its final preflight, under
@@ -2097,9 +2124,10 @@ class RuntimeA13(unittest.TestCase):
         post = lambda path, **value: fixture.handle(request(path, dict(contract_version=3, **value),
                                                             counter=next(numbers)))
         adapter, colours = fixture.registry.get("pendant").adapter, []
-        set_power = adapter.set_power
+        set_power, self.fake_brightness = adapter.set_power, []
         record = patch.object(adapter, "set_power", lambda on, **kwargs: (
-            colours.append(kwargs.get("colour")), set_power(on, **kwargs))[1])
+            colours.append(kwargs.get("colour")), self.fake_brightness.append(kwargs.get("brightness")),
+            set_power(on, **kwargs))[2])
         self.assertEqual(post("/api/start", light="pendant")[0], 200)
         fixture.advance(80)
         self.assertEqual(post("/api/settings", light="pendant", duration=1)[0], 200)  # due now
@@ -2151,6 +2179,9 @@ class RuntimeA13(unittest.TestCase):
         self.assertEqual([(topic, payload["state"], payload.get("color_temp")) for topic, payload, _ in sent],
                          [(topic + "/set", "ON", 370) for topic in adapter._binding.topics])
         self.assertEqual(self.fake_due_timer_sequence(chosen), produced)
+        # The same look brightness: the saved 80 % on both.
+        self.assertEqual({payload["brightness"] for _, payload, _ in sent}, {203})
+        self.assertEqual(self.fake_brightness, [203])
         self.assertEqual(expiry, dict(ct=370))
 
     @in_a_child_process(timeout=60)
@@ -2305,6 +2336,44 @@ class WireA13(unittest.TestCase):
         self.assertEqual((p["running"], p["last_end"]), (False, None))  # the new fixture is untouched
         self.assertEqual([e["operation"] for e in self.runtime.capture()["events"]
                           if e["light"] == "strip" and e["operation"] != "read"], [])
+
+    # gate g1028i round 21, finding 1
+    def test_a_reset_between_its_registry_and_its_api_never_sends_an_old_look_to_the_new_fixture(self):
+        # Reset is paused after publishing the new registry and before the new
+        # API; a conditional Start then answers 409 on the old API, whose drain
+        # sends the expiry look to the old strip only.
+        self.assertEqual(self.call(dict(contract_version=3, light="strip", duration=1), 1, path="/api/settings")[0], 200)
+        self.assertEqual(self.call(dict(contract_version=3, light="strip"), 2)[0], 200)
+        self.runtime.advance(59)
+        self.runtime.clock.advance(1.5)  # the strip's timer is due, not yet ended
+        old_strip = self.runtime.registry.get("strip").adapter
+        published, go, resets = threading.Event(), threading.Event(), []
+        library = fake.FakeLibrary
+
+        def paused_library(*args, **kwargs):  # reset has published its registry, not its API
+            published.set()
+            go.wait(10)
+            return library(*args, **kwargs)
+
+        with patch.object(fake, "FakeLibrary", paused_library):
+            worker = threading.Thread(target=lambda: resets.append(self.runtime.handle(
+                request("/__fake/control", dict(action="reset"), counter=None))), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(published.wait(5))
+                self.assertIsNot(self.runtime.registry.get("strip").adapter, old_strip)
+                # Through Runtime.handle (whose post-POST drain is under test):
+                # the HTTP layer would stamp its receipt from the already
+                # replaced clock, a separate reset race outside A13.
+                reply = self.runtime.handle(request("/api/start", dict(
+                    contract_version=3, light="strip", expect_playback=SCENE), counter=3))
+            finally:
+                go.set()
+                worker.join(5)
+        self.assertEqual((reply, resets), (STALE, [(200, {"ok": True})]))
+        self.assertEqual([e.operation for e in old_strip.events if e.operation != "read"], ["colour"])
+        self.assertEqual([e["operation"] for e in self.runtime.capture()["events"]
+                          if e["light"] == "strip" and e["operation"] != "read"], [])  # the new strip: none
 
     def test_absent_key_malformed_light_then_reused_counter_matches_7a6448d(self):
         self.assertEqual(self.call(dict(contract_version=3, light=[]), 1), (500, {"error": "internal"}))
