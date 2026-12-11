@@ -897,15 +897,11 @@ class APIv3:
         # Adapter snapshots must be invalidated at the same generation boundary.
         self.local_result(self.registry.get(light).adapter.cancel())
 
-    def preflight(self, light, *, effect=None, scene=None, stop=False, at=None, owner_intent=False, keep_look=False):
+    def preflight(self, light, *, effect=None, scene=None, stop=False, at=None, owner_intent=False):
         at = at or self.clock()
         entry = self.registry.require_control(light)
         adapter = entry.adapter
-        if not stop and keep_look and callable(getattr(adapter, "start_admission", None)):
-            adapter.start_admission()  # A13: side-effect free; never touches a pending look
-        elif not stop and callable(getattr(adapter, "check_start", None)):
-            # Without start_admission(), check_start() has no look to cancel and
-            # is itself side-effect free (adapter interface), so A13 may call it.
+        if not stop and callable(getattr(adapter, "check_start", None)):
             adapter.check_start()
         truth = self._truth(light, at=at)
         if owner_intent and callable(getattr(adapter, "owner_intent_truth", None)):
@@ -1489,6 +1485,17 @@ class APIv3:
         # A13: a conditional Start defers its deadline check past validation and
         # the first compare, so an observable mismatch answers 409, not 503.
         conditional = path == "/api/start" and "expect_playback" in value
+        if conditional:
+            # A13: the whole conditional envelope (version, keys, light type and
+            # expectation shape) is pure validation, before the state lock, so
+            # lock contention never turns a malformed request into 503. Listed-
+            # only and the tuple comparison stay under the lock.
+            if type(value.get("contract_version")) is not int or value["contract_version"] != 3:
+                raise AdapterError("bad-request")
+            if not isinstance(value.get("light", "pendant"), str):
+                raise AdapterError("bad-request")
+            self._keys(value, {"light", "expect_playback"})
+            self._expect_playback(value)
         with (self._a13_lock(deadline) if conditional
               else self._permit(self.lock, deadline, library=path in LIBRARY_ROUTES)):
             if not conditional:
@@ -1501,13 +1508,6 @@ class APIv3:
                 # Only a valid, eligible intent can supersede an unsent waiter.
                 # Repeat these pure checks after admission before dispatch.
                 light = value.get("light", "pendant")
-                if conditional:
-                    # A13: the whole conditional envelope before listed-only;
-                    # listed-only still precedes the tuple comparison.
-                    if not isinstance(light, str):
-                        raise AdapterError("bad-request")
-                    self._keys(value, {"light", "expect_playback"})
-                    self._expect_playback(value)
                 self.registry.require_control(light)
                 if path == "/api/effects/play":
                     self._keys(value, {"light", "effect"}, {"light", "effect"})
@@ -1521,11 +1521,10 @@ class APIv3:
                         self._check_deadline(deadline)  # the entry check, deferred to here
                 scene = self.playbacks[light]["settings"]["program"]
                 self.scene(scene, visible=True)
-                # A conditional preflight is read-only: a pending end look is
-                # cancelled only after the final comparison has matched, by the
-                # unconditional preflight there. Its refusal is final here.
+                # A13: after a matching first compare, the unconditional checks
+                # and preflight, look cancellation included (contract A13).
                 self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
-                               owner_intent=path == "/api/start", keep_look=conditional)
+                               owner_intent=path == "/api/start")
             if path == "/api/stop":
                 legacy_stop = "contract_version" not in value
                 if legacy_stop:
@@ -1715,13 +1714,7 @@ class APIv3:
                 raise AdapterError("deadline-exceeded")  # nothing is settled past the deadline
             self._settle_timer(light, now)
             self._compare_playback(light, expect)  # a mismatch wins over every refusal below
-            # After a match, everything below, including the look cancellation in
-            # the preflight and a later deadline refusal, is the unconditional Start.
-            # Every request here passed a visible selection and admission at its
-            # first preflight, where the unconditional Start had already cancelled
-            # the look; cancel it now, before the hidden-selection refusal.
-            if callable(getattr(entry.adapter, "drop_start_look", None)):
-                entry.adapter.drop_start_look()
+            # After a match, everything below is the unconditional Start.
         self.scene(p["settings"]["program"], visible=True)
         self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
         self._check_deadline(deadline)

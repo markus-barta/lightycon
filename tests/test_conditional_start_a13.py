@@ -66,19 +66,6 @@ def in_a_child_process(timeout):
     return decorate
 
 
-@contextmanager
-def start_hooks(adapter, *, check_start, start_admission=None, drop_start_look=None):
-    """Give a fixture adapter the Start hooks of the adapter interface:
-    check_start() and, optionally, the side-effect-free start_admission() and
-    the look cancellation drop_start_look()."""
-    with ExitStack() as stack:
-        stack.enter_context(patch.object(adapter, "check_start", check_start, create=True))
-        for name, hook in (("start_admission", start_admission), ("drop_start_look", drop_start_look)):
-            if hook is not None:
-                stack.enter_context(patch.object(adapter, name, hook, create=True))
-        yield
-
-
 def watching_first_attempt(api, thread):
     """Patch api.lock so that `thread`'s first blocking acquisition records
     whether another thread held the lock ("held") or not ("free")."""
@@ -823,48 +810,6 @@ class FakeA13(unittest.TestCase):
                 # The interleaved action itself ran, with its expected result, in both.
                 self.assertEqual((unconditional[1], interleaved), expected[name])
 
-    def test_a_refused_conditional_start_never_drops_a_look(self):
-        adapter, calls = self.runtime.registry.get("strip").adapter, []
-        with start_hooks(adapter, check_start=lambda: calls.append("check+drop"),
-                         start_admission=lambda: calls.append("check"),
-                         drop_start_look=lambda: calls.append("drop")):
-            self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
-            for playback in (None, STOPPED):
-                with self.subTest(conditional=playback is not None):
-                    self.assertEqual(self.start("strip", playback), (503, {"error": "deadline-exceeded"}))
-                    self.assertEqual(calls, [])  # neither reaches the ordinary preflight
-            self.control(dict(action="fault", light="strip", kind="none"))
-            # A controller-wait refusal: the unconditional Start had checked
-            # (and dropped) before admission; the conditional one only checked.
-            refused = (503, {"error": "deadline-exceeded"})
-            for playback, expected in ((None, ["check+drop"]), (STOPPED, ["check"])):
-                with self.subTest(admission=playback):
-                    calls.clear()
-                    with patch.object(self.api, "_controller_permit", side_effect=AdapterError("deadline-exceeded")):
-                        self.assertEqual(self.start("strip", playback), refused)
-                    self.assertEqual(calls, expected)
-            calls.clear()  # changed while waiting: still that refusal, still no drop
-            changed = lambda *a, **k: (self.ok("/api/settings", light="strip", program="sea"),
-                                       (_ for _ in ()).throw(AdapterError("deadline-exceeded")))
-            with patch.object(self.api, "_controller_permit", side_effect=changed):
-                self.assertEqual(self.start("strip", STOPPED), refused)
-            self.assertEqual(calls, ["check"])
-            # After a match, a set-C refusal behaves as for an unconditional
-            # Start: its preflight cancelled the look first (contract A13).
-            calls.clear()
-            original = self.api.preflight
-
-            def preflight(light, **kwargs):
-                result = original(light, **kwargs)
-                if kwargs.get("scene") and calls[-1:] == ["check+drop"]:  # the post-match preflight
-                    raise AdapterError("device-unreachable")
-                return result
-
-            with patch.object(self.api, "preflight", preflight):
-                self.assertEqual(self.start("strip", expect(False, None, "sea")), (503, {"error": "device-unreachable"}))
-            self.assertEqual(calls, ["check", "drop", "check+drop"])
-            self.assertFalse(self.api.playbacks["strip"]["running"])
-
     def test_equal_conditional_start_succeeds_wherever_the_unconditional_one_does(self):
         for playback in (None, STOPPED):
             with self.subTest(conditional=playback is not None):
@@ -1123,28 +1068,6 @@ class FakeA13(unittest.TestCase):
         self.assertEqual(results["00000000000000a1"][0], 200)
         self.assertTrue(self.api.playbacks["strip"]["running"])
 
-    def test_f3_pending_look_is_dropped_only_after_the_expectation_matches(self):
-        adapter, calls = self.runtime.registry.get("strip").adapter, []
-
-        with start_hooks(adapter, check_start=lambda: calls.append("check+drop"),
-                         start_admission=lambda: calls.append("check"),
-                         drop_start_look=lambda: calls.append("drop")):
-            self.assertEqual(self.start("strip", SCENE), STALE)
-            self.assertEqual(calls, [])  # the first compare precedes preflight
-            with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
-                self.assertEqual(self.start("strip", STOPPED), STALE)
-            # The admission check is read-only; the final mismatch precedes the
-            # second check and drops nothing.
-            self.assertEqual(calls, ["check"])
-            calls.clear()
-            self.assertEqual(self.start("strip", expect(False, None, "sea"))[0], 200)
-            # After the match: the cancellation the unconditional Start made at
-            # its first preflight, then its ordinary second preflight.
-            self.assertEqual(calls, ["check", "drop", "check+drop"])
-            calls.clear()  # unchanged without the key: both preflights check and drop
-            self.assertEqual(self.start("strip")[0], 200)
-            self.assertEqual(calls, ["check+drop", "check+drop"])
-
     # gate g1028i round 7, finding 2
     def test_a_large_fake_clock_advance_still_sends_a_look_left_by_the_final_step(self):
         for steps in ((1, 599), (600,)):
@@ -1377,9 +1300,7 @@ class FakeA13(unittest.TestCase):
             pending = lambda: bool(stream.looks)
         replenish()
         adapter = self.runtime.registry.get("strip").adapter
-        return stream, pending, replenish, scanning, start_hooks(
-            adapter, check_start=hue.check_start, start_admission=hue.start_admission,
-            drop_start_look=hue.drop_start_look)
+        return stream, pending, replenish, scanning, patch.object(adapter, "check_start", hue.check_start, create=True)
 
     def drop_crossing_the_deadline(self, kind, conditional, cross):
         """One equal Start. At its final admission the look is replenished (both
@@ -1415,189 +1336,124 @@ class FakeA13(unittest.TestCase):
                     self.assertEqual(outcomes[1], outcomes[0])
                     self.assertEqual(outcomes[0], expected[cross])
 
-    # gate g1028i round 10 (contract A13 as amended in 8e547e5)
-    def test_a_conditional_start_refused_before_or_at_its_comparisons_leaves_the_look_pending(self):
-        expired = (503, {"error": "deadline-exceeded"})
-        cases = {
-            "stale at the first comparison": lambda: self.start("strip", SCENE),
-            "stale at the final comparison": lambda: self.final_mismatch(),
-            "refused in the controller wait": lambda: self.refused_waiting(),
-            "expired at entry": lambda: self.expired(),
-        }
-        replies = {"stale at the first comparison": STALE, "stale at the final comparison": STALE,
-                   "refused in the controller wait": expired, "expired at entry": expired}
-        for kind in ("built-in", "injected"):
-            for name, call in cases.items():
-                with self.subTest(stream=kind, case=name):
-                    stream, pending, replenish, scanning, hue_check = self.strip_with_a_hue_look(kind)
-                    with hue_check:
-                        self.assertEqual(call(), replies[name])
-                    self.assertTrue(pending())  # untouched
-                    self.assertFalse(self.api.playbacks["strip"]["running"])
-        with self.subTest(reference="unconditional, refused in the controller wait"):
-            stream, pending, replenish, scanning, hue_check = self.strip_with_a_hue_look("built-in")
-            with hue_check, patch.object(self.api, "_controller_permit", side_effect=AdapterError("deadline-exceeded")):
-                self.assertEqual(self.start("strip"), expired)
-            self.assertFalse(pending())  # its admission preflight had cancelled the look
-
-    def hue_with_a_look(self, *, releasing):
-        """The shipped Hue adapter over the built-in stream, with a pending end
-        look, its area releasing or not. Stream operations are recorded."""
-        hue, stream, codec, context = HueA13.seam(self)
-        if releasing:
-            self.assertIsNone(hue.set_power(False, stop=True, context=context()).error)
-            self.assertTrue(stream.releasing(hue.binding))
-        else:
-            with stream._lock:
-                stream._looks[hue_stream.AREA] = (hue, None)
-        ops, drop_look, is_releasing = [], stream.drop_look, stream.releasing
-
-        def recorded_drop(binding):
-            ops.append("drop_look")
-            return drop_look(binding)
-
-        def recorded_releasing(binding):
-            ops.append("releasing")
-            return is_releasing(binding)
-
-        stack = ExitStack()
-        stack.enter_context(patch.object(stream, "drop_look", recorded_drop))
-        stack.enter_context(patch.object(stream, "releasing", recorded_releasing))
-        self.addCleanup(stack.close)
-        return hue, stream, ops, lambda: hue_stream.AREA in stream._looks
-
-    # gate g1028i round 12, finding 1
-    def test_the_shipped_hue_hooks_keep_the_look_until_a_match_then_drop_it_in_the_ordinary_order(self):
-        adapter = self.runtime.registry.get("strip").adapter
-        refused = (503, {"error": "sync-unknown"})
-        cases = (  # (case, releasing, Start, expected reply, stream operations, look pending after)
-            ("refused at admission", True, lambda: self.start("strip", STOPPED), refused, ["releasing"], True),
-            ("stale at the final comparison", False, self.final_mismatch, STALE, ["releasing"], True),
-            ("accepted", False, lambda: self.start("strip", STOPPED), 200,
-             ["releasing", "drop_look", "drop_look", "releasing"], False),
-            ("ordinary, refused", True, lambda: self.start("strip"), refused, ["drop_look", "releasing"], False),
-            ("ordinary, accepted", False, lambda: self.start("strip"), 200,
-             ["drop_look", "releasing", "drop_look", "releasing"], False),
-        )
-        for name, releasing, start, reply, operations, pending in cases:
-            with self.subTest(case=name):
-                self.control(dict(action="reset"))
-                self.api, self.counters = self.runtime.api, {}
-                adapter = self.runtime.registry.get("strip").adapter
-                hue, stream, ops, look_pending = self.hue_with_a_look(releasing=releasing)
-                with start_hooks(adapter, check_start=hue.check_start, start_admission=hue.start_admission,
-                                 drop_start_look=hue.drop_start_look):
-                    result = start()
-                self.assertEqual(result[0] if reply == 200 else result, reply)
-                self.assertEqual(ops, operations)
-                self.assertEqual(look_pending(), pending)
-                self.assertEqual(self.api.playbacks["strip"]["running"], reply == 200)
-
-    # gate g1028i round 11, finding 1; round 12, finding 1
-    def test_a_forwarding_wrapper_with_start_admission_keeps_the_look_on_refusal(self):
-        refused = (503, {"error": "sync-unknown"})
-        for name, releasing, conditional_start, reply in (
-                ("refused at admission", True, lambda: self.start("strip", STOPPED), refused),
-                ("stale at the final comparison", False, self.final_mismatch, STALE),
-                ("accepted", False, lambda: self.start("strip", STOPPED), 200)):
-            with self.subTest(case=name):
-                self.control(dict(action="reset"))
-                self.api, self.counters = self.runtime.api, {}
-                adapter = self.runtime.registry.get("strip").adapter
-                hue, stream, ops, look_pending = self.hue_with_a_look(releasing=releasing)
-                # A wrapper forwarding both hooks (keyword-tolerant, like the reviewer's).
-                with start_hooks(adapter, check_start=lambda **kwargs: hue.check_start(**kwargs),
-                                 start_admission=lambda **kwargs: hue.start_admission(**kwargs),
-                                 drop_start_look=lambda **kwargs: hue.drop_start_look(**kwargs)):
-                    result = conditional_start()
-                self.assertEqual(result[0] if reply == 200 else result, reply)
-                self.assertEqual(look_pending(), reply != 200)  # dropped only once accepted
-        with self.subTest(case="ordinary, refused at admission"):  # its look is dropped, as on origin/main
-            self.control(dict(action="reset"))
-            self.api, self.counters = self.runtime.api, {}
-            adapter = self.runtime.registry.get("strip").adapter
-            hue, stream, ops, look_pending = self.hue_with_a_look(releasing=True)
-            with start_hooks(adapter, check_start=lambda **kwargs: hue.check_start(**kwargs),
-                             start_admission=lambda **kwargs: hue.start_admission(**kwargs),
-                             drop_start_look=lambda **kwargs: hue.drop_start_look(**kwargs)):
-                self.assertEqual(self.start("strip"), refused)
-            self.assertFalse(look_pending())
-
-    # gate g1028i round 11, finding 1; round 12, finding 1
-    def test_an_adapter_with_only_a_side_effect_free_check_start_gets_it_as_its_admission(self):
-        def refusing():
-            raise AdapterError("device-unreachable")
-
-        hooks = {"no arguments, refuses": lambda: refusing(),
-                 "keyword-tolerant, refuses": lambda **kwargs: refusing(),
-                 "no arguments, admits": lambda: None,
-                 "keyword-tolerant, admits": lambda **kwargs: None}
-        for name, hook in hooks.items():
-            with self.subTest(hook=name):
-                self.strip_near_its_timer_end()
-                self.runtime.clock.advance(1.5)  # the strip's timer is due, not yet ended
-                adapter, replies = self.runtime.registry.get("strip").adapter, []
-                with start_hooks(adapter, check_start=hook):
-                    replies.append(self.start("strip", SCENE))  # conditional
-                    if "refuses" in name:
-                        self.assertTrue(self.api.playbacks["strip"]["running"])  # nothing settled
-                        self.assertNotIn("timer_look", self.api.intents.get("strip", {}))
-                        replies.append(self.start("strip"))  # ordinary
-                        self.assertEqual(replies[1], replies[0])  # the same refusal: not 409, not 500
-                        self.assertEqual(replies[0][0], 503)
-                    else:  # admitted: the final step settles the due timer, so 409 (never 500)
-                        self.assertEqual(replies[0], STALE)
-                        self.assertEqual(self.api.playbacks["strip"]["last_end"]["reason"], "timer")
-
-    def hue_with_a_released_look(self):
-        """The shipped Hue adapter with its in-memory bridge: a stream run ended
-        with an off look, the release observed inactive but not yet flushed."""
+    def strip_on_hue(self, *, look, last_visible=False):
+        """Reset; the strip runs the shipped Hue adapter's check_start over its
+        in-memory bridge. With `last_visible`, its selection is the last visible
+        scene, so hiding it keeps the selection. With `look`,
+        an off look is pending: its stream run ended and the release was seen
+        inactive, not yet flushed. Returns (selection, queue_look, look_pending,
+        flush), where flush() returns the OFF writes of the next release flush."""
+        self.control(dict(action="reset"))
+        self.api, self.counters = self.runtime.api, {}
+        selection = self.api.playbacks["strip"]["settings"]["program"]
+        if last_visible:
+            programs = [p["id"] for p in self.api._view()["programs"]]
+            for sid in programs[:-1]:
+                self.ok("/api/scenes/hide", id=sid)
+            selection = programs[-1]
+            self.ok("/api/settings", light="strip", program=selection)
         hue, model, bridge, stream, codec = hue_stream.make_stream_seam(self)
         context = lambda: DispatchContext(model.clock().mono + 3, lambda: True)
-        self.assertIsNone(hue.apply_colours(hue_stream.frame_for(hue), start=True, context=context()).error)
-        self.assertIsNone(hue.set_power(False, stop=True, context=context()).error)
-        model.idle()
-        stream.observe({hue_stream.AREA: dict(status="inactive", active_streamer=None)})
-        self.assertFalse(stream.releasing(hue.binding))
-        self.assertIn(hue_stream.AREA, stream._looks)  # pending until the next flush
 
-        def flush():  # the scheduler's next release flush: the OFF writes it sends
+        def queue_look():
+            self.assertIsNone(hue.apply_colours(hue_stream.frame_for(hue), start=True, context=context()).error)
+            self.assertIsNone(hue.set_power(False, stop=True, context=context()).error)
+            model.idle()
+            stream.observe({hue_stream.AREA: dict(status="inactive", active_streamer=None)})
+            self.assertFalse(stream.releasing(hue.binding))
+            self.assertIn(hue_stream.AREA, stream._looks)
+
+        def flush():
             before = len(model.commands)
             hue_stream.call(hue, "refresh", "health")
             return len(model.commands) - before
-        return hue, stream, flush
 
-    def hidden_selection_outcome(self, conditional, when):
-        self.control(dict(action="reset"))
-        self.api, self.counters = self.runtime.api, {}
-        hue, stream, flush = self.hue_with_a_released_look()
-        adapter = self.runtime.registry.get("strip").adapter
-        programs = [p["id"] for p in self.api._view()["programs"]]
-        last = programs[-1]
-        for sid in programs[:-1]:
-            self.ok("/api/scenes/hide", id=sid)
-        self.ok("/api/settings", light="strip", program=last)
-        # Hiding the last visible scene keeps the stopped strip's selection.
-        hide = lambda: self.ok("/api/scenes/hide", id=last, client="fedcba9876543210")
-        if when == "at entry":
+        if look:
+            queue_look()
+        hooked = patch.object(self.runtime.registry.get("strip").adapter, "check_start", hue.check_start, create=True)
+        hooked.start()
+        self.addCleanup(hooked.stop)
+        self.writes_per_look = len(hue.binding.elements)
+        return selection, queue_look, lambda: hue_stream.AREA in stream._looks, flush
+
+    def look_outcome(self, conditional, case):
+        """One Start in `case`; returns (reply, running, look pending, OFF writes
+        on the next flush). The ordinary Start runs the same interleaving."""
+        selection, queue_look, look_pending, flush = self.strip_on_hue(
+            look=case != "a Stop during the wait", last_visible=case in ("hidden during the wait", "a Stop during the wait"))
+        other = "fedcba9876543210"
+        hide = lambda: self.ok("/api/scenes/hide", id=selection, client=other)
+
+        def stop_then_hide():  # another client's Start and Stop queue a new off look
+            self.ok("/api/start", light="strip", client=other)
+            self.ok("/api/stop", light="strip", look="off", client=other)
+            queue_look()
             hide()
-        with start_hooks(adapter, check_start=hue.check_start, start_admission=hue.start_admission,
-                         drop_start_look=hue.drop_start_look), \
-                (self.between(hide) if when == "during the wait" else ExitStack()):
-            reply = self.start("strip", expect(False, None, last) if conditional else None)
-        self.assertEqual(self.api.playbacks["strip"]["settings"]["program"], last)
-        return reply, self.api.playbacks["strip"]["running"], hue_stream.AREA in stream._looks, flush()
 
-    # gate g1028i round 13, finding 1
-    def test_a_hidden_selection_refusal_after_a_match_drops_the_look_as_the_unconditional_start(self):
-        writes = len(self.hue_with_a_released_look()[0].binding.elements)
-        expected = {"during the wait": (BAD, False, False, 0),  # dropped at its first preflight
-                    "at entry": (BAD, False, True, writes)}  # refused before any preflight
-        for when in ("during the wait", "at entry"):
-            with self.subTest(hidden=when):
-                outcomes = [self.hidden_selection_outcome(conditional, when) for conditional in (False, True)]
-                self.assertEqual(outcomes[1], outcomes[0])
-                self.assertEqual(outcomes[0], expected[when])
+        during = {"hidden during the wait": hide, "a Stop during the wait": stop_then_hide,
+                  "stale at the final step": lambda: self.ok("/api/start", light="strip", client=other)}
+        expect_playback = SCENE if case == "first-comparison mismatch" else expect(False, None, selection)
+        with ExitStack() as stack:
+            if case in during:
+                stack.enter_context(self.between(during[case]))
+            if case == "refused in the controller wait":
+                stack.enter_context(patch.object(self.api, "_controller_permit",
+                                                 side_effect=AdapterError("deadline-exceeded")))
+            if case == "expired at entry":
+                self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
+            reply = self.start("strip", expect_playback if conditional else None)
+        return (reply if reply[0] != 200 else 200), self.api.playbacks["strip"]["running"], look_pending(), flush()
+
+    # gate g1028i round 14, findings 1 and 2 (contract A13 as amended in f29100c)
+    def test_look_cancellation_equals_the_unconditional_start(self):
+        expired = (503, {"error": "deadline-exceeded"})
+        cases = {  # case: (ordinary outcome, conditional reply if it differs)
+            "a pending look at entry": ((200, True, False, 0), None),
+            "a Stop during the wait": ((BAD, False, True, "writes"), None),
+            "hidden during the wait": ((BAD, False, False, 0), None),
+            "stale at the final step": ((200, True, False, 0), STALE),
+            "refused in the controller wait": ((expired, False, False, 0), None),
+            "expired at entry": ((expired, False, True, "writes"), None),
+        }
+        for case, (ordinary, conditional_reply) in cases.items():
+            with self.subTest(case=case):
+                outcomes = [self.look_outcome(conditional, case) for conditional in (False, True)]
+                expected = tuple(self.writes_per_look if v == "writes" else v for v in ordinary)
+                self.assertEqual(outcomes[0], expected)
+                if conditional_reply is None:
+                    self.assertEqual(outcomes[1], outcomes[0])
+                else:  # refused at its final step, after the preflight that cancelled the look
+                    self.assertEqual(outcomes[1], (conditional_reply, True, False, 0))
+
+    # gate g1028i round 14 (contract A13 as amended in f29100c)
+    def test_a_first_comparison_mismatch_leaves_the_look_untouched(self):
+        outcome = self.look_outcome(True, "first-comparison mismatch")
+        self.assertEqual(outcome, (STALE, False, True, self.writes_per_look))
+
+    # gate g1028i round 14, finding 3
+    def test_a_malformed_expectation_is_refused_without_waiting_for_the_state_lock(self):
+        held, release = threading.Event(), threading.Event()
+
+        def holder():
+            with self.api.lock:
+                held.set()
+                release.wait(10)
+
+        thread = threading.Thread(target=holder, daemon=True)
+        thread.start()
+        self.assertTrue(held.wait(5))
+        try:
+            started = time.monotonic()
+            for value in (None, {}, dict(running=True, playing=None, program="rainbow")):
+                with self.subTest(expect_playback=value):
+                    self.assertEqual(self.post("/api/start", light="strip", expect_playback=value), BAD)
+            self.assertEqual(self.post("/api/start", light=[], expect_playback=STOPPED), BAD)
+            self.assertEqual(self.runtime.handle(request("/api/start", dict(
+                contract_version=2, light="strip", expect_playback=STOPPED), counter=99, client="0123456789abcdef")), BAD)
+            self.assertLess(time.monotonic() - started, 1)  # promptly, not after the 3 s deadline
+        finally:
+            release.set()
+            thread.join(5)
 
     def strip_look_left_by_the_final_step(self):
         self.strip_near_its_timer_end()
@@ -2392,18 +2248,6 @@ class HueA13(unittest.TestCase):
         context = lambda: DispatchContext(model.clock().mono + 3, lambda: True)
         self.assertIsNone(adapter.apply_colours(hue_stream.frame_for(adapter), start=True, context=context()).error)
         return adapter, stream, codec, context
-
-    def test_f3_read_only_start_check_keeps_a_pending_look_until_dropped(self):
-        adapter, stream, codec, context = self.seam()
-        self.assertIsNone(adapter.set_power(False, stop=True, context=context()).error)
-        self.assertIn(hue_stream.AREA, stream._looks)
-        self.assertTrue(stream.releasing(adapter.binding))
-        with self.assertRaises(AdapterError):
-            adapter.start_admission()
-        self.assertIn(hue_stream.AREA, stream._looks)  # a conditional Start's admission keeps the off look
-        with self.assertRaises(AdapterError):
-            adapter.check_start()  # after a match: the unconditional check cancels it
-        self.assertNotIn(hue_stream.AREA, stream._looks)
 
     def injected(self, stream):
         """A Hue adapter whose bridge was given `stream` (HueBridge(stream=...))."""
