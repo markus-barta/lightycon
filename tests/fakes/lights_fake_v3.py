@@ -6,7 +6,7 @@ See docs/fake-v3.md for scope, integration limits and the QA protocol.
 """
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 import importlib.util
@@ -20,6 +20,7 @@ import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 from threading import RLock
+from time import monotonic
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -341,13 +342,16 @@ class Runtime:
         self.library = FakeLibrary(factory_catalogue(self.clock().wall), self.state_directory.name)
         self.library.clock = self.clock
         identifiers = count(1)
-        self.api = APIv3(self.registry, self.library, clock=self.clock,
-                         read_guard=lambda light, *, at: getattr(self.registry.get(light).adapter, "guard_observation", None),
-                         allowed_hosts=self.allowed_hosts, id_factory=lambda: "mine-" + format(next(identifiers), "016x"))
+        api = APIv3(self.registry, self.library, clock=self.clock,
+                    read_guard=lambda light, *, at: getattr(self.registry.get(light).adapter, "guard_observation", None),
+                    allowed_hosts=self.allowed_hosts, id_factory=lambda: "mine-" + format(next(identifiers), "016x"))
+        api.fake_faults = {}  # A13: this fixture's faults, read with its API
+        self._keyed_waits_for_control(api)
+        self.api = api
         for light in self.registry:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
-        self.faults = {}
+        self.faults = self.api.fake_faults
         self.disk_faults = {}
         self.next_health, self.next_static, self.next_guard = 10, 300, 1
         self.due = set()
@@ -445,7 +449,7 @@ class Runtime:
                    for lid, intent in list(api.intents.items()))
 
     def timers(self):
-        self.drain_intents()
+        self.drain_intents(a13=True)  # advance holds control_permit
         with self.api.lock:
             for lid, p in self.api.playbacks.items():
                 if p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]:
@@ -460,7 +464,32 @@ class Runtime:
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
 
-    def drain_intents(self):
+    def _keyed_waits_for_control(self, api):
+        """A13: a keyed Start's final step never overlaps a control action
+        (advance or reset). Having entered its API at receipt (its time,
+        deadline and counter are an ordinary Start's), it takes control_permit
+        right after its controller wait, never holding api.lock, within the same
+        deadline (the real time spent waiting counts too), until its action
+        ends. Lock order: controller permit, control_permit, api.lock."""
+        controller_permit = api._controller_permit
+
+        @contextmanager
+        def controller_then_control(owner, deadline, *, look=False, conditional=False):
+            started = monotonic()
+            with controller_permit(owner, deadline, look=look, conditional=conditional):
+                if not conditional:
+                    yield
+                    return
+                remaining = deadline - api.clock().mono - (monotonic() - started)
+                if not self.control_permit.acquire(timeout=max(0, remaining)):
+                    raise AdapterError("deadline-exceeded")
+                try:
+                    yield
+                finally:
+                    self.control_permit.release()
+        api._controller_permit = controller_then_control
+
+    def drain_intents(self, *, a13=False):
         """Synthetic engine: guarded looks/effect joins after POST and each tick.
 
         No curve evaluator: colour scenes stay as accepted engine intents. Busy
@@ -484,7 +513,7 @@ class Runtime:
                 try:
                     lid = adapter.config.light
                     intent = api.intents.get(lid)
-                    if intent and "timer_look" in intent:
+                    if a13 and intent and "timer_look" in intent:  # only under control_permit
                         # A13: the look a conditional Start's final step left,
                         # coloured at expiry; once, generation-fenced, no retry.
                         del api.intents[lid]
@@ -606,10 +635,10 @@ class Runtime:
             p["now"]["interval"] = 1
             self.api.house.detach(light)
 
-    def handle(self, request):
+    def handle(self, request, *, receipt_clock=None):
         path = request.get("path")
         if path not in ("/__fake/control", "/__fake/capture"):
-            keyed = False
+            api, keyed = self.api, False  # A13: a keyed Start runs on this one fixture throughout
             if request.get("method") == "POST" and path in ("/api/start", "/api/stop", "/api/effects/play", "/api/pairing/start"):
                 try:
                     body = parse_body(request.get("body", b"{}"), empty=True)
@@ -617,18 +646,33 @@ class Runtime:
                     keyed = path == "/api/start" and "expect_playback" in body
                     if "expect_playback" in body and not isinstance(light, str):
                         pass  # A13: the API refuses it (400), consuming its counter
-                    elif ("deadline-exceeded" in self.faults.get(light, set())
-                            and not self.registry.get(light).config.adapter.listed_only):
+                    elif keyed:
+                        # A13: its receipt time in its fixture's clock frame (a
+                        # reset may have replaced the clock that stamped it), and
+                        # its fixture's fault, registry and clock.
+                        if receipt_clock not in (None, api.clock) and "received_at" in request:
+                            request = dict(request, received_at=api.clock().mono
+                                           - (receipt_clock().mono - request["received_at"]))
+                        if ("deadline-exceeded" in api.fake_faults.get(light, set())
+                                and not api.registry.get(light).config.adapter.listed_only):
+                            request = dict(request, received_at=api.clock().mono - 3)
+                    elif "deadline-exceeded" in self.faults.get(light, set()) and not self.registry.get(light).config.adapter.listed_only:
                         request = dict(request, received_at=self.clock().mono - 3)
                 except AdapterError:
                     pass
-            # A13: a keyed Start never overlaps a control action (advance or
-            # reset): it holds control_permit across the API and its drain.
-            with (self.control_permit if keyed else nullcontext()):
-                reply = self.api.handle(request)
-                if request.get("method") == "POST":
-                    # The engine may advance now, but the reply remains the API's
-                    # commit-time snapshot. A subsequent GET sees this dispatch.
+            reply = api.handle(request)
+            if request.get("method") == "POST":
+                # The engine may advance now, but the reply remains the API's
+                # commit-time snapshot. A subsequent GET sees this dispatch.
+                # A13: only a drain under control_permit sends an A13 look: a
+                # keyed Start's, if no control action holds it (else the look
+                # stays queued as due work for its tick). Others never take it.
+                if keyed and self.control_permit.acquire(blocking=False):
+                    try:
+                        self.drain_intents(a13=True)
+                    finally:
+                        self.control_permit.release()
+                else:
                     self.drain_intents()
             return reply
         headers = self.api._boundary(request)
@@ -651,7 +695,7 @@ class Runtime:
             value = parse_body(body)
             with self.control_permit:
                 self.control(value)
-                self.drain_intents()
+                self.drain_intents(a13=True)
             return 200, {"ok": True}
         except (AdapterError, TypeError, KeyError) as exc:
             word = exc.word if isinstance(exc, AdapterError) else "bad-request"
@@ -708,8 +752,9 @@ class Handler(BaseHTTPRequestHandler):
                 request["body"] = self.rfile.read(int(lengths[0]))
                 if len(request["body"]) != int(lengths[0]):
                     raise AdapterError("bad-request")
-            request["received_at"] = runtime.clock().mono
-            code, value = runtime.handle(request)
+            clock = runtime.clock
+            request["received_at"] = clock().mono
+            code, value = runtime.handle(request, receipt_clock=clock)
             self.reply(code, value)
         except AdapterError as exc:
             self.reply(exc.status, exc.body())

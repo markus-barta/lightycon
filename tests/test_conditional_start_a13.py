@@ -98,9 +98,9 @@ def drain_while_the_lock_is_held(test, runtime):
     holds api.lock, so it skips every light and an A13 look stays queued."""
     original, held, release, ran = runtime.drain_intents, threading.Event(), threading.Event(), []
 
-    def drain():
+    def drain(**kwargs):
         if ran:
-            return original()
+            return original(**kwargs)
         ran.append(True)
         api = runtime.api
 
@@ -112,7 +112,7 @@ def drain_while_the_lock_is_held(test, runtime):
         thread.start()
         test.assertTrue(held.wait(5))
         try:
-            return original()
+            return original(**kwargs)
         finally:
             release.set()
             thread.join(5)
@@ -1138,7 +1138,7 @@ class FakeA13(unittest.TestCase):
             return original(on, **kwargs)
         return sent, patch.object(adapter, "set_power", set_power)
 
-    def due_during_an_advance(self, start):
+    def due_during_an_advance(self, start, seconds=600):
         """The strip's timer is due when a concurrent advance reaches its tick;
         then `start` runs on its own thread. A keyed Start waits for the advance
         (control_permit). Returns its reply, the strip's state at that reply,
@@ -1164,7 +1164,7 @@ class FakeA13(unittest.TestCase):
             return original()
 
         with patch.object(self.runtime, "timers", tick), recording:
-            self.control(dict(action="advance", seconds=600))
+            self.control(dict(action="advance", seconds=seconds))
             workers[0].join(5)
             self.assertFalse(workers[0].is_alive())
         return seen[0], sent
@@ -1172,8 +1172,9 @@ class FakeA13(unittest.TestCase):
     # gate g1028i rounds 17-18, 24
     def test_a_keyed_start_during_an_advance_waits_and_the_tick_sends_the_look_once(self):
         checked = self.runtime.clock().mono + 80
-        (reply, running, _), sent = self.due_during_an_advance(lambda: self.start("strip", SCENE))
-        self.assertEqual((reply, running), (STALE, False))  # after the advance's tick ended the timer
+        # A 1 s advance: the keyed Start, entered at its tick, waits for it to end.
+        (reply, running, _), sent = self.due_during_an_advance(lambda: self.start("strip", SCENE), seconds=1)
+        self.assertEqual((reply, running), (STALE, False))  # its final step, after the tick ended the timer
         p = self.api.playbacks["strip"]
         self.assertEqual((p["running"], p["last_end"]["reason"]), (False, "timer"))
         self.assertEqual(sent, [checked + 1])  # once, at the first tick
@@ -1201,11 +1202,11 @@ class FakeA13(unittest.TestCase):
         self.runtime.clock.advance(1.5)  # due, as during an advance's clock step
         original, reset = self.runtime.drain_intents, []
 
-        def drain():  # the post-POST engine drain window
+        def drain(**kwargs):  # the post-POST engine drain window
             if not reset:
                 reset.append(True)
                 self.runtime.reset()
-            return original()
+            return original(**kwargs)
 
         with patch.object(self.runtime, "drain_intents", drain):
             reply = self.runtime.handle(request("/api/start", dict(
@@ -2207,10 +2208,11 @@ class RuntimeA13(unittest.TestCase):
         since = fixture.clock().mono
         with record:
             # The engine is busy right after this POST (a skipped light stays due).
-            with patch.object(fixture, "drain_intents", lambda: None):
+            with patch.object(fixture, "drain_intents", lambda **kwargs: None):
                 stale = post("/api/start", light="pendant", expect_playback=SCENE)
             status = fixture.handle(request("/api/status"))[1]["lights"][0]["playback"]
-            self.assertEqual(post("/api/chosen", light="pendant", chosen=chosen)[0], 200)  # then the drain
+            self.assertEqual(post("/api/chosen", light="pendant", chosen=chosen)[0], 200)
+            fixture.advance(1)  # the next tick's engine drain sends the queued look
             replacement = fixture.api._playback("pendant", fixture.clock())["favourites"][int(chosen) - 1]["colour"]
             self.assertNotEqual(colours, [replacement])  # the look did not take the new favourite
             fresh = post("/api/start", light="pendant", expect_playback=STOPPED)[0]
@@ -2375,33 +2377,84 @@ class WireA13(unittest.TestCase):
     def keyed(self, light, counter, playback=SCENE):
         return dict(contract_version=3, light=light, expect_playback=playback), counter
 
-    def waiting_keyed_start(self, light, counter, entered, replies, playback=SCENE):
-        """Start a keyed Start on its own thread and show that it waits for the
-        control action in progress: after 0.3 s it has not reached the API."""
+    def due_light(self, light):
+        """A fresh fixture: `light` started, and at second 80 its duration set to
+        one minute, so its timer is due and not yet ended. Returns the time."""
+        self.runtime = fake.Runtime()
+        self.addCleanup(self.runtime.close)
+        self.assertEqual(self.call(dict(contract_version=3, light=light), 1)[0], 200)
+        self.runtime.advance(80)
+        self.assertEqual(self.call(dict(contract_version=3, light=light, duration=1), 2, path="/api/settings")[0], 200)
+        self.assertTrue(self.runtime.api.playbacks[light]["running"])
+        return self.runtime.clock().mono
+
+    def running_light(self, light):
+        """A fresh fixture: `light` started and run for 80 s, its timer not due."""
+        self.runtime = fake.Runtime()
+        self.addCleanup(self.runtime.close)
+        self.assertEqual(self.call(dict(contract_version=3, light=light), 1)[0], 200)
+        self.runtime.advance(80)
+        return self.runtime.clock().mono
+
+    def accepted(self, light, since):
+        return [(e["operation"], e["at"]) for e in self.runtime.capture()["events"]
+                if e["light"] == light and e["operation"] != "read" and e["at"] >= since]
+
+    def watching_control(self, runtime):
+        """Patch runtime.control_permit so that a keyed Start's attempt to take
+        it (the only acquisition with a timeout) is recorded, with whether it was
+        "held", and when (on the runtime's current clock) it was finally taken."""
+        permit, here, seen, reached = runtime.control_permit, threading.current_thread(), {}, threading.Event()
+
+        class Watched:
+            def acquire(self, blocking=True, timeout=-1):
+                mine = (blocking and timeout != -1 and threading.current_thread() is not here
+                        and not reached.is_set())
+                if mine:
+                    seen["attempt"] = "free" if permit.acquire(blocking=False) else "held"
+                    reached.set()
+                    if seen["attempt"] == "free":
+                        seen["taken"] = runtime.clock().mono
+                        return True
+                taken = permit.acquire(blocking, timeout)
+                if mine and taken:
+                    seen["taken"] = runtime.clock().mono
+                return taken
+
+            def release(self):
+                permit.release()
+
+            def __enter__(self):
+                return self.acquire()
+
+            def __exit__(self, *exc):
+                permit.release()
+
+        return patch.object(runtime, "control_permit", Watched()), seen, reached
+
+    def waiting_keyed_start(self, light, counter, seen, reached, replies, playback=SCENE):
+        """Start a keyed Start on its own thread and wait for its own attempt to
+        take control_permit: it must find it held by the control action."""
         worker = threading.Thread(target=lambda: replies.append(self.call(*self.keyed(light, counter, playback))),
                                   daemon=True)
         worker.start()
-        worker.join(0.3)
-        self.assertTrue(worker.is_alive())
-        self.assertEqual(entered, [])
+        self.assertTrue(reached.wait(5), "the keyed Start never tried to take control_permit")
+        self.assertEqual(seen["attempt"], "held")
         return worker
 
-    def entering(self, api, entered):
-        """Record the clock when a keyed request reaches `api`."""
-        original = api.handle
+    def final_steps(self, api, entered):
+        """Record the clock when a keyed Start reaches its final step's timer
+        settlement on `api`."""
+        original = api._settle_timer
 
-        def handle(request):
-            if b"expect_playback" in request.get("body", b""):
-                entered.append(self.runtime.clock().mono)
-            return original(request)
-        return patch.object(api, "handle", handle)
+        def settle(light, at):
+            entered.append(api.clock().mono)
+            return original(light, at)
+        return patch.object(api, "_settle_timer", settle)
 
     # gate g1028i rounds 20, 25: a reset waits for the keyed Start's look write
     def test_a_reset_waits_for_a_keyed_starts_look_write(self):
-        self.assertEqual(self.call(dict(contract_version=3, light="strip", duration=1), 1, path="/api/settings")[0], 200)
-        self.assertEqual(self.call(dict(contract_version=3, light="strip"), 2)[0], 200)
-        self.runtime.advance(59)
-        self.runtime.clock.advance(1.5)  # the strip's timer is due, not yet ended
+        since = self.due_light("strip")
         old_api, adapter = self.runtime.api, self.runtime.registry.get("strip").adapter
         set_power, resets, workers = adapter.set_power, [], []
 
@@ -2418,7 +2471,8 @@ class WireA13(unittest.TestCase):
             reply = self.call(*self.keyed("strip", 3))
         workers[0].join(5)
         self.assertEqual((reply, resets), (STALE, [(200, {"ok": True})]))
-        self.assertEqual([e.operation for e in adapter.events if e.operation != "read"], ["colour"])  # the old strip
+        self.assertEqual([(e.operation, e.at) for e in adapter.events if e.operation != "read"],
+                         [("colour", since)])  # the old strip, once
         acquired = []
 
         def acquire():  # from a second thread
@@ -2433,17 +2487,14 @@ class WireA13(unittest.TestCase):
         self.assertIsNot(new, old_api)
         p = new.playbacks["strip"]
         self.assertEqual((p["running"], p["last_end"]), (False, None))  # the new fixture is untouched
-        self.assertEqual([e["operation"] for e in self.runtime.capture()["events"]
-                          if e["light"] == "strip" and e["operation"] != "read"], [])
+        self.assertEqual(self.accepted("strip", 0), [])
 
-    # gate g1028i rounds 21, 25: a keyed Start waits for a reset in progress
-    def test_a_keyed_start_waits_for_a_reset_between_its_registry_and_its_api(self):
-        self.assertEqual(self.call(dict(contract_version=3, light="strip", duration=1), 1, path="/api/settings")[0], 200)
-        self.assertEqual(self.call(dict(contract_version=3, light="strip"), 2)[0], 200)
-        self.runtime.advance(59)
-        self.runtime.clock.advance(1.5)  # the strip's timer is due, not yet ended
+    # gate g1028i rounds 21, 25 (finding 4, and the LOW): a keyed Start that
+    # waits across a reset finishes on the fixture it entered, in its clock
+    def test_a_keyed_start_waiting_across_a_reset_finishes_on_its_own_fixture(self):
+        since = self.due_light("strip")
         old_api, old_strip = self.runtime.api, self.runtime.registry.get("strip").adapter
-        published, go, resets, replies, entered = threading.Event(), threading.Event(), [], [], []
+        published, go, resets, replies, settled = threading.Event(), threading.Event(), [], [], []
         library = fake.FakeLibrary
 
         def paused_library(*args, **kwargs):  # reset has published its registry, not its API
@@ -2451,39 +2502,140 @@ class WireA13(unittest.TestCase):
             go.wait(10)
             return library(*args, **kwargs)
 
-        with patch.object(fake, "FakeLibrary", paused_library), self.entering(old_api, entered):
+        watching, seen, reached = self.watching_control(self.runtime)
+        with watching, patch.object(fake, "FakeLibrary", paused_library), self.final_steps(old_api, settled):
             resetting = threading.Thread(target=lambda: resets.append(self.runtime.handle(
                 request("/__fake/control", dict(action="reset"), counter=None))), daemon=True)
             resetting.start()
             try:
                 self.assertTrue(published.wait(5))
-                worker = self.waiting_keyed_start("strip", 3, entered, replies)
+                worker = self.waiting_keyed_start("strip", 3, seen, reached, replies)
+                self.assertEqual(settled, [])  # its final step waits for the reset
             finally:
                 go.set()
                 resetting.join(5)
             worker.join(5)
         self.assertFalse(worker.is_alive())
         self.assertEqual(resets, [(200, {"ok": True})])
-        # It ran after the reset, on the new fixture, whose strip is stopped.
-        self.assertEqual((replies, entered), ([STALE], []))  # never the old API
+        # It entered the old API at receipt and finished there, at its own clock.
+        self.assertEqual((replies, settled), ([STALE], [since]))
+        self.assertEqual(old_api.playbacks["strip"]["last_end"]["reason"], "timer")
+        # Its counter is consumed there; never a 400 that leaves it reusable.
+        self.assertEqual(old_api.handle(request("/api/start", self.keyed("strip", 3)[0], counter=3)), STALE)
         self.assertEqual([e.operation for e in old_strip.events if e.operation != "read"], [])
-        self.assertEqual([e["operation"] for e in self.runtime.capture()["events"]
-                          if e["light"] == "strip" and e["operation"] != "read"], [])
+        self.assertEqual(self.accepted("strip", 0), [])  # the new fixture is untouched
 
-    def due_light(self, light):
-        """A fresh fixture: `light` started, and at second 80 its duration set to
-        one minute, so its timer is due and not yet ended. Returns the time."""
-        self.runtime = fake.Runtime()
-        self.addCleanup(self.runtime.close)
-        self.assertEqual(self.call(dict(contract_version=3, light=light), 1)[0], 200)
-        self.runtime.advance(80)
-        self.assertEqual(self.call(dict(contract_version=3, light=light, duration=1), 2, path="/api/settings")[0], 200)
-        self.assertTrue(self.runtime.api.playbacks[light]["running"])
-        return self.runtime.clock().mono
+    # gate g1028i round 25, finding 5: the fault of the fixture that runs it
+    def test_a_keyed_start_reads_the_deadline_fault_of_its_own_fixture(self):
+        self.running_light("strip")
+        self.assertEqual(self.runtime.handle(request("/__fake/control", dict(
+            action="fault", light="strip", kind="deadline-exceeded"), counter=None)), (200, {"ok": True}))
+        old_api, runtime, replies = self.runtime.api, self.runtime, []
+        published, go, workers = threading.Event(), threading.Event(), []
+        iterate = fake.LightRegistry.__iter__
 
-    def accepted(self, light, since):
-        return [(e["operation"], e["at"]) for e in self.runtime.capture()["events"]
-                if e["light"] == light and e["operation"] != "read" and e["at"] >= since]
+        def paused_iter(registry):  # reset has published its new API, not yet its faults
+            if (runtime.api is not old_api and not published.is_set()
+                    and threading.current_thread() is not threading.main_thread()):
+                published.set()
+                go.wait(10)
+            return iterate(registry)
+
+        watching, seen, reached = self.watching_control(runtime)
+        with watching, patch.object(fake.LightRegistry, "__iter__", paused_iter):
+            resetting = threading.Thread(target=lambda: runtime.handle(
+                request("/__fake/control", dict(action="reset"), counter=None)), daemon=True)
+            resetting.start()
+            try:
+                self.assertTrue(published.wait(5))
+                self.assertIn("deadline-exceeded", runtime.faults.get("strip", set()))  # the old faults
+                workers.append(self.waiting_keyed_start("strip", 3, seen, reached, replies, playback=STOPPED))
+            finally:
+                go.set()
+                resetting.join(5)
+            workers[0].join(5)
+        # On the new fixture, stopped and without the fault: accepted.
+        self.assertEqual(replies[0][0], 200)
+        self.assertTrue(runtime.api.playbacks["strip"]["running"])
+
+    # gate g1028i round 25, finding 2: one deadline from receipt through both waits
+    def test_a_keyed_start_spends_one_deadline_across_its_controller_and_control_waits(self):
+        self.running_light("strip")
+        runtime = self.runtime
+        owner = runtime.registry.get("strip").config.adapter.credential_owner
+        controller, control = runtime.api.controller_permits[owner], runtime.control_permit
+        held, release_controller, release_control = threading.Event(), threading.Event(), threading.Event()
+
+        def busy():  # the controller for 2 s, a control action for 4 s (real time)
+            self.assertTrue(controller.acquire(timeout=5))
+            with control:
+                held.set()
+                release_controller.wait(2)
+                controller.release()
+                release_control.wait(2)
+        holder = threading.Thread(target=busy, daemon=True)
+        holder.start()
+        self.assertTrue(held.wait(5))
+        try:
+            started = time.monotonic()
+            reply = self.call(*self.keyed("strip", 3, expect(True, "scene", "rainbow")))
+            elapsed = time.monotonic() - started
+        finally:
+            release_controller.set()
+            release_control.set()
+            holder.join(5)
+        self.assertEqual(reply, (503, {"error": "deadline-exceeded"}))
+        self.assertLess(elapsed, 3.5)  # within its 3 s budget, never a fresh one after the controller
+
+    # gate g1028i round 25, finding 3: the Start keeps its receipt time
+    def test_a_keyed_start_waiting_for_an_advance_keeps_its_request_time(self):
+        outcomes = []
+        for keyed in (False, True):
+            with self.subTest(keyed=keyed):
+                self.runtime = fake.Runtime()
+                self.addCleanup(self.runtime.close)
+                runtime, advancing, workers, replies = self.runtime, threading.current_thread(), [], []
+                watching, seen, reached = self.watching_control(runtime)
+                step, fired = runtime.clock.advance, []
+
+                def first_step(seconds):  # the advance holds control_permit; the clock has not moved
+                    if not fired and threading.current_thread() is advancing:
+                        fired.append(runtime.clock().mono)
+                        if keyed:
+                            workers.append(self.waiting_keyed_start("strip", 1, seen, reached, replies,
+                                                                    playback=STOPPED))
+                        else:
+                            workers.append(threading.Thread(target=lambda: replies.append(self.call(
+                                dict(contract_version=3, light="strip"), 1)), daemon=True))
+                            workers[0].start()
+                            workers[0].join(5)
+                    return step(seconds)
+
+                with watching, patch.object(runtime.clock, "advance", first_step):
+                    self.assertEqual(runtime.handle(request("/__fake/control", dict(action="advance", seconds=2),
+                                                            counter=None)), (200, {"ok": True}))
+                    workers[0].join(5)
+                code, body = replies[0]
+                self.assertEqual(code, 200)
+                strip = next(light for light in body["lights"] if light["id"] == "strip")["playback"]
+                outcomes.append((fired[0], body["server_time"], strip["started_at"], runtime.api.phase_at["strip"]))
+        self.assertEqual(outcomes[1], outcomes[0])  # request entry, as for an ordinary Start
+
+    # gate g1028i round 25, finding 1: an ordinary POST leaves a queued A13 look
+    def test_an_ordinary_post_never_takes_a_queued_a13_look(self):
+        for light in ("strip", "panels", "pendant"):
+            with self.subTest(light=light):
+                since = self.due_light(light)
+                with drain_while_the_lock_is_held(self, self.runtime):
+                    self.assertEqual(self.call(*self.keyed(light, 3)), STALE)
+                self.assertIn("timer_look", self.runtime.api.intents[light])
+                other = "panels" if light == "strip" else "strip"  # an ordinary POST: its drain visits every light
+                self.assertEqual(self.call(dict(contract_version=3, light=other, round=61), 4,
+                                           path="/api/settings")[0], 200)
+                self.assertIn("timer_look", self.runtime.api.intents[light])  # its drain left it
+                self.assertEqual(self.runtime.handle(request("/__fake/control", dict(action="advance", seconds=600),
+                                                             counter=None)), (200, {"ok": True}))
+                self.assertEqual(self.accepted(light, since), [("colour", since + 1)])
 
     # gate g1028i round 24, finding 1
     def test_a_second_keyed_start_never_cancels_the_first_ones_queued_look(self):
@@ -2505,22 +2657,15 @@ class WireA13(unittest.TestCase):
                                                              counter=None)), (200, {"ok": True}))
                 self.assertEqual(self.accepted(light, since), [("colour", since + 1)])
 
-    def running_light(self, light):
-        """A fresh fixture: `light` started and run for 80 s, its timer not due."""
-        self.runtime = fake.Runtime()
-        self.addCleanup(self.runtime.close)
-        self.assertEqual(self.call(dict(contract_version=3, light=light), 1)[0], 200)
-        self.runtime.advance(80)
-        return self.runtime.clock().mono
-
     def advance_with_a_keyed_start(self, light, *, at, before=lambda: None, keyed=True, due=True):
         """A single 600 s advance; at hook point `at` it runs `before` and, if
-        `keyed`, a keyed Start on its own thread, which waits for the advance.
-        Returns the advance reply, the keyed replies, the light's state and its
-        accepted writes."""
+        `keyed`, a keyed Start on its own thread, whose final step waits for the
+        advance. Returns the advance reply, the keyed replies, the light's state
+        and its accepted writes."""
         since = self.due_light(light) if due else self.running_light(light)
         runtime, api, advancing = self.runtime, self.runtime.api, threading.current_thread()
-        entered, replies, workers, fired, done = [], [], [], [], []
+        replies, workers, fired, done = [], [], [], []
+        watching, seen, reached = self.watching_control(runtime)
 
         def hook():
             if fired or threading.current_thread() is not advancing:
@@ -2528,7 +2673,7 @@ class WireA13(unittest.TestCase):
             fired.append(True)
             before()
             if keyed:
-                workers.append(self.waiting_keyed_start(light, 3, entered, replies))
+                workers.append(self.waiting_keyed_start(light, 3, seen, reached, replies))
 
         hooks = ExitStack()
         if at == "first clock step":
@@ -2565,7 +2710,7 @@ class WireA13(unittest.TestCase):
                 def __getattr__(self, name):
                     return getattr(clock, name)
             hooks.enter_context(patch.object(runtime, "clock", ClockSeenByTheAdvance()))
-        with self.entering(api, entered):
+        with watching:
             with hooks:
                 advanced = runtime.handle(request("/__fake/control", dict(action="advance", seconds=600),
                                                   counter=None))
@@ -2575,8 +2720,7 @@ class WireA13(unittest.TestCase):
                 self.assertFalse(worker.is_alive())
         self.assertEqual(fired, [True])
         if keyed:
-            self.assertEqual(len(entered), 1)
-            self.assertGreaterEqual(entered[0], done[0])  # it reached the API only after the advance
+            self.assertGreaterEqual(seen["taken"], done[0])  # its control wait ended after the advance
         p = api.playbacks[light]
         return advanced, replies, (p["running"], (p["last_end"] or {}).get("reason")), self.accepted(light, since)
 
@@ -2604,7 +2748,9 @@ class WireA13(unittest.TestCase):
                         light, at=at, before=before, due=due)
                     twin = self.advance_with_a_keyed_start(light, at=at, before=before, due=due, keyed=False)
                     self.assertEqual(advanced, (200, {"ok": True}))  # never 400
-                    self.assertEqual(replies, [STALE])  # the run had ended: first comparison
+                    # It waited past its deadline (the advance moved the clock 600 s):
+                    # the refusal an expired request gets, after its first comparison.
+                    self.assertEqual(replies, [(503, {"error": "deadline-exceeded"})])
                     self.assertEqual((advanced, state, writes), (twin[0], twin[2], twin[3]))  # as without it
                     self.assertEqual(state, (False, "timer"))
                     if due:  # due before the advance: one look at its first tick

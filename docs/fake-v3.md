@@ -197,9 +197,14 @@ intent. The fake's synthetic engine drain sends that look once, after the POST
 or at the next tick if the light is busy, under the controller permit and the
 generation fence, without retry; a later Start supersedes it. While such a
 look is queued, advance never skips its tick. A keyed Start never overlaps a
-control action in the fake: it holds the control permit across its request and
-the drain after it, so an advance or a reset waits for it, and it waits for
-them. Requests without the key never take that permit.
+control action in the fake: it enters its API at receipt, so its deadline,
+counter, timestamps and phase origin are an ordinary Start's, and after its
+controller wait it takes the control permit within the same deadline, through
+its final step and commit. Only a drain holding that permit (the keyed Start's
+own, a tick's or a control action's) sends such a look; ordinary POST drains
+leave it queued. A keyed Start runs on the fixture it entered, with that
+fixture's faults and clock; a reset in between translates its receipt time into
+that clock. Requests without the key never take the permit.
 Reset clears fake runtime/capture/operation history only. Disk faults exercise
 real file-fsync/replace/directory-fsync in an isolated private temporary directory
 and repair the prior committed image after refusal.
