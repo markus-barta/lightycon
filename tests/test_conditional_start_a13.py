@@ -1130,7 +1130,7 @@ class FakeA13(unittest.TestCase):
         look = deepcopy(self.api.intents["strip"])
         self.assertEqual(self.start("pendant")[0], 200)
         intents = self.api.take_intents()
-        self.assertEqual([i["light"] for i in intents], ["pendant"])  # only the scene
+        self.assertEqual([i.get("light") for i in intents], ["pendant"])  # only the scene
         self.assertEqual(self.api.intents, {"strip": look})  # the look waits for its tick
         self.assertEqual(self.api.take_intents(), [])
         adapter, sent = self.runtime.registry.get("strip").adapter, []
