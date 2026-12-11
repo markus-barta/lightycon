@@ -1630,7 +1630,7 @@ class FakeA13(unittest.TestCase):
             self.runtime.timers()
         self.assertEqual([code for code, _ in replies], [200, 200])
         p = self.api.playbacks["strip"]
-        self.assertEqual((p["running"], p["last_end"]["reason"]), (False, "timer"))
+        self.assertEqual((p["running"], (p["last_end"] or {}).get("reason")), (False, "timer"))
         self.assertEqual(self.writes("strip", since), ["colour"])
 
     def final_mismatch(self):
