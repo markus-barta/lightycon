@@ -1460,6 +1460,62 @@ class FakeA13(unittest.TestCase):
         self.assertEqual((p["running"], (p["last_end"] or {}).get("reason")), (False, "timer"))
         self.assertEqual(self.writes("strip", since), ["colour"])
 
+    def two_lights_expiring_with_a13_during_the_scan(self, *, settings_edit):
+        """The panels' and the strip's timers expire at second 60. During the
+        panels' look: a panels favourite change (a library commit replaces the
+        playback table), a conditional strip Start expecting the running scene
+        (409: its final step ends the strip, whose look, CT 370, the engine
+        drain after that POST sends), optionally a strip settings edit, then a
+        strip favourite change to CT 220, all before the scan resumes."""
+        self.control(dict(action="reset"))
+        self.api, self.counters = self.runtime.api, {}
+        for light in ("panels", "strip"):
+            self.ok("/api/settings", light=light, duration=1)
+            self.ok("/api/start", light=light)
+        self.runtime.advance(59)
+        self.runtime.clock.advance(1)  # both due at second 60, neither ended yet
+        panels, strip = self.runtime.registry.get("panels").adapter, self.runtime.registry.get("strip").adapter
+        replies, colours, since, other = [], [], self.runtime.clock().mono, "fedcba9876543210"
+        panels_power, strip_power = panels.set_power, strip.set_power
+        program = self.api.playbacks["strip"]["settings"]["program"]
+        prefs = self.api._playback("panels", self.runtime.clock())
+        panels_chosen = next(str(i) for i in range(1, 7) if str(i) != prefs["chosen"])
+
+        def during():
+            replies.append(self.post("/api/chosen", light="panels", chosen=panels_chosen, client=other))
+            replies.append(self.post("/api/start", light="strip", client=other,
+                                     expect_playback=expect(True, "scene", program)))
+            if settings_edit:
+                replies.append(self.post("/api/settings", light="strip", round=61, client=other))
+            replies.append(self.post("/api/chosen", light="strip", chosen="2", client=other))  # CT 220
+
+        def look(on, **kwargs):
+            if not replies:
+                worker = threading.Thread(target=during, daemon=True)
+                worker.start()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+            return panels_power(on, **kwargs)
+
+        def strip_look(on, **kwargs):
+            colours.append(kwargs.get("colour"))
+            return strip_power(on, **kwargs)
+
+        with patch.object(panels, "set_power", look), patch.object(strip, "set_power", strip_look):
+            self.runtime.timers()
+        self.assertEqual([code for code, _ in replies], [200, 409] + [200] * (2 if settings_edit else 1))
+        return colours, self.writes("strip", since), self.api.playbacks["strip"]
+
+    # gate g1028i round 19, finding 1
+    def test_a_timer_scan_never_ends_a_run_the_final_step_already_ended(self):
+        for settings_edit in (False, True):  # a settings edit bumps the generation, not the run
+            with self.subTest(settings_edit=settings_edit):
+                colours, writes, p = self.two_lights_expiring_with_a13_during_the_scan(settings_edit=settings_edit)
+                self.assertEqual(colours, [dict(ct=370)])  # exactly one strip look, the expiry colour
+                self.assertEqual(writes, ["colour"])
+                self.assertEqual((p["running"], p["last_end"]["reason"], p["last_end"]["look"]),
+                                 (False, "timer", "default"))
+
     # gate g1028i round 16, finding 2: no keyed request at all
     def test_an_ordinary_start_paused_during_a_large_advance_keeps_origin_mains_clock(self):
         # An ordinary strip Start pauses right after its final preflight, under
@@ -2049,6 +2105,7 @@ class RuntimeA13(unittest.TestCase):
         self.assertEqual(post("/api/start", light="pendant")[0], 200)
         fixture.advance(80)
         self.assertEqual(post("/api/settings", light="pendant", duration=1)[0], 200)  # due now
+        since = fixture.clock().mono
         with record:
             # The engine is busy right after this POST (a skipped light stays due).
             with patch.object(fixture, "drain_intents", lambda: None):
@@ -2058,6 +2115,10 @@ class RuntimeA13(unittest.TestCase):
             replacement = fixture.api._playback("pendant", fixture.clock())["favourites"][int(chosen) - 1]["colour"]
             self.assertNotEqual(colours, [replacement])  # the look did not take the new favourite
             fresh = post("/api/start", light="pendant", expect_playback=STOPPED)[0]
+        # Accepted writes only: the capture records what the adapter accepted.
+        accepted = [e["operation"] for e in fixture.capture()["events"]
+                    if e["light"] == "pendant" and e["operation"] != "read" and e["at"] >= since]
+        self.assertEqual(accepted, ["colour"])  # exactly one: the expiry look
         return stale, (status["running"], (status["last_end"] or {}).get("reason")), colours, fresh
 
     # gate g1028i rounds 17-18: the fake settles as the producer does
@@ -2082,10 +2143,15 @@ class RuntimeA13(unittest.TestCase):
             stale = self.bounded(lambda: self.post(runtime, "/api/start", expect_playback=SCENE))
             status = runtime.api.status()["lights"][0]["playback"]
             self.assertEqual(self.post(runtime, "/api/chosen", chosen=chosen)[0], 200)
+            before = len(client.calls)
             runtime.paint("pendant")  # the engine sends the look
+            sent = client.calls[before:]
             fresh = self.post(runtime, "/api/start", expect_playback=STOPPED)[0]
         produced = stale, (status["running"], status["last_end"]["reason"]), colours, fresh
         self.assertEqual(produced, (STALE, (False, "timer"), [expiry], 200))
+        # Accepted on the wire: both lamps get the expiry look, CT 370.
+        self.assertEqual([(topic, payload["state"], payload.get("color_temp")) for topic, payload, _ in sent],
+                         [(topic + "/set", "ON", 370) for topic in adapter._binding.topics])
         self.assertEqual(self.fake_due_timer_sequence(chosen), produced)
         self.assertEqual(expiry, dict(ct=370))
 

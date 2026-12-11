@@ -343,6 +343,16 @@ class Runtime:
         self.api = APIv3(self.registry, self.library, clock=self.clock,
                          read_guard=lambda light, *, at: getattr(self.registry.get(light).adapter, "guard_observation", None),
                          allowed_hosts=self.allowed_hosts, id_factory=lambda: "mine-" + format(next(identifiers), "016x"))
+        # A13: record the run (by run epoch) a keyed Start's final step ends, so
+        # a timer scan still holding that run's row never ends it again.
+        self.a13_ended, settle, api = {}, self.api._settle_timer, self.api
+
+        def settle_timer(light, at, *, ended=self.a13_ended):
+            epoch = api.run_epochs[light]
+            settle(light, at)
+            if api.run_epochs[light] != epoch:
+                ended[light] = epoch
+        self.api._settle_timer = settle_timer
         for light in self.registry:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
@@ -435,8 +445,10 @@ class Runtime:
     def timers(self):
         self.drain_intents()
         with self.api.lock:
+            epochs = dict(self.api.run_epochs)  # A13: the run each row represents
             for lid, p in self.api.playbacks.items():
-                if p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]:
+                if (p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]
+                        and self.a13_ended.get(lid) != epochs[lid]):
                     look = p["settings"]["end"]
                     self.api.clear(lid, self.clock(), "timer", look)
                     try:
