@@ -2058,7 +2058,7 @@ class RuntimeA13(unittest.TestCase):
             replacement = fixture.api._playback("pendant", fixture.clock())["favourites"][int(chosen) - 1]["colour"]
             self.assertNotEqual(colours, [replacement])  # the look did not take the new favourite
             fresh = post("/api/start", light="pendant", expect_playback=STOPPED)[0]
-        return stale, (status["running"], status["last_end"]["reason"]), colours, fresh
+        return stale, (status["running"], (status["last_end"] or {}).get("reason")), colours, fresh
 
     # gate g1028i rounds 17-18: the fake settles as the producer does
     @in_a_child_process(timeout=60)
