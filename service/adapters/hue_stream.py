@@ -130,13 +130,33 @@ class HueEntertainment:
             return bool(self._release_states(binding))
 
     def drop_look(self, binding):
+        with self._lock:
+            self._drop_look(binding)
+
+    def _drop_look(self, binding):
+        """drop_look's body; the caller holds the stream lock."""
         from .hue import _services
         expected = {e.service for e in binding.elements}
-        with self._lock:
-            for area in list(self._looks):
-                if area in self._bridge._areas and (area == binding.area
-                        or expected.intersection(_services(self._bridge._areas[area]))):
-                    self._looks.pop(area, None)
+        for area in list(self._looks):
+            if area in self._bridge._areas and (area == binding.area
+                    or expected.intersection(_services(self._bridge._areas[area]))):
+                self._looks.pop(area, None)
+
+    def drop_look_before(self, binding, *, deadline, clock):
+        """drop_look for an accepted A13 Start, bounded by its deadline.
+
+        The lock is awaited only for the time left before `deadline` (on
+        `clock().mono`) and the deadline is checked again under it: past it,
+        the look is kept and deadline-exceeded is raised.
+        """
+        if not self._lock.acquire(timeout=max(0, deadline - clock().mono)):
+            raise AdapterError("deadline-exceeded")
+        try:
+            if clock().mono >= deadline:
+                raise AdapterError("deadline-exceeded")
+            self._drop_look(binding)
+        finally:
+            self._lock.release()
 
     def cancel_look(self, binding):
         if getattr(self._flushing, "area", None) != binding.area:

@@ -1135,10 +1135,11 @@ class APIv3:
                     if self._layout(lid, self.clock()).revision != self.intents[lid]["layout_revision"]:
                         self.house.replan(lid)
             self.collect_house_intents()
+            # A look left by an A13 final step stays for its own light's tick.
             result = [deepcopy(self.intents[lid]) for lid in self.playbacks
-                      if lid in self.intents and "timer_look" not in self.intents[lid]]
-            for lid in [lid for lid, intent in self.intents.items() if "timer_look" not in intent]:
-                del self.intents[lid]  # a timer look stays for its own light's tick (A13)
+                      if lid in self.intents and "_a13_settled" not in self.intents[lid]]
+            for lid in [lid for lid, intent in self.intents.items() if "_a13_settled" not in intent]:
+                del self.intents[lid]
             return result
 
     def play_settings(self, light):
@@ -1218,8 +1219,10 @@ class APIv3:
             look = p["settings"]["end"]
             prefs = self._playback(light, at)
             self.clear(light, at, "timer", look)
+            # `_a13_settled` is private: it reserves the look for this light's
+            # own tick in take_intents() and never reaches a status or reply.
             self.intents[light] = dict(generation=self.generations[light], timer_look=look,
-                colour=deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]))
+                colour=deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]), _a13_settled=True)
 
     def _check_deadline(self, deadline, *, library=False):
         if self.clock().mono >= deadline:

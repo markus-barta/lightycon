@@ -403,18 +403,21 @@ class Runtime:
             # Keep the last observation of each surface plus the complete read
             # retention window before the next timer/end. Never skip due work,
             # reconciliation or a pending A13 timer look, whose first eligible
-            # tick matters.
-            if (not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry)
-                    and not any("timer_look" in intent for intent in self.api.intents.values())):
-                timers = [self.clock().mono + p["ends_at"] - self.clock().wall
-                          for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
-                cutoff = min([end] + timers) - 60
-                for name, period in (("next_health", 10), ("next_static", 300), ("next_guard", 1)):
-                    due = getattr(self, name)
-                    if due < cutoff:
-                        setattr(self, name, due + math.floor((cutoff - due) / period) * period)
-            target = min(self.next_health, self.next_static, self.next_guard)
-            self.clock.advance(target - self.clock().mono)
+            # tick matters. The state lock spans these checks and the clock
+            # step, so no request settles a timer in between; it is released
+            # before any refresh or dispatch.
+            with self.api.lock:
+                if (not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry)
+                        and not any("timer_look" in intent for intent in self.api.intents.values())):
+                    timers = [self.clock().mono + p["ends_at"] - self.clock().wall
+                              for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
+                    cutoff = min([end] + timers) - 60
+                    for name, period in (("next_health", 10), ("next_static", 300), ("next_guard", 1)):
+                        due = getattr(self, name)
+                        if due < cutoff:
+                            setattr(self, name, due + math.floor((cutoff - due) / period) * period)
+                target = min(self.next_health, self.next_static, self.next_guard)
+                self.clock.advance(target - self.clock().mono)
             if self.next_static == target:
                 self._observe_tick(True)
                 self.next_static += 300

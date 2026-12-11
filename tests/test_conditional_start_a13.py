@@ -850,7 +850,7 @@ class FakeA13(unittest.TestCase):
             with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
                 self.assertEqual(self.start("strip", SCENE), STALE)  # its final step ended the timer
             self.assertEqual(self.api.intents["strip"], dict(generation=self.api.generations["strip"],
-                                                             timer_look="default", colour=chosen))
+                                                             timer_look="default", colour=chosen, _a13_settled=True))
             self.assertEqual(sent, [])  # nothing is sent on that reply
             self.assertEqual(self.post("/api/chosen", light="strip", chosen=other)[0], 200)
             self.assertEqual(self.start("pendant")[0], 200)
@@ -1144,6 +1144,118 @@ class FakeA13(unittest.TestCase):
             self.runtime.timers()  # the strip's own tick
         self.assertEqual(sent, [look["colour"]])
         self.assertNotIn("strip", self.api.intents)
+
+    def scanning_intents(self, action, *, after):
+        """Run `action` once on the advancing thread while it scans api.intents
+        for pending looks: after the first value (`after="first"`) or once the
+        scan is complete (`after="scan"`)."""
+        advancing, fired = threading.current_thread(), []
+
+        class Scanned(dict):
+            def values(self):
+                for number, value in enumerate(super().values(), 1):
+                    yield value
+                    if after == "first" and number == 1 and not fired and threading.current_thread() is advancing:
+                        fired.append(True)
+                        action()
+                if after == "scan" and not fired and threading.current_thread() is advancing:
+                    fired.append(True)
+                    action()
+
+        return patch.object(self.api, "intents", Scanned(self.api.intents)), fired
+
+    def concurrently(self, call, results):
+        """Start `call` on its own thread and give it 0.2 s before returning."""
+        worker = threading.Thread(target=lambda: results.append(call()), daemon=True)
+        worker.start()
+        worker.join(0.2)
+        return worker
+
+    # gate g1028i round 8, finding 1
+    def test_a_start_settling_the_timer_during_a_large_advance_still_gets_its_look_sent(self):
+        self.ok("/api/start", light="strip")
+        self.control(dict(action="advance", seconds=80))
+        self.ok("/api/settings", light="strip", duration=1)  # its timer is due, not yet ended
+        adapter, sent, results, workers = self.runtime.registry.get("strip").adapter, [], [], []
+        original = adapter.set_power
+
+        def set_power(on, **kwargs):
+            sent.append(self.runtime.clock().mono)
+            return original(on, **kwargs)
+
+        checked = self.runtime.clock().mono
+        # The 600 s advance has just checked for pending looks; a conditional
+        # Start may now settle the due timer and leave its look.
+        scanning, fired = self.scanning_intents(lambda: workers.append(self.concurrently(
+            lambda: self.start("strip", SCENE), results)), after="scan")
+        with scanning, patch.object(adapter, "set_power", set_power):
+            self.control(dict(action="advance", seconds=600))
+            workers[0].join(5)
+            self.assertFalse(workers[0].is_alive())
+            self.assertNotIn("strip", self.api.intents)
+        self.assertEqual(fired, [True])
+        # The Start waits for the advance's clock step: it settles the timer at
+        # the first tick (409), meets the tick's own end (409), or has waited
+        # past its deadline while later ticks ran (503). Either way:
+        self.assertIn(results[0], (STALE, (503, {"error": "deadline-exceeded"})))
+        self.assertEqual(len(sent), 1)  # the look, once
+        self.assertLessEqual(sent[0], checked + 1)  # at the first due tick
+
+    # gate g1028i round 8, finding 1
+    def test_an_ordinary_start_during_the_look_scan_never_fails_the_advance(self):
+        self.ok("/api/start", light="strip")
+        self.assertIn("strip", self.api.intents)  # its scene intent: the scan has a value
+        results, workers = [], []
+        scanning, fired = self.scanning_intents(lambda: workers.append(self.concurrently(
+            lambda: self.start("pendant"), results)), after="first")
+        with scanning:
+            # One tick, so the waiting Start is still within its deadline.
+            self.control(dict(action="advance", seconds=1))  # 200, never 500
+            workers[0].join(5)
+            self.assertFalse(workers[0].is_alive())
+        self.assertEqual(fired, [True])
+        self.assertEqual(results[0][0], 200)
+
+    # gate g1028i round 8, finding 2
+    def test_a_matching_start_works_with_an_injected_stream_that_offers_only_drop_look(self):
+        class PlainStream:
+            """An injected stream: only the plain look operations."""
+            def __init__(self):
+                self.dropped = []
+
+            def drop_look(self, binding):
+                self.dropped.append(binding.area)
+
+            def releasing(self, binding):
+                return False
+
+        class OwnLockStream(PlainStream):
+            """Its drop_look takes the stream's own non-reentrant lock."""
+            def __init__(self):
+                super().__init__()
+                self._lock = threading.Lock()
+
+            def drop_look(self, binding):
+                with self._lock:
+                    super().drop_look(binding)
+
+        for kind in (PlainStream, OwnLockStream):
+            with self.subTest(stream=kind.__name__):
+                stream = kind()
+                hue = HueA13.injected(self, stream)
+                adapter = self.runtime.registry.get("strip").adapter
+                with patch.object(adapter, "check_start", hue.check_start, create=True), \
+                        patch.object(adapter, "drop_start_look", hue.drop_start_look, create=True):
+                    for playback, drops in ((None, 2), (STOPPED, 1)):  # ordinary, then conditional
+                        self.ok("/api/stop", light="strip", look="off")
+                        stream.dropped.clear()
+                        results = []
+                        worker = self.concurrently(lambda: self.start("strip", playback), results)
+                        worker.join(5)
+                        self.assertFalse(worker.is_alive(), "the look drop deadlocked")
+                        self.assertEqual(results[0][0], 200, results[0])
+                        self.assertTrue(self.api.playbacks["strip"]["running"])
+                        self.assertEqual(stream.dropped, [hue.binding.area] * drops)
 
     def test_f6_expired_conditional_start_still_reports_an_observable_mismatch(self):
         self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
@@ -1599,7 +1711,7 @@ class RuntimeA13(unittest.TestCase):
         self.assertEqual(runtime.api.intents["pendant"]["timer_look"], "default")  # its look keeps its path
 
     def test_the_final_step_ends_a_timer_exactly_as_maintenance_does(self):
-        outcomes = []
+        outcomes, reserved = [], []
         for by in ("maintenance", "final-step"):
             with self.subTest(by=by):
                 runtime, adapter, client = self.near_the_timer_end()
@@ -1617,6 +1729,7 @@ class RuntimeA13(unittest.TestCase):
                 with api.lock:
                     p, intent = api.playbacks["pendant"], deepcopy(api.intents["pendant"])
                     intent["generation"] -= generation
+                    reserved.append(intent.pop("_a13_settled", None))
                     outcomes.append((p["running"], p["started_at"], p["ends_at"], p["last_end"]["reason"],
                                      p["last_end"]["look"], round(p["last_end"]["at"] - self.clock().wall, 6),
                                      p["now"]["sent"], p["now"]["interval"], intent,
@@ -1625,6 +1738,31 @@ class RuntimeA13(unittest.TestCase):
                                      round(api.phase_at["pendant"] - self.clock().mono, 6)))
         self.assertEqual(outcomes[0], outcomes[1])
         self.assertEqual(outcomes[0][:5], (False, None, None, "timer", "default"))
+        self.assertEqual(reserved, [None, True])  # only the step's look is reserved for its tick
+
+    # gate g1028i round 8, finding 3
+    def test_take_intents_drains_a_maintenance_look_and_keeps_a_final_step_look(self):
+        for by in ("maintenance", "final-step"):
+            with self.subTest(by=by):
+                runtime, adapter, client = self.near_the_timer_end()
+                api = runtime.api
+                if by == "maintenance":  # an ordinary Start, then maintenance expiry
+                    with api.lock:
+                        self.clock.advance(1.5)
+                        api._runtime_capture()
+                        record = deepcopy(api.intents["pendant"])
+                        self.assertEqual(api.take_intents(), [record])  # as on origin/main
+                        self.assertEqual(api.intents, {})
+                    self.assertNotIn("_a13_settled", record)
+                    continue
+                with self.at_admission(runtime, lambda: self.clock.advance(1.5)):
+                    self.assertEqual(self.bounded(lambda: self.post(runtime, "/api/start", expect_playback=SCENE)), STALE)
+                with api.lock:
+                    record = deepcopy(api.intents["pendant"])
+                    self.assertEqual(api.take_intents(), [])
+                    self.assertEqual(api.intents, {"pendant": record})  # kept for its own tick
+                self.assertIn("timer_look", record)
+                self.assertNotIn("_a13_settled", json.dumps(api.status()))
 
     def test_a_foreign_end_applied_during_preparation_is_stale(self):
         # Observed = applied by the producer's existing event processing (here
@@ -1787,6 +1925,17 @@ class HueA13(unittest.TestCase):
         clock = stream._bridge.clock
         adapter.drop_start_look(deadline=clock().mono + 3, clock=clock)
         self.assertNotIn(hue_stream.AREA, stream._looks)
+
+    def injected(self, stream):
+        """A Hue adapter whose bridge was given `stream` (HueBridge(stream=...))."""
+        model = hue_stream.ClipModel()
+        bridge = hue_stream.HueBridge(model, clock=model.clock, wait=model.clock.advance, stream=stream)
+        adapter = hue_stream.HueAdapter(hue_stream.AdapterConfig("area", "hue", credential_owner="reference"),
+                                        bridge=bridge, binding=model.binding)
+        hue_stream.call(adapter, "refresh", "health")
+        hue_stream.call(adapter, "refresh", "layout")
+        self.addCleanup(bridge.close)
+        return adapter
 
     def holding_the_stream_lock(self, stream, *, then=lambda: None):
         """Hold the stream lock on another thread until `release` is set, then
