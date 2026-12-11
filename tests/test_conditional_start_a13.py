@@ -7,8 +7,13 @@ and the final step without the state lock held.
 
 from contextlib import contextmanager, ExitStack
 from copy import deepcopy
+from functools import wraps
 import hashlib
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 import time
 import threading
 import unittest
@@ -19,6 +24,7 @@ from service.api_v3 import AdapterError, encode_response
 from service.lights import OTHER_PLAYBACK_KEYS, PENDANT_PLAYBACK_KEYS
 from test_api_v3 import fake, request
 import test_hue_stream as hue_stream
+import test_lights_fake_v3 as lights_fake
 import test_pendant_no_profile as no_profile
 import test_v3_runtime_convergence as convergence
 
@@ -30,6 +36,60 @@ def expect(running, playing, program="rainbow"):
 STOPPED, SCENE, EFFECT = expect(False, None), expect(True, "scene"), expect(True, "effect")
 STALE = (409, {"error": "stale"})
 BAD = (400, {"error": "bad-request"})
+
+
+def in_a_child_process(timeout):
+    """Run the test in a disposable process with a parent-enforced deadline, so
+    a deadlock, including one in teardown such as runtime.close(), fails the
+    test instead of stalling the gate (as ha_test_support.bounded_abort_tests).
+    The private child flag is not an output or a credential."""
+    def decorate(method):
+        @wraps(method)
+        def bounded(self):
+            selector = f"{type(self).__module__}.{type(self).__name__}.{method.__name__}"
+            if os.environ.get("LIGHTYCON_A13_CHILD") == selector:
+                return method(self)
+            env = dict(os.environ, LIGHTYCON_A13_CHILD=selector, PYTHONDONTWRITEBYTECODE="1")
+            try:
+                run = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests",
+                                      "-p", type(self).__module__ + ".py",
+                                      "-k", f"{type(self).__name__}.{method.__name__}"],
+                                     cwd=Path(__file__).parent.parent, env=env, capture_output=True,
+                                     text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.fail(f"deadlocked: the child exceeded its {timeout}-second deadline")
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("Ran 1 test", run.stderr)
+            self.assertNotIn("skipped", run.stderr)
+        return bounded
+    return decorate
+
+
+def watching_first_attempt(api, thread):
+    """Patch api.lock so that `thread`'s first blocking acquisition records
+    whether another thread held the lock ("held") or not ("free")."""
+    lock, seen, reached = api.lock, {}, threading.Event()
+
+    class Watched:
+        def acquire(self, blocking=True, timeout=-1):
+            if blocking and threading.current_thread() is thread() and not reached.is_set():
+                free = lock.acquire(blocking=False)
+                seen["lock"] = "free" if free else "held"
+                reached.set()
+                if free:
+                    return True
+            return lock.acquire(blocking, timeout)
+
+        def release(self):
+            lock.release()
+
+        def __enter__(self):
+            return self.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    return patch.object(api, "lock", Watched()), seen, reached
 
 
 class FakeA13(unittest.TestCase):
@@ -1261,46 +1321,66 @@ class FakeA13(unittest.TestCase):
 
     def strip_with_a_hue_look(self, kind):
         """Reset, and give the strip a Hue check_start over a stream holding a
-        pending end look: the built-in stream, or an injected plain stream."""
+        pending end look: the built-in stream, or an injected plain stream.
+        Returns the stream, `pending()`, `replenish()`, `scanning(hook)` (runs
+        `hook` inside the stream's look scan, before any removal) and the patch."""
         self.control(dict(action="reset"))
         self.api, self.counters = self.runtime.api, {}
         if kind == "built-in":
             hue, stream, codec, context = HueA13.seam(self)
-            with stream._lock:
-                stream._looks[hue_stream.AREA] = (hue, None)  # pending, not releasing
+
+            def replenish():
+                with stream._lock:
+                    stream._looks[hue_stream.AREA] = (hue, None)  # pending, not releasing
+
+            def scanning(hook):
+                class Scanned(dict):
+                    def __contains__(self, area):  # drop_look's per-look area test
+                        hook()
+                        return super().__contains__(area)
+                return patch.object(stream._bridge, "_areas", Scanned(stream._bridge._areas))
             pending = lambda: hue_stream.AREA in stream._looks
         else:
             class PlainStream:
                 """An injected stream with only the plain look operations."""
                 def __init__(self):
-                    self.looks = {"pending"}
+                    self.looks, self.scan = set(), lambda: None
 
                 def drop_look(self, binding):
-                    self.looks.clear()
+                    for look in list(self.looks):
+                        self.scan()
+                        self.looks.discard(look)
 
                 def releasing(self, binding):
                     return False
 
             stream = PlainStream()
             hue = HueA13.injected(self, stream)
+            replenish = lambda: stream.looks.add("pending")
+            scanning = lambda hook: patch.object(stream, "scan", hook)
             pending = lambda: bool(stream.looks)
+        replenish()
         adapter = self.runtime.registry.get("strip").adapter
-        return stream, pending, patch.object(adapter, "check_start", hue.check_start, create=True)
+        return stream, pending, replenish, scanning, patch.object(adapter, "check_start", hue.check_start, create=True)
 
     def drop_crossing_the_deadline(self, kind, conditional, cross):
-        """One equal Start. With `cross`, the look drop of its final preflight
-        (inside the final critical section) ends past the request deadline."""
-        stream, pending, hue_check = self.strip_with_a_hue_look(kind)
-        armed, original = [], stream.drop_look
+        """One equal Start. At its final admission the look is replenished (both
+        forms); with `cross`, the clock passes the deadline inside the look scan
+        of its final preflight, before the look is removed."""
+        stream, pending, replenish, scanning, hue_check = self.strip_with_a_hue_look(kind)
+        armed = []
 
-        def drop_look(binding):
-            original(binding)
+        def scan():
             if armed == [True]:
                 armed.append("crossed")
                 self.runtime.clock.advance(3.1)
 
-        with hue_check, patch.object(stream, "drop_look", drop_look), \
-                self.at_admission(lambda: armed.append(True) if cross else None):
+        def admitted():
+            replenish()
+            if cross:
+                armed.append(True)
+
+        with hue_check, scanning(scan), self.at_admission(admitted):
             code, body = self.start("strip", STOPPED if conditional else None)
         self.assertEqual(armed, [True, "crossed"] if cross else [])
         return code, body if code != 200 else None, self.api.playbacks["strip"]["running"], pending()
@@ -1331,16 +1411,59 @@ class FakeA13(unittest.TestCase):
         for kind in ("built-in", "injected"):
             for name, call in cases.items():
                 with self.subTest(stream=kind, case=name):
-                    stream, pending, hue_check = self.strip_with_a_hue_look(kind)
+                    stream, pending, replenish, scanning, hue_check = self.strip_with_a_hue_look(kind)
                     with hue_check:
                         self.assertEqual(call(), replies[name])
                     self.assertTrue(pending())  # untouched
                     self.assertFalse(self.api.playbacks["strip"]["running"])
         with self.subTest(reference="unconditional, refused in the controller wait"):
-            stream, pending, hue_check = self.strip_with_a_hue_look("built-in")
+            stream, pending, replenish, scanning, hue_check = self.strip_with_a_hue_look("built-in")
             with hue_check, patch.object(self.api, "_controller_permit", side_effect=AdapterError("deadline-exceeded")):
                 self.assertEqual(self.start("strip"), expired)
             self.assertFalse(pending())  # its admission preflight had cancelled the look
+
+    # gate g1028i round 11, finding 1
+    def test_a_check_start_hook_taking_keyword_arguments_refuses_a_conditional_start_at_admission(self):
+        hue, stream, codec, context = HueA13.seam(self)
+        self.assertIsNone(hue.set_power(False, stop=True, context=context()).error)
+        self.assertTrue(stream.releasing(hue.binding))
+        adapter, original, released = self.runtime.registry.get("strip").adapter, self.api._controller_permit, []
+
+        @contextmanager
+        def waiting(*args, **kwargs):  # the release completes while a Start waits
+            released.append(True)
+            stream.observe({hue_stream.AREA: dict(status="inactive", active_streamer=None)})
+            with original(*args, **kwargs):
+                yield
+
+        replies = []
+        with patch.object(adapter, "check_start", lambda **kwargs: hue.check_start(**kwargs), create=True), \
+                patch.object(self.api, "_controller_permit", waiting):
+            for playback in (None, STOPPED):  # ordinary, then conditional
+                replies.append(self.start("strip", playback))
+        self.assertEqual(replies[1], replies[0])
+        self.assertEqual(replies[0], (503, {"error": "sync-unknown"}))
+        self.assertEqual(released, [])  # both refused at admission, before any wait
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+
+    # gate g1028i round 11, finding 1
+    def test_a_check_start_hook_without_arguments_refuses_a_conditional_start_at_admission(self):
+        self.strip_near_its_timer_end()
+        self.runtime.clock.advance(1.5)  # the strip's timer is due, not yet ended
+        adapter, replies = self.runtime.registry.get("strip").adapter, []
+
+        def check_start():  # no read-only form; always refuses
+            raise AdapterError("device-unreachable")
+
+        with patch.object(adapter, "check_start", check_start, create=True):
+            for playback in (None, SCENE):  # ordinary, then conditional
+                with self.subTest(conditional=playback is not None):
+                    replies.append(self.start("strip", playback))
+                    p = self.api.playbacks["strip"]
+                    self.assertTrue(p["running"])  # no timer settled
+                    self.assertNotIn("timer_look", self.api.intents.get("strip", {}))
+        self.assertEqual(replies[1], replies[0])  # the same refusal, not 409
+        self.assertEqual(replies[0][0], 503)
 
     def final_mismatch(self):
         with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
@@ -1439,6 +1562,7 @@ class RuntimeA13(unittest.TestCase):
             return original(path, value, at, deadline)
         return patch.object(runtime.api, "_execute_post", wrapper)
 
+    @in_a_child_process(timeout=60)
     def test_a_profiled_detection_waiting_for_the_lock_acts_as_for_an_unconditional_start(self):
         # The profiled callback applies its summary under api.lock (existing
         # path, unchanged). One that arrives during the Start's final critical
@@ -1459,24 +1583,27 @@ class RuntimeA13(unittest.TestCase):
                                 runtime.paint("pendant")
                             self.assertTrue(adapter._owned)
                             self.clock.advance(1.5)  # outside the own-output window
-                        paho, entered = [], threading.Event()
+                        paho = []
 
                         def detection():
-                            entered.set()
                             if state == "running":  # the adapter's own notification pair
                                 self.command(adapter, mqtt.clients[-1], dict(state="OFF"))
                             else:
                                 runtime.pendant_foreign_summary(ForeignSummary("up", "OFF", False, self.clock().mono))
                                 runtime.foreign("pendant")
 
+                        watching, seen, reached = watching_first_attempt(runtime.api, lambda: paho[0] if paho else None)
+
                         def arrives():
                             paho.append(threading.Thread(target=detection, daemon=True))
                             paho[-1].start()
-                            self.assertTrue(entered.wait(5))
+                            # The callback has reached api.lock, which this Start holds.
+                            self.assertTrue(reached.wait(5), "the callback never reached api.lock")
+                            self.assertEqual(seen, {"lock": "held"})
 
                         playback = SCENE if state == "running" else STOPPED
                         start = dict(expect_playback=playback) if conditional else {}
-                        with self.at_admission(runtime, arrives):
+                        with watching, self.at_admission(runtime, arrives):
                             reply = self.bounded(lambda: self.post(runtime, "/api/start", **start))
                         paho[0].join(5)
                         self.assertFalse(paho[0].is_alive())
@@ -1957,33 +2084,22 @@ class RuntimeA13(unittest.TestCase):
 
 
 class WireA13(unittest.TestCase):
-    """Through the fake's HTTP handler, as a reader would."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.server = fake.Server()
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
-        cls.thread.start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.server.server_close()
-        cls.thread.join(3)
+    """Through the fake's real HTTP parser and handler, as a reader would, using
+    bytes (the HTTPParserTests fixture): no socket is bound."""
 
     def setUp(self):
-        self.server.runtime.reset()
+        self.runtime = fake.Runtime()
+        self.addCleanup(self.runtime.close)
+
+    wire = lights_fake.HTTPParserTests.wire
 
     def call(self, value, counter, *, path="/api/start"):
-        import http.client
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
-        try:
-            conn.request("POST", path, body=json.dumps(value).encode(), headers={
-                "X-Farbspiel": "1", "Content-Type": "application/json", "X-Farbspiel-Op": f"0123456789abcdef.{counter}"})
-            reply = conn.getresponse()
-            return reply.status, json.loads(reply.read())
-        finally:
-            conn.close()
+        body = json.dumps(value).encode()
+        code, _, reply = self.wire(
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Farbspiel: 1\r\n"
+            f"Content-Type: application/json\r\nX-Farbspiel-Op: 0123456789abcdef.{counter}\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        return code, json.loads(reply)
 
     def test_absent_key_malformed_light_then_reused_counter_matches_7a6448d(self):
         self.assertEqual(self.call(dict(contract_version=3, light=[]), 1), (500, {"error": "internal"}))
