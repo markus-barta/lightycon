@@ -1376,6 +1376,34 @@ class FakeA13(unittest.TestCase):
         self.assertEqual(stream.looks, {"pending"})  # the look is still pending
         self.assertFalse(self.api.playbacks["strip"]["running"])  # nothing committed
 
+    # gate g1028i round 9, finding 1
+    def test_a_nonblocking_injected_stream_is_not_called_once_the_deadline_has_passed(self):
+        class NonblockingStream:
+            drop_look_nonblocking = True
+
+            def __init__(self):
+                self.dropped = []
+
+            def drop_look(self, binding):
+                self.dropped.append(binding.area)
+
+            def releasing(self, binding):
+                return False
+
+        stream = NonblockingStream()
+        hue = HueA13.injected(self, stream)
+        adapter = self.runtime.registry.get("strip").adapter
+
+        def late(**kwargs):  # the deadline passes after the controller's last check
+            self.runtime.clock.advance(3.1)
+            return hue.drop_start_look(**kwargs)
+
+        with patch.object(adapter, "check_start", lambda *, drop_look=True: None, create=True), \
+                patch.object(adapter, "drop_start_look", late, create=True):
+            self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
+        self.assertEqual(stream.dropped, [])
+        self.assertFalse(self.api.playbacks["strip"]["running"])
+
     def test_f6_expired_conditional_start_still_reports_an_observable_mismatch(self):
         self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
         expired = (503, {"error": "deadline-exceeded"})
