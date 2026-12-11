@@ -1717,6 +1717,11 @@ class APIv3:
             self._compare_playback(light, expect)  # a mismatch wins over every refusal below
             # After a match, everything below, including the look cancellation in
             # the preflight and a later deadline refusal, is the unconditional Start.
+            # Every request here passed a visible selection and admission at its
+            # first preflight, where the unconditional Start had already cancelled
+            # the look; cancel it now, before the hidden-selection refusal.
+            if callable(getattr(entry.adapter, "drop_start_look", None)):
+                entry.adapter.drop_start_look()
         self.scene(p["settings"]["program"], visible=True)
         self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
         self._check_deadline(deadline)

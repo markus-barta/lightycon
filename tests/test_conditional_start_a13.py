@@ -67,13 +67,15 @@ def in_a_child_process(timeout):
 
 
 @contextmanager
-def start_hooks(adapter, *, check_start, start_admission=None):
+def start_hooks(adapter, *, check_start, start_admission=None, drop_start_look=None):
     """Give a fixture adapter the Start hooks of the adapter interface:
-    check_start() and, optionally, the side-effect-free start_admission()."""
+    check_start() and, optionally, the side-effect-free start_admission() and
+    the look cancellation drop_start_look()."""
     with ExitStack() as stack:
         stack.enter_context(patch.object(adapter, "check_start", check_start, create=True))
-        if start_admission is not None:
-            stack.enter_context(patch.object(adapter, "start_admission", start_admission, create=True))
+        for name, hook in (("start_admission", start_admission), ("drop_start_look", drop_start_look)):
+            if hook is not None:
+                stack.enter_context(patch.object(adapter, name, hook, create=True))
         yield
 
 
@@ -824,7 +826,8 @@ class FakeA13(unittest.TestCase):
     def test_a_refused_conditional_start_never_drops_a_look(self):
         adapter, calls = self.runtime.registry.get("strip").adapter, []
         with start_hooks(adapter, check_start=lambda: calls.append("check+drop"),
-                         start_admission=lambda: calls.append("check")):
+                         start_admission=lambda: calls.append("check"),
+                         drop_start_look=lambda: calls.append("drop")):
             self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
             for playback in (None, STOPPED):
                 with self.subTest(conditional=playback is not None):
@@ -853,13 +856,13 @@ class FakeA13(unittest.TestCase):
 
             def preflight(light, **kwargs):
                 result = original(light, **kwargs)
-                if kwargs.get("scene") and len(calls) == 2:
+                if kwargs.get("scene") and calls[-1:] == ["check+drop"]:  # the post-match preflight
                     raise AdapterError("device-unreachable")
                 return result
 
             with patch.object(self.api, "preflight", preflight):
                 self.assertEqual(self.start("strip", expect(False, None, "sea")), (503, {"error": "device-unreachable"}))
-            self.assertEqual(calls, ["check", "check+drop"])
+            self.assertEqual(calls, ["check", "drop", "check+drop"])
             self.assertFalse(self.api.playbacks["strip"]["running"])
 
     def test_equal_conditional_start_succeeds_wherever_the_unconditional_one_does(self):
@@ -1124,7 +1127,8 @@ class FakeA13(unittest.TestCase):
         adapter, calls = self.runtime.registry.get("strip").adapter, []
 
         with start_hooks(adapter, check_start=lambda: calls.append("check+drop"),
-                         start_admission=lambda: calls.append("check")):
+                         start_admission=lambda: calls.append("check"),
+                         drop_start_look=lambda: calls.append("drop")):
             self.assertEqual(self.start("strip", SCENE), STALE)
             self.assertEqual(calls, [])  # the first compare precedes preflight
             with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
@@ -1134,7 +1138,9 @@ class FakeA13(unittest.TestCase):
             self.assertEqual(calls, ["check"])
             calls.clear()
             self.assertEqual(self.start("strip", expect(False, None, "sea"))[0], 200)
-            self.assertEqual(calls, ["check", "check+drop"])  # after the match, as unconditional
+            # After the match: the cancellation the unconditional Start made at
+            # its first preflight, then its ordinary second preflight.
+            self.assertEqual(calls, ["check", "drop", "check+drop"])
             calls.clear()  # unchanged without the key: both preflights check and drop
             self.assertEqual(self.start("strip")[0], 200)
             self.assertEqual(calls, ["check+drop", "check+drop"])
@@ -1372,7 +1378,8 @@ class FakeA13(unittest.TestCase):
         replenish()
         adapter = self.runtime.registry.get("strip").adapter
         return stream, pending, replenish, scanning, start_hooks(
-            adapter, check_start=hue.check_start, start_admission=hue.start_admission)
+            adapter, check_start=hue.check_start, start_admission=hue.start_admission,
+            drop_start_look=hue.drop_start_look)
 
     def drop_crossing_the_deadline(self, kind, conditional, cross):
         """One equal Start. At its final admission the look is replenished (both
@@ -1467,7 +1474,7 @@ class FakeA13(unittest.TestCase):
             ("refused at admission", True, lambda: self.start("strip", STOPPED), refused, ["releasing"], True),
             ("stale at the final comparison", False, self.final_mismatch, STALE, ["releasing"], True),
             ("accepted", False, lambda: self.start("strip", STOPPED), 200,
-             ["releasing", "drop_look", "releasing"], False),
+             ["releasing", "drop_look", "drop_look", "releasing"], False),
             ("ordinary, refused", True, lambda: self.start("strip"), refused, ["drop_look", "releasing"], False),
             ("ordinary, accepted", False, lambda: self.start("strip"), 200,
              ["drop_look", "releasing", "drop_look", "releasing"], False),
@@ -1478,7 +1485,8 @@ class FakeA13(unittest.TestCase):
                 self.api, self.counters = self.runtime.api, {}
                 adapter = self.runtime.registry.get("strip").adapter
                 hue, stream, ops, look_pending = self.hue_with_a_look(releasing=releasing)
-                with start_hooks(adapter, check_start=hue.check_start, start_admission=hue.start_admission):
+                with start_hooks(adapter, check_start=hue.check_start, start_admission=hue.start_admission,
+                                 drop_start_look=hue.drop_start_look):
                     result = start()
                 self.assertEqual(result[0] if reply == 200 else result, reply)
                 self.assertEqual(ops, operations)
@@ -1499,7 +1507,8 @@ class FakeA13(unittest.TestCase):
                 hue, stream, ops, look_pending = self.hue_with_a_look(releasing=releasing)
                 # A wrapper forwarding both hooks (keyword-tolerant, like the reviewer's).
                 with start_hooks(adapter, check_start=lambda **kwargs: hue.check_start(**kwargs),
-                                 start_admission=lambda **kwargs: hue.start_admission(**kwargs)):
+                                 start_admission=lambda **kwargs: hue.start_admission(**kwargs),
+                                 drop_start_look=lambda **kwargs: hue.drop_start_look(**kwargs)):
                     result = conditional_start()
                 self.assertEqual(result[0] if reply == 200 else result, reply)
                 self.assertEqual(look_pending(), reply != 200)  # dropped only once accepted
@@ -1509,7 +1518,8 @@ class FakeA13(unittest.TestCase):
             adapter = self.runtime.registry.get("strip").adapter
             hue, stream, ops, look_pending = self.hue_with_a_look(releasing=True)
             with start_hooks(adapter, check_start=lambda **kwargs: hue.check_start(**kwargs),
-                             start_admission=lambda **kwargs: hue.start_admission(**kwargs)):
+                             start_admission=lambda **kwargs: hue.start_admission(**kwargs),
+                             drop_start_look=lambda **kwargs: hue.drop_start_look(**kwargs)):
                 self.assertEqual(self.start("strip"), refused)
             self.assertFalse(look_pending())
 
@@ -1538,6 +1548,171 @@ class FakeA13(unittest.TestCase):
                     else:  # admitted: the final step settles the due timer, so 409 (never 500)
                         self.assertEqual(replies[0], STALE)
                         self.assertEqual(self.api.playbacks["strip"]["last_end"]["reason"], "timer")
+
+    def hue_with_a_released_look(self):
+        """The shipped Hue adapter with its in-memory bridge: a stream run ended
+        with an off look, the release observed inactive but not yet flushed."""
+        hue, model, bridge, stream, codec = hue_stream.make_stream_seam(self)
+        context = lambda: DispatchContext(model.clock().mono + 3, lambda: True)
+        self.assertIsNone(hue.apply_colours(hue_stream.frame_for(hue), start=True, context=context()).error)
+        self.assertIsNone(hue.set_power(False, stop=True, context=context()).error)
+        model.idle()
+        stream.observe({hue_stream.AREA: dict(status="inactive", active_streamer=None)})
+        self.assertFalse(stream.releasing(hue.binding))
+        self.assertIn(hue_stream.AREA, stream._looks)  # pending until the next flush
+
+        def flush():  # the scheduler's next release flush: the OFF writes it sends
+            before = len(model.commands)
+            hue_stream.call(hue, "refresh", "health")
+            return len(model.commands) - before
+        return hue, stream, flush
+
+    def hidden_selection_outcome(self, conditional, when):
+        self.control(dict(action="reset"))
+        self.api, self.counters = self.runtime.api, {}
+        hue, stream, flush = self.hue_with_a_released_look()
+        adapter = self.runtime.registry.get("strip").adapter
+        programs = [p["id"] for p in self.api._view()["programs"]]
+        last = programs[-1]
+        for sid in programs[:-1]:
+            self.ok("/api/scenes/hide", id=sid)
+        self.ok("/api/settings", light="strip", program=last)
+        # Hiding the last visible scene keeps the stopped strip's selection.
+        hide = lambda: self.ok("/api/scenes/hide", id=last, client="fedcba9876543210")
+        if when == "at entry":
+            hide()
+        with start_hooks(adapter, check_start=hue.check_start, start_admission=hue.start_admission,
+                         drop_start_look=hue.drop_start_look), \
+                (self.between(hide) if when == "during the wait" else ExitStack()):
+            reply = self.start("strip", expect(False, None, last) if conditional else None)
+        self.assertEqual(self.api.playbacks["strip"]["settings"]["program"], last)
+        return reply, self.api.playbacks["strip"]["running"], hue_stream.AREA in stream._looks, flush()
+
+    # gate g1028i round 13, finding 1
+    def test_a_hidden_selection_refusal_after_a_match_drops_the_look_as_the_unconditional_start(self):
+        writes = len(self.hue_with_a_released_look()[0].binding.elements)
+        expected = {"during the wait": (BAD, False, False, 0),  # dropped at its first preflight
+                    "at entry": (BAD, False, True, writes)}  # refused before any preflight
+        for when in ("during the wait", "at entry"):
+            with self.subTest(hidden=when):
+                outcomes = [self.hidden_selection_outcome(conditional, when) for conditional in (False, True)]
+                self.assertEqual(outcomes[1], outcomes[0])
+                self.assertEqual(outcomes[0], expected[when])
+
+    def strip_look_left_by_the_final_step(self):
+        self.strip_near_its_timer_end()
+        with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+            self.assertEqual(self.start("strip", SCENE), STALE)
+        self.assertIn("timer_look", self.api.intents["strip"])
+
+    # gate g1028i round 13, finding 2
+    def test_a_newer_effect_during_the_tick_keeps_its_frame_and_gets_no_stale_look(self):
+        self.strip_look_left_by_the_final_step()
+        adapter = self.runtime.registry.get("strip").adapter
+        owner = adapter.config.credential_owner
+        ops, results, workers = [], [], []
+        set_power, play_effect = adapter.set_power, adapter.play_effect
+        here, permit, seen, reached = threading.current_thread(), self.api.controller_permits[owner], {}, threading.Event()
+
+        class Watched:  # the worker's first wait for the strip's controller permit
+            def acquire(self, blocking=True, timeout=-1):
+                if threading.current_thread() is not here and not reached.is_set():
+                    free = permit.acquire(blocking=False)
+                    seen["permit"] = "free" if free else "held"
+                    reached.set()
+                    if free:
+                        return True
+                return permit.acquire(blocking, timeout)
+
+            def release(self):
+                permit.release()
+
+        def look(on, **kwargs):
+            if threading.current_thread() is here and not workers:
+                # The tick has checked the look's generation: a concurrent
+                # effect play now tries to start.
+                worker = threading.Thread(target=lambda: results.append(
+                    self.post("/api/effects/play", light="strip", effect="wled:0", client="fedcba9876543210")),
+                    daemon=True)
+                workers.append(worker)
+                worker.start()
+                self.assertTrue(reached.wait(5), "the effect play never reached the controller permit")
+                if seen["permit"] == "free":
+                    worker.join(5)
+            ops.append("look")
+            return set_power(on, **kwargs)
+
+        def effect(*args, **kwargs):
+            ops.append("effect")
+            return play_effect(*args, **kwargs)
+
+        with patch.dict(self.api.controller_permits, {owner: Watched()}), \
+                patch.object(adapter, "set_power", look), patch.object(adapter, "play_effect", effect):
+            self.runtime.timers()
+            workers[0].join(5)
+            self.assertFalse(workers[0].is_alive())
+        self.assertEqual(seen, {"permit": "held"})  # the tick held it through its dispatch
+        self.assertEqual(results[0][0], 200)
+        self.assertEqual(ops, ["look", "effect"])  # no look after the newer effect
+        p = self.api.playbacks["strip"]
+        self.assertEqual((p["running"], p["playing"]), (True, "effect"))
+        self.assertIsNotNone(adapter.read_frame()["frame"])  # its frame survives
+        self.assertNotIn("strip", self.api.intents)
+
+    # gate g1028i round 13, finding 2
+    def test_a_busy_controller_keeps_the_look_for_a_later_tick(self):
+        self.strip_look_left_by_the_final_step()
+        adapter = self.runtime.registry.get("strip").adapter
+        permit = self.api.controller_permits[adapter.config.credential_owner]
+        self.assertTrue(permit.acquire(timeout=5))
+        try:
+            self.runtime.timers()
+            self.assertIn("timer_look", self.api.intents["strip"])  # kept
+        finally:
+            permit.release()
+        sent, original = [], adapter.set_power
+        with patch.object(adapter, "set_power", lambda on, **kwargs: (sent.append(on), original(on, **kwargs))[1]):
+            self.runtime.timers()
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("strip", self.api.intents)
+
+    # gate g1028i round 13, finding 3
+    def test_a_look_dispatch_never_ends_a_light_restarted_meanwhile(self):
+        self.control(dict(action="reset"))
+        self.api, self.counters = self.runtime.api, {}
+        for light in ("panels", "strip"):
+            self.ok("/api/settings", light=light, duration=1)
+            self.ok("/api/start", light=light)
+        self.runtime.advance(59)
+        with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+            self.assertEqual(self.start("panels", SCENE), STALE)  # the panels' A13 look
+        self.assertIn("timer_look", self.api.intents["panels"])
+        self.assertTrue(self.api.playbacks["strip"]["running"])  # due, not yet ended
+        panels, strip, replies = self.runtime.registry.get("panels").adapter, self.runtime.registry.get("strip"), []
+        set_power, tables = panels.set_power, []
+        prefs = self.api._playback("strip", self.runtime.clock())
+        other = next(str(i) for i in range(1, 7) if str(i) != prefs["chosen"])
+
+        def look(on, **kwargs):  # while the panels' look is dispatching
+            if not replies:
+                tables.append(self.api.playbacks)
+                worker = threading.Thread(target=lambda: replies.extend((
+                    self.post("/api/chosen", light="strip", chosen=other, client="fedcba9876543210"),
+                    self.post("/api/start", light="strip", client="fedcba9876543210"))), daemon=True)
+                worker.start()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                tables.append(self.api.playbacks)
+            return set_power(on, **kwargs)
+
+        with patch.object(panels, "set_power", look):
+            self.runtime.timers()
+        self.assertEqual([code for code, _ in replies], [200, 200])
+        self.assertIsNot(tables[1], tables[0])  # the commit replaced the playback table
+        p = self.api.playbacks["strip"]
+        self.assertTrue(p["running"])  # its new run keeps its new timer
+        self.assertGreater(p["ends_at"], self.runtime.clock().wall)
+        self.assertNotEqual((p["last_end"] or {}).get("reason"), "timer")
 
     def final_mismatch(self):
         with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
