@@ -1517,26 +1517,32 @@ class FakeA13(unittest.TestCase):
     # gate g1028i round 21, finding 2
     def test_the_expiry_look_brightness_is_read_before_the_dispatch_releases_the_lock(self):
         # A brightness edit from 80 % to 20 % completes while the look's dispatch
-        # has released the lock: the look keeps the brightness read before it,
-        # as production's engine (Runtime.paint) does.
+        # has released the lock, before its command runs: the look keeps the
+        # brightness read before it, as production's engine (Runtime.paint) does.
         self.strip_near_its_timer_end()
         self.assertEqual(self.api.playbacks["strip"]["settings"]["brightness"], 80)
         adapter, sent, edits = self.runtime.registry.get("strip").adapter, [], []
-        set_power = adapter.set_power
+        set_power, dispatch = adapter.set_power, self.api.dispatch
+
+        def released(light, command, **kwargs):
+            def edited_first(context):  # the lock is released here
+                if light == "strip" and not edits:
+                    worker = threading.Thread(target=lambda: edits.append(self.post(
+                        "/api/settings", light="strip", brightness=20, client="fedcba9876543210")), daemon=True)
+                    worker.start()
+                    worker.join(5)
+                    self.assertFalse(worker.is_alive())
+                return command(context)
+            return dispatch(light, edited_first, **kwargs)
 
         def look(on, **kwargs):
-            if not edits:
-                worker = threading.Thread(target=lambda: edits.append(self.post(
-                    "/api/settings", light="strip", brightness=20, client="fedcba9876543210")), daemon=True)
-                worker.start()
-                worker.join(5)
-                self.assertFalse(worker.is_alive())
             sent.append(kwargs.get("brightness"))
             return set_power(on, **kwargs)
 
         with patch.object(adapter, "set_power", look), \
                 self.at_admission(lambda: self.runtime.clock.advance(1.5)):
-            self.assertEqual(self.start("strip", SCENE), STALE)
+            with patch.object(self.api, "dispatch", released):
+                self.assertEqual(self.start("strip", SCENE), STALE)
         self.assertEqual(edits[0][0], 200)
         self.assertEqual(self.api.playbacks["strip"]["settings"]["brightness"], 20)
         self.assertEqual(sent, [round(80 * 254 / 100)])  # 203, read under the lock before dispatch
