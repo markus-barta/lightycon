@@ -343,9 +343,6 @@ class Runtime:
         self.api = APIv3(self.registry, self.library, clock=self.clock,
                          read_guard=lambda light, *, at: getattr(self.registry.get(light).adapter, "guard_observation", None),
                          allowed_hosts=self.allowed_hosts, id_factory=lambda: "mine-" + format(next(identifiers), "016x"))
-        # A13: the clock moves only through advance(), whose ticks apply due
-        # timer ends; the final step compares a due end without settling it.
-        self.api.settle_due_timer_at_acceptance = False
         for light in self.registry:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
@@ -470,6 +467,20 @@ class Runtime:
                     continue
                 try:
                     lid = adapter.config.light
+                    intent = self.api.intents.get(lid)
+                    if intent and "timer_look" in intent:
+                        # A13: the look a conditional Start's final step left,
+                        # coloured at expiry; once, generation-fenced, no retry.
+                        del self.api.intents[lid]
+                        if intent["generation"] == self.api.generations[lid]:
+                            try:
+                                self.api.preflight(lid, stop=True)
+                                self.api.dispatch(lid, lambda context: adapter.set_power(
+                                    intent["timer_look"] == "default", colour=intent["colour"]
+                                    if intent["timer_look"] == "default" else None, stop=True,
+                                    **self.api.look_brightness(lid), context=context))
+                            except AdapterError:
+                                pass  # no retry/replay
                     self.api.collect_house_intents(light=lid)
                     self.api.update_effect_brightness(lid)
                     if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"

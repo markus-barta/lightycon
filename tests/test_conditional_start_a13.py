@@ -260,8 +260,8 @@ class FakeA13(unittest.TestCase):
     def test_timer_end_due_during_preparation_is_stale_and_keeps_its_effects(self):
         # Wherever the timer falls due before the final step (admission
         # preflight, controller wait, or after admission under the lock), the
-        # final step compares it as ended and the mismatch wins, also over a
-        # set-C refusal the Start would otherwise meet. An admission refusal is returned
+        # final step ends it and the mismatch wins, also over a set-C refusal
+        # the Start would otherwise meet. An admission refusal is returned
         # before the final step and settles nothing (see below).
         due = lambda: self.runtime.clock.advance(1.5)
         for where in ("admission-preflight", "controller-wait", "admitted", "admitted+set-c"):
@@ -276,17 +276,13 @@ class FakeA13(unittest.TestCase):
                 if where == "admitted+set-c":
                     hooks.enter_context(self.refusing_second_preflight())
                 self.assertEqual(self.start("strip", SCENE), STALE)
-                # The fake compares the due end without applying it (its clock
-                # moves only through its ticks, which apply due ends).
                 p = self.api.playbacks["strip"]
-                self.assertTrue(p["running"])
-                self.assertNotIn("timer_look", self.api.intents.get("strip", {}))
-                self.assertEqual(self.writes("strip", 0), [])
-                self.runtime.timers()  # the next tick applies it, with its look, once
                 self.assertEqual((p["running"], p["last_end"]["reason"], p["last_end"]["look"]),
                                  (False, "timer", "default"))
+                # Its look: the synthetic engine drain after that POST sends it once.
+                self.assertNotIn("timer_look", self.api.intents.get("strip", {}))
                 self.assertEqual(self.writes("strip", 0), ["colour"])
-                self.runtime.timers()
+                self.runtime.timers()  # the next tick
                 self.assertEqual(self.writes("strip", 0), ["colour"])
 
     def test_a_deadline_spent_before_the_final_step_settles_nothing(self):
@@ -980,8 +976,8 @@ class FakeA13(unittest.TestCase):
         with self.between(reset_and_start):
             reply = old_api.handle(request("/api/start", dict(contract_version=3, light="strip",
                                                               expect_playback=SCENE), counter=9, client="00000000000000f6"))
-        self.assertEqual(reply, STALE)  # within the old fixture: its own due timer, compared
-        self.assertTrue(old_api.playbacks["strip"]["running"])  # not applied there either
+        self.assertEqual(reply, STALE)  # within the old fixture: its own timer ended
+        self.assertEqual(old_api.playbacks["strip"]["last_end"]["reason"], "timer")
         self.assertIsNot(self.runtime.api, old_api)
         self.assertEqual(self.snapshot(), started[0])  # the new run, timer and intents untouched
         self.assertTrue(self.api.playbacks["strip"]["running"])  # due, left to the new fixture's tick
@@ -1021,7 +1017,7 @@ class FakeA13(unittest.TestCase):
         self.assertTrue(self.api.playbacks["strip"]["running"])
 
     # gate g1028i round 7, finding 2
-    def test_a_large_fake_clock_advance_still_sends_the_due_runs_look_at_its_first_tick(self):
+    def test_a_large_fake_clock_advance_never_loses_a_look_left_by_the_final_step(self):
         for steps in ((1, 599), (600,)):
             with self.subTest(steps=steps):
                 self.control(dict(action="reset"))
@@ -1039,10 +1035,10 @@ class FakeA13(unittest.TestCase):
 
                 with patch.object(adapter, "set_power", set_power):
                     left = self.runtime.clock().mono
-                    self.assertEqual(self.start("strip", SCENE), STALE)  # the due end, compared
+                    self.assertEqual(self.start("strip", SCENE), STALE)  # its final step ended the timer
                     for seconds in steps:
                         self.control(dict(action="advance", seconds=seconds))
-                self.assertEqual(sent, [left + 1])  # once, at the first tick
+                self.assertEqual(sent, [left])  # once, by the engine drain right after the 409
                 self.assertNotIn("strip", self.api.intents)
 
     @contextmanager
@@ -1116,16 +1112,16 @@ class FakeA13(unittest.TestCase):
             self.control(dict(action="advance", seconds=600))
         return seen[0], sent
 
-    # gate g1028i round 17 (fake rule: a due end is compared, not applied)
-    def test_a_virtual_due_timer_during_an_advance_is_stale_and_its_tick_sends_one_look(self):
+    # gate g1028i rounds 17-18
+    def test_a_timer_due_during_an_advance_is_ended_by_the_final_step_and_its_look_sent_once(self):
         checked = self.runtime.clock().mono + 80
         (reply, running, _), sent = self.due_during_an_advance(lambda: self.start("strip", SCENE))
-        self.assertEqual((reply, running), (STALE, True))  # compared as ended, not applied
+        self.assertEqual((reply, running), (STALE, False))  # its final step ended the timer
         p = self.api.playbacks["strip"]
         self.assertEqual((p["running"], p["last_end"]["reason"]), (False, "timer"))
-        self.assertEqual(sent, [checked + 1])  # exactly one look, at the first tick
+        self.assertEqual(sent, [checked + 1])  # once, by the drain after that POST; the tick adds none
 
-    # gate g1028i round 17 (fake rule)
+    # gate g1028i round 17
     def test_an_expectation_of_stopped_is_accepted_once_the_tick_has_applied_the_end(self):
         # A due end not yet applied still reads as running at the first
         # comparison (as in production before its maintenance runs), so an
@@ -1142,8 +1138,8 @@ class FakeA13(unittest.TestCase):
         self.assertTrue(p["running"])
         self.assertGreater(p["ends_at"], self.runtime.clock().wall)
 
-    # gate g1028i round 17, finding 3: impossible now (the fake sends no A13 look)
-    def test_a_reset_right_after_a_virtual_due_409_leaves_the_new_fixture_untouched(self):
+    # gate g1028i round 17, finding 3
+    def test_a_reset_right_after_a_409_leaves_the_new_fixture_untouched(self):
         self.strip_near_its_timer_end()
         self.runtime.clock.advance(1.5)  # due, as during an advance's clock step
         original, reset = self.runtime.drain_intents, []
@@ -1163,8 +1159,8 @@ class FakeA13(unittest.TestCase):
         self.assertEqual((p["running"], p["last_end"]), (False, None))
         self.assertEqual(self.writes("strip", 0), [])  # nothing reached the new fixture
 
-    # gate g1028i round 17, finding 2: benign now (the tick ends the run once)
-    def test_a_settings_edit_after_a_virtual_due_409_lets_the_tick_end_the_run_once(self):
+    # gate g1028i round 17, finding 2
+    def test_a_settings_edit_after_a_409_never_ends_the_run_twice(self):
         self.strip_near_its_timer_end()
         self.runtime.clock.advance(1.5)
         self.assertEqual(self.start("strip", SCENE), STALE)
@@ -1420,6 +1416,7 @@ class FakeA13(unittest.TestCase):
                 with self.subTest(expect_playback=value):
                     self.assertEqual(self.post("/api/start", light="strip", expect_playback=value), BAD)
             self.assertEqual(self.post("/api/start", light=[], expect_playback=STOPPED), BAD)
+            self.assertEqual(self.post("/api/start", light="UPPER!", expect_playback=STOPPED), BAD)
             self.assertEqual(self.runtime.handle(request("/api/start", dict(
                 contract_version=2, light="strip", expect_playback=STOPPED), counter=99, client="0123456789abcdef")), BAD)
             self.assertLess(time.monotonic() - started, 1)  # promptly, not after the 3 s deadline
@@ -1529,14 +1526,13 @@ class FakeA13(unittest.TestCase):
         self.assertEqual(self.start("strip", STOPPED), STALE)
 
     def test_f6_never_commits_after_the_deadline_passes_during_the_final_step(self):
-        original = self.api._playback_tuple
+        original = self.api._settle_timer
 
-        def slow(light, **kwargs):
-            if kwargs.get("due_at") is not None:  # the final comparison
-                self.runtime.clock.advance(3.1)
-            return original(light, **kwargs)
+        def slow(light, at):
+            original(light, at)
+            self.runtime.clock.advance(3.1)
 
-        with patch.object(self.api, "_playback_tuple", slow):
+        with patch.object(self.api, "_settle_timer", slow):
             self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
         self.assertFalse(self.api.playbacks["strip"]["running"])
 
@@ -2040,41 +2036,60 @@ class RuntimeA13(unittest.TestCase):
                 self.assertIn("timer_look", record)
                 self.assertNotIn("_a13_settled", json.dumps(api.status()))
 
+    def fake_due_timer_sequence(self, chosen):
+        """The fake: the reviewer's sequence on the pendant (see below)."""
+        fixture, numbers = fake.Runtime(), iter(range(1, 100))
+        self.addCleanup(fixture.close)
+        post = lambda path, **value: fixture.handle(request(path, dict(contract_version=3, **value),
+                                                            counter=next(numbers)))
+        adapter, colours = fixture.registry.get("pendant").adapter, []
+        set_power = adapter.set_power
+        record = patch.object(adapter, "set_power", lambda on, **kwargs: (
+            colours.append(kwargs.get("colour")), set_power(on, **kwargs))[1])
+        self.assertEqual(post("/api/start", light="pendant")[0], 200)
+        fixture.advance(80)
+        self.assertEqual(post("/api/settings", light="pendant", duration=1)[0], 200)  # due now
+        with record:
+            # The engine is busy right after this POST (a skipped light stays due).
+            with patch.object(fixture, "drain_intents", lambda: None):
+                stale = post("/api/start", light="pendant", expect_playback=SCENE)
+            status = fixture.handle(request("/api/status"))[1]["lights"][0]["playback"]
+            self.assertEqual(post("/api/chosen", light="pendant", chosen=chosen)[0], 200)  # then the drain
+            replacement = fixture.api._playback("pendant", fixture.clock())["favourites"][int(chosen) - 1]["colour"]
+            self.assertNotEqual(colours, [replacement])  # the look did not take the new favourite
+            fresh = post("/api/start", light="pendant", expect_playback=STOPPED)[0]
+        return stale, (status["running"], status["last_end"]["reason"]), colours, fresh
+
+    # gate g1028i rounds 17-18: the fake settles as the producer does
     @in_a_child_process(timeout=60)
-    # gate g1028i round 17 (fake rule: same reply as the producer)
+    def test_the_fakes_due_timer_sequence_equals_the_runtimes(self):
+        # Start, 80 s, duration 1 min (the timer is due now), then a conditional
+        # Start expecting the running scene: 409. A GET shows the run ended by
+        # its timer. The favourite changes after the refusal and before the look
+        # goes out: the look keeps its expiry colour. A fresh Start expecting
+        # stopped is accepted.
+        runtime, adapter, client = self.playing()
+        prefs = runtime.api._playback("pendant", self.clock())
+        expiry = prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
+        chosen = next(str(i) for i in range(1, 7) if prefs["favourites"][i - 1]["colour"] != expiry)
+        target = self.clock().wall + 80
+        while self.clock().wall < target:  # keep painting, and health fresh
+            self.paint_no_profile_frames(runtime, adapter, client, 1)
+        colours, set_power = [], adapter.set_power
+        self.assertEqual(self.post(runtime, "/api/settings", duration=1)[0], 200)
+        with patch.object(adapter, "set_power", lambda on, **kwargs: (
+                colours.append(kwargs.get("colour")), set_power(on, **kwargs))[1]):
+            stale = self.bounded(lambda: self.post(runtime, "/api/start", expect_playback=SCENE))
+            status = runtime.api.status()["lights"][0]["playback"]
+            self.assertEqual(self.post(runtime, "/api/chosen", chosen=chosen)[0], 200)
+            runtime.paint("pendant")  # the engine sends the look
+            fresh = self.post(runtime, "/api/start", expect_playback=STOPPED)[0]
+        produced = stale, (status["running"], status["last_end"]["reason"]), colours, fresh
+        self.assertEqual(produced, (STALE, (False, "timer"), [expiry], 200))
+        self.assertEqual(self.fake_due_timer_sequence(chosen), produced)
+        self.assertEqual(expiry, dict(ct=370))
+
     @in_a_child_process(timeout=60)
-    def test_the_fakes_reply_to_a_due_timer_equals_the_runtimes(self):
-        replies = {}
-        for playback in (SCENE, STOPPED):
-            runtime, adapter, client = self.near_the_timer_end()
-            with self.at_admission(runtime, lambda: self.clock.advance(1.5)):
-                replies[("runtime", playback["running"])] = self.bounded(
-                    lambda: self.post(runtime, "/api/start", expect_playback=playback))
-            runtime.close()
-            fixture = fake.Runtime()
-            try:
-                counter = iter(range(1, 10))
-                post = lambda path, **value: fixture.handle(request(path, dict(contract_version=3, **value),
-                                                                    counter=next(counter)))
-                self.assertEqual(post("/api/settings", light="pendant", duration=1)[0], 200)
-                self.assertEqual(post("/api/start", light="pendant")[0], 200)
-                fixture.advance(59)
-                original = fixture.api._execute_post
-
-                def admitted(*args, **kwargs):
-                    fixture.clock.advance(1.5)  # due inside the final critical section
-                    return original(*args, **kwargs)
-
-                with patch.object(fixture.api, "_execute_post", admitted):
-                    replies[("fake", playback["running"])] = post("/api/start", expect_playback=playback)
-                self.assertTrue(fixture.api.playbacks["pendant"]["running"])  # compared, not applied
-            finally:
-                fixture.close()
-        self.assertEqual(replies[("fake", True)], replies[("runtime", True)])
-        self.assertEqual(replies[("fake", False)], replies[("runtime", False)])
-        self.assertEqual(replies[("fake", True)], STALE)  # the final step's due end
-        self.assertEqual(replies[("fake", False)], STALE)  # the first comparison: still running
-
     def test_a_foreign_end_applied_during_preparation_is_stale(self):
         # Observed = applied by the producer's existing event processing (here
         # a scheduler tick during the controller wait) before the final step.

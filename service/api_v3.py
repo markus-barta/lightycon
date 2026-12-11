@@ -527,13 +527,6 @@ class _LibraryTransaction:
 
 
 class APIv3:
-    # A13 final step: apply the addressed light's due timer end before the
-    # final comparison. A host whose own scheduler alone applies due ends (the
-    # v3 fake, whose clock moves only through its scheduler) sets this False:
-    # the final step then compares as if the due end were applied (stopped,
-    # playing null, program unchanged) without settling it.
-    settle_due_timer_at_acceptance = True
-
     def __init__(self, registry: LightRegistry, library: Library, *, clock, read_guard=None,
                  layouts: Layouts | None = None, allowed_hosts=("127.0.0.1", "localhost"), id_factory=None,
                  request_boundary=None):
@@ -1200,12 +1193,9 @@ class APIv3:
             raise AdapterError("bad-request")
         return expect["running"], playing, expect["program"]
 
-    def _playback_tuple(self, light, *, due_at=None):
-        """A13 compared tuple on local state; the pendant's playing is derived.
-        With `due_at`, a timer due at that moment compares as ended."""
+    def _playback_tuple(self, light):
+        """A13 compared tuple on local state; the pendant's playing is derived."""
         p = self.playbacks[light]
-        if due_at is not None and p["running"] and p["ends_at"] is not None and due_at.wall >= p["ends_at"]:
-            return False, None, p["settings"]["program"]
         playing = ("scene" if p["running"] else None) if light == "pendant" else p["playing"]
         return p["running"], playing, p["settings"]["program"]
 
@@ -1502,8 +1492,8 @@ class APIv3:
             # only and the tuple comparison stay under the lock.
             if type(value.get("contract_version")) is not int or value["contract_version"] != 3:
                 raise AdapterError("bad-request")
-            if not isinstance(value.get("light", "pendant"), str):
-                raise AdapterError("bad-request")
+            if not identifier(value.get("light", "pendant")):
+                raise AdapterError("bad-request")  # LightId grammar; an unknown ID stays under the lock
             self._keys(value, {"light", "expect_playback"})
             self._expect_playback(value)
         with (self._a13_lock(deadline) if conditional
@@ -1722,11 +1712,8 @@ class APIv3:
             now = self.clock()
             if now.mono >= deadline:
                 raise AdapterError("deadline-exceeded")  # nothing is settled past the deadline
-            if self.settle_due_timer_at_acceptance:
-                self._settle_timer(light, now)
-                self._compare_playback(light, expect)  # a mismatch wins over every refusal below
-            elif expect is not None and self._playback_tuple(light, due_at=now) != expect:
-                raise AdapterError("stale")  # the due end compared, not applied
+            self._settle_timer(light, now)
+            self._compare_playback(light, expect)  # a mismatch wins over every refusal below
             # After a match, everything below is the unconditional Start.
         self.scene(p["settings"]["program"], visible=True)
         self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
