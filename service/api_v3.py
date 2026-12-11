@@ -553,9 +553,6 @@ class APIv3:
         self.run_epochs = {}  # lifecycle only; settings/layout/replans keep it
         self.intents = {}
         self.restored_ha_unbound = set()
-        # A13: a host that owns timer or foreign end sources installs
-        # acceptance(light), a context manager; see _acceptance.
-        self.acceptance = None
         self.library.bind(lock=self.lock, capture=self._runtime_capture, saved=self._runtime_saved)
         view = library.view()
         self._validate_catalogue(view)
@@ -1206,53 +1203,21 @@ class APIv3:
         if expect is not None and self._playback_tuple(light) != expect:
             raise AdapterError("stale")
 
-    @contextmanager
-    def _acceptance(self, light):
-        """A13 final step, entered with self.lock held: capture the acceptance
-        time, apply the addressed light's foreign ends already queued (and a
-        due timer, in hosts that own one), and yield that time. Local end
-        processing only, as periodic maintenance performs under this lock: no
-        device dispatch, no blocking I/O, no other light. The block exits
-        normally only when the Start was accepted."""
-        if self.acceptance is None:
-            yield self.clock()
-        else:
-            with self.acceptance(light) as at:
-                yield at
+    def _settle_timer(self, light, at):
+        """A13 final step, under self.lock: end `light`'s timer if due at `at`.
 
-    def _conditional_start(self, light, expect, at, deadline):
-        """A13 Start after admission, under self.lock and the controller permit.
-
-        The unconditional Start's steps with a read-only preflight, whose
-        refusal is held, then one final step where an unconditional Start
-        becomes current: the original deadline (nothing is settled past it),
-        settle, recompare, and only then the held refusal or the commit. Only
-        an accepted Start cancels a pending end look. Nothing between the final
-        step and begin() releases the lock.
+        The local end processing a host's periodic maintenance performs under
+        this lock (RuntimeAPI._expire_timers, for one light): clear() and a
+        recorded look intent for the host's engine. Never a dispatch, never
+        another light, never a foreign end.
         """
-        held = None
-        try:
-            program = self.playbacks[light]["settings"]["program"]
-            self.scene(program, visible=True)
-            self.preflight(light, scene=program, at=at, owner_intent=True, keep_look=True)
-        except AdapterError as refusal:
-            if refusal.word not in CONTROL_ERRORS | {"bad-request"}:
-                raise
-            held = refusal
-        self._check_deadline(deadline)
-        with self._acceptance(light) as accepted:
-            self._compare_playback(light, expect)  # a final mismatch wins over the held refusal
-            if held is not None:
-                raise held
-            self._check_deadline(deadline)  # time spent inside the step
-            drop = getattr(self.registry.get(light).adapter, "drop_start_look", None)
-            if callable(drop):
-                drop()
-            recipe = self.recipe(light, self.playbacks[light]["settings"]["program"])
-            self.begin(light, accepted, effect=recipe.get("effect"), mapped=True, deadline=deadline)
-            if self.house:
-                self.house.detach(light)
-            return 200, self.status(at=accepted)
+        p = self.playbacks[light]
+        if p["running"] and p["ends_at"] is not None and at.wall >= p["ends_at"]:
+            look = p["settings"]["end"]
+            prefs = self._playback(light, at)
+            self.clear(light, at, "timer", look)
+            self.intents[light] = dict(generation=self.generations[light], timer_look=look,
+                colour=deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]))
 
     def _check_deadline(self, deadline, *, library=False):
         if self.clock().mono >= deadline:
@@ -1546,10 +1511,10 @@ class APIv3:
                     # A13 first compare: after body validation and listed-only,
                     # before the hidden-selection check and set-C preparation.
                     self._compare_playback(light, self._expect_playback(value))
+                    if conditional:
+                        self._check_deadline(deadline)  # the entry check, deferred to here
                 scene = self.playbacks[light]["settings"]["program"]
                 self.scene(scene, visible=True)
-                if conditional:
-                    self._check_deadline(deadline)  # deferred past the first compare
                 # A conditional preflight is read-only: only an accepted Start
                 # cancels a pending end look. Its refusal is final here.
                 self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
@@ -1735,10 +1700,19 @@ class APIv3:
         self._keys(value, {"light", "expect_playback"})
         expect = self._expect_playback(value)
         if expect is not None:
-            return self._conditional_start(light, expect, at, deadline)
+            # A13 final step: the unconditional Start below, preceded by its
+            # checks. Nothing from here to begin()'s commit, or its admission
+            # to a mapped dispatch, releases the lock.
+            now = self.clock()
+            if now.mono >= deadline:
+                raise AdapterError("deadline-exceeded")  # nothing is settled past the deadline
+            self._settle_timer(light, now)
+            self._compare_playback(light, expect)  # a mismatch wins over every refusal below
         self.scene(p["settings"]["program"], visible=True)
-        self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
+        self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True, keep_look=expect is not None)
         self._check_deadline(deadline)
+        if expect is not None and callable(getattr(entry.adapter, "drop_start_look", None)):
+            entry.adapter.drop_start_look()  # accepted: the cancellation an unconditional preflight makes
         recipe = self.recipe(light, p["settings"]["program"])
         self.begin(light, at, effect=recipe.get("effect"), mapped=True, deadline=deadline)
         if self.house:

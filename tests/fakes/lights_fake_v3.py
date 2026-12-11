@@ -16,11 +16,9 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
-from types import SimpleNamespace
-from threading import Lock, RLock
+from threading import RLock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -348,14 +346,6 @@ class Runtime:
         for light in self.registry:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
-        # Timer looks await timer_look_dispatch(); one per-fixture lock guards
-        # the queue. API, registry, queue and lock are published together as
-        # one fixture, last; timer work captures it once. The A13 hook is bound
-        # to this fixture.
-        self.timer_looks = []
-        fixture = SimpleNamespace(api=self.api, registry=self.registry, looks=self.timer_looks, lock=Lock())
-        self.api.acceptance = lambda light: self.acceptance(fixture, light)
-        self.fixture = fixture
         self.faults = {}
         self.disk_faults = {}
         self.next_health, self.next_static, self.next_guard = 10, 300, 1
@@ -442,81 +432,34 @@ class Runtime:
         self.clock.advance(end - self.clock().mono)
         self.timers()
 
-    def settle_ends(self, fixture, at, light=None):
-        """Under fixture.api.lock, I/O-free: end that API's timers due at `at`,
-        of `light` only when given (the A13 final step settles just the
-        addressed light).
-
-        As production, the look's colour is captured at expiry. The look is
-        queued for timer_look_dispatch(); a later Start or Stop supersedes it.
-        """
-        api = fixture.api
-        for lid, p in api.playbacks.items():
-            if light is not None and lid != light:
-                continue
-            if p["running"] and p["ends_at"] is not None and at.wall >= p["ends_at"]:
-                look = p["settings"]["end"]
-                prefs = api._playback(lid, at)
-                colour = deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]) if look == "default" else None
-                api.clear(lid, at, "timer", look)
-                with fixture.lock:
-                    fixture.looks.append((lid, look, api.generations[lid], colour))
-
-    @contextmanager
-    def acceptance(self, fixture, light):
-        """A13 final step of `fixture`. A request that outlived a reset
-        settles nothing: neither fixture is touched."""
-        at = fixture.api.clock()
-        if fixture is self.fixture:
-            self.settle_ends(fixture, at, light)
-        yield at
-
     def timers(self):
         self.drain_intents()
-        fixture = self.fixture
-        with fixture.api.lock:
-            self.settle_ends(fixture, fixture.api.clock())
-        self.timer_look_dispatch()
-
-    def timer_look_dispatch(self):
-        """Send queued timer looks as runtime paint() does, from the tick only
-        (never on a reply path): try the owner's controller permit without
-        blocking (a busy owner keeps its look for a later tick), recheck the
-        generation under api.lock and hold the permit through dispatch. Never
-        nest api.lock: dispatch() must release it.
-
-        The fixture (API, registry, queue, lock) is captured once; its lock
-        covers batch removal and reinsertion, never a dispatch. Work of a
-        replaced fixture is discarded.
-        """
-        fixture = self.fixture
-        api, registry, looks = fixture.api, fixture.registry, fixture.looks
-        with fixture.lock:
-            batch = looks[:]
-            del looks[:]
-        kept = []
-        for entry in batch:
-            lid, look, generation, colour = entry
-            permit = api.controller_permits[registry.get(lid).config.adapter.credential_owner]
-            if not permit.acquire(blocking=False):
-                kept.append(entry)
-                continue
-            try:
-                with api.lock:
-                    if fixture is not self.fixture or api.generations[lid] != generation:
-                        continue  # superseded by a later Start or Stop, or a reset
+        with self.api.lock:
+            for lid, p in self.api.playbacks.items():
+                if p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]:
+                    look = p["settings"]["end"]
+                    self.api.clear(lid, self.clock(), "timer", look)
                     try:
-                        api.preflight(lid, stop=True)
-                        api.dispatch(lid, lambda context: registry.get(lid).adapter.set_power(
-                            look == "default", colour=colour, stop=True, **api.look_brightness(lid),
-                            context=context))
+                        self.api.preflight(lid, stop=True)
+                        prefs = self.api._playback(lid, self.clock())
+                        self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
+                            look == "default", colour=prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]
+                            if look == "default" else None, stop=True, **self.api.look_brightness(lid), context=context))
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
-            finally:
-                permit.release()
-        if kept and fixture is self.fixture:
-            with fixture.lock:
-                looks[:0] = kept
+                elif "timer_look" in self.api.intents.get(lid, ()):
+                    # A13: a conditional Start's final step ended this timer and
+                    # left its look, coloured at expiry, for this tick.
+                    intent = self.api.intents.pop(lid)
+                    if intent["generation"] == self.api.generations[lid]:
+                        try:
+                            self.api.preflight(lid, stop=True)
+                            self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
+                                intent["timer_look"] == "default", colour=intent["colour"]
+                                if intent["timer_look"] == "default" else None, stop=True,
+                                **self.api.look_brightness(lid), context=context))
+                        except AdapterError:
+                            pass  # no retry/replay
 
     def drain_intents(self):
         """Synthetic engine: guarded looks/effect joins after POST and each tick.
