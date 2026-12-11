@@ -16,10 +16,10 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
-from threading import RLock
+from threading import Lock, RLock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
@@ -347,8 +347,11 @@ class Runtime:
         for light in self.registry:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
-        self.timer_looks = []
-        self.api.settle_ends = lambda light, at: self.settle_ends(at, light)  # A13: addressed light only
+        # Timer looks await timer_look_dispatch(); one per-fixture lock guards
+        # the queue. The A13 hook is bound to this fixture's API and queue.
+        self.timer_looks, self.timer_lock = [], Lock()
+        api, looks, lock = self.api, self.timer_looks, self.timer_lock
+        self.api.acceptance = lambda light: self.acceptance(api, looks, lock, light)
         self.faults = {}
         self.disk_faults = {}
         self.next_health, self.next_static, self.next_guard = 10, 300, 1
@@ -435,67 +438,64 @@ class Runtime:
         self.clock.advance(end - self.clock().mono)
         self.timers()
 
-    def settle_ends(self, at, light=None):
-        """Under api.lock, I/O-free: end the timers due at `at`, of `light` only
-        when given (the A13 final step settles just the addressed light).
+    def settle_ends(self, api, looks, lock, at, light=None):
+        """Under api.lock, I/O-free: end `api`'s timers due at `at`, of `light`
+        only when given (the A13 final step settles just the addressed light).
 
         As production, the look's colour is captured at expiry. The look is
         queued for timer_look_dispatch(); a later Start or Stop supersedes it.
         """
-        for lid, p in self.api.playbacks.items():
+        for lid, p in api.playbacks.items():
             if light is not None and lid != light:
                 continue
             if p["running"] and p["ends_at"] is not None and at.wall >= p["ends_at"]:
                 look = p["settings"]["end"]
-                prefs = self.api._playback(lid, at)
+                prefs = api._playback(lid, at)
                 colour = deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]) if look == "default" else None
-                self.api.clear(lid, at, "timer", look)
-                self.timer_looks.append((self.api, lid, look, self.api.generations[lid], colour))
+                api.clear(lid, at, "timer", look)
+                with lock:
+                    looks.append((lid, look, api.generations[lid], colour))
+
+    @contextmanager
+    def acceptance(self, api, looks, lock, light):
+        """A13 final step of the fixture that created `api`. A request that
+        outlived a reset settles nothing: neither fixture is touched."""
+        at = api.clock()
+        if api is self.api:
+            self.settle_ends(api, looks, lock, at, light)
+        yield at
 
     def timers(self):
         self.drain_intents()
-        with self.api.lock:
-            self.settle_ends(self.clock())
+        api, looks, lock = self.api, self.timer_looks, self.timer_lock
+        with api.lock:
+            self.settle_ends(api, looks, lock, api.clock())
         self.timer_look_dispatch()
 
-    def timer_look_dispatch(self, *, budget=None):
-        """Send queued timer looks as runtime paint() does: try the owner's
-        controller permit without blocking (a busy owner keeps its look for a
-        later tick), recheck the generation under api.lock and hold the permit
-        through dispatch. Never nest api.lock: dispatch() must release it.
+    def timer_look_dispatch(self):
+        """Send queued timer looks as runtime paint() does, from the tick only
+        (never on a reply path): try the owner's controller permit without
+        blocking (a busy owner keeps its look for a later tick), recheck the
+        generation under api.lock and hold the permit through dispatch. Never
+        nest api.lock: dispatch() must release it.
 
-        The drain is pinned to the API, registry and look list it started
-        with; work queued by a replaced fixture is discarded. With a reply
-        `budget` (seconds), it never waits for the state lock beyond it and
-        leaves the look queued instead.
+        The per-fixture lock covers batch removal and reinsertion, never a
+        dispatch. The drain is pinned to the API, registry and queue it started
+        with; work queued by a replaced fixture is discarded.
         """
-        api, registry, queue = self.api, self.registry, self.timer_looks
-        expires = None if budget is None else time.monotonic() + max(0, budget)
-
-        def state_lock():
-            if expires is None:
-                return api.lock.acquire()
-            return api.lock.acquire(timeout=max(0, expires - time.monotonic()))
-
-        if not state_lock():
-            return
-        try:
-            looks = [entry for entry in queue if entry[0] is api]
-            queue.clear()
-        finally:
-            api.lock.release()
+        api, registry, looks, lock = self.api, self.registry, self.timer_looks, self.timer_lock
+        with lock:
+            batch = looks[:]
+            del looks[:]
         kept = []
-        for entry in looks:
-            _, lid, look, generation, colour = entry
+        for entry in batch:
+            lid, look, generation, colour = entry
             permit = api.controller_permits[registry.get(lid).config.adapter.credential_owner]
             if not permit.acquire(blocking=False):
                 kept.append(entry)
                 continue
             try:
-                if not state_lock():
-                    kept.append(entry)
-                    continue
-                try:
+                with api.lock:
                     if api is not self.api or api.generations[lid] != generation:
                         continue  # superseded by a later Start or Stop, or a reset
                     try:
@@ -505,12 +505,11 @@ class Runtime:
                             context=context))
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
-                finally:
-                    api.lock.release()
             finally:
                 permit.release()
         if kept and api is self.api:
-            queue[:0] = kept  # same list object: a reset replaced it otherwise
+            with lock:
+                looks[:0] = kept
 
     def drain_intents(self):
         """Synthetic engine: guarded looks/effect joins after POST and each tick.
@@ -658,11 +657,6 @@ class Runtime:
                 # The engine may advance now, but the reply remains the API's
                 # commit-time snapshot. A subsequent GET sees this dispatch.
                 self.drain_intents()
-                if self.timer_looks:
-                    # Timer ends applied by an A13 final step, within the reply budget.
-                    received = request.get("received_at", self.clock().mono)
-                    self.timer_look_dispatch(budget=received + 3 - self.clock().mono
-                                             if type(received) in (int, float) else 0)
             return reply
         headers = self.api._boundary(request)
         if not headers:
