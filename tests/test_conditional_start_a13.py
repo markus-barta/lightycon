@@ -1448,6 +1448,65 @@ class RuntimeA13(unittest.TestCase):
                 self.assertEqual(outcomes[1], outcomes[0])
                 self.assertEqual(outcomes[0], (False, "foreign"))  # the existing absent-key effect
 
+    def queued_detection(self, runtime):
+        """Start one detection on its own thread and return once its summary
+        is queued; its generic notification waits for `resume`."""
+        from service.adapters.pendant import ForeignSummary
+        resume = threading.Event()
+
+        def detection():
+            runtime.pendant_foreign_summary(ForeignSummary("up", "OFF", False, self.clock().mono))
+            resume.wait(5)
+            runtime.foreign("pendant")
+
+        thread = threading.Thread(target=detection, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 2
+        while not runtime.profiled_foreign and runtime.events.empty() and time.monotonic() < deadline:
+            time.sleep(.005)
+        return thread, resume
+
+    def test_a_refused_start_that_merged_a_detection_binds_nothing(self):
+        # The final step merges the summary, then refuses: the generic
+        # notification keeps its existing effect on the next (unconditional) run.
+        for profile in (True, False):
+            outcomes = []
+            for conditional in (False, True):
+                with self.subTest(profile=profile, conditional=conditional):
+                    runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=profile)
+                    held = []
+                    try:
+                        if conditional:
+                            original, compared = runtime.api._compare_playback, []
+
+                            def compare(light, expect):
+                                if expect is not None:
+                                    compared.append(expect)
+                                    if len(compared) == 2:  # merged, then different at the final step
+                                        raise AdapterError("stale")
+                                return original(light, expect)
+
+                            with self.during_preparation(runtime, lambda: held.append(self.queued_detection(runtime)),
+                                                         call=2), patch.object(runtime.api, "_compare_playback", compare):
+                                reply = self.bounded(lambda: self.post(runtime, "/api/start", expect_playback=STOPPED))
+                            self.assertEqual(reply, STALE)
+                            self.assertFalse(runtime.profiled_foreign)  # merged by that final step
+                            self.assertTrue(runtime.events.empty())
+                        else:
+                            held.append(self.queued_detection(runtime))
+                        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                    finally:
+                        for thread, resume in held:
+                            resume.set()
+                            thread.join(5)
+                    self.assertFalse(any(thread.is_alive() for thread, _ in held))
+                    runtime.process_events()
+                    p = runtime.api.playbacks["pendant"]
+                    outcomes.append((p["running"], (p["last_end"] or {}).get("reason")))
+                    runtime.close()
+            self.assertEqual(outcomes[1], outcomes[0])
+            self.assertEqual(outcomes[0], (False, "foreign"))  # the existing absent-key effect
+
     def refused_with_paused_detection(self, profile, order, conditional):
         runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=profile)
         thread, resume = self.paused_detection(runtime, profile)
