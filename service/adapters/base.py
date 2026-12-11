@@ -6,17 +6,47 @@ See docs/adapter-interface.md before implementing a production adapter.
 """
 
 from abc import abstractmethod
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 import math
 import re
+import threading
 from decimal import Decimal, ROUND_HALF_EVEN
 from typing import Callable, Literal, Mapping, Protocol, TypeAlias, runtime_checkable
 
 from ..library import check_private_json_depth
 
 JSON: TypeAlias = None | bool | int | float | str | list["JSON"] | dict[str, "JSON"]
+
+_DEFERRED = threading.local()
+
+
+@contextmanager
+def deferred_close(sink):
+    """A13: collect transport closes requested on this thread into `sink`.
+
+    The controller holds its state lock while it settles ends for a conditional
+    Start; it runs the collected closes after releasing that lock. A None sink
+    leaves closes inline, as everywhere else.
+    """
+    previous = getattr(_DEFERRED, "sink", None)
+    _DEFERRED.sink = sink
+    try:
+        yield
+    finally:
+        _DEFERRED.sink = previous
+
+
+def defer_close(close):
+    """Queue `close` for the active deferred_close sink; False if none is active."""
+    sink = getattr(_DEFERRED, "sink", None)
+    if sink is None:
+        return False
+    sink.append(close)
+    return True
+
 AdapterName = Literal["pendant", "hue", "nanoleaf", "lametric-sky", "wled"]
 Mode = Literal["direct", "home-assistant"]
 Refresh = Literal["health", "layout", "effect-list", "current"]

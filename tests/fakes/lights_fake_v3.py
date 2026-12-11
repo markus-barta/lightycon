@@ -452,10 +452,14 @@ class Runtime:
         self.timer_look_dispatch()
 
     def timer_look_dispatch(self):
-        # Never nest api.lock here: dispatch() must fully release it for I/O.
+        """Send queued timer looks as runtime paint() does: under the owner's
+        controller permit, generation rechecked under api.lock, permit held
+        through dispatch. Never nest api.lock: dispatch() must release it."""
         with self.api.lock:
             looks, self.timer_looks = self.timer_looks, []
-            for lid, look, generation in looks:
+        for lid, look, generation in looks:
+            permit = self.api.controller_permits[self.registry.get(lid).config.adapter.credential_owner]
+            with permit, self.api.lock:
                 if self.api.generations[lid] != generation:
                     continue  # superseded by a later Start or Stop
                 try:
@@ -600,7 +604,8 @@ class Runtime:
             if request.get("method") == "POST" and path in ("/api/start", "/api/stop", "/api/effects/play", "/api/pairing/start"):
                 try:
                     light = parse_body(request.get("body", b"{}"), empty=True).get("light", "pendant")
-                    if "deadline-exceeded" in self.faults.get(light, set()) and not self.registry.get(light).config.adapter.listed_only:
+                    if (isinstance(light, str) and "deadline-exceeded" in self.faults.get(light, set())
+                            and not self.registry.get(light).config.adapter.listed_only):
                         request = dict(request, received_at=self.clock().mono - 3)
                 except AdapterError:
                     pass

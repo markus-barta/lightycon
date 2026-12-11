@@ -23,12 +23,12 @@ import json
 import math
 import re
 import secrets
-from threading import Condition, Event, Lock, RLock, Thread
+from threading import Condition, Event, Lock, RLock, Thread, local
 from time import monotonic
 from typing import Callable, Protocol
 
 from .adapters.base import (AdapterError, DispatchContext, DispatchResult, EffectRef, Effects, Layout, Moment, PlaySettings,
-                            MAX_RESPONSE_BYTES, connection_truth, public_times, valid_text)
+                            MAX_RESPONSE_BYTES, connection_truth, deferred_close, public_times, valid_text)
 from .lights import LightRegistry
 from .house import DispatchDecision, House, Intent, LibraryView
 from .layout_overlay import ControllerLayouts, stage_layout_write
@@ -51,8 +51,10 @@ DETAIL = re.compile(r"/api/(?:lights/([a-z0-9-]{1,24})/(layout|effects|frame)|sc
 CONTROL_ERRORS = {"listed-only", "unsupported", "ha-unbound", "layout-size-limit", "syncing",
     "sync-unknown", "cache-stale", "not-paired", "needs-secret", "device-unreachable",
     "ambiguous-command", "mqtt-disconnected", "deadline-exceeded"}
-# A13: bounded state-lock wait to compare before returning an admission refusal.
-A13_SETTLE_SECONDS = 1
+# A13: part of a conditional Start's deadline reserved for its final step.
+# Preparation and admission end this much earlier, so a mismatch observable
+# within the original deadline still answers 409, and commit rechecks it.
+A13_RESERVE_SECONDS = .25
 
 
 def integer(value, low, high):
@@ -558,6 +560,7 @@ class APIv3:
         # A13: a host that owns timer or foreign end sources installs an
         # I/O-free callable(at) here; see _settle_ends.
         self.settle_ends = None
+        self._a13 = local()  # per request thread: deferred closes, provisional waiter
         self.library.bind(lock=self.lock, capture=self._runtime_capture, saved=self._runtime_saved)
         view = library.view()
         self._validate_catalogue(view)
@@ -902,12 +905,15 @@ class APIv3:
         # Adapter snapshots must be invalidated at the same generation boundary.
         self.local_result(self.registry.get(light).adapter.cancel())
 
-    def preflight(self, light, *, effect=None, scene=None, stop=False, at=None, owner_intent=False):
+    def preflight(self, light, *, effect=None, scene=None, stop=False, at=None, owner_intent=False, keep_look=False):
         at = at or self.clock()
         entry = self.registry.require_control(light)
         adapter = entry.adapter
         if not stop and callable(getattr(adapter, "check_start", None)):
-            adapter.check_start()
+            if keep_look and callable(getattr(adapter, "drop_start_look", None)):
+                adapter.check_start(drop_look=False)  # A13: drop only once accepted
+            else:
+                adapter.check_start()
         truth = self._truth(light, at=at)
         if owner_intent and callable(getattr(adapter, "owner_intent_truth", None)):
             truth = adapter.owner_intent_truth(at=at)
@@ -1213,17 +1219,118 @@ class APIv3:
         if self.settle_ends is not None:
             self.settle_ends(at)
 
-    def _accept_playback(self, light, expect):
+    def _accept_playback(self, light, expect, *, drop_look=True):
         """A13 final, I/O-free acceptance step; the caller holds self.lock.
 
         It runs in the critical section that commits the Start, or immediately
-        before a prepared set-C refusal is returned, so a mismatch wins. Ends
-        applied here keep their normal effects whatever the outcome.
+        before a prepared refusal is returned, so a mismatch wins. Ends applied
+        here keep their normal effects whatever the outcome. Transport closes
+        they request are deferred until the request releases the lock. Only a
+        matching Start then supersedes older waiters and drops a pending look,
+        as an unconditional Start does at those points. Returns the acceptance
+        moment, or None without an expectation.
         """
         if expect is None:
-            return
-        self._settle_ends(self.clock())
+            return None
+        at = self.clock()
+        with deferred_close(getattr(self._a13, "closes", None)):
+            self._settle_ends(at)
         self._compare_playback(light, expect)
+        self._promote_waiter()
+        drop = getattr(self.registry.get(light).adapter, "drop_start_look", None)
+        if drop_look and callable(drop):
+            drop()
+        return at
+
+    def _promote_waiter(self):
+        """A13: a provisional waiter that matched now supersedes older waiters."""
+        waiter = getattr(self._a13, "waiter", None)
+        if waiter is None:
+            return
+        state, ticket = waiter
+        with self.waiter_lock:
+            state["output"] = max(state["output"], ticket)
+        with self.waiter_changed:
+            self.waiter_changed.notify_all()
+
+    def _conditional_start(self, light, expect, at, deadline):
+        """A13 Start after admission, under self.lock and the controller permit."""
+        p = self.playbacks[light]
+        try:
+            self.scene(p["settings"]["program"], visible=True)
+        except AdapterError:
+            # A mismatch wins over the hidden-selection 400; an equal hidden
+            # selection keeps it. No look is dropped on this path.
+            self._accept_playback(light, expect, drop_look=False)
+            raise
+        held = None
+        try:
+            self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True, keep_look=True)
+            self._check_deadline(deadline - A13_RESERVE_SECONDS)
+        except AdapterError as refusal:
+            if refusal.word not in CONTROL_ERRORS:
+                raise
+            held = refusal
+        accepted = self._accept_playback(light, expect)  # final step: a mismatch wins over set C
+        if held is not None:
+            raise held
+        self._check_deadline(deadline)  # never commit past the original deadline
+        recipe = self.recipe(light, self.playbacks[light]["settings"]["program"])
+        if recipe.get("effect") is None:
+            self.begin(light, accepted, mapped=True, deadline=deadline)
+        else:
+            self._begin_committed_effect(light, accepted, recipe["effect"], deadline)
+        if self.house:
+            self.house.detach(light)
+        return 200, self.status(at=accepted)
+
+    def _begin_committed_effect(self, light, at, effect, deadline):
+        """A13 mapped-effect Start: commit first, then dispatch under its fences.
+
+        Generation, lease, playback and run epoch commit with the acceptance,
+        under the same lock. The effect is then sent against that committed
+        generation, outside the lock and untracked by `dispatching`, so any
+        later settings, library, Stop or end commit supersedes it normally.
+        """
+        adapter = self.registry.get(light).adapter
+        p = deepcopy(self.playbacks[light])
+        p["now"]["phase"] = self.phase(light, at)
+        p.update(running=True, started_at=at.wall, playing="scene",
+                 ends_at=at.wall + p["settings"]["duration"] * 60 if p["settings"]["duration"] else None)
+        p["now"].update(sent=None, interval=None)
+        self.house.detach(light)
+        self.playbacks[light] = p
+        self.phase_at[light] = at.mono
+        self.generations[light] += 1
+        self.run_epochs[light] += 1
+        self.intents.pop(light, None)
+        generation, program, settings = self.generations[light], p["settings"]["program"], self.play_settings(light)
+        context = self.context(light, deadline)
+        self.lock.release()
+        try:
+            result = adapter.play_effect(effect, settings, context=context)
+        finally:
+            self.lock.acquire()
+        if self.generations[light] != generation:
+            return  # superseded after acceptance; the accepted Start stands
+        try:
+            if not isinstance(result, DispatchResult):
+                raise AdapterError("internal")
+            if result.error:
+                raise AdapterError(result.error)
+            if not context.is_current() or result.frame is None:
+                raise AdapterError("deadline-exceeded" if result.frame is not None else "internal")
+            frame = result.frame
+            frame["sent"]["program"] = program
+            from .adapters.base import revision
+            frame["sent"].pop("frame")
+            frame["sent"]["frame"] = revision(frame)
+            self.local_result(adapter.publish_frame(frame, context=self.context(light, deadline)))
+            self.playbacks[light]["now"]["sent"] = frame["sent"]
+        except AdapterError as error:
+            if self.generations[light] == generation:
+                self.fail_playback(light, error.word)
+            raise
 
     def _check_deadline(self, deadline, *, library=False):
         if self.clock().mono >= deadline:
@@ -1262,16 +1369,25 @@ class APIv3:
         return {self.registry.get(lid).config.adapter.credential_owner for lid in lights}
 
     @contextmanager
-    def _controller_permit(self, owner, deadline, *, look=False):
-        """Coalesce unsent single-light presses; latest look keeps priority."""
+    def _controller_permit(self, owner, deadline, *, look=False, provisional=False):
+        """Coalesce unsent single-light presses; latest look keeps priority.
+
+        A13: a provisional (conditional Start) waiter supersedes nobody until
+        its final comparison matches (_promote_waiter); a newer waiter still
+        supersedes it.
+        """
         permit = self.controller_permits[owner]
         with self.waiter_lock:
             self.waiter_sequence += 1
             ticket = self.waiter_sequence
             state = self.controller_waiters.setdefault(owner, dict(output=0, look=0, pending_look=0))
-            state["output"] = ticket
+            if not provisional:
+                state["output"] = ticket
             if look:
                 state["look"] = state["pending_look"] = ticket
+
+        def superseded():
+            return state["output"] > ticket if provisional else ticket != state["look" if look else "output"]
         with self.waiter_changed:
             self.waiter_changed.notify_all()
         acquired = False
@@ -1282,7 +1398,7 @@ class APIv3:
                 if monotonic() >= expires:
                     raise AdapterError("deadline-exceeded")
                 with self.waiter_lock:
-                    if ticket != state["look" if look else "output"]:
+                    if superseded():
                         raise AdapterError("deadline-exceeded")
                     priority = look or not state["pending_look"]
                 if priority:
@@ -1298,10 +1414,15 @@ class APIv3:
                     with self.waiter_changed:
                         self.waiter_changed.wait(.05)
             with self.waiter_lock:
-                if ticket != state["look" if look else "output"]:
+                if superseded():
                     raise AdapterError("deadline-exceeded")
             self._check_deadline(deadline)
-            yield
+            previous = getattr(self._a13, "waiter", None)
+            self._a13.waiter = (state, ticket) if provisional else None
+            try:
+                yield
+            finally:
+                self._a13.waiter = previous
         finally:
             with self.waiter_lock:
                 if look and state["pending_look"] == ticket:
@@ -1312,7 +1433,7 @@ class APIv3:
                 self.waiter_changed.notify_all()
 
     @contextmanager
-    def _actions(self, path, value, deadline):
+    def _actions(self, path, value, deadline, *, provisional=False):
         # House run publication is ordered, but only its eligible controllers
         # are held during dispatch. A library transaction never takes these.
         with ExitStack() as house:
@@ -1324,7 +1445,8 @@ class APIv3:
                 with ExitStack() as controllers:
                     for owner in sorted(owners):
                         if path in ("/api/start", "/api/stop", "/api/effects/play"):
-                            controllers.enter_context(self._controller_permit(owner, deadline, look=path == "/api/stop"))
+                            controllers.enter_context(self._controller_permit(owner, deadline, look=path == "/api/stop",
+                                                                              provisional=provisional))
                         else:
                             controllers.enter_context(self._permit(self.controller_permits[owner], deadline))
                     with self._permit(self.lock, deadline, library=path in LIBRARY_ROUTES):
@@ -1342,6 +1464,20 @@ class APIv3:
         it. A later GET can observe that subsequent dispatch.
         """
         path, method = request.get("path", ""), request.get("method", "")
+        previous, closes = getattr(self._a13, "closes", None), []
+        self._a13.closes = closes
+        try:
+            return self._handle_reply(request, path, method)
+        finally:
+            self._a13.closes = previous
+            # A13: transport closes detached by a final step, now outside the lock.
+            for close in closes:
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    def _handle_reply(self, request, path, method):
         try:
             code, value = self._handle(request)
             received = request.get("received_at")
@@ -1402,6 +1538,16 @@ class APIv3:
                 and grouped.get("origin", []) in ([], ["http://" + hosts[0].lower()])
                 and grouped.get("sec-fetch-site", []) in ([], ["none"], ["same-origin"])
                 and grouped)
+
+    @contextmanager
+    def _a13_lock(self, deadline):
+        """State lock for a conditional Start, without the entry deadline check."""
+        if not self.lock.acquire(timeout=max(0, deadline - self.clock().mono)):
+            raise AdapterError("deadline-exceeded")
+        try:
+            yield
+        finally:
+            self.lock.release()
 
     def _handle(self, request):
         method, path = request.get("method"), request.get("path")
@@ -1464,8 +1610,13 @@ class APIv3:
         # It remains independent of state admission, including refused writes.
         with self.operation_lock:
             self.operations.consume(operation, lane)
-        with self._permit(self.lock, deadline, library=path in LIBRARY_ROUTES):
-            self._check_deadline(deadline, library=path in LIBRARY_ROUTES)
+        # A13: a conditional Start defers its deadline check past validation and
+        # the first compare, so an observable mismatch answers 409, not 503.
+        conditional = path == "/api/start" and "expect_playback" in value
+        with (self._a13_lock(deadline) if conditional
+              else self._permit(self.lock, deadline, library=path in LIBRARY_ROUTES)):
+            if not conditional:
+                self._check_deadline(deadline, library=path in LIBRARY_ROUTES)
             if "contract_version" not in value:
                 self._legacy(path, value)
             elif type(value["contract_version"]) is not int or value["contract_version"] != 3:
@@ -1488,8 +1639,10 @@ class APIv3:
                 scene = self.playbacks[light]["settings"]["program"]
                 self.scene(scene, visible=True)
                 try:
+                    if conditional:
+                        self._check_deadline(deadline - A13_RESERVE_SECONDS)
                     self.preflight(light, effect=value.get("effect"), scene=scene if path == "/api/start" else None,
-                                   owner_intent=path == "/api/start")
+                                   owner_intent=path == "/api/start", keep_look=expect is not None)
                 except AdapterError as refusal:
                     if refusal.word in CONTROL_ERRORS:
                         self._accept_playback(light, expect)  # a mismatch wins over set C
@@ -1518,7 +1671,8 @@ class APIv3:
         # Never wait for controller/transport admission with the state lock held.
         admitted = False
         try:
-            with self._actions(path, value, deadline):
+            with self._actions(path, value, deadline - A13_RESERVE_SECONDS if conditional else deadline,
+                               provisional=conditional):
                 admitted = True
                 # Build the response under the action's state lock, before a host
                 # can drain queued work. Do not rebuild status after releasing it.
@@ -1526,9 +1680,10 @@ class APIv3:
         except AdapterError as refusal:
             # A13: an admission refusal (controller wait, coalescing, deadline)
             # is a set-C refusal prepared before the final step; a mismatch
-            # still wins. Bounded: no permit or other lock is held here.
-            if (admitted or path != "/api/start" or "expect_playback" not in value
-                    or refusal.word not in CONTROL_ERRORS or not self.lock.acquire(timeout=A13_SETTLE_SECONDS)):
+            # still wins. The lock wait uses the reserved rest of the original
+            # deadline; no permit or other lock is held here.
+            if (admitted or not conditional or refusal.word not in CONTROL_ERRORS
+                    or not self.lock.acquire(timeout=max(0, deadline - self.clock().mono))):
                 raise
             try:
                 self._accept_playback(value.get("light", "pendant"), self._expect_playback(value))
@@ -1687,18 +1842,11 @@ class APIv3:
             return 200, self.status(at=at)
         self._keys(value, {"light", "expect_playback"})
         expect = self._expect_playback(value)
+        if expect is not None:
+            return self._conditional_start(light, expect, at, deadline)
         self.scene(p["settings"]["program"], visible=True)
-        try:
-            self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
-            self._check_deadline(deadline)
-        except AdapterError as refusal:
-            if refusal.word in CONTROL_ERRORS:
-                self._accept_playback(light, expect)  # a mismatch wins over set C
-            raise
-        # A13 final step: same lock, same controller permit, no I/O until the
-        # commit below. Accepted, the Start proceeds exactly as unconditional.
-        self._accept_playback(light, expect)
-        p = self.playbacks[light]
+        self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True)
+        self._check_deadline(deadline)
         recipe = self.recipe(light, p["settings"]["program"])
         self.begin(light, at, effect=recipe.get("effect"), mapped=True, deadline=deadline)
         if self.house:

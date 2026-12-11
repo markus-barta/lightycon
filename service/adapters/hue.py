@@ -3431,14 +3431,25 @@ class HueAdapter(Adapter):
                 self._needs_start = False
             return result
 
-    def check_start(self):
-        """Dispatch refusal independent of the public guard classification."""
+    def check_start(self, *, drop_look=True):
+        """Dispatch refusal independent of the public guard classification.
+
+        A13 passes drop_look=False for a read-only check; the controller then
+        calls drop_start_look only once the Start's expectation matches.
+        """
         stream = self.bridge._stream
         if getattr(stream, "drop_look", None) is not None:
-            stream.drop_look(self.binding)
+            if drop_look:
+                stream.drop_look(self.binding)
             if stream.releasing(self.binding):
                 _, external = self.bridge._guard(self, self.clock())
                 raise AdapterError("syncing" if external else "sync-unknown")
+
+    def drop_start_look(self):
+        """The look cancellation check_start() performs, on its own (A13)."""
+        stream = self.bridge._stream
+        if getattr(stream, "drop_look", None) is not None:
+            stream.drop_look(self.binding)
 
     @_mutation()
     def play_effect(self, effect, settings, *, context=None):
