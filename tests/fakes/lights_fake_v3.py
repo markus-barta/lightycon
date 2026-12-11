@@ -19,6 +19,7 @@ import tempfile
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
+from types import SimpleNamespace
 from threading import Lock, RLock
 
 sys.dont_write_bytecode = True
@@ -348,10 +349,13 @@ class Runtime:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
         # Timer looks await timer_look_dispatch(); one per-fixture lock guards
-        # the queue. The A13 hook is bound to this fixture's API and queue.
-        self.timer_looks, self.timer_lock = [], Lock()
-        api, looks, lock = self.api, self.timer_looks, self.timer_lock
-        self.api.acceptance = lambda light: self.acceptance(api, looks, lock, light)
+        # the queue. API, registry, queue and lock are published together as
+        # one fixture, last; timer work captures it once. The A13 hook is bound
+        # to this fixture.
+        self.timer_looks = []
+        fixture = SimpleNamespace(api=self.api, registry=self.registry, looks=self.timer_looks, lock=Lock())
+        self.api.acceptance = lambda light: self.acceptance(fixture, light)
+        self.fixture = fixture
         self.faults = {}
         self.disk_faults = {}
         self.next_health, self.next_static, self.next_guard = 10, 300, 1
@@ -438,13 +442,15 @@ class Runtime:
         self.clock.advance(end - self.clock().mono)
         self.timers()
 
-    def settle_ends(self, api, looks, lock, at, light=None):
-        """Under api.lock, I/O-free: end `api`'s timers due at `at`, of `light`
-        only when given (the A13 final step settles just the addressed light).
+    def settle_ends(self, fixture, at, light=None):
+        """Under fixture.api.lock, I/O-free: end that API's timers due at `at`,
+        of `light` only when given (the A13 final step settles just the
+        addressed light).
 
         As production, the look's colour is captured at expiry. The look is
         queued for timer_look_dispatch(); a later Start or Stop supersedes it.
         """
+        api = fixture.api
         for lid, p in api.playbacks.items():
             if light is not None and lid != light:
                 continue
@@ -453,23 +459,23 @@ class Runtime:
                 prefs = api._playback(lid, at)
                 colour = deepcopy(prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]) if look == "default" else None
                 api.clear(lid, at, "timer", look)
-                with lock:
-                    looks.append((lid, look, api.generations[lid], colour))
+                with fixture.lock:
+                    fixture.looks.append((lid, look, api.generations[lid], colour))
 
     @contextmanager
-    def acceptance(self, api, looks, lock, light):
-        """A13 final step of the fixture that created `api`. A request that
-        outlived a reset settles nothing: neither fixture is touched."""
-        at = api.clock()
-        if api is self.api:
-            self.settle_ends(api, looks, lock, at, light)
+    def acceptance(self, fixture, light):
+        """A13 final step of `fixture`. A request that outlived a reset
+        settles nothing: neither fixture is touched."""
+        at = fixture.api.clock()
+        if fixture is self.fixture:
+            self.settle_ends(fixture, at, light)
         yield at
 
     def timers(self):
         self.drain_intents()
-        api, looks, lock = self.api, self.timer_looks, self.timer_lock
-        with api.lock:
-            self.settle_ends(api, looks, lock, api.clock())
+        fixture = self.fixture
+        with fixture.api.lock:
+            self.settle_ends(fixture, fixture.api.clock())
         self.timer_look_dispatch()
 
     def timer_look_dispatch(self):
@@ -479,12 +485,13 @@ class Runtime:
         generation under api.lock and hold the permit through dispatch. Never
         nest api.lock: dispatch() must release it.
 
-        The per-fixture lock covers batch removal and reinsertion, never a
-        dispatch. The drain is pinned to the API, registry and queue it started
-        with; work queued by a replaced fixture is discarded.
+        The fixture (API, registry, queue, lock) is captured once; its lock
+        covers batch removal and reinsertion, never a dispatch. Work of a
+        replaced fixture is discarded.
         """
-        api, registry, looks, lock = self.api, self.registry, self.timer_looks, self.timer_lock
-        with lock:
+        fixture = self.fixture
+        api, registry, looks = fixture.api, fixture.registry, fixture.looks
+        with fixture.lock:
             batch = looks[:]
             del looks[:]
         kept = []
@@ -496,7 +503,7 @@ class Runtime:
                 continue
             try:
                 with api.lock:
-                    if api is not self.api or api.generations[lid] != generation:
+                    if fixture is not self.fixture or api.generations[lid] != generation:
                         continue  # superseded by a later Start or Stop, or a reset
                     try:
                         api.preflight(lid, stop=True)
@@ -507,8 +514,8 @@ class Runtime:
                         pass  # no retry/replay; the timer remains locally ended
             finally:
                 permit.release()
-        if kept and api is self.api:
-            with lock:
+        if kept and fixture is self.fixture:
+            with fixture.lock:
                 looks[:0] = kept
 
     def drain_intents(self):
@@ -645,8 +652,8 @@ class Runtime:
                 try:
                     body = parse_body(request.get("body", b"{}"), empty=True)
                     light = body.get("light", "pendant")
-                    if path == "/api/start" and "expect_playback" in body and not isinstance(light, str):
-                        pass  # A13: the API refuses a malformed conditional light (400)
+                    if "expect_playback" in body and not isinstance(light, str):
+                        pass  # A13: the API refuses it (400), consuming its counter
                     elif ("deadline-exceeded" in self.faults.get(light, set())
                             and not self.registry.get(light).config.adapter.listed_only):
                         request = dict(request, received_at=self.clock().mono - 3)

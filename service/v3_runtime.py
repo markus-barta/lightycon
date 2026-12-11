@@ -1748,11 +1748,11 @@ class RuntimeAPI(api_v3.APIv3):
     @contextmanager
     def _acceptance(self, light):
         # A13 final step, under the held (reentrant) api.lock, for the
-        # addressed light only: first its foreign ends received before the
-        # boundary (Runtime.acceptance; foreign-first, as Runtime.handle), then
-        # its timer end if due at the acceptance time captured with that
-        # boundary. The same local end processing maintain() performs under
-        # this lock: clear() plus a recorded look intent, never a dispatch.
+        # addressed light only: first its foreign ends already queued
+        # (Runtime.acceptance; foreign-first, as Runtime.handle), then its
+        # timer end if due at the acceptance time. The same local end
+        # processing maintain() performs under this lock: clear() plus a
+        # recorded look intent, never a dispatch.
         with super()._acceptance(light) as at:
             self._expire_timers(at, lights=(light,))
             yield at
@@ -1832,18 +1832,16 @@ class Runtime:
         self.engine, self.next_frame, self.adapter_generations = {}, {}, {}
         self.owned_generations = {}
         self.pendant_foreign = None
-        # A13: arrival_lock is a leaf lock ordering every foreign arrival (both
-        # queues) against a final step's boundary. pending_events holds
-        # received events a final step left for the ordinary drain, in order.
-        # profiled_foreign: profiled-pendant summaries recorded before api.lock
-        # is awaited. detections: a pendant summary's arrival generation until
-        # its generic notification. boundaries: per light in an open final
-        # step, its later arrivals, decided once that Start's outcome is known.
+        # A13: arrival_lock is a leaf lock guarding the pendant detections and
+        # a final step's snapshot of what is already queued. pending_events
+        # holds queued events a final step left for the ordinary drain, in
+        # order. profiled_foreign: profiled-pendant summaries queued before
+        # api.lock is awaited. detections: a pendant summary until its generic
+        # notification on the same thread.
         self.arrival_lock = threading.Lock()
         self.pending_events = deque()
         self.profiled_foreign = deque()
         self.detections, self.detection_local = {}, threading.local()
-        self.boundaries = {}
         self.shutdown_errors = 0
         self.hue_jobs, self.hue_lights = {}, set()
         self.scheduler, self.library = None, None
@@ -1897,7 +1895,7 @@ class Runtime:
                                   layouts=library_v3.Layouts(), read_guard=self.house_guard,
                                   request_boundary=lambda peer, headers: (
                                       producer.allowed_peer(peer) and producer.allowed_request(headers)))
-            # A13: already-received foreign ends merge at the final step. The
+            # A13: already-queued foreign ends merge at the final step. The
             # merge re-enters the RLock it is called under and takes only
             # adapter-local locks, the order process_events already uses.
             self.api.acceptance = self.acceptance
@@ -1930,31 +1928,20 @@ class Runtime:
     def foreign(self, light, *, adapter_generation=None):
         if self.api is not None and not self.closing:
             with self.arrival_lock:
-                detection = None
                 token = getattr(self.detection_local, "token", None) if light == "pendant" else None
                 if token is not None and adapter_generation is None:
                     # The generic notification of the pendant detection whose
                     # summary this thread just delivered.
                     self.detection_local.token = None
                     detection = self.detections.pop(token, None)
-                if adapter_generation is None and light in self.boundaries:
-                    # A13: after an open final step's boundary. An end tagged
-                    # with its adapter generation keeps its exact fence above.
-                    self.boundaries[light].append((None, detection))
+                    if detection is not None and detection.get("run_epoch") == self.api.run_epochs[light]:
+                        # A13: a final step merged its summary and then accepted
+                        # this run; the same detection cannot end it.
+                        return
+                owned = self.owned_generations.get(light)
+                if adapter_generation is not None and (not owned or owned[1] != adapter_generation):
                     return
-                self._queue_foreign(light, adapter_generation, detection)
-
-    def _queue_foreign(self, light, adapter_generation, detection=None):
-        """Under arrival_lock: queue one end with its generation fence."""
-        if detection is not None and detection.get("run_epoch") == self.api.run_epochs[light]:
-            # A13: its summary was received before the final step that accepted
-            # this run, so it cannot end that run. Any other run: unchanged.
-            self.events.put((light, detection["generation"]))
-            return
-        owned = self.owned_generations.get(light)
-        if adapter_generation is not None and (not owned or owned[1] != adapter_generation):
-            return
-        self.events.put((light, owned[0] if owned else self.api.generations[light]))
+                self.events.put((light, owned[0] if owned else self.api.generations[light]))
 
     def pendant_foreign_summary(self, summary):
         """Queue no-profile detections without taking the controller lock.
@@ -1972,38 +1959,35 @@ class Runtime:
         with self.arrival_lock:  # a leaf lock: no adapter or controller lock inside
             if not isinstance(summary, StateReport):
                 # A13: a detection (summary, then its generic notification on
-                # this thread). Its arrival generation binds that notification
-                # only if a final step accepts a run after seeing the summary.
+                # this thread). A final step that merges this summary and then
+                # accepts its Start binds the notification to the detection.
                 stale = getattr(self.detection_local, "token", None)
                 if stale is not None:
                     self.detections.pop(stale, None)
                 token = object()
-                self.detections[token] = dict(generation=self.api.generations["pendant"])
+                self.detections[token] = dict(summary=summary)
                 self.detection_local.token = token
             if adapter._profile is None:
-                if "pendant" in self.boundaries:
-                    self.boundaries["pendant"].append((summary, observed))  # A13: after the boundary
-                else:
-                    self.events.put(("pendant", self.api.run_epochs["pendant"], summary, observed))
+                self.events.put(("pendant", self.api.run_epochs["pendant"], summary, observed))
                 return
-            # A13: record before waiting, so a final step holding the lock
+            # A13: queue before waiting, so a final step holding the lock
             # applies it first, exactly as this thread then would.
             self.profiled_foreign.append(summary)
         with self.api.lock:
             self._drain_profiled_foreign()
 
     def _drain_profiled_foreign(self, *, limit=None):
-        """Under api.lock: apply recorded profiled detections once, in order.
-        While a pendant final step is open, only that step drains (`limit`:
-        those received before its boundary); it drains the rest on its exit."""
-        while limit is None or limit > 0:
+        """Under api.lock: apply queued profiled detections once, in order (at
+        most `limit`); returns the summaries applied."""
+        applied = []
+        while limit is None or len(applied) < limit:
             with self.arrival_lock:
-                if not self.profiled_foreign or limit is None and "pendant" in self.boundaries:
-                    return
+                if not self.profiled_foreign:
+                    break
                 summary = self.profiled_foreign.popleft()
+            applied.append(summary)
             self._apply_profiled_foreign(summary)
-            if limit is not None:
-                limit -= 1
+        return applied
 
     def _apply_profiled_foreign(self, summary):
         """The eligible-profile synchronous policy, unchanged."""
@@ -2141,13 +2125,13 @@ class Runtime:
     @contextmanager
     def acceptance(self, light):
         """A13 final step (APIv3.acceptance), under api.lock: capture the
-        acceptance time together with the boundary of received foreign events
-        in both queues, merge only `light`'s ends received before it and yield
-        that time. Other lights' events stay queued, in order, with their
-        fences. `light`'s later arrivals wait for the outcome: on acceptance
-        they are fenced against the accepted run; on a refusal they are queued
-        exactly as if they arrived then. Only an accepted run binds the generic
-        notifications of detections whose summaries preceded the boundary."""
+        acceptance time, merge only `light`'s foreign ends already queued at
+        that moment (both queues), with their existing fences, and yield that
+        time. Other lights' events and later arrivals stay on the existing
+        delivery path, in order. Each event is taken before it is processed;
+        on an exception the unprocessed ones stay queued. If the Start is
+        accepted, a detection whose summary this step merged cannot end it
+        through its generic notification."""
         with self.arrival_lock:
             at = self.api.clock()
             while True:
@@ -2155,36 +2139,24 @@ class Runtime:
                     self.pending_events.append(self.events.get_nowait())
                 except Empty:
                     break
+            mine = deque(event for event in self.pending_events if event[0] == light)
+            self.pending_events = deque(event for event in self.pending_events if event[0] != light)
             profiled = len(self.profiled_foreign) if light == "pendant" else 0
-            bindable = tuple(self.detections.values()) if light == "pendant" else ()
-            self.boundaries[light] = later = []
-        accepted = False
+        merged = []
         try:
-            kept = deque()
-            while self.pending_events:
-                event = self.pending_events.popleft()
-                if event[0] == light:
-                    self._process_event(event)
-                else:
-                    kept.append(event)
-            self.pending_events = kept
-            self._drain_profiled_foreign(limit=profiled)
-            yield at
-            accepted = True
+            while mine:
+                event = mine.popleft()
+                if len(event) == 4:
+                    merged.append(event[2])
+                self._process_event(event)
         finally:
-            with self.arrival_lock:
-                del self.boundaries[light]
-                for detection in bindable if accepted else ():
+            self.pending_events.extendleft(reversed(mine))
+        merged += self._drain_profiled_foreign(limit=profiled)
+        yield at
+        with self.arrival_lock:  # accepted
+            for detection in self.detections.values():
+                if any(detection["summary"] is summary for summary in merged):
                     detection["run_epoch"] = self.api.run_epochs[light]
-                for summary, detail in later:
-                    if summary is not None:  # a no-profile pendant summary
-                        self.events.put((light, self.api.run_epochs[light], summary, detail))
-                    elif accepted and (detail is None or detail.get("run_epoch") != self.api.run_epochs[light]):
-                        self.events.put((light, self.api.generations[light]))  # after the accepted run began
-                    else:
-                        self._queue_foreign(light, None, detail)
-            if light == "pendant":
-                self._drain_profiled_foreign()
 
     def process_events(self):
         # Dequeue under the controller lock as well as merge: concurrent

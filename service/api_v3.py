@@ -1209,12 +1209,11 @@ class APIv3:
     @contextmanager
     def _acceptance(self, light):
         """A13 final step, entered with self.lock held: capture the acceptance
-        time together with the boundary of received foreign events, apply the
-        addressed light's ends received before it (and a due timer, in hosts
-        that own one), and yield that time. Local end processing only, as
-        periodic maintenance performs under this lock: no device dispatch, no
-        blocking I/O, no other light. The host learns the outcome from how the
-        block exits: normally only when the Start was accepted."""
+        time, apply the addressed light's foreign ends already queued (and a
+        due timer, in hosts that own one), and yield that time. Local end
+        processing only, as periodic maintenance performs under this lock: no
+        device dispatch, no blocking I/O, no other light. The block exits
+        normally only when the Start was accepted."""
         if self.acceptance is None:
             yield self.clock()
         else:
@@ -1225,9 +1224,11 @@ class APIv3:
         """A13 Start after admission, under self.lock and the controller permit.
 
         The unconditional Start's steps with a read-only preflight, whose
-        refusal is held, then one final step: settle, recompare, and only then
-        the held refusal or the commit. Only an accepted Start cancels a pending
-        end look. Nothing between the final step and begin() releases the lock.
+        refusal is held, then one final step where an unconditional Start
+        becomes current: the original deadline (nothing is settled past it),
+        settle, recompare, and only then the held refusal or the commit. Only
+        an accepted Start cancels a pending end look. Nothing between the final
+        step and begin() releases the lock.
         """
         held = None
         try:
@@ -1238,11 +1239,12 @@ class APIv3:
             if refusal.word not in CONTROL_ERRORS | {"bad-request"}:
                 raise
             held = refusal
+        self._check_deadline(deadline)
         with self._acceptance(light) as accepted:
             self._compare_playback(light, expect)  # a final mismatch wins over the held refusal
             if held is not None:
                 raise held
-            self._check_deadline(deadline)
+            self._check_deadline(deadline)  # time spent inside the step
             drop = getattr(self.registry.get(light).adapter, "drop_start_look", None)
             if callable(drop):
                 drop()
