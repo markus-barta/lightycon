@@ -3431,19 +3431,26 @@ class HueAdapter(Adapter):
                 self._needs_start = False
             return result
 
-    def check_start(self, *, drop_look=True):
+    def check_start(self):
         """Dispatch refusal independent of the public guard classification.
 
-        A13 passes drop_look=False for the read-only check before a conditional
-        Start's final comparison; after a match it calls check_start() as usual.
+        The ordinary Start's hook: drop_start_look(), then start_admission().
         """
+        self.drop_start_look()
+        self.start_admission()
+
+    def start_admission(self):
+        """check_start()'s refusal alone: side-effect free, never touches looks."""
+        stream = self.bridge._stream
+        if getattr(stream, "drop_look", None) is not None and stream.releasing(self.binding):
+            _, external = self.bridge._guard(self, self.clock())
+            raise AdapterError("syncing" if external else "sync-unknown")
+
+    def drop_start_look(self):
+        """check_start()'s cancellation of a pending end look alone."""
         stream = self.bridge._stream
         if getattr(stream, "drop_look", None) is not None:
-            if drop_look:
-                stream.drop_look(self.binding)
-            if stream.releasing(self.binding):
-                _, external = self.bridge._guard(self, self.clock())
-                raise AdapterError("syncing" if external else "sync-unknown")
+            stream.drop_look(self.binding)
 
     @_mutation()
     def play_effect(self, effect, settings, *, context=None):

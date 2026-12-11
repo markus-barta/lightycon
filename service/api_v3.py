@@ -897,24 +897,16 @@ class APIv3:
         # Adapter snapshots must be invalidated at the same generation boundary.
         self.local_result(self.registry.get(light).adapter.cancel())
 
-    @staticmethod
-    def _read_only_start_check(check_start):
-        """A13: whether an adapter's check_start accepts drop_look=False."""
-        try:
-            inspect.signature(check_start).bind_partial(drop_look=False)
-        except (TypeError, ValueError):
-            return False
-        return True
-
     def preflight(self, light, *, effect=None, scene=None, stop=False, at=None, owner_intent=False, keep_look=False):
         at = at or self.clock()
         entry = self.registry.require_control(light)
         adapter = entry.adapter
-        if not stop and callable(getattr(adapter, "check_start", None)):
-            if keep_look and self._read_only_start_check(adapter.check_start):
-                adapter.check_start(drop_look=False)  # A13: read-only before the final comparison
-            else:
-                adapter.check_start()  # unconditional, or a hook with no read-only form
+        if not stop and keep_look and callable(getattr(adapter, "start_admission", None)):
+            adapter.start_admission()  # A13: side-effect free; never touches a pending look
+        elif not stop and callable(getattr(adapter, "check_start", None)):
+            # Without start_admission(), check_start() has no look to cancel and
+            # is itself side-effect free (adapter interface), so A13 may call it.
+            adapter.check_start()
         truth = self._truth(light, at=at)
         if owner_intent and callable(getattr(adapter, "owner_intent_truth", None)):
             truth = adapter.owner_intent_truth(at=at)

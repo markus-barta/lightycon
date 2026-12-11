@@ -55,6 +55,9 @@ sampling the clock independently can disagree at a freshness boundary.
 | `read_frame()` | Exactly `{contract_version:3,light,frame}`; pendant refuses `400 unsupported`. Non-pendant frame holds `sent,samples`. Its hash is canonical `{sent without frame,samples}`. Reference calls return response-confirmed intended commands; production MQTT/stream handoff must say `handoff`, never physical receipt. |
 | `pairing_start()` | Accepted `DispatchResult.pairing` holds `PairingReply`: immediate 200 true for already validated prerequisites or 202 false for a button job. All other outcomes follow the adapter/mode table in §8. No token, job ID or payload. |
 | `pairing_status()` | Authorization boolean only. Status projections never create credentials or extend jobs. Production completion reflects only validated, durably saved authority. |
+| `check_start()` | Optional. The ordinary Start's dispatch refusal, independent of the public guard classification, run by every Start preflight. Hue cancels any pending end look for the area, then refuses `503 sync-unknown` or `409 syncing` while a release is in progress: `drop_start_look()`, then `start_admission()`. An adapter that offers `check_start()` without `start_admission()` must keep it side-effect free (it has no look to cancel). |
+| `start_admission()` | Optional (A13). The admission check of `check_start()` alone: the same refusals, side-effect free, never touching a pending look. An A13 conditional Start calls it, instead of `check_start()`, in its preflight before the final comparison; an adapter without it gets `check_start()` there, under the rule above. After the final comparison matched, the Start runs the ordinary `check_start()`. |
+| `drop_start_look()` | Optional (A13). The look cancellation of `check_start()` alone. |
 
 Frame HS output has hue rounded nearest-even to one decimal then modulo360,
 saturation to four decimals; CT to a nearest-even integer. Frames contain no
@@ -746,7 +749,8 @@ The release ordering procedure is:
    fresh; it is never external `syncing`. The identity stays private. Start for
    that area or an overlapping area refuses `503 sync-unknown` at dispatch,
    without changing the status projection. A known foreign streamer takes
-   precedence and refuses `409 syncing`. A new Start cancels any pending look.
+   precedence and refuses `409 syncing`. A new Start cancels any pending look;
+   an A13 conditional Start only once its final comparison has matched.
 3. Keep only the latest default/off look pending under its requested area,
    including when it overlaps another releasing area. Retain it until all
    matching releases time out or all have been observed inactive. Member-light
