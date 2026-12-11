@@ -343,6 +343,9 @@ class Runtime:
         self.api = APIv3(self.registry, self.library, clock=self.clock,
                          read_guard=lambda light, *, at: getattr(self.registry.get(light).adapter, "guard_observation", None),
                          allowed_hosts=self.allowed_hosts, id_factory=lambda: "mine-" + format(next(identifiers), "016x"))
+        # A13: the clock moves only through advance(), whose ticks apply due
+        # timer ends; the final step compares a due end without settling it.
+        self.api.settle_due_timer_at_acceptance = False
         for light in self.registry:
             lid = light.config.adapter.light
             light.adapter.route_owned = lambda lid=lid: self.api.playbacks[lid]["running"]
@@ -350,7 +353,6 @@ class Runtime:
         self.disk_faults = {}
         self.next_health, self.next_static, self.next_guard = 10, 300, 1
         self.due = set()
-        self.a13_looks = {}  # A13: light -> generation whose settled look was sent
 
     def close(self):
         self.state_directory.cleanup()
@@ -437,8 +439,7 @@ class Runtime:
         self.drain_intents()
         with self.api.lock:
             for lid, p in self.api.playbacks.items():
-                if (p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]
-                        and not self._a13_settled(lid)):
+                if p["running"] and p["ends_at"] is not None and self.clock().wall >= p["ends_at"]:
                     look = p["settings"]["end"]
                     self.api.clear(lid, self.clock(), "timer", look)
                     try:
@@ -449,41 +450,6 @@ class Runtime:
                             if look == "default" else None, stop=True, **self.api.look_brightness(lid), context=context))
                     except AdapterError:
                         pass  # no retry/replay; the timer remains locally ended
-            # A13 looks the post-POST drain could not send (controller busy).
-            for lid in list(self.api.playbacks):
-                permit = self.api.controller_permits[self.registry.get(lid).config.adapter.credential_owner]
-                if "timer_look" in self.api.intents.get(lid, ()) and permit.acquire(blocking=False):
-                    try:
-                        self._send_a13_look(lid)
-                    finally:
-                        permit.release()
-
-    def _a13_settled(self, lid):
-        """A13: whether a conditional Start's final step has settled the light's
-        current run (its look queued, or sent for the current generation). The
-        ordinary scan, resuming over a replaced table, then leaves it alone."""
-        return ("_a13_settled" in self.api.intents.get(lid, ())
-                or self.a13_looks.get(lid) == self.api.generations[lid])
-
-    def _send_a13_look(self, lid):
-        """A13: send the look a conditional Start's final step left, coloured at
-        expiry, under the light's controller permit and api.lock (both held by
-        the caller); never for a newer generation. No retry or replay."""
-        intent = self.api.intents.get(lid)
-        if not intent or "timer_look" not in intent:
-            return
-        del self.api.intents[lid]
-        if intent["generation"] != self.api.generations[lid]:
-            return
-        self.a13_looks[lid] = intent["generation"]
-        try:
-            self.api.preflight(lid, stop=True)
-            self.api.dispatch(lid, lambda context: self.registry.get(lid).adapter.set_power(
-                intent["timer_look"] == "default", colour=intent["colour"]
-                if intent["timer_look"] == "default" else None, stop=True,
-                **self.api.look_brightness(lid), context=context))
-        except AdapterError:
-            pass
 
     def drain_intents(self):
         """Synthetic engine: guarded looks/effect joins after POST and each tick.
@@ -504,7 +470,6 @@ class Runtime:
                     continue
                 try:
                     lid = adapter.config.light
-                    self._send_a13_look(lid)  # A13; holds this light's permit and api.lock
                     self.api.collect_house_intents(light=lid)
                     self.api.update_effect_brightness(lid)
                     if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"
