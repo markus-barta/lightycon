@@ -466,43 +466,46 @@ class Runtime:
         No curve evaluator: colour scenes stay as accepted engine intents. Busy
         owners stay due without making a library request wait for transport.
         """
-        for entry in self.registry:
+        # One fixture for the whole drain (a concurrent reset replaces self.api
+        # and self.registry): permits, lock, dispatch and looks stay its own.
+        api, registry = self.api, self.registry
+        for entry in registry:
             adapter = entry.adapter
-            permit = self.api.controller_permits[adapter.config.credential_owner]
+            permit = api.controller_permits[adapter.config.credential_owner]
             if not permit.acquire(blocking=False):
                 continue
             try:
                 with adapter._admission:
                     if adapter._transport_busy or adapter._look_waiters:
                         continue
-                if not self.api.lock.acquire(blocking=False):
+                if not api.lock.acquire(blocking=False):
                     continue
                 try:
                     lid = adapter.config.light
-                    intent = self.api.intents.get(lid)
+                    intent = api.intents.get(lid)
                     if intent and "timer_look" in intent:
                         # A13: the look a conditional Start's final step left,
                         # coloured at expiry; once, generation-fenced, no retry.
-                        del self.api.intents[lid]
-                        if intent["generation"] == self.api.generations[lid]:
+                        del api.intents[lid]
+                        if intent["generation"] == api.generations[lid]:
                             try:
-                                self.api.preflight(lid, stop=True)
-                                self.api.dispatch(lid, lambda context: adapter.set_power(
+                                api.preflight(lid, stop=True)
+                                api.dispatch(lid, lambda context: adapter.set_power(
                                     intent["timer_look"] == "default", colour=intent["colour"]
                                     if intent["timer_look"] == "default" else None, stop=True,
-                                    **self.api.look_brightness(lid), context=context))
+                                    **api.look_brightness(lid), context=context))
                             except AdapterError:
                                 pass  # no retry/replay
-                    self.api.collect_house_intents(light=lid)
-                    self.api.update_effect_brightness(lid)
+                    api.collect_house_intents(light=lid)
+                    api.update_effect_brightness(lid)
                     if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"
-                            and self.api.playbacks[lid]["running"] and adapter._sky_restore is not None):
+                            and api.playbacks[lid]["running"] and adapter._sky_restore is not None):
                         try:
-                            self.api.dispatch(lid, lambda context: adapter.resume_display(context=context))
+                            api.dispatch(lid, lambda context: adapter.resume_display(context=context))
                         except AdapterError as error:
-                            self.api.fail_playback(lid, error.word)
+                            api.fail_playback(lid, error.word)
                 finally:
-                    self.api.lock.release()
+                    api.lock.release()
             finally:
                 permit.release()
 

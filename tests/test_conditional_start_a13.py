@@ -295,14 +295,12 @@ class FakeA13(unittest.TestCase):
                 if where == "admitted":
                     hook = self.at_admission(late)
                 else:
-                    original, calls = self.api._expect_playback, []
+                    original = self.api._press
 
-                    def validated(value):
-                        calls.append(True)
-                        if len(calls) == 3:  # the final step's own read of the expectation
-                            late()
-                        return original(value)
-                    hook = patch.object(self.api, "_expect_playback", validated)
+                    def pressed(*args, **kwargs):  # after admission and its deadline check
+                        late()  # the deadline passes before the final step's own check
+                        return original(*args, **kwargs)
+                    hook = patch.object(self.api, "_press", pressed)
                 with hook:
                     self.assertEqual(self.start("strip", SCENE), (503, {"error": "deadline-exceeded"}))
                 self.assertTrue(self.api.playbacks["strip"]["running"])  # due, left to maintenance
@@ -2269,6 +2267,44 @@ class WireA13(unittest.TestCase):
             f"Content-Type: application/json\r\nX-Farbspiel-Op: 0123456789abcdef.{counter}\r\n"
             f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
         return code, json.loads(reply)
+
+    # gate g1028i round 20, finding 1
+    def test_a_reset_during_the_a13_look_write_keeps_the_409_and_releases_the_old_lock(self):
+        self.assertEqual(self.call(dict(contract_version=3, light="strip", duration=1), 1, path="/api/settings")[0], 200)
+        self.assertEqual(self.call(dict(contract_version=3, light="strip"), 2)[0], 200)
+        self.runtime.advance(59)
+        self.runtime.clock.advance(1.5)  # the strip's timer is due, not yet ended
+        old_api, adapter = self.runtime.api, self.runtime.registry.get("strip").adapter
+        set_power, resets = adapter.set_power, []
+
+        def look(on, **kwargs):  # the drain after the 409 sends the expiry look
+            if not resets:
+                worker = threading.Thread(target=lambda: resets.append(self.runtime.handle(
+                    request("/__fake/control", dict(action="reset"), counter=None))), daemon=True)
+                worker.start()
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+            return set_power(on, **kwargs)
+
+        with patch.object(adapter, "set_power", look):
+            reply = self.call(dict(contract_version=3, light="strip", expect_playback=SCENE), 3)
+        self.assertEqual((reply, resets), (STALE, [(200, {"ok": True})]))
+        acquired = []
+
+        def acquire():  # from a second thread
+            acquired.append(old_api.lock.acquire(timeout=2))
+            if acquired[-1]:
+                old_api.lock.release()
+        other = threading.Thread(target=acquire, daemon=True)
+        other.start()
+        other.join(5)
+        self.assertEqual(acquired, [True])  # the original lock was released
+        new = self.runtime.api
+        self.assertIsNot(new, old_api)
+        p = new.playbacks["strip"]
+        self.assertEqual((p["running"], p["last_end"]), (False, None))  # the new fixture is untouched
+        self.assertEqual([e["operation"] for e in self.runtime.capture()["events"]
+                          if e["light"] == "strip" and e["operation"] != "read"], [])
 
     def test_absent_key_malformed_light_then_reused_counter_matches_7a6448d(self):
         self.assertEqual(self.call(dict(contract_version=3, light=[]), 1), (500, {"error": "internal"}))
