@@ -401,9 +401,11 @@ class Runtime:
         while min(self.next_health, self.next_static, self.next_guard) <= end:
             # Observations in an idle interval have no intermediate consumer.
             # Keep the last observation of each surface plus the complete read
-            # retention window before the next timer/end. Never skip due work
-            # or reconciliation, whose first eligible tick matters.
-            if not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry):
+            # retention window before the next timer/end. Never skip due work,
+            # reconciliation or a pending A13 timer look, whose first eligible
+            # tick matters.
+            if (not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry)
+                    and not any("timer_look" in intent for intent in self.api.intents.values())):
                 timers = [self.clock().mono + p["ends_at"] - self.clock().wall
                           for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
                 cutoff = min([end] + timers) - 60

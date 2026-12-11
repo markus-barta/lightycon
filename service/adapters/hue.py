@@ -3445,11 +3445,24 @@ class HueAdapter(Adapter):
                 _, external = self.bridge._guard(self, self.clock())
                 raise AdapterError("syncing" if external else "sync-unknown")
 
-    def drop_start_look(self):
-        """The look cancellation check_start() performs, on its own (A13)."""
+    def drop_start_look(self, *, deadline, clock):
+        """The look cancellation check_start() performs, on its own (A13).
+
+        An accepted conditional Start calls this after its last deadline check.
+        The stream lock is awaited only for the time left before `deadline`
+        (on `clock().mono`), and the deadline is checked again under it: past
+        it, the look is kept and the Start refuses as deadline-exceeded.
+        """
         stream = self.bridge._stream
         if getattr(stream, "drop_look", None) is not None:
-            stream.drop_look(self.binding)
+            if not stream._lock.acquire(timeout=max(0, deadline - clock().mono)):
+                raise AdapterError("deadline-exceeded")
+            try:
+                if clock().mono >= deadline:
+                    raise AdapterError("deadline-exceeded")
+                stream.drop_look(self.binding)  # the stream lock is reentrant
+            finally:
+                stream._lock.release()
 
     @_mutation()
     def play_effect(self, effect, settings, *, context=None):

@@ -1135,8 +1135,10 @@ class APIv3:
                     if self._layout(lid, self.clock()).revision != self.intents[lid]["layout_revision"]:
                         self.house.replan(lid)
             self.collect_house_intents()
-            result = [deepcopy(self.intents[lid]) for lid in self.playbacks if lid in self.intents]
-            self.intents.clear()
+            result = [deepcopy(self.intents[lid]) for lid in self.playbacks
+                      if lid in self.intents and "timer_look" not in self.intents[lid]]
+            for lid in [lid for lid, intent in self.intents.items() if "timer_look" not in intent]:
+                del self.intents[lid]  # a timer look stays for its own light's tick (A13)
             return result
 
     def play_settings(self, light):
@@ -1712,7 +1714,9 @@ class APIv3:
         self.preflight(light, scene=p["settings"]["program"], at=at, owner_intent=True, keep_look=expect is not None)
         self._check_deadline(deadline)
         if expect is not None and callable(getattr(entry.adapter, "drop_start_look", None)):
-            entry.adapter.drop_start_look()  # accepted: the cancellation an unconditional preflight makes
+            # Accepted: the cancellation an unconditional preflight makes, bounded
+            # by this deadline and rechecked under the adapter's lock.
+            entry.adapter.drop_start_look(deadline=deadline, clock=self.clock)
         recipe = self.recipe(light, p["settings"]["program"])
         self.begin(light, at, effect=recipe.get("effect"), mapped=True, deadline=deadline)
         if self.house:

@@ -227,7 +227,9 @@ colour evaluator or claim queued colour delivery. The shared v2 engine must be
 merged to drive evaluated colour frames and pendant receipts beyond the explicit
 fixed QA fixture. `APIv3.take_intents()` gives
 the latest unsent scene per light with generation, captured recipe/settings,
-unrounded phase, route and layout revision. The engine rechecks generation,
+unrounded phase, route and layout revision; it removes only the scene
+entries it returns. A timer look left by an A13 conditional Start stays for
+that light's own tick. The engine rechecks generation,
 route, caches and guards before dispatch and completion; consuming an intent
 is not a handoff. Native effects/default/off
 use the memory adapters now. The stand-in library has no production migration,

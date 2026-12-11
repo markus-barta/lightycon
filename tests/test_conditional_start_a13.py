@@ -753,7 +753,7 @@ class FakeA13(unittest.TestCase):
         adapter, calls = self.runtime.registry.get("strip").adapter, []
         with patch.object(adapter, "check_start", lambda *, drop_look=True: calls.append(
                 "check+drop" if drop_look else "check"), create=True), \
-                patch.object(adapter, "drop_start_look", lambda: calls.append("drop"), create=True):
+                patch.object(adapter, "drop_start_look", lambda **kwargs: calls.append("drop"), create=True):
             self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
             for playback in (None, STOPPED):
                 with self.subTest(conditional=playback is not None):
@@ -1054,7 +1054,7 @@ class FakeA13(unittest.TestCase):
             calls.append("check+drop" if drop_look else "check")
 
         with patch.object(adapter, "check_start", check_start, create=True), \
-                patch.object(adapter, "drop_start_look", lambda: calls.append("drop"), create=True):
+                patch.object(adapter, "drop_start_look", lambda **kwargs: calls.append("drop"), create=True):
             self.assertEqual(self.start("strip", SCENE), STALE)
             self.assertEqual(calls, [])  # the first compare precedes preflight
             with self.between(lambda: self.ok("/api/settings", light="strip", program="sea")):
@@ -1068,6 +1068,82 @@ class FakeA13(unittest.TestCase):
             calls.clear()  # unchanged without the key: both preflights check and drop
             self.assertEqual(self.start("strip")[0], 200)
             self.assertEqual(calls, ["check+drop", "check+drop"])
+
+    # gate g1028i round 7, finding 1
+    def test_the_accepted_look_drop_never_commits_after_the_deadline(self):
+        # The strip's look cancellation is the Hue seam's: an accepted Start
+        # waits for the stream lock only within its deadline and rechecks it
+        # under the lock, as the unconditional preflight's check does.
+        hue, stream, codec, context = HueA13.seam(self)
+        adapter, entered = self.runtime.registry.get("strip").adapter, threading.Event()
+
+        def drop_start_look(**kwargs):
+            entered.set()
+            return hue.drop_start_look(**kwargs)
+
+        with patch.object(adapter, "check_start", lambda *, drop_look=True: None, create=True), \
+                patch.object(adapter, "drop_start_look", drop_start_look, create=True):
+            self.assertIsNone(hue.set_power(False, stop=True, context=context()).error)
+            # Another holder of the stream lock spends this Start's remaining time.
+            release = HueA13.holding_the_stream_lock(self, stream, then=lambda: self.runtime.clock.advance(3.1))
+            threading.Thread(target=lambda: entered.wait(5) and (time.sleep(0.05), release.set()),
+                             daemon=True).start()
+            self.assertEqual(self.start("strip", STOPPED), (503, {"error": "deadline-exceeded"}))
+            self.assertTrue(entered.is_set())
+            self.assertFalse(self.api.playbacks["strip"]["running"])  # nothing committed
+            self.assertIn(hue_stream.AREA, stream._looks)  # the look is untouched
+            self.assertEqual(self.start("strip", STOPPED)[0], 200)  # within its deadline: accepted
+            self.assertNotIn(hue_stream.AREA, stream._looks)
+
+    # gate g1028i round 7, finding 2
+    def test_a_large_fake_clock_advance_still_sends_a_look_left_by_the_final_step(self):
+        for steps in ((1, 599), (600,)):
+            with self.subTest(steps=steps):
+                self.control(dict(action="reset"))
+                self.api, self.counters = self.runtime.api, {}
+                self.ok("/api/start", light="strip")
+                self.control(dict(action="advance", seconds=80))
+                self.ok("/api/settings", light="strip", duration=1)  # its timer is due, not yet ended
+                self.assertTrue(self.api.playbacks["strip"]["running"])
+                adapter, sent = self.runtime.registry.get("strip").adapter, []
+                original = adapter.set_power
+
+                def set_power(on, **kwargs):
+                    sent.append(self.runtime.clock().mono)
+                    return original(on, **kwargs)
+
+                with patch.object(adapter, "set_power", set_power):
+                    self.assertEqual(self.start("strip", SCENE), STALE)  # its final step ended the timer
+                    self.assertIn("timer_look", self.api.intents["strip"])
+                    left = self.runtime.clock().mono
+                    for seconds in steps:
+                        self.control(dict(action="advance", seconds=seconds))
+                self.assertEqual(len(sent), 1)
+                self.assertLessEqual(sent[0], left + 1)  # at the first tick after the reply
+                self.assertNotIn("strip", self.api.intents)
+
+    # gate g1028i round 7, finding 3
+    def test_polling_scene_intents_leaves_a_look_left_by_the_final_step(self):
+        self.strip_near_its_timer_end()
+        with self.at_admission(lambda: self.runtime.clock.advance(1.5)):
+            self.assertEqual(self.start("strip", SCENE), STALE)
+        look = deepcopy(self.api.intents["strip"])
+        self.assertEqual(self.start("pendant")[0], 200)
+        intents = self.api.take_intents()
+        self.assertEqual([i["light"] for i in intents], ["pendant"])  # only the scene
+        self.assertEqual(self.api.intents, {"strip": look})  # the look waits for its tick
+        self.assertEqual(self.api.take_intents(), [])
+        adapter, sent = self.runtime.registry.get("strip").adapter, []
+        original = adapter.set_power
+
+        def set_power(on, **kwargs):
+            sent.append(kwargs.get("colour"))
+            return original(on, **kwargs)
+
+        with patch.object(adapter, "set_power", set_power):
+            self.runtime.timers()  # the strip's own tick
+        self.assertEqual(sent, [look["colour"]])
+        self.assertNotIn("strip", self.api.intents)
 
     def test_f6_expired_conditional_start_still_reports_an_observable_mismatch(self):
         self.control(dict(action="fault", light="strip", kind="deadline-exceeded"))
@@ -1305,6 +1381,9 @@ class RuntimeA13(unittest.TestCase):
 
         def deliver():
             if source == "generic":
+                # A generic end carries the generation the engine owns, so it
+                # can end the accepted run only once the engine has painted it.
+                runtime.paint("pendant")
                 runtime.foreign("pendant")
                 return
             from service.adapters.pendant import ForeignSummary
@@ -1321,13 +1400,16 @@ class RuntimeA13(unittest.TestCase):
 
         def begin(*args, **kwargs):
             result = original(*args, **kwargs)
-            deliver()  # the Start is the light's current operation now
+            if source == "profiled":
+                deliver()  # the Start is the light's current operation now
             return result
 
         start = dict(expect_playback=SCENE) if conditional else {}
         before = deepcopy(runtime.api.playbacks["pendant"]["last_end"])
         with patch.object(runtime.api, "begin", begin):
             reply = self.bounded(lambda: self.post(runtime, "/api/start", **start))
+        if source == "generic":
+            deliver()  # right after the reply, at the engine's first paint of the run
         for thread in paho:
             thread.join(5)
             self.assertFalse(thread.is_alive())
@@ -1341,7 +1423,8 @@ class RuntimeA13(unittest.TestCase):
             with self.subTest(source=source):
                 outcomes = [self.late_end_outcome(source, conditional) for conditional in (False, True)]
                 self.assertEqual(outcomes[1], outcomes[0])
-                self.assertEqual(outcomes[0][:2], (200, True))
+                # Both runs started, then the delivered end stopped each (round 7, finding 4).
+                self.assertEqual(outcomes[0], (200, True, False, "foreign"))
 
     def test_one_off_after_acceptance_acts_as_after_an_unconditional_start(self):
         # The reviewer's sequence: one OFF after acceptance, its generic
@@ -1701,8 +1784,63 @@ class HueA13(unittest.TestCase):
         with self.assertRaises(AdapterError):
             adapter.check_start(drop_look=False)
         self.assertIn(hue_stream.AREA, stream._looks)  # a stale conditional Start keeps the off look
-        adapter.drop_start_look()
+        clock = stream._bridge.clock
+        adapter.drop_start_look(deadline=clock().mono + 3, clock=clock)
         self.assertNotIn(hue_stream.AREA, stream._looks)
+
+    def holding_the_stream_lock(self, stream, *, then=lambda: None):
+        """Hold the stream lock on another thread until `release` is set, then
+        run `then` (still holding it) and release."""
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with stream._lock:
+                held.set()
+                release.wait(10)
+                then()
+        thread = threading.Thread(target=hold, daemon=True)
+        thread.start()
+        self.assertTrue(held.wait(5))
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(release.set)
+        return release
+
+    def bounded_drop(self, adapter, deadline, clock):
+        outcome = []
+
+        def drop():
+            try:
+                adapter.drop_start_look(deadline=deadline, clock=clock)
+                outcome.append(None)
+            except AdapterError as error:
+                outcome.append(error.word)
+        thread = threading.Thread(target=drop, daemon=True)
+        thread.start()
+        thread.join(5)
+        self.assertFalse(thread.is_alive(), "the look drop waited past its deadline")
+        return outcome[0]
+
+    # gate g1028i round 7, finding 1
+    def test_the_accepted_look_drop_waits_for_the_stream_lock_only_until_the_deadline(self):
+        adapter, stream, codec, context = self.seam()
+        self.assertIsNone(adapter.set_power(False, stop=True, context=context()).error)
+        clock = stream._bridge.clock
+        release = self.holding_the_stream_lock(stream)
+        self.assertEqual(self.bounded_drop(adapter, clock().mono + 0.05, clock), "deadline-exceeded")
+        self.assertIn(hue_stream.AREA, stream._looks)  # untouched
+        release.set()
+
+    # gate g1028i round 7, finding 1
+    def test_the_accepted_look_drop_rechecks_the_deadline_under_the_stream_lock(self):
+        adapter, stream, codec, context = self.seam()
+        self.assertIsNone(adapter.set_power(False, stop=True, context=context()).error)
+        clock = stream._bridge.clock
+        deadline = clock().mono + 3
+        # The holder spends the remaining time and then releases the lock.
+        release = self.holding_the_stream_lock(stream, then=lambda: clock.advance(3.1))
+        threading.Timer(0.05, release.set).start()
+        self.assertEqual(self.bounded_drop(adapter, deadline, clock), "deadline-exceeded")
+        self.assertIn(hue_stream.AREA, stream._looks)  # untouched
 
 if __name__ == "__main__":
     unittest.main()
