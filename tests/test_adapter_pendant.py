@@ -611,6 +611,26 @@ class PendantTests(unittest.TestCase):
         self.assertTrue(all(p["state"] == "ON" for _, p, _ in f.client.calls[-2:]))
         self.assertEqual(f.foreign, 0)
 
+    def test_health_renewed_after_the_request_time_stays_ready(self):
+        # OPS-1069: a status request captures its time, then the 10 s renewal's
+        # SUBACK lands before the truth is read.
+        f = self.f
+        f.clock.advance(10)
+        at = f.clock()
+        f.clock.advance(.04)
+        self.assertIsNone(f.call("refresh", "health").error)
+        self.assertGreater(f.adapter.observe().direct_health, at.mono)
+        for truth in (f.adapter.truth(at=at), f.adapter.owner_intent_truth(at=at)):
+            self.assertEqual((truth.state, truth.reachable, truth.connection["blocked"]), ("ready", True, None))
+        # Expiry is unchanged: valid through 30 s, offline just beyond it.
+        f.clock.advance(30)
+        self.assertEqual(f.adapter.truth().state, "ready")
+        f.clock.advance(.001)
+        self.assertEqual(f.adapter.truth().state, "offline")
+        # A real loss is never hidden by an older request time.
+        f.adapter._on_disconnect(f.client, None)
+        self.assertEqual(f.adapter.truth(at=at).state, "offline")
+
     def test_delayed_own_off_after_start_is_correlated_until_original_transition_settles(self):
         f = self.f
         self.assertIsNone(f.call("set_power", False).error)

@@ -149,6 +149,26 @@ class RuntimeConvergence(unittest.TestCase):
             self.assertEqual(status["now"]["sent"], adapter.pendant_snapshot()["sent"])
             self.assertEqual(status["now"], status["lights"][0]["playback"]["now"])
 
+    def test_status_stays_ready_while_the_health_renewal_lands(self):
+        # OPS-1069: the request's time is captured before the SUBACK arrives.
+        runtime, adapter, _ = self.pendant_runtime(recovery_profile=False)
+        self.clock.advance(10)
+        original, renewed = runtime.api._playback, []
+        def playback(light, at):
+            if not renewed:
+                self.clock.advance(.04)
+                result = adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
+                self.assertIsNone(result.error)
+                self.assertGreater(adapter.observe().direct_health, at.mono)
+                renewed.append(at)
+            return original(light, at)
+        with patch.object(runtime.api, "_playback", playback):
+            status = runtime.api.status()
+        self.assertEqual(len(renewed), 1)
+        entry = status["lights"][0]
+        self.assertEqual((entry["state"], entry["reachable"], entry["connection"]["blocked"]), ("ready", True, None))
+        self.assertEqual((status["mqtt"], entry["playback"]["mqtt"]), ("connected", "connected"))
+
     def test_pendant_recovery_file_uses_storage_clock_with_arbitrary_adapter_origin(self):
         self.clock = ManualClock(wall=1800000000, mono=37)
         # Separate the storage clock's origin without freezing process-wide

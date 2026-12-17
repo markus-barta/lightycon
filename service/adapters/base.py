@@ -233,8 +233,13 @@ class DispatchRecord:
 
 
 def fresh(observed: float | None, now: float, window: float) -> bool:
-    """Validity includes the exact right boundary; wall jumps never renew it."""
-    return observed is not None and 0 <= now - observed <= window
+    """Validity includes the exact right boundary; wall jumps never renew it.
+
+    Both values are this process's monotonic time. A request keeps one captured
+    ``now`` while adapters go on observing, so ``observed`` can be newer. That
+    is the freshest possible evidence, not an invalid one (OPS-1069).
+    """
+    return observed is not None and now - observed <= window
 
 
 def public_time(value):

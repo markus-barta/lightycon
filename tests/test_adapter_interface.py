@@ -12,7 +12,7 @@ import unittest
 
 from service.adapters.base import (
     Adapter, AdapterConfig, AdapterError, ColourFrame, DispatchContext, DispatchResult, EffectRef, ERROR_STATUS,
-    Moment, PlaySettings, RouteObservation, Sample, connection_truth, revision,
+    Moment, PlaySettings, RouteObservation, Sample, connection_truth, fresh, revision,
 )
 from service.adapters.memory import (
     FakeHACore, ManualClock, MemoryAdapter, MemoryPairing, make_memory_adapter,
@@ -309,6 +309,12 @@ del _case  # unittest must not collect the last class twice
 
 
 class BoundaryTests(ErrorAssertions, unittest.TestCase):
+    def test_freshness_accepts_observations_newer_than_the_request_time(self):
+        for observed, now, valid in ((None, 10, False), (0, 30, True), (0, 30.001, False),
+                                     (10, 10, True), (10.04, 10, True), (50, 10, True)):
+            with self.subTest(observed=observed, now=now):
+                self.assertIs(fresh(observed, now, 30), valid)
+
     def test_ordered_truth_table(self):
         now = Moment(1000, 0)
         config = AdapterConfig("area", "hue")
