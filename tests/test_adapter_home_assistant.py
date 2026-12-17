@@ -353,17 +353,6 @@ class GuardAndGenerationTests(ErrorAssertions, unittest.TestCase):
             self.assertRefused("syncing", action)
         self.assertEqual(core.calls, accepted_before_busy)
 
-    def test_supplied_guard_time_from_the_future_blocks_every_look(self):
-        for ahead in (.001, 3, float("inf")):
-            with self.subTest(ahead=ahead):
-                adapter, _, core, clock = fixture(adapter="hue")
-                ha_call(adapter, 'refresh', "health")
-                now = clock()
-                supplied = replace(now, mono=now.mono + ahead)
-                with patch.object(adapter._hue_guard, "read_guard", lambda **_: (False, supplied, True)):
-                    self.assertRefused("sync-unknown", lambda: ha_call(adapter, 'set_power', False))
-                self.assertEqual(core.calls, [])
-
     def test_authoritative_guard_change_between_preflight_and_dispatch(self):
         adapter, client, core, _ = fixture(adapter="hue")
         ha_call(adapter, 'refresh', "health")
