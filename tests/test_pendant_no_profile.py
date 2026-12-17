@@ -1,6 +1,7 @@
 """OPS-941 gate regressions using isolated MQTT, clocks and private fake stores."""
 
 import json
+import math
 import os
 from copy import deepcopy
 from dataclasses import replace
@@ -803,6 +804,21 @@ class NoProfilePendant(unittest.TestCase):
                     dict(state="OFF"), dict(qos=0, retain=False))])
                 self.assertFalse(runtime.api.status()["running"])
 
+    def test_foreign_off_report_window_includes_its_exact_end(self):
+        for origin in (32.0, 100.1, 12345.678):
+            with self.subTest(origin=origin):
+                f = Fixture(self, recovery_profile=False).ready()
+                f.clock.mono = origin
+                f.client.message(f.binding.topics[0] + "/set", dict(state="OFF"))
+                self.assertEqual(f.foreign, 1)
+                f.adapter._owned = True  # a later run
+                f.clock.mono = origin + 2.7
+                f.client.message(f.binding.topics[0], dict(state="OFF"))
+                self.assertEqual(f.foreign, 1)
+                f.clock.mono = math.nextafter(origin + 2.7, math.inf)
+                f.client.message(f.binding.topics[0], dict(state="OFF"))
+                self.assertEqual(f.foreign, 2)
+
     def test_foreign_off_around_own_off_handoff_keeps_its_report_window(self):
         for moment in ("before-submission", "during-receipt"):
             with self.subTest(moment=moment):
@@ -816,16 +832,19 @@ class NoProfilePendant(unittest.TestCase):
                         self.clock.advance(.01)
                         second.append(self.clock().mono)
                         self.command(adapter, client, dict(state="OFF"))
+                        self.clock.advance(.001)
                 client.script = [receipt]
-                publish = client.publish
-                def publishing(*args, **kwargs):
-                    if moment == "before-submission":
-                        incoming()  # every check has passed; nothing is submitted yet
-                    return publish(*args, **kwargs)
+                allow = adapter._allow
+                def allowing(**kwargs):
+                    allow(**kwargs)
+                    if moment == "before-submission" and adapter._pending:
+                        incoming()  # the lamp's last check has passed; nothing is submitted yet
                 if moment == "during-receipt":
                     receipt.hook = incoming
-                with patch.object(client, "publish", publishing):
+                before = len(client.calls)
+                with patch.object(adapter, "_allow", allowing):
                     runtime.paint("pendant")  # the correction OFF
+                self.assertEqual(len(client.calls), before + 1)
                 self.assertEqual(client.calls[-1][1], dict(state="OFF"))
                 self.assertEqual(len(second), 1)
                 self.clock.advance(1)

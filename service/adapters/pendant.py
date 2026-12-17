@@ -955,8 +955,8 @@ class PendantAdapter:
                                         return
                                     # A late report of an earlier OFF stays passive
                                     # evidence below; it never ends the next run.
-                                    if (self._owned and arrived - self._foreign_off_at[lamp]
-                                            > FOREIGN_OFF_REPORT_SECONDS):
+                                    if (self._owned and arrived
+                                            > self._foreign_off_at[lamp] + FOREIGN_OFF_REPORT_SECONDS):
                                         emit = OffReport(lamp, arrived)
                             if emit is not None:
                                 self._foreign(emit)
