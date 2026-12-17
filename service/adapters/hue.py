@@ -35,7 +35,7 @@ from .base import (
     DispatchRecord, DispatchResult, Effects, GUARD_VALID_SECONDS,
     Layout, LayoutCache, MAX_FRAME_SAMPLES, MAX_RAW_BYTES, Moment, PairingReply,
     PlaySettings, QuarantineState, ReconciliationSnapshot, RouteObservation, Sample, Support, canonical_bytes,
-    capabilities, check_private_json_depth, connection_truth, fresh, public_time, public_times, require_fits, revision, valid_text,
+    capabilities, check_private_json_depth, connection_truth, fresh_at_request, public_time, public_times, require_fits, revision, valid_text,
 )
 
 
@@ -1619,7 +1619,7 @@ class HueBridge:
             if (_services(selected) != expected
                     or {c["channel_id"] for c in selected["channels"]} != set(dict(binding.channels))):
                 return False, False
-            known = fresh(self._guard_at, at.mono, GUARD_VALID_SECONDS)
+            known = fresh_at_request(self._guard_at, at.mono, GUARD_VALID_SECONDS)
             external = bool(adapter and adapter._busy)
             for identity, area in self._areas.items():
                 if not expected.intersection(_services(area)):

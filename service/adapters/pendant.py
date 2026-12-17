@@ -848,8 +848,10 @@ class PendantAdapter:
                      and all(type(getattr(r, "value", r)) is int and getattr(r, "value", r) == 0 for r in reasons))
             self._ready = valid
             self._validation_refused = not valid
+            # A broker reply never restores health while a lamp is known offline.
+            healthy = valid and "offline" not in self._lamps.values()
             self._obs = replace(self._obs, direct_paired=valid, checked_at=self.clock().wall,
-                                direct_health=self.clock().mono if valid else None)
+                                direct_health=self.clock().mono if healthy else None)
             if not valid:
                 self._cancel()
             self._suback.set()
@@ -859,6 +861,7 @@ class PendantAdapter:
             if client is not self._client:
                 return
             self._ready, self._sub_mid = False, None
+            self._early_suback = None  # never replay it over this disconnect
             self._lamps = dict(up="unknown", down="unknown")
             self._obs = replace(self._obs, direct_health=None, checked_at=self.clock().wall)
             self._read_started, self._reports, self._report_times = None, {}, {}

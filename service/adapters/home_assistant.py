@@ -42,7 +42,7 @@ from .base import (
     AdapterConfig, AdapterError, AdapterSnapshot, ColourFrame, DispatchContext, DispatchRecord, DispatchResult,
     QuarantineState, ReconciliationSnapshot, EffectCurrent, EffectRef, Effects, HAClient,
     EffectsCache, Layout, Moment, PairingReply, PlaySettings, RouteObservation,
-    Support, capabilities, connection_truth, fresh, public_times, require_fits, revision,
+    Support, capabilities, connection_truth, fresh, fresh_at_request, public_times, require_fits, revision,
     MAX_RESPONSE_BYTES, MAX_RAW_BYTES, MAX_FRAME_SAMPLES, GUARD_VALID_SECONDS, REQUEST_SECONDS,
 )
 
@@ -1788,7 +1788,7 @@ class HomeAssistantAdapter:
         obs = self.observe()
         if self.config.adapter == "hue":
             known = bool(self._hue_guard and self._guard
-                         and fresh(self._guard[1].mono, now.mono, GUARD_VALID_SECONDS))
+                         and fresh_at_request(self._guard[1].mono, now.mono, GUARD_VALID_SECONDS))
             obs = replace(obs, guard_known=known, external_sync=bool(known and self._guard[0] == "on"))
         return connection_truth(self.config, obs, now)
 
