@@ -765,7 +765,7 @@ class NoProfilePendant(unittest.TestCase):
             for lamp in (0, 1):
                 with self.subTest(value=value, suffix=suffix, lamp=lamp):
                     runtime, adapter, client, arrived = self.foreign_off_then_start(value, suffix=suffix)
-                    for at in (1.1, 2.1, 3):
+                    for at in (1.1, 2.1, 2.699):
                         self.clock.advance(arrived + at - self.clock().mono)
                         self.report(adapter, client, "OFF", lamp)
                         runtime.process_events()
@@ -773,7 +773,7 @@ class NoProfilePendant(unittest.TestCase):
                         self.assertTrue(adapter._owned)
                     # Just beyond the window the same report is a new off.
                     before = len(client.calls)
-                    self.clock.advance(.001)
+                    self.clock.advance(.002)
                     self.report(adapter, client, "OFF", lamp)
                     runtime.process_events()
                     ended = runtime.api.status()["last_end"]
@@ -790,7 +790,7 @@ class NoProfilePendant(unittest.TestCase):
                 runtime.process_events()
                 self.assertTrue(runtime.api.status()["running"])
                 self.command(adapter, client, dict(state="OFF"), lamp)  # switched off again
-                self.assertLess(self.clock().mono, arrived + 3)
+                self.assertLess(self.clock().mono, arrived + 2.7)
                 runtime.process_events()
                 ended = runtime.api.status()["last_end"]
                 self.assertFalse(runtime.api.status()["running"])
@@ -803,36 +803,43 @@ class NoProfilePendant(unittest.TestCase):
                     dict(state="OFF"), dict(qos=0, retain=False))])
                 self.assertFalse(runtime.api.status()["running"])
 
-    def test_foreign_off_during_own_off_handoff_keeps_its_report_window(self):
-        runtime, adapter, client = self.playing()
-        self.command(adapter, client, dict(state="OFF"))
-        self.clock.advance(.7)
-        receipt, second = Receipt(), []
-        def incoming():
-            receipt.hook = lambda: None
-            self.clock.advance(.01)
-            second.append(self.clock().mono)
-            self.command(adapter, client, dict(state="OFF"))
-        receipt.hook = incoming
-        client.script = [receipt]
-        runtime.paint("pendant")  # the correction OFF
-        self.assertEqual(client.calls[-1][1], dict(state="OFF"))
-        self.assertEqual(len(second), 1)
-        self.clock.advance(1)
-        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
-        runtime.paint("pendant")
-        self.assertTrue(adapter._owned)
-        self.clock.advance(second[0] + 2.07 - self.clock().mono)
-        self.assertGreater(self.clock().mono, adapter._own_off_until["up"])
-        self.report(adapter, client, "OFF")
-        runtime.process_events()
-        self.assertTrue(runtime.api.status()["running"])
-        self.clock.advance(second[0] + 3.001 - self.clock().mono)
-        self.report(adapter, client, "OFF")
-        runtime.process_events()
-        self.assertFalse(runtime.api.status()["running"])
+    def test_foreign_off_around_own_off_handoff_keeps_its_report_window(self):
+        for moment in ("before-submission", "during-receipt"):
+            with self.subTest(moment=moment):
+                runtime, adapter, client = self.playing()
+                self.command(adapter, client, dict(state="OFF"))
+                self.clock.advance(.7)
+                second, receipt = [], Receipt()
+                def incoming():
+                    receipt.hook = lambda: None
+                    if not second:
+                        self.clock.advance(.01)
+                        second.append(self.clock().mono)
+                        self.command(adapter, client, dict(state="OFF"))
+                client.script = [receipt]
+                publish = client.publish
+                def publishing(*args, **kwargs):
+                    if moment == "before-submission":
+                        incoming()  # every check has passed; nothing is submitted yet
+                    return publish(*args, **kwargs)
+                if moment == "during-receipt":
+                    receipt.hook = incoming
+                with patch.object(client, "publish", publishing):
+                    runtime.paint("pendant")  # the correction OFF
+                self.assertEqual(client.calls[-1][1], dict(state="OFF"))
+                self.assertEqual(len(second), 1)
+                self.clock.advance(1)
+                self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                runtime.paint("pendant")
+                self.assertTrue(adapter._owned)
+                for at, running in ((2.07, True), (2.69, True), (2.71, False)):
+                    self.clock.advance(second[0] + at - self.clock().mono)
+                    self.assertGreater(self.clock().mono, adapter._own_off_until["up"])
+                    self.report(adapter, client, "OFF")
+                    runtime.process_events()
+                    self.assertIs(runtime.api.status()["running"], running, at)
 
-    def test_cancelled_handoff_never_restores_ownership_or_hides_idle_reports(self):
+    def test_off_after_the_last_handoff_check_still_settles_by_its_report(self):
         runtime, adapter, client = self.playing()
         self.clock.advance(2)
         retire, check, retired, done = adapter._retire_handed, adapter._check, [], []
@@ -851,7 +858,6 @@ class NoProfilePendant(unittest.TestCase):
             runtime.paint("pendant")
         self.assertEqual(len(done), 1)
         self.assertEqual(len(client.calls), before + 2)
-        self.assertFalse(adapter._owned)
         self.assertFalse(runtime.api.status()["running"])
         self.assertEqual(runtime.api.status()["last_end"]["reason"], "foreign")
         self.clock.advance(.3)

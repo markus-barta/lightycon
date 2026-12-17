@@ -37,8 +37,9 @@ def _clock():
     return Moment(time.time(), time.monotonic())
 
 
-# A11: how long another sender's OFF may still be reported back (contract v3 §11).
-FOREIGN_OFF_REPORT_SECONDS = 3
+# A11: how long another sender's OFF may still be reported back: the 0.7 s
+# debounce plus the 2 s window of the correction OFF (contract v3 §11).
+FOREIGN_OFF_REPORT_SECONDS = 2.7
 
 
 def _boot_marker():
@@ -945,9 +946,10 @@ class PendantAdapter:
                                 if value["state"] == "OFF":
                                     if arrived <= self._own_off_until[lamp]:
                                         return
-                                    if self._owned:
-                                        if arrived <= self._foreign_off_at[lamp] + FOREIGN_OFF_REPORT_SECONDS:
-                                            return
+                                    # A late report of an earlier OFF stays passive
+                                    # evidence below; it never ends the next run.
+                                    if (self._owned and arrived - self._foreign_off_at[lamp]
+                                            > FOREIGN_OFF_REPORT_SECONDS):
                                         emit = OffReport(lamp, arrived)
                             if emit is not None:
                                 self._foreign(emit)
@@ -1411,7 +1413,6 @@ class PendantAdapter:
                     command.pop("state", None)
                     if payload.get("brightness") == old_brightness:
                         command.pop("brightness", None)
-                submitted = self.clock().mono
                 receipt = self._client.publish(base + "/set", json.dumps(command, separators=(",", ":")), qos=0, retain=False)
                 # Threaded Paho 2.1.0/2.2.0 QoS 0: 0 means queued, 4 means no socket
                 # and nothing enqueued. Queue-size (15) only applies to QoS>0.
@@ -1441,10 +1442,6 @@ class PendantAdapter:
                         # one second of lag to the transition clamped to 1-2 s.
                         self._own_off_until[lamp] = max(self._own_off_until[lamp],
                             self.clock().mono + 1 + min(max(payload.get("transition", 0), 1), 2))
-                        # Only an OFF older than this write gives way to its
-                        # window; one that arrived during the handoff stands.
-                        if self._foreign_off_at[lamp] < submitted:
-                            self._foreign_off_at[lamp] = -math.inf
                     if animation:
                         self._last_animation = self.clock().mono
                     else:
@@ -1471,11 +1468,6 @@ class PendantAdapter:
             return self._result(error="deadline-exceeded" if self._store_error == "deadline-exceeded" else "internal",
                                 cancelled=True, components=tuple(components))
         with self._lock:
-            if generation != self._generation:
-                # Cancelled since the check above: never restore ownership.
-                if self._profile is not None:
-                    self._cancel()
-                return self._result(error="deadline-exceeded", cancelled=True, components=tuple(components))
             kind = targets[0][2].get("state")
             self._event("colour" if kind == "ON" else "off" if kind == "OFF" else "correction",
                         tuple(lamp for lamp, _, _ in targets))
