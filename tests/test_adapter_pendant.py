@@ -660,6 +660,30 @@ class PendantTests(unittest.TestCase):
                 self.assertEqual(f.adapter.truth().state, "ready")
                 self.assertEqual(self.old_request_truths(at), offline)
 
+    def test_late_suback_during_a_lamp_outage_never_starts_unbroken_health(self):
+        f, offline = self.f, [("offline", False, "device-unreachable")] * 2
+        topic = f.binding.topics[0] + "/availability"
+        f.clock.advance(10)
+        f.client.message(topic, b"offline")
+        f.client.ack_health = False
+        f.adapter._subscribe(f.client)
+        f.clock.advance(4)  # its refresh has given up
+        f.client.on_subscribe(f.client, None, f.client.mid, [0] * 6, None)
+        f.client.ack_health = True
+        f.clock.advance(1)
+        at = f.clock()  # a Start arrives while the lamp is still offline
+        f.clock.advance(.01)
+        f.client.message(topic, b"online")
+        self.assertIsNone(f.call("refresh", "health").error)
+        self.assertEqual(f.adapter.truth().state, "ready")
+        self.assertEqual(self.old_request_truths(at), offline)
+        # The recovered lamp has its own unbroken stretch from here on.
+        f.clock.advance(10)
+        at = f.clock()
+        f.clock.advance(.04)
+        self.assertIsNone(f.call("refresh", "health").error)
+        self.assertEqual(self.old_request_truths(at), [("ready", True, None)] * 2)
+
     def test_suback_replayed_over_a_disconnect_never_serves_an_older_request(self):
         f = self.f
         client, adapter = f.client, f.adapter
