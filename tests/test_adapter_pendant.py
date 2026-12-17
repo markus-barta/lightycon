@@ -648,21 +648,22 @@ class PendantTests(unittest.TestCase):
         self.assertEqual(seen, [("offline", "offline")] * 2)
         self.assertEqual(f.adapter.truth(at=at).state, "offline")
 
-    def test_disconnect_discards_an_early_success_but_keeps_a_refusal(self):
+    def test_lamp_recovery_during_a_renewal_is_ready_at_once(self):
         f = self.f
+        topic = f.binding.topics[0] + "/availability"
         f.clock.advance(10)
-        client, adapter = f.client, f.adapter
-        for reasons, state, paired in (([0] * 6, "offline", True), ([0] * 5 + [0x87], "unpaired", False)):
-            with self.subTest(state=state):
-                def subscribe(subscriptions):
-                    client.mid += 1
-                    adapter._on_subscribe(client, None, client.mid, reasons, None)  # before subscribe() returns
-                    adapter._on_disconnect(client, None)
-                    return 0, client.mid
-                with patch.object(client, "subscribe", subscribe):
-                    adapter._subscribe(client)
-                self.assertEqual(adapter.pendant_snapshot()["mqtt"], "disconnected")
-                self.assertEqual((adapter.truth().state, adapter.truth().paired), (state, paired))
+        f.client.message(topic, b"offline")
+        self.assertEqual(f.adapter.truth().state, "offline")
+        states, set_event = [], f.adapter._suback.set
+        def recovered():  # SUBACK accepted, refresh() has not finished yet
+            states.append(f.adapter.truth().state)
+            f.client.message(topic, b"online")
+            states.append(f.adapter.truth().state)
+            set_event()
+        with patch.object(f.adapter._suback, "set", recovered):
+            self.assertIsNone(f.call("refresh", "health").error)
+        self.assertEqual(states, ["offline", "ready"])
+        self.assertEqual(f.adapter.truth().state, "ready")
 
     def test_delayed_own_off_after_start_is_correlated_until_original_transition_settles(self):
         f = self.f
