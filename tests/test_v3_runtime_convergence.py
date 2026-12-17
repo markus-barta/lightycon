@@ -149,6 +149,84 @@ class RuntimeConvergence(unittest.TestCase):
             self.assertEqual(status["now"]["sent"], adapter.pendant_snapshot()["sent"])
             self.assertEqual(status["now"], status["lights"][0]["playback"]["now"])
 
+    def get_status(self, runtime, event=None, lands="_playback"):
+        """One GET /api/status; `event` lands once inside its first projection."""
+        owner = runtime.api if lands == "_playback" else runtime.registry
+        projections, landed, original, hooked = [], [], runtime.api.status, getattr(owner, lands)
+        def project(**kwargs):
+            projections.append(original(**kwargs))
+            return projections[-1]
+        def land(*args, **kwargs):
+            if event and not landed:
+                landed.append(True)
+                self.clock.advance(.02)
+                event()
+                self.clock.advance(.02)
+            return hooked(*args, **kwargs)
+        with patch.object(runtime.api, "status", project), patch.object(owner, lands, land):
+            raw = memory_request(farbspiel, SimpleNamespace(v3_runtime=runtime), "GET", "/api/status")
+        head, body = raw.split(b"\r\n\r\n", 1)
+        self.assertEqual(int(head.split()[1]), 200)
+        status = json.loads(body)
+        self.assertEqual(status, json.loads(json.dumps(projections[-1])))  # an unchanged projection
+        row = status["lights"][0]
+        self.assertEqual((status["mqtt"], status["lamps"]), (row["playback"]["mqtt"], row["playback"]["lamps"]))
+        return (row["state"], row["reachable"], row["connection"]["blocked"]), len(projections)
+
+    def pendant_renewal(self, adapter):
+        result = adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
+        self.assertIsNone(result.error)
+
+    def test_status_request_never_shows_offline_while_health_is_renewed(self):
+        # OPS-1069: the request's time is captured before the SUBACK arrives.
+        runtime, adapter, _ = self.pendant_runtime(recovery_profile=False)
+        ready = ("ready", True, None)
+        for lands in ("_playback", "status_entries") * 3:
+            with self.subTest(lands=lands):
+                self.clock.advance(10)
+                self.assertEqual(self.get_status(runtime, lambda: self.pendant_renewal(adapter), lands), (ready, 2))
+                self.assertEqual(self.get_status(runtime), (ready, 1))  # no repeat without cause
+
+    def test_status_request_shows_a_real_outage_as_before_and_never_asks_twice_for_it(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        client, topic = mqtt.clients[-1], adapter._binding.topics[0] + "/availability"
+        ready, offline = ("ready", True, None), ("offline", False, "device-unreachable")
+        # Silent: valid through 30 s without a SUBACK, then offline.
+        self.clock.advance(10)
+        self.pendant_renewal(adapter)
+        self.clock.advance(adapter.observe().direct_health + 29.99 - self.clock().mono)
+        self.assertEqual(self.get_status(runtime), (ready, 1))
+        self.clock.advance(.02)
+        self.assertEqual(self.get_status(runtime), (offline, 1))
+        self.pendant_renewal(adapter)
+        # A disconnect or a lamp outage shows in the very request it lands in.
+        for lose, recover in ((lambda: adapter._on_disconnect(client, None), client.connect),
+                              (lambda: client.message(topic, b"offline"), lambda: client.message(topic, b"online"))):
+            for lands in ("_playback", "status_entries"):
+                with self.subTest(lands=lands):
+                    self.assertEqual(self.get_status(runtime, lose, lands), (offline, 1))
+                    self.assertEqual(self.get_status(runtime), (offline, 1))
+                    recover()
+                    self.clock.advance(6)
+                    self.pendant_renewal(adapter)
+                    self.assertEqual(self.get_status(runtime), (ready, 1))
+
+    def test_status_request_repeats_at_most_once(self):
+        runtime, adapter, _ = self.pendant_runtime(recovery_profile=False)
+        self.clock.advance(10)
+        original, projected = runtime.api.status, []
+        def late(*, at=None, **kwargs):  # a renewal lands inside every projection
+            projected.append(at)
+            at = at or self.clock()
+            self.clock.advance(.04)
+            adapter._last_refresh = float("-inf")  # past the read floor, within one request
+            self.pendant_renewal(adapter)
+            return original(at=at, **kwargs)
+        with patch.object(runtime.api, "status", late):
+            raw = memory_request(farbspiel, SimpleNamespace(v3_runtime=runtime), "GET", "/api/status")
+        self.assertEqual(json.loads(raw.split(b"\r\n\r\n", 1)[1])["lights"][0]["state"], "offline")
+        self.assertEqual(len(projected), 2)
+
     def test_pendant_recovery_file_uses_storage_clock_with_arbitrary_adapter_origin(self):
         self.clock = ManualClock(wall=1800000000, mono=37)
         # Separate the storage clock's origin without freezing process-wide
