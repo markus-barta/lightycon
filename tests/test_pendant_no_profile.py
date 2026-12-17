@@ -796,10 +796,70 @@ class NoProfilePendant(unittest.TestCase):
                 self.assertFalse(runtime.api.status()["running"])
                 self.assertEqual((ended["at"], ended["reason"], ended["look"]), (self.clock().wall, "foreign", "none"))
                 before = len(client.calls)
-                self.clock.advance(5)
-                runtime.paint("pendant")  # the run stays ended; at most one M1 OFF per lamp
-                self.assertTrue(all(body == dict(state="OFF") for _, body, _ in client.calls[before:]))
+                for _ in range(5):  # the frame was recent: exactly one M1 OFF, this lamp only
+                    self.clock.advance(1)
+                    runtime.paint("pendant")
+                self.assertEqual(client.calls[before:], [(adapter._binding.topics[lamp] + "/set",
+                    dict(state="OFF"), dict(qos=0, retain=False))])
                 self.assertFalse(runtime.api.status()["running"])
+
+    def test_foreign_off_during_own_off_handoff_keeps_its_report_window(self):
+        runtime, adapter, client = self.playing()
+        self.command(adapter, client, dict(state="OFF"))
+        self.clock.advance(.7)
+        receipt, second = Receipt(), []
+        def incoming():
+            receipt.hook = lambda: None
+            self.clock.advance(.01)
+            second.append(self.clock().mono)
+            self.command(adapter, client, dict(state="OFF"))
+        receipt.hook = incoming
+        client.script = [receipt]
+        runtime.paint("pendant")  # the correction OFF
+        self.assertEqual(client.calls[-1][1], dict(state="OFF"))
+        self.assertEqual(len(second), 1)
+        self.clock.advance(1)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        self.assertTrue(adapter._owned)
+        self.clock.advance(second[0] + 2.07 - self.clock().mono)
+        self.assertGreater(self.clock().mono, adapter._own_off_until["up"])
+        self.report(adapter, client, "OFF")
+        runtime.process_events()
+        self.assertTrue(runtime.api.status()["running"])
+        self.clock.advance(second[0] + 3.001 - self.clock().mono)
+        self.report(adapter, client, "OFF")
+        runtime.process_events()
+        self.assertFalse(runtime.api.status()["running"])
+
+    def test_cancelled_handoff_never_restores_ownership_or_hides_idle_reports(self):
+        runtime, adapter, client = self.playing()
+        self.clock.advance(2)
+        retire, check, retired, done = adapter._retire_handed, adapter._check, [], []
+        def retiring(context):
+            saved = retire(context)
+            retired.append(True)
+            return saved
+        def checking(context, generation=None):
+            check(context, generation)
+            if retired and not done:  # the last check passed; ownership is not set yet
+                done.append(True)
+                self.command(adapter, client, dict(state="OFF"))
+                runtime.process_events()
+        before = len(client.calls)
+        with patch.object(adapter, "_retire_handed", retiring), patch.object(adapter, "_check", checking):
+            runtime.paint("pendant")
+        self.assertEqual(len(done), 1)
+        self.assertEqual(len(client.calls), before + 2)
+        self.assertFalse(adapter._owned)
+        self.assertFalse(runtime.api.status()["running"])
+        self.assertEqual(runtime.api.status()["last_end"]["reason"], "foreign")
+        self.clock.advance(.3)
+        self.report(adapter, client, "OFF")  # the lamp is off: no correction is needed
+        for _ in range(5):
+            self.clock.advance(1)
+            runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 2)
 
     def test_foreign_off_report_window_is_per_lamp_and_only_follows_an_off(self):
         for value, lamps, reported in ((dict(state="OFF"), (0,), 1), (dict(state="OFF"), (1,), 0),
