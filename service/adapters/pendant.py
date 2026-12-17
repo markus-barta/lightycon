@@ -441,7 +441,10 @@ class PendantAdapter:
 
     def observe(self):
         with self._lock:
-            return replace(self._obs, ambiguous=self._quarantine is not None)
+            # A broker reply is never health for a lamp known to be offline,
+            # not even between its SUBACK and the end of that refresh.
+            health = None if "offline" in self._lamps.values() else self._obs.direct_health
+            return replace(self._obs, direct_health=health, ambiguous=self._quarantine is not None)
 
     def snapshot(self):
         with self._lock:
@@ -835,11 +838,6 @@ class PendantAdapter:
             with self._lock:
                 self._submitting = False
 
-    @staticmethod
-    def _suback_valid(reasons):
-        return (isinstance(reasons, (list, tuple)) and len(reasons) == 6
-                and all(type(getattr(r, "value", r)) is int and getattr(r, "value", r) == 0 for r in reasons))
-
     def _on_subscribe(self, client, userdata, mid, reasons, properties):
         with self._lock:
             if client is not self._client or self._tainted:
@@ -850,13 +848,12 @@ class PendantAdapter:
             if mid != self._sub_mid:
                 return
             self._sub_mid = None
-            valid = self._suback_valid(reasons)
+            valid = (isinstance(reasons, (list, tuple)) and len(reasons) == 6
+                     and all(type(getattr(r, "value", r)) is int and getattr(r, "value", r) == 0 for r in reasons))
             self._ready = valid
             self._validation_refused = not valid
-            # A broker reply never restores health while a lamp is known offline.
-            healthy = valid and "offline" not in self._lamps.values()
             self._obs = replace(self._obs, direct_paired=valid, checked_at=self.clock().wall,
-                                direct_health=self.clock().mono if healthy else None)
+                                direct_health=self.clock().mono if valid else None)
             if not valid:
                 self._cancel()
             self._suback.set()
@@ -866,10 +863,6 @@ class PendantAdapter:
             if client is not self._client:
                 return
             self._ready, self._sub_mid = False, None
-            # Never replay an early success over this disconnect. A refusal
-            # still revokes the authority when it is replayed.
-            if self._early_suback and self._suback_valid(self._early_suback[1]):
-                self._early_suback = None
             self._lamps = dict(up="unknown", down="unknown")
             self._obs = replace(self._obs, direct_health=None, checked_at=self.clock().wall)
             self._read_started, self._reports, self._report_times = None, {}, {}
