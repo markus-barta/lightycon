@@ -37,7 +37,7 @@ accept optional keyword `at: Moment`. Registry status requires one captured
 `at` for every light, capability and cache, also used for server_time/phase;
 sampling the clock independently can disagree at a freshness boundary.
 One exception: an adapter may offer `status_snapshot()`, used for the status
-answer only. It returns truth, capabilities, MQTT and lamp state under one
+answer only. It returns truth, capabilities, MQTT, lamps and the sent frame under one
 adapter lock at the current time, so a health renewal that lands after the
 captured `at` cannot look like a lost connection (OPS-1069, pendant). It never
 decides whether a command is accepted: admission keeps `truth(at=...)`.

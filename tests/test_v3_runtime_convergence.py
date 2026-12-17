@@ -230,6 +230,37 @@ class RuntimeConvergence(unittest.TestCase):
             self.assertIsNone(self.pendant_health(adapter).error)
             self.assertEqual(self.status_row(runtime), ready)
 
+    def test_status_stays_offline_when_health_is_renewed_during_a_lamp_outage(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        client = mqtt.clients[-1]
+        client.message(adapter._binding.topics[1] + "/availability", b"offline")
+        def suback_alone():  # its refresh has given up, so nothing clears health afterwards
+            adapter._subscribe(client)
+            self.assertIsNotNone(adapter.observe().direct_health)
+        for _ in self.during_status(runtime, suback_alone):
+            row = runtime.api.status()["lights"][0]
+            self.assertEqual((row["state"], row["reachable"], row["playback"]["mqtt"], row["playback"]["lamps"]["down"]),
+                             ("offline", False, "connected", "offline"))
+
+    def test_status_shows_the_sent_frame_that_belongs_to_the_same_moment(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        client = mqtt.clients[-1]
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        self.paint_no_profile_frames(runtime, adapter, client, 1)
+        def disconnect():
+            adapter._on_disconnect(client, None)
+        for _ in self.during_status(runtime, disconnect):
+            status = runtime.api.status()
+            playback = status["lights"][0]["playback"]
+            self.assertEqual((status["lights"][0]["state"], playback["mqtt"], playback["lamps"], playback["now"]["sent"]),
+                             ("offline", "disconnected", dict(up="unknown", down="unknown"), None))
+            self.assertIsNone(status["now"]["sent"])
+            client.connect()
+            self.clock.advance(2)  # beyond the frame floor
+            runtime.next_frame["pendant"] = 0
+            self.paint_no_profile_frames(runtime, adapter, client, 1)
+            self.assertIsNotNone(runtime.api.status()["now"]["sent"])
+
     def test_status_snapshot_leaves_command_admission_unchanged(self):
         # A command is still judged by its own request time (OPS-1086).
         runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)

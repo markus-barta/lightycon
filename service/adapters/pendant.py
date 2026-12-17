@@ -502,7 +502,7 @@ class PendantAdapter:
                 obs = replace(obs, direct_health=None)
             truth = connection_truth(self.config, obs, self.clock())
             return dict(truth=truth, capabilities=capabilities(self.config, truth, Support(), False, False),
-                        mqtt="connected" if self._ready else "disconnected", lamps=dict(self._lamps))
+                        **self.pendant_snapshot())
 
     def recent_output(self, arrived):
         """V2's one-second OFF fence, including a handoff during arrival."""

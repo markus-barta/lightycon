@@ -800,7 +800,10 @@ class APIv3:
                 truth = observed["truth"]
                 entry.update(state=truth.state, paired=truth.paired, reachable=truth.reachable,
                              connection=deepcopy(truth.connection), capabilities=observed["capabilities"].public())
-                entry["playback"].update(mqtt=observed["mqtt"], lamps=observed["lamps"])
+                playback = entry["playback"]
+                playback.update(mqtt=observed["mqtt"], lamps=observed["lamps"])
+                if playback["now"]["sent"] is not None:  # a cleared receipt stays cleared
+                    playback["now"]["sent"] = observed["sent"]
             prefs = view["light_states"].get(entry["id"], {})
             for key in ("favourites", "chosen"):
                 if key in prefs:
