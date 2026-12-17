@@ -2279,6 +2279,28 @@ class Runtime:
         finally:
             permit.release()
 
+    def _status_after_renewal(self, request, reply):
+        """Ask once more when a health renewal overtook a status request (OPS-1069).
+
+        The request's time is captured first; judged by it, a SUBACK landing a
+        moment later made the pendant look offline. The repeat is an ordinary
+        request and only replaces the answer if it clearly shows no outage. It
+        needs one spare second of the original deadline and waits at most half.
+        """
+        def pendant(answer):
+            rows = answer[1].get("lights", ()) if answer[0] == 200 else ()
+            return next((row for row in rows if row["id"] == "pendant"), None)
+        row = pendant(reply)
+        if (row is None or row["state"] != "offline" or "offline" in row["playback"]["lamps"].values()
+                or self.clock().mono > self.receipt.deadline - 1
+                or self.registry.get("pendant").adapter.truth().state != "ready"):
+            return reply
+        self.process_events()
+        again = api_v3.handle_request(self.api, dict(request, received_at=self.clock().mono - 2.5))
+        row = pendant(again)
+        clear = row is not None and row["state"] == "ready" and "offline" not in row["playback"]["lamps"].values()
+        return again if clear else reply
+
     def handle(self, request):
         with self.requests:
             if self.closing:
@@ -2290,6 +2312,8 @@ class Runtime:
         try:
             self.process_events()
             reply = api_v3.handle_request(self.api, request)
+            if (request.get("method"), request.get("path")) == ("GET", "/api/status"):
+                reply = self._status_after_renewal(request, reply)
             if request.get("method") == "POST" and 200 <= reply[0] < 300:
                 with self.api.lock:
                     for lid, playback in self.api.playbacks.items():

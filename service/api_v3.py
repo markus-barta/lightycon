@@ -1374,14 +1374,7 @@ class APIv3:
         if method == "GET":
             with self._permit(self.lock, deadline):
                 if path == "/api/status":
-                    status = self.status(at=at)
-                    # The 10 s health renewal can land after `at`; judged by `at`
-                    # the pendant then looks offline. Ask once more, through the
-                    # same code, as a request arriving now would (OPS-1069).
-                    if any(row["id"] == "pendant" and row["state"] == "offline"
-                           for row in status["lights"]) and self._truth("pendant").state == "ready":
-                        status = self.status()
-                    return 200, status
+                    return 200, self.status(at=at)
                 if path == "/api/house/status":
                     return 200, self.house.status()
                 lid, surface, sid, _ = detail.groups()

@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import inspect
 from itertools import count
 import json
@@ -168,7 +168,7 @@ class RuntimeConvergence(unittest.TestCase):
         head, body = raw.split(b"\r\n\r\n", 1)
         self.assertEqual(int(head.split()[1]), 200)
         status = json.loads(body)
-        self.assertEqual(status, json.loads(json.dumps(projections[-1])))  # an unchanged projection
+        self.assertIn(status, json.loads(json.dumps(projections)))  # one unchanged projection
         row = status["lights"][0]
         self.assertEqual((status["mqtt"], status["lamps"]), (row["playback"]["mqtt"], row["playback"]["lamps"]))
         return (row["state"], row["reachable"], row["connection"]["blocked"]), len(projections)
@@ -210,6 +210,62 @@ class RuntimeConvergence(unittest.TestCase):
                     self.clock.advance(6)
                     self.pendant_renewal(adapter)
                     self.assertEqual(self.get_status(runtime), (ready, 1))
+
+    def test_status_request_keeps_the_offline_answer_while_a_lamp_is_offline(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        client, offline = mqtt.clients[-1], ("offline", False, "device-unreachable")
+        topic = adapter._binding.topics[0] + "/availability"
+        client.message(topic, b"offline")
+        def suback_alone():  # before its refresh clears health again
+            adapter._subscribe(client)
+            self.assertEqual(adapter.truth().state, "ready")
+        for lands in ("_playback", "status_entries"):
+            with self.subTest(lands=lands):
+                adapter._obs = replace(adapter._obs, direct_health=None)
+                self.clock.advance(1)
+                self.assertEqual(self.get_status(runtime, suback_alone, lands), (offline, 1))
+        # The lamp drops out only after the first answer: its outage wins too.
+        client.message(topic, b"online")
+        self.clock.advance(10)
+        original, events = runtime.process_events, []
+        def lamp_lost():
+            if runtime.api.status.__name__ == "project" and events:
+                client.message(topic, b"offline")
+                adapter._subscribe(client)
+            events.append(True)
+            return original()
+        with patch.object(runtime, "process_events", lamp_lost):
+            self.assertEqual(self.get_status(runtime, lambda: self.pendant_renewal(adapter), "status_entries"), (offline, 2))
+
+    def test_repeated_status_request_processes_pending_events_first(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        client = mqtt.clients[-1]
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        self.paint_no_profile_frames(runtime, adapter, client, 1)
+        self.clock.advance(10)
+        self.pendant_renewal(adapter)
+        self.clock.advance(10)
+        def renewal_and_foreign_off():
+            self.pendant_renewal(adapter)
+            client.message(adapter._binding.topics[0] + "/set", dict(state="OFF"))
+        answers, original = [], runtime.api.status
+        with patch.object(runtime.api, "status", lambda **kwargs: answers.append(original(**kwargs)) or answers[-1]):
+            self.assertEqual(self.get_status(runtime, renewal_and_foreign_off, "status_entries"), (("ready", True, None), 2))
+        self.assertTrue(answers[0]["running"])
+        self.assertFalse(answers[1]["running"])
+        self.assertEqual(answers[1]["last_end"]["reason"], "foreign")
+
+    def test_status_request_is_not_repeated_without_time_to_spare(self):
+        for spent, projections, state in ((1.9, 2, "ready"), (2.1, 1, "offline")):
+            with self.subTest(spent=spent):
+                runtime, adapter, _ = self.pendant_runtime(recovery_profile=False)
+                self.clock.advance(10)
+                def slow_renewal():
+                    self.clock.advance(spent - .04)
+                    self.pendant_renewal(adapter)
+                (shown, *_), count = self.get_status(runtime, slow_renewal)
+                self.assertEqual((shown, count), (state, projections))
+                runtime.close()
 
     def test_status_request_repeats_at_most_once(self):
         runtime, adapter, _ = self.pendant_runtime(recovery_profile=False)
