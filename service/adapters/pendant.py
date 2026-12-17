@@ -25,10 +25,10 @@ import time
 
 from .base import (
     AdapterConfig, AdapterError, AdapterSnapshot, ColourFrame, DispatchContext,
-    DispatchRecord, DispatchResult, Effects, Layout, LayoutCache, Moment,
+    DispatchRecord, DispatchResult, Effects, HEALTH_VALID_SECONDS, Layout, LayoutCache, Moment,
     PairingReply, PlaySettings, QuarantineState, ReconciliationSnapshot,
     RouteObservation, Sample, Support, capabilities, connection_truth,
-    check_private_json_depth, require_fits, revision,
+    check_private_json_depth, fresh, require_fits, revision,
 )
 from ..lights import DeviceRef
 
@@ -312,6 +312,7 @@ class PendantAdapter:
         self._generation = self._ordinal = self._epoch = 0
         self._operation_generation = 0
         self._obs = RouteObservation(selected="direct")
+        self._healthy_since = math.inf  # start of the current unbroken health
         self._client = self._sub_mid = None
         self._submitting = False
         self._early_suback = None
@@ -433,25 +434,35 @@ class PendantAdapter:
 
     def observe(self):
         with self._lock:
-            # A broker reply is never health for a lamp known to be offline,
-            # not even between its SUBACK and the end of that refresh.
-            health = None if "offline" in self._lamps.values() else self._obs.direct_health
-            return replace(self._obs, direct_health=health, ambiguous=self._quarantine is not None)
+            return replace(self._obs, ambiguous=self._quarantine is not None)
 
     def snapshot(self):
         with self._lock:
             return deepcopy(AdapterSnapshot(self.observe(), self._generation, self._quarantine,
                                             self._reconciliation, tuple(self._records)))
 
+    def _observe_at(self, at):
+        """Observation as it applied at a request's captured time (OPS-1069).
+
+        A renewal can land after that time. It only extends health that was
+        already unbroken then; a connection that came back later stays offline
+        for this request.
+        """
+        obs = self.observe()
+        if obs.direct_health is not None and self._healthy_since <= at.mono < obs.direct_health:
+            obs = replace(obs, direct_health=at.mono)
+        return obs
+
     def truth(self, *, at=None):
         with self._lock:
-            return connection_truth(self.config, self.observe(), at or self.clock())
+            at = at or self.clock()
+            return connection_truth(self.config, self._observe_at(at), at)
 
     def owner_intent_truth(self, *, at=None):
         """Pure A10 admission only. The full-state dispatch performs clearance."""
         with self._lock:
             at = at or self.clock()
-            obs = self.observe()
+            obs = self._observe_at(at)
             if self._no_profile_recoverable(at):
                 obs = replace(obs, ambiguous=False)
             return connection_truth(self.config, obs, at)
@@ -844,8 +855,11 @@ class PendantAdapter:
                      and all(type(getattr(r, "value", r)) is int and getattr(r, "value", r) == 0 for r in reasons))
             self._ready = valid
             self._validation_refused = not valid
-            self._obs = replace(self._obs, direct_paired=valid, checked_at=self.clock().wall,
-                                direct_health=self.clock().mono if valid else None)
+            now = self.clock()
+            if not fresh(self._obs.direct_health, now.mono, HEALTH_VALID_SECONDS):
+                self._healthy_since = now.mono
+            self._obs = replace(self._obs, direct_paired=valid, checked_at=now.wall,
+                                direct_health=now.mono if valid else None)
             if not valid:
                 self._cancel()
             self._suback.set()

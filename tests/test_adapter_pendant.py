@@ -611,59 +611,70 @@ class PendantTests(unittest.TestCase):
         self.assertTrue(all(p["state"] == "ON" for _, p, _ in f.client.calls[-2:]))
         self.assertEqual(f.foreign, 0)
 
+    def old_request_truths(self, at):
+        adapter = self.f.adapter
+        return [(t.state, t.reachable, t.connection["blocked"])
+                for t in (adapter.truth(at=at), adapter.owner_intent_truth(at=at))]
+
     def test_health_renewed_after_the_request_time_stays_ready(self):
         # OPS-1069: a status request captures its time, then the 10 s renewal's
         # SUBACK lands before the truth is read.
         f = self.f
-        f.clock.advance(10)
-        at = f.clock()
-        f.clock.advance(.04)
-        self.assertIsNone(f.call("refresh", "health").error)
-        self.assertGreater(f.adapter.observe().direct_health, at.mono)
-        for truth in (f.adapter.truth(at=at), f.adapter.owner_intent_truth(at=at)):
-            self.assertEqual((truth.state, truth.reachable, truth.connection["blocked"]), ("ready", True, None))
+        for _ in range(4):  # beyond one 30 s window in total
+            f.clock.advance(10)
+            at = f.clock()
+            f.clock.advance(.04)
+            self.assertIsNone(f.call("refresh", "health").error)
+            self.assertGreater(f.adapter.observe().direct_health, at.mono)
+            self.assertEqual(self.old_request_truths(at), [("ready", True, None)] * 2)
         # Expiry is unchanged: valid through 30 s, offline just beyond it.
         f.clock.advance(30)
         self.assertEqual(f.adapter.truth().state, "ready")
         f.clock.advance(.001)
         self.assertEqual(f.adapter.truth().state, "offline")
-        # A real loss is never hidden by an older request time.
-        f.adapter._on_disconnect(f.client, None)
-        self.assertEqual(f.adapter.truth(at=at).state, "offline")
 
-    def test_renewal_never_shows_health_while_a_lamp_is_offline(self):
-        f = self.f
-        f.clock.advance(10)
-        at = f.clock()
-        f.client.message(f.binding.topics[0] + "/availability", b"offline")
-        f.clock.advance(.04)
-        seen, acknowledge = [], f.adapter._on_subscribe
-        def observed(*args):
-            acknowledge(*args)
-            seen.append((f.adapter.truth(at=at).state, f.adapter.truth().state))
-        f.client.on_subscribe = observed
-        with patch.object(f.adapter, "_on_subscribe", observed):
-            self.assertIsNone(f.call("refresh", "health").error)
-        # The early callback, then its replay, which is what publishes health.
-        self.assertEqual(seen, [("offline", "offline")] * 2)
-        self.assertEqual(f.adapter.truth(at=at).state, "offline")
-
-    def test_lamp_recovery_during_a_renewal_is_ready_at_once(self):
-        f = self.f
+    def test_health_that_returns_after_the_request_time_stays_offline(self):
+        f, offline = self.f, [("offline", False, "device-unreachable")] * 2
         topic = f.binding.topics[0] + "/availability"
+        def expired():
+            f.clock.advance(30.001)
+        def reconnected():
+            f.adapter._on_disconnect(f.client, None)
+        def lamp_returned():
+            f.client.message(topic, b"offline")
+        for lose in (expired, reconnected, lamp_returned):
+            with self.subTest(lose=lose.__name__):
+                f.clock.advance(6)
+                self.assertIsNone(f.call("refresh", "health").error)
+                self.assertEqual(f.adapter.truth().state, "ready")
+                f.clock.advance(6)
+                lose()
+                at = f.clock()
+                self.assertEqual(self.old_request_truths(at), offline)
+                f.clock.advance(.04)
+                if lose is reconnected:
+                    f.client.connect()
+                else:
+                    f.client.message(topic, b"online")
+                    self.assertIsNone(f.call("refresh", "health").error)
+                self.assertEqual(f.adapter.truth().state, "ready")
+                self.assertEqual(self.old_request_truths(at), offline)
+
+    def test_suback_replayed_over_a_disconnect_never_serves_an_older_request(self):
+        f = self.f
+        client, adapter = f.client, f.adapter
         f.clock.advance(10)
-        f.client.message(topic, b"offline")
-        self.assertEqual(f.adapter.truth().state, "offline")
-        states, set_event = [], f.adapter._suback.set
-        def recovered():  # SUBACK accepted, refresh() has not finished yet
-            states.append(f.adapter.truth().state)
-            f.client.message(topic, b"online")
-            states.append(f.adapter.truth().state)
-            set_event()
-        with patch.object(f.adapter._suback, "set", recovered):
-            self.assertIsNone(f.call("refresh", "health").error)
-        self.assertEqual(states, ["offline", "ready"])
-        self.assertEqual(f.adapter.truth().state, "ready")
+        at = []
+        def subscribe(subscriptions):
+            client.mid += 1
+            adapter._on_subscribe(client, None, client.mid, [0] * 6, None)  # before subscribe() returns
+            adapter._on_disconnect(client, None)
+            at.append(f.clock())
+            f.clock.advance(.01)
+            return 0, client.mid
+        with patch.object(client, "subscribe", subscribe):
+            adapter._subscribe(client)
+        self.assertEqual(self.old_request_truths(at[0]), [("offline", False, "device-unreachable")] * 2)
 
     def test_delayed_own_off_after_start_is_correlated_until_original_transition_settles(self):
         f = self.f

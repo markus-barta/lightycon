@@ -237,17 +237,6 @@ def fresh(observed: float | None, now: float, window: float) -> bool:
     return observed is not None and 0 <= now - observed <= window
 
 
-def fresh_at_request(observed: float | None, requested: float, window: float) -> bool:
-    """Projection freshness against a request's earlier captured time (OPS-1069).
-
-    Adapters go on observing while a request runs, so an accepted observation
-    can be newer than ``requested``. Only for windows far longer than a request,
-    stamped or validated by this process. Never for the 2 s guard, which could
-    expire before admission, nor for supplied timestamps: those use ``fresh``.
-    """
-    return observed is not None and fresh(observed, max(requested, observed), window)
-
-
 def public_time(value):
     """Project one nullable Time using its decimal value and nearest-even."""
     if value is None:
@@ -374,9 +363,9 @@ def connection_truth(config: AdapterConfig, obs: RouteObservation, now: Moment) 
     direct_paired = config.adapter == "wled" or obs.direct_paired
     paired = direct_paired if route == "direct" else obs.ha_authorized and obs.ha_bound
     health = obs.direct_health if route == "direct" else obs.ha_health
-    reachable = fresh_at_request(health, now.mono, HEALTH_VALID_SECONDS)
+    reachable = fresh(health, now.mono, HEALTH_VALID_SECONDS)
     ha_available = (obs.ha_bound and obs.ha_authorized and obs.ha_usable
-                    and fresh_at_request(obs.ha_health, now.mono, HEALTH_VALID_SECONDS))
+                    and fresh(obs.ha_health, now.mono, HEALTH_VALID_SECONDS))
     active = obs.selected
     if config.listed_only:
         state, blocked, active = "listed-only", "listed-only", None
@@ -479,7 +468,7 @@ class LayoutCache:
     failed: bool = False
 
     def read(self, now: Moment) -> Layout:
-        stale = self.failed or not fresh_at_request(self.observed.mono, now.mono, LAYOUT_VALID_SECONDS)
+        stale = self.failed or not fresh(self.observed.mono, now.mono, LAYOUT_VALID_SECONDS)
         return Layout("stale" if stale else "ready", self.observed.wall,
                       revision(dict(geometry=self.geometry, path=self.path)),
                       "device-unreachable" if self.failed else None, self.geometry, self.path)
@@ -548,11 +537,11 @@ class EffectsCache:
     unknown_current: bool = False
 
     def list_valid(self, now: Moment) -> bool:
-        return fresh_at_request(self.listed.mono, now.mono, EFFECT_LIST_VALID_SECONDS)
+        return fresh(self.listed.mono, now.mono, EFFECT_LIST_VALID_SECONDS)
 
     def read(self, now: Moment) -> Effects:
         stale = (self.failed or not self.list_valid(now)
-                 or not fresh_at_request(self.observed.mono, now.mono, CURRENT_VALID_SECONDS))
+                 or not fresh(self.observed.mono, now.mono, CURRENT_VALID_SECONDS))
         current = () if self.unknown_current else self.current
         payload = dict(items=[asdict(item) for item in self.items],
                        current=[asdict(item) for item in current])
