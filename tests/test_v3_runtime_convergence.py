@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from service import farbspiel, library_v3, v3_runtime as v3
 from service.adapters import hue, pendant
-from service.adapters.base import DispatchContext
+from service.adapters.base import AdapterError, DispatchContext, connection_truth
 from service.adapters.memory import ManualClock
 from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake
 from test_adapter_pendant import Fixture, Receipt, profile
@@ -148,6 +148,108 @@ class RuntimeConvergence(unittest.TestCase):
             self.assertTrue(status["running"])
             self.assertEqual(status["now"]["sent"], adapter.pendant_snapshot()["sent"])
             self.assertEqual(status["now"], status["lights"][0]["playback"]["now"])
+
+    def status_row(self, runtime):
+        status = runtime.api.status()
+        row = status["lights"][0]
+        self.assertEqual((status["mqtt"], status["lamps"]), (row["playback"]["mqtt"], row["playback"]["lamps"]))
+        return row["state"], row["reachable"], row["connection"]["blocked"], status["mqtt"]
+
+    def during_status(self, runtime, event):
+        """Yield each point inside the next status request at which `event` lands once."""
+        api, registry, landed = runtime.api, runtime.registry, set()
+        def land():
+            if name not in landed:
+                landed.add(name)
+                self.clock.advance(.02)
+                event()
+                self.clock.advance(.02)
+        playback, entries = api._playback, registry.status_entries
+        def before_playback(light, at):
+            land()
+            return playback(light, at)
+        def before_entries(*args, **kwargs):
+            land()
+            return entries(*args, **kwargs)
+        def after_entries(*args, **kwargs):
+            rows = entries(*args, **kwargs)
+            land()
+            return rows
+        for name, target, attribute, hook in (("before playback", api, "_playback", before_playback),
+                ("before entries", registry, "status_entries", before_entries),
+                ("after entries", registry, "status_entries", after_entries)):
+            with self.subTest(event=event.__name__, lands=name), patch.object(target, attribute, hook):
+                yield name
+
+    def pendant_health(self, adapter):
+        return adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True))
+
+    def test_status_never_shows_offline_while_health_is_renewed(self):
+        # OPS-1069: the request's time is captured before the SUBACK arrives.
+        runtime, adapter, _ = self.pendant_runtime(recovery_profile=False)
+        renewed = []
+        def renewal():
+            renewed.append(self.pendant_health(adapter).error)
+        for _ in range(4):
+            self.clock.advance(10)
+            for _ in self.during_status(runtime, renewal):
+                self.assertEqual(self.status_row(runtime), ("ready", True, None, "connected"))
+                self.clock.advance(10)
+        self.assertEqual(renewed, [None] * 12)
+
+    def test_status_still_shows_a_real_outage_at_once_and_a_silent_one_after_thirty_seconds(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        client, topic = mqtt.clients[-1], adapter._binding.topics[0] + "/availability"
+        lost = ("offline", False, "device-unreachable", "disconnected")
+        ready = ("ready", True, None, "connected")
+        # Silent: no SUBACK any more. Valid through 30 s as before, then offline.
+        self.clock.advance(10)
+        self.assertIsNone(self.pendant_health(adapter).error)
+        client.ack_health = False
+        health = adapter.observe().direct_health
+        self.clock.advance(health + 29.99 - self.clock().mono)
+        self.assertEqual(self.status_row(runtime), ready)
+        self.clock.advance(.02)
+        self.assertEqual(self.status_row(runtime)[:3], lost[:3])
+        client.ack_health = True
+        self.assertIsNone(self.pendant_health(adapter).error)
+        # A disconnect or a lamp outage shows in the very request it lands in.
+        def disconnect():
+            adapter._on_disconnect(client, None)
+        for _ in self.during_status(runtime, disconnect):
+            self.assertEqual(self.status_row(runtime), lost)
+            client.connect()
+            self.assertEqual(self.status_row(runtime), ready)
+        def lamp_offline():
+            client.message(topic, b"offline")
+        for _ in self.during_status(runtime, lamp_offline):
+            self.assertEqual(self.status_row(runtime)[:3], lost[:3])
+            self.assertEqual(runtime.api.status()["lamps"]["up"], "offline")
+            client.message(topic, b"online")
+            self.clock.advance(6)
+            self.assertIsNone(self.pendant_health(adapter).error)
+            self.assertEqual(self.status_row(runtime), ready)
+
+    def test_status_snapshot_leaves_command_admission_unchanged(self):
+        # A command is still judged by its own request time (OPS-1086).
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        self.clock.advance(10)
+        at = self.clock()
+        self.clock.advance(.04)
+        self.assertIsNone(self.pendant_health(adapter).error)
+        self.assertEqual(self.status_row(runtime)[0], "ready")
+        for truth in (adapter.truth(at=at), adapter.owner_intent_truth(at=at)):
+            self.assertEqual(truth, connection_truth(adapter.config, adapter.observe(), at))
+            self.assertEqual(truth.connection["blocked"], "device-unreachable")
+        with self.assertRaises(AdapterError):
+            runtime.api.preflight("pendant", at=at)
+        with patch.object(adapter, "status_snapshot", side_effect=AssertionError("display only")):
+            runtime.api.preflight("pendant", at=self.clock())
+            with runtime.api.lock:
+                runtime.api.begin("pendant", self.clock())
+            runtime.paint("pendant")
+        self.assertTrue(adapter._owned)
+        self.assertEqual(len(mqtt.clients[-1].calls), 2)
 
     def test_pendant_recovery_file_uses_storage_clock_with_arbitrary_adapter_origin(self):
         self.clock = ManualClock(wall=1800000000, mono=37)

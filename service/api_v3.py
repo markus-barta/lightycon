@@ -794,6 +794,13 @@ class APIv3:
                                   for light in self.registry}
         entries = self.registry.status_entries(playbacks, at=at)
         for entry in entries:
+            snapshot = getattr(self.registry.get(entry["id"]).adapter, "status_snapshot", None)
+            if callable(snapshot):
+                observed = snapshot()
+                truth = observed["truth"]
+                entry.update(state=truth.state, paired=truth.paired, reachable=truth.reachable,
+                             connection=deepcopy(truth.connection), capabilities=observed["capabilities"].public())
+                entry["playback"].update(mqtt=observed["mqtt"], lamps=observed["lamps"])
             prefs = view["light_states"].get(entry["id"], {})
             for key in ("favourites", "chosen"):
                 if key in prefs:

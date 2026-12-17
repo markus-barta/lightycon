@@ -4,8 +4,10 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from itertools import count
 import json
+import math
 import os
 from pathlib import Path
+import random
 import socket
 import stat
 import struct
@@ -19,7 +21,7 @@ from unittest.mock import patch
 from service.adapters import pendant
 from service.adapters.base import (
     AdapterConfig, AdapterError, ColourFrame, DispatchContext, DispatchResult,
-    PlaySettings, Sample, revision,
+    PlaySettings, Sample, connection_truth, revision,
 )
 from service.adapters.memory import ManualClock
 from service.adapters.pendant import (
@@ -610,6 +612,33 @@ class PendantTests(unittest.TestCase):
         self.assertIsNone(f.call("apply_colours", frame).error)
         self.assertTrue(all(p["state"] == "ON" for _, p, _ in f.client.calls[-2:]))
         self.assertEqual(f.foreign, 0)
+
+    def test_admission_is_judged_by_the_request_time_in_random_orderings(self):
+        # OPS-1069: status_snapshot() is display only. Commands keep the strict
+        # rule: the observation as it is now, judged at the request's own time.
+        seen = set()
+        for seed in range(60):
+            r = random.Random(seed)
+            f = Fixture(self, recovery_profile=False).ready()
+            topics, past = [base + "/availability" for base in f.binding.topics], []
+            def renew():
+                if f.adapter._ready:
+                    f.adapter._last_refresh = -math.inf
+                    f.call("refresh", "health")
+            events = [renew, renew, renew, f.client.connect, lambda: f.adapter._on_disconnect(f.client, None),
+                      *(lambda t=t, v=v: f.client.message(t, v) for t in topics for v in (b"online", b"offline"))]
+            for _ in range(25):
+                f.clock.advance(r.choice((.01, 1, 5, 10, 10, 29, 31)))
+                past.append(f.clock())
+                f.clock.advance(.001)
+                r.choice(events)()
+                f.adapter.status_snapshot()
+                for at in [f.clock(), *(t for t in past if f.clock().mono - t.mono <= 3)]:
+                    expected = connection_truth(f.adapter.config, f.adapter.observe(), at)
+                    self.assertEqual(f.adapter.truth(at=at), expected)
+                    self.assertEqual(f.adapter.owner_intent_truth(at=at), expected)
+                    seen.add(expected.state)
+        self.assertEqual(seen, {"ready", "offline"})
 
     def test_delayed_own_off_after_start_is_correlated_until_original_transition_settles(self):
         f = self.f

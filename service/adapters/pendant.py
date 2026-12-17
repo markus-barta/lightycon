@@ -488,6 +488,22 @@ class PendantAdapter:
             return dict(mqtt="connected" if self._ready else "disconnected",
                         lamps=dict(self._lamps), sent=deepcopy(self._sent))
 
+    def status_snapshot(self):
+        """One coherent observation for the status answer only (OPS-1069).
+
+        A status request captures its time before it reads the adapter. Judged
+        by that time, a health renewal landing in between looked like a lost
+        connection. Here one lock and one current time cover the whole row.
+        Admission and dispatch keep judging a command by its own request time.
+        """
+        with self._lock:
+            obs = self.observe()
+            if "offline" in self._lamps.values():
+                obs = replace(obs, direct_health=None)
+            truth = connection_truth(self.config, obs, self.clock())
+            return dict(truth=truth, capabilities=capabilities(self.config, truth, Support(), False, False),
+                        mqtt="connected" if self._ready else "disconnected", lamps=dict(self._lamps))
+
     def recent_output(self, arrived):
         """V2's one-second OFF fence, including a handoff during arrival."""
         with self._lock:
