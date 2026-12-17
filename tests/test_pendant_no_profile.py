@@ -1,6 +1,7 @@
 """OPS-941 gate regressions using isolated MQTT, clocks and private fake stores."""
 
 import json
+import math
 import os
 from copy import deepcopy
 from dataclasses import replace
@@ -742,6 +743,160 @@ class NoProfilePendant(unittest.TestCase):
         self.assertFalse(runtime.api.status()["running"])
         self.assertEqual((ended["reason"], ended["look"]), ("foreign", "none"))
         self.assertEqual(len(client.calls), before)
+
+    def foreign_off_then_start(self, value=None, *, lamps=(0, 1), suffix="", gap=1):
+        """A person's off ends the run; a new run owns both lamps `gap` later."""
+        runtime, adapter, client = self.playing()
+        arrived = self.clock().mono
+        for lamp in lamps:
+            self.command(adapter, client, dict(state="OFF") if value is None else value, lamp, suffix)
+        runtime.process_events()
+        self.assertFalse(runtime.api.status()["running"])
+        self.assertEqual(runtime.api.status()["last_end"]["reason"], "foreign")
+        self.clock.advance(gap)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        self.assertTrue(adapter._owned)
+        return runtime, adapter, client, arrived
+
+    def test_late_report_of_a_foreign_off_does_not_end_the_next_run(self):
+        # OPS-1085: bound lamps report a person's off up to about 2 s later.
+        for value, suffix in ((dict(state="OFF"), ""), (b"OFF", "/state"), (dict(brightness=0), ""),
+                              (dict(state="TOGGLE"), "")):
+            for lamp in (0, 1):
+                with self.subTest(value=value, suffix=suffix, lamp=lamp):
+                    runtime, adapter, client, arrived = self.foreign_off_then_start(value, suffix=suffix)
+                    for at in (1.1, 2.1, 2.699):
+                        self.clock.advance(arrived + at - self.clock().mono)
+                        self.report(adapter, client, "OFF", lamp)
+                        runtime.process_events()
+                        self.assertTrue(runtime.api.status()["running"], at)
+                        self.assertTrue(adapter._owned)
+                    # Just beyond the window the same report is a new off.
+                    before = len(client.calls)
+                    self.clock.advance(.002)
+                    self.report(adapter, client, "OFF", lamp)
+                    runtime.process_events()
+                    ended = runtime.api.status()["last_end"]
+                    self.assertFalse(runtime.api.status()["running"])
+                    self.assertEqual((ended["reason"], ended["look"]), ("foreign", "none"))
+                    self.assertEqual(len(client.calls), before)
+
+    def test_second_foreign_off_inside_the_report_window_still_ends_the_run(self):
+        for lamp in (0, 1):
+            with self.subTest(lamp=lamp):
+                runtime, adapter, client, arrived = self.foreign_off_then_start()
+                self.clock.advance(.5)
+                self.report(adapter, client, "OFF", lamp)  # late report of the first off
+                runtime.process_events()
+                self.assertTrue(runtime.api.status()["running"])
+                self.command(adapter, client, dict(state="OFF"), lamp)  # switched off again
+                self.assertLess(self.clock().mono, arrived + 2.7)
+                runtime.process_events()
+                ended = runtime.api.status()["last_end"]
+                self.assertFalse(runtime.api.status()["running"])
+                self.assertEqual((ended["at"], ended["reason"], ended["look"]), (self.clock().wall, "foreign", "none"))
+                before = len(client.calls)
+                for _ in range(5):  # the frame was recent: exactly one M1 OFF, this lamp only
+                    self.clock.advance(1)
+                    runtime.paint("pendant")
+                self.assertEqual(client.calls[before:], [(adapter._binding.topics[lamp] + "/set",
+                    dict(state="OFF"), dict(qos=0, retain=False))])
+                self.assertFalse(runtime.api.status()["running"])
+
+    def test_foreign_off_report_window_includes_its_exact_end(self):
+        for origin in (32.0, 100.1, 12345.678):
+            with self.subTest(origin=origin):
+                f = Fixture(self, recovery_profile=False).ready()
+                f.clock.mono = origin
+                f.client.message(f.binding.topics[0] + "/set", dict(state="OFF"))
+                self.assertEqual(f.foreign, 1)
+                f.adapter._owned = True  # a later run
+                f.clock.mono = origin + 2.7
+                f.client.message(f.binding.topics[0], dict(state="OFF"))
+                self.assertEqual(f.foreign, 1)
+                f.clock.mono = math.nextafter(origin + 2.7, math.inf)
+                f.client.message(f.binding.topics[0], dict(state="OFF"))
+                self.assertEqual(f.foreign, 2)
+
+    def test_foreign_off_around_own_off_handoff_keeps_its_report_window(self):
+        for moment in ("before-submission", "during-receipt"):
+            with self.subTest(moment=moment):
+                runtime, adapter, client = self.playing()
+                self.command(adapter, client, dict(state="OFF"))
+                self.clock.advance(.7)
+                second, receipt = [], Receipt()
+                def incoming():
+                    receipt.hook = lambda: None
+                    if not second:
+                        self.clock.advance(.01)
+                        second.append(self.clock().mono)
+                        self.command(adapter, client, dict(state="OFF"))
+                        self.clock.advance(.001)
+                client.script = [receipt]
+                allow = adapter._allow
+                def allowing(**kwargs):
+                    allow(**kwargs)
+                    if moment == "before-submission" and adapter._pending:
+                        incoming()  # the lamp's last check has passed; nothing is submitted yet
+                if moment == "during-receipt":
+                    receipt.hook = incoming
+                before = len(client.calls)
+                with patch.object(adapter, "_allow", allowing):
+                    runtime.paint("pendant")  # the correction OFF
+                self.assertEqual(len(client.calls), before + 1)
+                self.assertEqual(client.calls[-1][1], dict(state="OFF"))
+                self.assertEqual(len(second), 1)
+                self.clock.advance(1)
+                self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+                runtime.paint("pendant")
+                self.assertTrue(adapter._owned)
+                for at, running in ((2.07, True), (2.69, True), (2.71, False)):
+                    self.clock.advance(second[0] + at - self.clock().mono)
+                    self.assertGreater(self.clock().mono, adapter._own_off_until["up"])
+                    self.report(adapter, client, "OFF")
+                    runtime.process_events()
+                    self.assertIs(runtime.api.status()["running"], running, at)
+
+    def test_off_after_the_last_handoff_check_still_settles_by_its_report(self):
+        runtime, adapter, client = self.playing()
+        self.clock.advance(2)
+        retire, check, retired, done = adapter._retire_handed, adapter._check, [], []
+        def retiring(context):
+            saved = retire(context)
+            retired.append(True)
+            return saved
+        def checking(context, generation=None):
+            check(context, generation)
+            if retired and not done:  # the last check passed; ownership is not set yet
+                done.append(True)
+                self.command(adapter, client, dict(state="OFF"))
+                runtime.process_events()
+        before = len(client.calls)
+        with patch.object(adapter, "_retire_handed", retiring), patch.object(adapter, "_check", checking):
+            runtime.paint("pendant")
+        self.assertEqual(len(done), 1)
+        self.assertEqual(len(client.calls), before + 2)
+        self.assertFalse(runtime.api.status()["running"])
+        self.assertEqual(runtime.api.status()["last_end"]["reason"], "foreign")
+        self.clock.advance(.3)
+        self.report(adapter, client, "OFF")  # the lamp is off: no correction is needed
+        for _ in range(5):
+            self.clock.advance(1)
+            runtime.paint("pendant")
+        self.assertEqual(len(client.calls), before + 2)
+
+    def test_foreign_off_report_window_is_per_lamp_and_only_follows_an_off(self):
+        for value, lamps, reported in ((dict(state="OFF"), (0,), 1), (dict(state="OFF"), (1,), 0),
+                                       (dict(state="ON", color_temp=300), (0, 1), 0),
+                                       (dict(brightness=120), (0, 1), 1)):
+            with self.subTest(value=value, lamps=lamps, reported=reported):
+                runtime, adapter, client, _ = self.foreign_off_then_start(value, lamps=lamps)
+                self.clock.advance(.5)
+                self.report(adapter, client, "OFF", reported)
+                runtime.process_events()
+                self.assertFalse(runtime.api.status()["running"])
+                self.assertEqual(runtime.api.status()["last_end"]["reason"], "foreign")
 
     def test_set_power_own_off_window_clamps_transition_to_one_to_two_seconds(self):
         for transition, window in ((0, 2), (.5, 2), (1, 2), (1.5, 2.5), (2, 3), (3600, 3)):

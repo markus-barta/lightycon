@@ -37,6 +37,11 @@ def _clock():
     return Moment(time.time(), time.monotonic())
 
 
+# A11: how long another sender's OFF may still be reported back: the 0.7 s
+# debounce plus the 2 s window of the correction OFF (contract v3 §11).
+FOREIGN_OFF_REPORT_SECONDS = 2.7
+
+
 def _boot_marker():
     """Value-free clock provenance; unknown boot identity gets no restart credit."""
     try:
@@ -347,6 +352,9 @@ class PendantAdapter:
         self._current_intent = None
         self._intent_at = -math.inf
         self._own_off_until = dict(up=-math.inf, down=-math.inf)
+        # A11: when another sender's latest OFF arrived. Its late report must
+        # not end a run started after that command (OPS-1085).
+        self._foreign_off_at = dict(up=-math.inf, down=-math.inf)
         self._retire_job = None
         self._journal_loaded = self._journal_failed = False
         self._journal_untrusted = False
@@ -918,6 +926,9 @@ class PendantAdapter:
                 if (topic == root or topic.startswith(root + "/")) and not message.retain:
                     arrived = self.clock().mono
                     summary = _foreign_summary(lamp, topic[len(root):].lstrip("/"), payload, arrived)
+                    if summary.state in ("OFF", "TOGGLE"):
+                        with self._lock:
+                            self._foreign_off_at[lamp] = arrived
                     self._foreign(summary)  # opaque commands still cancel, without a guessed look
                     return
                 if topic == base and not message.retain:
@@ -932,7 +943,10 @@ class PendantAdapter:
                                 if value["state"] == "OFF":
                                     if arrived <= self._own_off_until[lamp]:
                                         return
-                                    if self._owned:
+                                    # A late report of an earlier OFF stays passive
+                                    # evidence below; it never ends the next run.
+                                    if (self._owned and arrived
+                                            > self._foreign_off_at[lamp] + FOREIGN_OFF_REPORT_SECONDS):
                                         emit = OffReport(lamp, arrived)
                             if emit is not None:
                                 self._foreign(emit)
