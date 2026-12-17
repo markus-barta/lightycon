@@ -239,21 +239,6 @@ class HueTests(ErrorAssertions, unittest.TestCase):
         self.assertRefused("sync-unknown", self.start)
         self.assertEqual(len(self.fake.calls), before)
 
-    def test_guard_renewed_after_the_request_time_stays_known(self):
-        self.clock.advance(6)
-        _call(self.adapter, 'refresh', "health")
-        _call(self.adapter, 'refresh', "layout")
-        at = self.clock()
-        self.clock.advance(6)  # beyond every read floor
-        _call(self.adapter, 'refresh', "health")
-        self.assertGreater(self.bridge._guard_at, at.mono)
-        self.assertEqual(self.adapter.truth(at=at).state, "ready")
-        # A newer observation of a foreign owner is just as current.
-        self.fake.external(1)
-        self.clock.advance(6)
-        _call(self.adapter, 'refresh', "health")
-        self.assertEqual(self.adapter.truth(at=at).state, "syncing")
-
     def test_external_sync_in_selected_or_overlap_refuses_every_look(self):
         for number in (1, 2):
             with self.subTest(area=number):

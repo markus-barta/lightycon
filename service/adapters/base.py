@@ -241,8 +241,9 @@ def fresh_at_request(observed: float | None, requested: float, window: float) ->
     """Projection freshness against a request's earlier captured time (OPS-1069).
 
     Adapters go on observing while a request runs, so an accepted observation
-    can be newer than ``requested``. Only for observations this process has
-    stamped or validated itself; validate supplied timestamps with ``fresh``.
+    can be newer than ``requested``. Only for windows far longer than a request,
+    stamped or validated by this process. Never for the 2 s guard, which could
+    expire before admission, nor for supplied timestamps: those use ``fresh``.
     """
     return observed is not None and fresh(observed, max(requested, observed), window)
 
