@@ -367,6 +367,8 @@ detection. Idle commands do not latch the fence, and ordinary cancellation or
 a fresh Start clears it. A report alone publishes no correction. Reports
 following the service's own OFF retain their
 per-lamp echo window, bounded to at most three seconds (§11 A11).
+A late OFF report within 2.7 seconds of another sender's OFF or TOGGLE `/set`
+for that lamp does not end a newer run either; a new command still does.
 New control, cancellation, connectivity loss, uncertainty and shutdown fence old
 corrections. Eligible lamps share one `correct_bare_on(lamps)` dispatch, with
 0 seconds of added inter-lamp delay: the adapter's one-second look floor applies
