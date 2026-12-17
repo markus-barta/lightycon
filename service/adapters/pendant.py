@@ -312,7 +312,8 @@ class PendantAdapter:
         self._generation = self._ordinal = self._epoch = 0
         self._operation_generation = 0
         self._obs = RouteObservation(selected="direct")
-        self._healthy_since = math.inf  # start of the current unbroken health
+        # Start of unbroken health with no lamp known offline; inf means none.
+        self._healthy_since = math.inf
         self._client = self._sub_mid = None
         self._submitting = False
         self._early_suback = None
@@ -856,7 +857,10 @@ class PendantAdapter:
             self._ready = valid
             self._validation_refused = not valid
             now = self.clock()
-            if not fresh(self._obs.direct_health, now.mono, HEALTH_VALID_SECONDS):
+            if "offline" in self._lamps.values():
+                self._healthy_since = math.inf
+            elif (self._healthy_since == math.inf
+                  or not fresh(self._obs.direct_health, now.mono, HEALTH_VALID_SECONDS)):
                 self._healthy_since = now.mono
             self._obs = replace(self._obs, direct_paired=valid, checked_at=now.wall,
                                 direct_health=now.mono if valid else None)
