@@ -637,29 +637,32 @@ class PendantTests(unittest.TestCase):
         at = f.clock()
         f.client.message(f.binding.topics[0] + "/availability", b"offline")
         f.clock.advance(.04)
-        seen, acknowledge = [], f.client.on_subscribe
+        seen, acknowledge = [], f.adapter._on_subscribe
         def observed(*args):
             acknowledge(*args)
             seen.append((f.adapter.truth(at=at).state, f.adapter.truth().state))
         f.client.on_subscribe = observed
-        self.assertIsNone(f.call("refresh", "health").error)
-        self.assertTrue(seen)
-        self.assertEqual(set(seen), {("offline", "offline")})
+        with patch.object(f.adapter, "_on_subscribe", observed):
+            self.assertIsNone(f.call("refresh", "health").error)
+        # The early callback, then its replay, which is what publishes health.
+        self.assertEqual(seen, [("offline", "offline")] * 2)
         self.assertEqual(f.adapter.truth(at=at).state, "offline")
 
-    def test_disconnect_discards_an_early_suback(self):
+    def test_disconnect_discards_an_early_success_but_keeps_a_refusal(self):
         f = self.f
         f.clock.advance(10)
         client, adapter = f.client, f.adapter
-        def subscribe(subscriptions):
-            client.mid += 1
-            adapter._on_subscribe(client, None, client.mid, [0] * 6, None)  # before subscribe() returns
-            adapter._on_disconnect(client, None)
-            return 0, client.mid
-        with patch.object(client, "subscribe", subscribe):
-            adapter._subscribe(client)
-        self.assertEqual(adapter.pendant_snapshot()["mqtt"], "disconnected")
-        self.assertEqual(adapter.truth().state, "offline")
+        for reasons, state, paired in (([0] * 6, "offline", True), ([0] * 5 + [0x87], "unpaired", False)):
+            with self.subTest(state=state):
+                def subscribe(subscriptions):
+                    client.mid += 1
+                    adapter._on_subscribe(client, None, client.mid, reasons, None)  # before subscribe() returns
+                    adapter._on_disconnect(client, None)
+                    return 0, client.mid
+                with patch.object(client, "subscribe", subscribe):
+                    adapter._subscribe(client)
+                self.assertEqual(adapter.pendant_snapshot()["mqtt"], "disconnected")
+                self.assertEqual((adapter.truth().state, adapter.truth().paired), (state, paired))
 
     def test_delayed_own_off_after_start_is_correlated_until_original_transition_settles(self):
         f = self.f
