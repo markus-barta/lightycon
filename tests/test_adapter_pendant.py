@@ -684,6 +684,25 @@ class PendantTests(unittest.TestCase):
         self.assertIsNone(f.call("refresh", "health").error)
         self.assertEqual(self.old_request_truths(at), [("ready", True, None)] * 2)
 
+    def test_lamp_recovery_between_suback_and_refresh_end_starts_unbroken_health(self):
+        f = self.f
+        topic = f.binding.topics[0] + "/availability"
+        f.clock.advance(10)
+        f.client.message(topic, b"offline")
+        set_event = f.adapter._suback.set
+        def recovered():  # SUBACK accepted, refresh() has not finished yet
+            f.clock.advance(.01)
+            f.client.message(topic, b"online")
+            set_event()
+        with patch.object(f.adapter._suback, "set", recovered):
+            self.assertIsNone(f.call("refresh", "health").error)
+        self.assertEqual(f.adapter.truth().state, "ready")
+        f.clock.advance(10)
+        at = f.clock()
+        f.clock.advance(.04)
+        self.assertIsNone(f.call("refresh", "health").error)
+        self.assertEqual(self.old_request_truths(at), [("ready", True, None)] * 2)
+
     def test_suback_replayed_over_a_disconnect_never_serves_an_older_request(self):
         f = self.f
         client, adapter = f.client, f.adapter

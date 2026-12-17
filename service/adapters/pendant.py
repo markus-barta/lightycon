@@ -450,6 +450,14 @@ class PendantAdapter:
             return deepcopy(AdapterSnapshot(self.observe(), self._generation, self._quarantine,
                                             self._reconciliation, tuple(self._records)))
 
+    def _track_health(self, now):
+        """Keep the start of unbroken health after a SUBACK or lamp availability."""
+        if ("offline" in self._lamps.values()
+                or not fresh(self._obs.direct_health, now.mono, HEALTH_VALID_SECONDS)):
+            self._healthy_since = math.inf
+        elif self._healthy_since == math.inf:
+            self._healthy_since = now.mono
+
     def _observe_at(self, at):
         """Observation as it applied at a request's captured time (OPS-1069).
 
@@ -865,13 +873,11 @@ class PendantAdapter:
             self._ready = valid
             self._validation_refused = not valid
             now = self.clock()
-            if "offline" in self._lamps.values():
-                self._healthy_since = math.inf
-            elif (self._healthy_since == math.inf
-                  or not fresh(self._obs.direct_health, now.mono, HEALTH_VALID_SECONDS)):
-                self._healthy_since = now.mono
+            if not fresh(self._obs.direct_health, now.mono, HEALTH_VALID_SECONDS):
+                self._healthy_since = math.inf  # a gap ends the old stretch
             self._obs = replace(self._obs, direct_paired=valid, checked_at=now.wall,
                                 direct_health=now.mono if valid else None)
+            self._track_health(now)
             if not valid:
                 self._cancel()
             self._suback.set()
@@ -940,6 +946,7 @@ class PendantAdapter:
                             if state == "offline":
                                 self._obs = replace(self._obs, direct_health=None)
                                 self._read_started, self._reports, self._report_times = None, {}, {}
+                            self._track_health(self.clock())
                             if state == "offline":
                                 self._cancel()  # pause/repaint, without a foreign end
                     return
