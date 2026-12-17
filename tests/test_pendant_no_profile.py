@@ -743,6 +743,76 @@ class NoProfilePendant(unittest.TestCase):
         self.assertEqual((ended["reason"], ended["look"]), ("foreign", "none"))
         self.assertEqual(len(client.calls), before)
 
+    def foreign_off_then_start(self, value=None, *, lamps=(0, 1), suffix="", gap=1):
+        """A person's off ends the run; a new run owns both lamps `gap` later."""
+        runtime, adapter, client = self.playing()
+        arrived = self.clock().mono
+        for lamp in lamps:
+            self.command(adapter, client, dict(state="OFF") if value is None else value, lamp, suffix)
+        runtime.process_events()
+        self.assertFalse(runtime.api.status()["running"])
+        self.assertEqual(runtime.api.status()["last_end"]["reason"], "foreign")
+        self.clock.advance(gap)
+        self.assertEqual(self.post(runtime, "/api/start")[0], 200)
+        runtime.paint("pendant")
+        self.assertTrue(adapter._owned)
+        return runtime, adapter, client, arrived
+
+    def test_late_report_of_a_foreign_off_does_not_end_the_next_run(self):
+        # OPS-1085: bound lamps report a person's off up to about 2 s later.
+        for value, suffix in ((dict(state="OFF"), ""), (b"OFF", "/state"), (dict(brightness=0), ""),
+                              (dict(state="TOGGLE"), "")):
+            for lamp in (0, 1):
+                with self.subTest(value=value, suffix=suffix, lamp=lamp):
+                    runtime, adapter, client, arrived = self.foreign_off_then_start(value, suffix=suffix)
+                    for at in (1.1, 2.1, 3):
+                        self.clock.advance(arrived + at - self.clock().mono)
+                        self.report(adapter, client, "OFF", lamp)
+                        runtime.process_events()
+                        self.assertTrue(runtime.api.status()["running"], at)
+                        self.assertTrue(adapter._owned)
+                    # Just beyond the window the same report is a new off.
+                    before = len(client.calls)
+                    self.clock.advance(.001)
+                    self.report(adapter, client, "OFF", lamp)
+                    runtime.process_events()
+                    ended = runtime.api.status()["last_end"]
+                    self.assertFalse(runtime.api.status()["running"])
+                    self.assertEqual((ended["reason"], ended["look"]), ("foreign", "none"))
+                    self.assertEqual(len(client.calls), before)
+
+    def test_second_foreign_off_inside_the_report_window_still_ends_the_run(self):
+        for lamp in (0, 1):
+            with self.subTest(lamp=lamp):
+                runtime, adapter, client, arrived = self.foreign_off_then_start()
+                self.clock.advance(.5)
+                self.report(adapter, client, "OFF", lamp)  # late report of the first off
+                runtime.process_events()
+                self.assertTrue(runtime.api.status()["running"])
+                self.command(adapter, client, dict(state="OFF"), lamp)  # switched off again
+                self.assertLess(self.clock().mono, arrived + 3)
+                runtime.process_events()
+                ended = runtime.api.status()["last_end"]
+                self.assertFalse(runtime.api.status()["running"])
+                self.assertEqual((ended["at"], ended["reason"], ended["look"]), (self.clock().wall, "foreign", "none"))
+                before = len(client.calls)
+                self.clock.advance(5)
+                runtime.paint("pendant")  # the run stays ended; at most one M1 OFF per lamp
+                self.assertTrue(all(body == dict(state="OFF") for _, body, _ in client.calls[before:]))
+                self.assertFalse(runtime.api.status()["running"])
+
+    def test_foreign_off_report_window_is_per_lamp_and_only_follows_an_off(self):
+        for value, lamps, reported in ((dict(state="OFF"), (0,), 1), (dict(state="OFF"), (1,), 0),
+                                       (dict(state="ON", color_temp=300), (0, 1), 0),
+                                       (dict(brightness=120), (0, 1), 1)):
+            with self.subTest(value=value, lamps=lamps, reported=reported):
+                runtime, adapter, client, _ = self.foreign_off_then_start(value, lamps=lamps)
+                self.clock.advance(.5)
+                self.report(adapter, client, "OFF", reported)
+                runtime.process_events()
+                self.assertFalse(runtime.api.status()["running"])
+                self.assertEqual(runtime.api.status()["last_end"]["reason"], "foreign")
+
     def test_set_power_own_off_window_clamps_transition_to_one_to_two_seconds(self):
         for transition, window in ((0, 2), (.5, 2), (1, 2), (1.5, 2.5), (2, 3), (3600, 3)):
             with self.subTest(transition=transition):

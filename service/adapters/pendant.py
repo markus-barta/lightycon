@@ -37,6 +37,10 @@ def _clock():
     return Moment(time.time(), time.monotonic())
 
 
+# A11: how long another sender's OFF may still be reported back (contract v3 §11).
+FOREIGN_OFF_REPORT_SECONDS = 3
+
+
 def _boot_marker():
     """Value-free clock provenance; unknown boot identity gets no restart credit."""
     try:
@@ -347,6 +351,9 @@ class PendantAdapter:
         self._current_intent = None
         self._intent_at = -math.inf
         self._own_off_until = dict(up=-math.inf, down=-math.inf)
+        # A11: another sender's OFF is reported late too. Its report must not
+        # end a run started after that command (OPS-1085).
+        self._foreign_off_until = dict(up=-math.inf, down=-math.inf)
         self._retire_job = None
         self._journal_loaded = self._journal_failed = False
         self._journal_untrusted = False
@@ -918,6 +925,9 @@ class PendantAdapter:
                 if (topic == root or topic.startswith(root + "/")) and not message.retain:
                     arrived = self.clock().mono
                     summary = _foreign_summary(lamp, topic[len(root):].lstrip("/"), payload, arrived)
+                    if summary.state in ("OFF", "TOGGLE"):
+                        with self._lock:
+                            self._foreign_off_until[lamp] = arrived + FOREIGN_OFF_REPORT_SECONDS
                     self._foreign(summary)  # opaque commands still cancel, without a guessed look
                     return
                 if topic == base and not message.retain:
@@ -933,6 +943,8 @@ class PendantAdapter:
                                     if arrived <= self._own_off_until[lamp]:
                                         return
                                     if self._owned:
+                                        if arrived <= self._foreign_off_until[lamp]:
+                                            return
                                         emit = OffReport(lamp, arrived)
                             if emit is not None:
                                 self._foreign(emit)
@@ -1425,6 +1437,8 @@ class PendantAdapter:
                         # one second of lag to the transition clamped to 1-2 s.
                         self._own_off_until[lamp] = max(self._own_off_until[lamp],
                             self.clock().mono + 1 + min(max(payload.get("transition", 0), 1), 2))
+                        # The service's OFF is the later command: its window applies.
+                        self._foreign_off_until[lamp] = -math.inf
                     if animation:
                         self._last_animation = self.clock().mono
                     else:
