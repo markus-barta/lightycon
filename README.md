@@ -383,8 +383,9 @@ does not establish freshness.
 Hue also emits value-free `hue-guard-lapse reason=...` warnings, limited to once
 per reason/minute per bridge. They distinguish event loss causes, safe adapter
 error words (or other failure classes), auth, epoch races and cancelled fences.
-A quiet bridge's idle reconnect that recovers at once is logged at INFO only,
-which the service does not print by default.
+A quiet bridge's idle reconnect that recovers at once, stops no output of ours
+and finds nobody else in control is logged at INFO only, which the service does
+not print by default.
 A superseded area reply gets one fresh
 GET within its original budget; empty SSE keepalives do not invalidate the guard.
 

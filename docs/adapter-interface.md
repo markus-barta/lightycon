@@ -983,14 +983,15 @@ command, failed read or exhausted deadline still refuses; reconnect never replay
 commands. `hue-guard-lapse reason=...` WARNING diagnostics emit at most once per
 reason/minute per bridge, after releasing the bridge lock, without endpoints,
 payloads or exception messages. A quiet bridge ends its stream with `events-idle`
-about every two minutes; if the area read right after it succeeds, that is only
-an INFO `hue-guard-lapse reason=events-idle recovered`, with its own minute so
-that it never holds back a warning:
+about every two minutes. That is only an INFO `hue-guard-lapse reason=events-idle
+recovered` if nothing was lost: no stream or command of ours was stopped, and the
+area read right after it shows every bound area known and under nobody else's
+control. It has its own minute, so that it never holds back a warning:
 
 | Reason | Meaning |
 | --- | --- |
 | `events-eof` | Event transport reached EOF. |
-| `events-idle` | An open stream reached its idle timeout and the area read after it failed. A timeout before the stream is open is a `read-failed:` reason. |
+| `events-idle` | An open stream reached its idle timeout between two events, and output of ours was stopped, the area read after it failed, or an area is unknown or controlled by somebody else. A timeout before the stream is open or within an event is a `read-failed:` reason. |
 | `events-stale` | Event continuity was lost without a more specific cause. |
 | `events-malformed` | Nonempty invalid JSON, malformed framing or an invalid event envelope/update. |
 | `events-replayed` | Duplicate/replayed event ID. |

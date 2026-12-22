@@ -282,6 +282,7 @@ class HueTLSFake:
         self.content_type = "application/json"
         self.status = "200 OK"
         self.chunked = False
+        self.wire = None  # exact body bytes; the connection then stays open and silent
         self.server_names = []
         self.before_read = None
 
@@ -328,7 +329,12 @@ class HueTLSFake:
             def readinto(self, target):
                 if fake.before_read is not None:
                     fake.before_read()
-                data = self.client.read(len(target))
+                try:
+                    data = self.client.read(len(target))
+                except ssl.SSLWantReadError:
+                    if fake.wire is None:
+                        raise
+                    raise TimeoutError() from None  # the reader's socket timeout
                 target[:len(data)] = data
                 return len(data)
 
@@ -386,12 +392,13 @@ class HueTLSFake:
                 else:
                     header += b"Content-Length: " + str(len(fake.payload)).encode() + b"\r\n\r\n"
                     body = fake.payload
-                raw = header + body
+                raw = header + (body if fake.wire is None else fake.wire)
                 for offset in range(0, len(raw), 16384):
                     self.server.write(raw[offset:offset+16384])
                     self.transfer(self.s_out, self.c_in)
                 try:
-                    self.server.unwrap()  # close_notify, not an abrupt TLS EOF
+                    if fake.wire is None:
+                        self.server.unwrap()  # close_notify, not an abrupt TLS EOF
                 except ssl.SSLWantReadError:
                     pass
                 self.transfer(self.s_out, self.c_in)

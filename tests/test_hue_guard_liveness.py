@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from service.adapters import hue
-from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake
+from fakes.hue_bridge_fake import HueBridgeFake, HueTLSFake, make_hue
+from fakes.hue_calls import call
 from test_adapter_hue import frame_for
 from test_hue_binding_readout import HueFixture
 
@@ -228,6 +229,50 @@ class HueGuardLivenessTests(HueFixture, unittest.TestCase):
                 ("WARNING", "hue-guard-lapse reason=events-idle")])
         self.assertFalse(adapter.observe().guard_known)
 
+    def test_idle_end_that_cost_us_or_met_somebody_else_still_warns(self):
+        # OPS-1023: the area read answers in every case. That alone is no proof
+        # that nothing was lost.
+        def play(adapter, model, bridge):
+            call(adapter, "apply_colours", frame_for(adapter))
+            self.assertIs(bridge._leases[model.binding.area], adapter)
+        def stop(adapter, model, bridge):
+            play(adapter, model, bridge)
+            call(adapter, "set_power", False)
+        def unknown_owner(adapter, model, bridge):
+            model.area()["status"] = "synthetic-new-status"
+        cases = (
+            ("quiet", (), "INFO"),
+            ("stopped before", (stop,), "INFO"),
+            ("programme interrupted", (play,), "WARNING"),
+            ("programme interrupted and area taken over", (play, lambda a, model, b: model.external()), "WARNING"),
+            ("area taken over", (lambda a, model, b: model.external(),), "WARNING"),
+            ("overlapping area taken over", (lambda a, model, b: model.external(2),), "WARNING"),
+            ("owner unknown", (unknown_owner,), "WARNING"),
+            ("command waiting", (lambda adapter, m, b: adapter._control_lock.acquire(),), "WARNING"),
+        )
+        for name, before, level in cases:
+            with self.subTest(case=name):
+                adapter, model, bridge = make_hue()
+                call(adapter, "refresh", "health")
+                call(adapter, "refresh", "layout")
+                for step in before:
+                    step(adapter, model, bridge)
+                model.clock.advance(5)
+                def idle(**kwargs):
+                    raise hue._EventStreamError("events-idle")
+                model.events.source = idle
+                with self.assertLogs(hue.__name__, level="INFO") as logs:
+                    bridge.pump_events(limit=1)
+                self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records],
+                                 [(level, "hue-guard-lapse reason=events-idle" + " recovered" * (level == "INFO"))])
+                if name == "programme interrupted":  # one loss, one warning
+                    model.idle()
+                    bridge._read_areas(model.clock().mono + 2)
+                    model.clock.advance(125)
+                    with self.assertLogs(hue.__name__, level="INFO") as logs:
+                        bridge.pump_events(limit=1)
+                    self.assertEqual([record.levelname for record in logs.records], ["INFO"])
+
     def test_every_other_stream_loss_warns_even_if_the_area_read_recovers(self):
         _, adapter, bridge = self.bound()
         for reason in ("events-eof", "events-malformed", "auth", "read-failed:TimeoutError",
@@ -400,6 +445,51 @@ class HueSSELivenessTests(unittest.TestCase):
                     with self.assertRaises(hue.AdapterError) as failure:
                         list(transport.events())
                 self.assertTrue(failure.exception.reason.startswith(reason), failure.exception.reason)
+
+    def test_silence_within_an_event_is_a_lost_event_not_an_idle_stream(self):
+        # OPS-1023: cut the stream after every single byte. It is idle only
+        # where no event has begun; a comment is no event.
+        lines = (b": hi\n\n", b"id: update-1\n", b'data: [{"type":"update","data":[]}]\n', b"\n", b": hi\n", b"event: x")
+        chunks = [f"{len(line):x}\r\n".encode() + line for line in lines]
+        wire, quiet = b"", {0}
+        for index, chunk in enumerate(chunks):
+            wire += chunk
+            if index in (0, 3, 4):
+                quiet |= {len(wire), len(wire) + 1, len(wire) + 2}  # with its CRLF arriving or not
+            wire += b"\r\n"
+        plain, plain_quiet = b"".join(lines), {0, 6, 5, 6 + len(b"".join(lines[1:4])), len(b"".join(lines[:5]))}
+        for chunked, body, expected in ((True, wire, quiet), (False, plain, plain_quiet)):
+            found = set()
+            for cut in range(len(body) + 1):
+                with HueTLSFake() as fake:
+                    transport = self.transport(fake)
+                    fake.chunked, fake.payload, fake.wire = chunked, body + b"more", body[:cut]
+                    events, reason = [], None
+                    try:
+                        for event in transport.events():
+                            events.append(event)
+                    except hue.AdapterError as error:
+                        reason = error.reason
+                self.assertIn(reason, ("events-idle", "read-failed:TimeoutError"), cut)
+                self.assertLessEqual(len(events), 1)
+                if reason == "events-idle":
+                    found.add(cut)
+            self.assertEqual(found, expected, chunked)
+
+    def test_cut_event_warns_although_the_area_read_answers(self):
+        event = b'id: update-1\ndata: [{"type":"update","data":[]}]\n\n'
+        for cut, level in ((0, "INFO"), (len(event) - 1, "WARNING")):
+            with self.subTest(cut=cut), HueTLSFake() as fake:
+                bridge = hue.HueBridge(self.transport(fake))
+                fake.wire = b"%x\r\n%s\r\n" % (cut, event[:cut]) if cut else b""
+                try:
+                    with patch.object(bridge, "_read_areas") as read:
+                        with self.assertLogs(hue.__name__, level="INFO") as logs:
+                            bridge.pump_events(limit=1)
+                    read.assert_called_once()
+                    self.assertEqual([record.levelname for record in logs.records], [level])
+                finally:
+                    bridge.close()
 
     def test_refused_stream_open_is_a_read_failure_not_a_malformed_event(self):
         for status, content_type, reason in (

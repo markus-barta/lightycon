@@ -279,6 +279,7 @@ class _DeadlineReader:
         self._raw, self._sock, self._deadline = raw, sock, deadline
         self._buffer = bytearray()
         self._idle_timeout = None
+        self.partial = False  # the last line read has begun, but not ended
 
     def stream_mode(self, idle_timeout):
         # Headers/handshake have an absolute deadline; a live SSE body has a
@@ -332,6 +333,7 @@ class _DeadlineReader:
         while len(result) < limit:
             byte = self.read1(1)
             result.extend(byte)
+            self.partial = byte not in (b"", b"\n")
             if not byte or byte == b"\n":
                 break
         return bytes(result)
@@ -824,7 +826,7 @@ class HueHTTPS:
         replay is treated as fresh authority; dispatch always rechecks by REST.
         """
         connection, response, socket_guard, completed = None, None, None, False
-        streaming = False
+        reader, between = None, False  # between: the stream is open and no event has begun
         try:
             key = application_key if application_key is not None else self._key()
             if key is None:
@@ -844,10 +846,14 @@ class HueHTTPS:
             if not _number(idle_timeout, 1, 120):
                 raise ValueError()
             if isinstance(getattr(response, "fp", None), _DeadlineReader):
-                response.fp.stream_mode(idle_timeout)
-            streaming = True
-            data, event_id, size = [], None, 0
+                reader = response.fp
+                reader.stream_mode(idle_timeout)
+            data, event_id, size, begun = [], None, 0, False
             while True:
+                between = not begun
+                if between and reader is not None:
+                    response.peek(1)  # wait here for a line; a later timeout cuts it
+                    between = False
                 line = response.readline(MAX_RAW_BYTES + 1)
                 if not line:
                     completed = getattr(response, "isclosed", lambda: False)()
@@ -856,6 +862,7 @@ class HueHTTPS:
                 if size > MAX_RAW_BYTES:
                     raise ValueError()
                 line = line.rstrip(b"\r\n")
+                begun = bool(line) and (begun or not line.startswith(b":"))  # a comment is no event
                 if not line:
                     payload = b"\n".join(data)
                     if payload.strip():
@@ -876,9 +883,12 @@ class HueHTTPS:
         except ValueError:
             raise _EventStreamError("events-malformed") from None
         except Exception as error:
-            # Only an open stream can be idle. A timeout before that is a bridge
-            # that does not answer.
-            reason = ("events-idle" if streaming and isinstance(error, TimeoutError) else
+            # Only an open stream between two events can be idle. A timeout before
+            # that is a bridge that does not answer; within an event, or the HTTP
+            # chunk that brings one, a change was cut off and is lost.
+            idle = (between and isinstance(error, TimeoutError) and (reader is None
+                    or not reader.partial and not (response.chunked and response.chunk_left)))
+            reason = ("events-idle" if idle else
                       "read-failed:" + (error.word if isinstance(error, AdapterError) else type(error).__name__))
             raise _EventStreamError(reason) from None
         finally:
@@ -1777,7 +1787,10 @@ class HueBridge:
             pass  # diagnostics must not interrupt cancellation or guard recovery
 
     def event_lost(self, *, reason="events-stale"):
+        """Invalidate the guard; True if that stopped a run or command of ours."""
         with self._lock:
+            interrupted = any(self._leases.get(adapter.binding.area) is adapter
+                              or adapter._control_lock.locked() for adapter in self._adapters)
             self._events_healthy = False
             self._guard_at = None
             self._last_event = None
@@ -1792,6 +1805,7 @@ class HueBridge:
                 self._warn_lapse(reason)
             for adapter in self._adapters:
                 self._notify_cancellation(adapter)
+        return interrupted
 
     def ingest_event(self, event_id, envelope):
         """Locally filter bridge-wide SSE before touching a logical light.
@@ -1941,13 +1955,15 @@ class HueBridge:
                       "events-idle" if isinstance(error, TimeoutError) else
                       "auth" if isinstance(error, AdapterError) and error.word == "not-paired" else
                       "read-failed:" + (error.word if isinstance(error, AdapterError) else type(error).__name__))
-            self.event_lost(reason=reason)
+            interrupted = self.event_lost(reason=reason)
         # A quiet bridge ends its stream like this about every two minutes. That
-        # is worth a warning only if the bridge does not answer now either.
+        # is information only if nothing was lost: no output of ours stopped, the
+        # bridge answers now, and nobody else controls one of our areas.
         recovered = False
         try:
             self._read_areas(self.clock().mono + 2)
-            recovered = True
+            recovered = not interrupted and all(self._guard(adapter, self.clock()) == (True, False)
+                                                for adapter in self._adapters)
         except AdapterError:
             pass  # scheduler retries under the shared budgets, no cancel/replay
         finally:
