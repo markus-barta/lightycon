@@ -1712,6 +1712,7 @@ class RuntimeA13(unittest.TestCase):
     paint_no_profile_frames = convergence.RuntimeConvergence.paint_no_profile_frames
     playing = no_profile.NoProfilePendant.playing
     command = no_profile.NoProfilePendant.command
+    report = no_profile.NoProfilePendant.report
     stopped_idle = no_profile.NoProfilePendant.stopped_idle
 
     def bounded(self, call):
@@ -2342,6 +2343,44 @@ class RuntimeA13(unittest.TestCase):
                 p = runtime.api.playbacks["pendant"]
                 outcomes.append((p["running"], p["last_end"]["reason"]))
         self.assertEqual(outcomes, [(True, "user")] * 2)
+
+    def test_a_late_off_report_makes_no_conditional_start_stale(self):
+        # OPS-1085 with A13: within 2.7 s of a person's OFF command its late
+        # report ends no newer run, so the compared tuple stays "running". A
+        # report beyond that window, or a new OFF command, is an end.
+        off = dict(state="OFF")
+        for name, at, send, value, keeps_running in (
+                ("late report", 1.5, self.report, "OFF", True),
+                ("report beyond the window", 2.8, self.report, "OFF", False),
+                ("new command", 1.5, self.command, off, False)):
+            for moment, playback in (("before the request", SCENE), ("before the request", STOPPED),
+                                     ("during its preparation", SCENE)):
+                with self.subTest(case=name, moment=moment, expect=playback):
+                    runtime, adapter, client = self.playing()
+                    first = self.clock()
+                    self.command(adapter, client, off)
+                    self.assertEqual(self.post(runtime, "/api/start", expect_playback=SCENE), STALE)
+                    self.clock.advance(1)
+                    self.assertEqual(self.post(runtime, "/api/start", expect_playback=STOPPED)[0], 200)
+                    runtime.paint("pendant")
+                    self.assertTrue(adapter._owned)
+                    self.clock.advance(first.mono + at - self.clock().mono)
+
+                    def arrives():
+                        send(adapter, client, value)
+                        runtime.process_events()
+
+                    if moment == "before the request":
+                        arrives()
+                        reply = self.post(runtime, "/api/start", expect_playback=playback)
+                    else:  # the first comparison matched; the final one decides
+                        with self.between(runtime, arrives):
+                            reply = self.post(runtime, "/api/start", expect_playback=playback)
+                    accepted = playback == (SCENE if keeps_running else STOPPED)
+                    p = runtime.api.playbacks["pendant"]
+                    self.assertEqual((reply[0], p["running"]), (200, True) if accepted else (409, keeps_running))
+                    self.assertEqual((p["last_end"]["reason"], p["last_end"]["at"]),
+                                     ("foreign", first.wall if keeps_running else self.clock().wall))
 
     def test_runtime_equal_conditional_start_and_unchanged_absent_key(self):
         runtime, adapter, client = self.playing()
