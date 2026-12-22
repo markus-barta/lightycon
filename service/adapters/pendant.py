@@ -317,9 +317,11 @@ class PendantAdapter:
         self._generation = self._ordinal = self._epoch = 0
         self._operation_generation = 0
         self._obs = RouteObservation(selected="direct")
-        # OPS-1086: the health reading that the latest renewal replaced, and
-        # whether the current one was taken with no lamp known to be offline.
-        self._health_before, self._health_sound = None, False
+        # OPS-1086: every sign that the lamps changed other than through our
+        # running programme raises _disturbed. Beside it, its value at the
+        # current health reading, and the reading that one replaced, likewise.
+        self._disturbed = self._health_count = 0
+        self._health_before = None, 0
         self._client = self._sub_mid = None
         self._submitting = False
         self._early_suback = None
@@ -405,6 +407,7 @@ class PendantAdapter:
 
     def _cancel(self, *, keep_ownership=False):
         self._generation += 1
+        self._disturbed += 1
         self._receipt = self._sent = None
         if not keep_ownership or self._profile is not None:
             self._owned = False
@@ -456,14 +459,15 @@ class PendantAdapter:
 
         A renewal can land in between; its reading is newer than the request.
         The reading it replaced then still counts, for its own 30 seconds, but
-        only if nothing else happened since the request: any loss of health has
-        already dropped both readings, and a newer look or another sender's OFF
-        keeps the strict refusal (OPS-1086).
+        only if nothing at all happened since that reading was taken: no other
+        sender's command, no device report but a running programme's own ON, no
+        loss or return, no cancellation and no look. Otherwise the request stays
+        refused, so that it cannot light lamps somebody turned off (OPS-1086).
         """
         obs = self.observe()
-        if (obs.direct_health is not None and obs.direct_health > at.mono
-                and max(self._last_look, *self._foreign_off_at.values()) <= at.mono):
-            obs = replace(obs, direct_health=self._health_before)
+        reading, count = self._health_before
+        if obs.direct_health is not None and obs.direct_health > at.mono and count == self._disturbed:
+            obs = replace(obs, direct_health=reading)
         return obs
 
     def truth(self, *, at=None):
@@ -868,9 +872,10 @@ class PendantAdapter:
                      and all(type(getattr(r, "value", r)) is int and getattr(r, "value", r) == 0 for r in reasons))
             self._ready = valid
             self._validation_refused = not valid
-            # Every loss clears direct_health, so this is an unbroken reading.
-            self._health_before = self._obs.direct_health if self._health_sound else None
-            self._health_sound = "offline" not in self._lamps.values()
+            if "offline" in self._lamps.values():
+                self._disturbed += 1  # the broker answers, but a lamp is gone
+            self._health_before = self._obs.direct_health, self._health_count
+            self._health_count = self._disturbed
             self._obs = replace(self._obs, direct_paired=valid, checked_at=self.clock().wall,
                                 direct_health=self.clock().mono if valid else None)
             if not valid:
@@ -918,6 +923,13 @@ class PendantAdapter:
         return dict(state=value["state"], brightness=value["brightness"], colour=colour)
 
     @staticmethod
+    def _reports_on(payload):
+        try:
+            return len(payload) <= 4096 and _json(payload)["state"] == "ON"
+        except Exception:
+            return False
+
+    @staticmethod
     def _valid_state(value):
         return (isinstance(value, dict) and set(value) == {"state", "brightness", "colour"}
                 and value["state"] in ("ON", "OFF") and type(value["brightness"]) is int
@@ -937,6 +949,8 @@ class PendantAdapter:
                     state = text if text in ("online", "offline") else _json(text).get("state")
                     if state in ("online", "offline"):
                         with self._lock:
+                            if state != self._lamps[lamp]:
+                                self._disturbed += 1  # a return counts like the loss
                             self._lamps[lamp] = state
                             if state == "offline":
                                 self._obs = replace(self._obs, direct_health=None)
@@ -954,6 +968,11 @@ class PendantAdapter:
                     self._foreign(summary)  # opaque commands still cancel, without a guessed look
                     return
                 if topic == base and not message.retain:
+                    with self._lock:
+                        # Our running programme makes its lamps report ON. Any
+                        # other report may be the wall switch or a remote.
+                        if not (self._owned and self._reports_on(payload)):
+                            self._disturbed += 1
                     if len(payload) > 4096:
                         return
                     if self._profile is None:
@@ -1374,6 +1393,8 @@ class PendantAdapter:
         self._check(context)
         with self._lock:
             generation = self._operation_generation
+            if not animation:
+                self._disturbed += 1  # a look or correction, whoever asked for it
             last = self._last_animation if animation else self._last_look
             owned, old_brightness = self._owned, self._owned_brightness
         # One-second floor; looks can immediately follow animation. No backlog.

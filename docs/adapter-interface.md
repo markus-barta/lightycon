@@ -310,9 +310,11 @@ broker SUBACK (reaffirming the same subscriptions); `is_connected()` alone never
 renews the 30-second success clock. A skipped/expired observation retains its
 old success time and stays due under the polling floor. A request is judged by
 its own captured time. A renewal that lands before its check is newer than that
-time; the reading it replaced then still counts, for its own 30 seconds. After a
-loss of health, a newer look or another sender's OFF or TOGGLE `/set`, the older
-request stays refused. Disconnect and lamp
+time; the reading it replaced then still counts, for its own 30 seconds, but only
+if nothing happened since that reading: no `/set` from another sender, no lamp
+report except ON during our own running programme, no loss or return of a lamp or
+the broker, no cancellation, no look or correction. Otherwise the older request
+stays refused, so it cannot relight lamps somebody turned off. Disconnect and lamp
 availability offline pause output without a foreign end, preserving the v2 run.
 The controller retains its run/settings and resumes with a fresh first frame
 after connectivity, subscriptions and lamp health recover; queued old frames

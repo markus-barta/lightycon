@@ -695,10 +695,111 @@ class PendantTests(unittest.TestCase):
         f.clock.advance(1)
         at = f.clock()  # the lamp is still offline when this Start arrives
         f.clock.advance(.02)
+        f.adapter._subscribe(f.client)  # and the broker answers once more
+        self.assertEqual(self.request_states(at), {("offline", False, "device-unreachable")})
         f.client.message(topic, b"online")
         f.adapter._subscribe(f.client)
         self.assertEqual(f.adapter.truth().state, "ready")
         self.assertEqual(self.request_states(at), {("offline", False, "device-unreachable")})
+
+    # Every way the adapter can learn that the lamps changed other than through
+    # its own running programme, with health intact: (name, event).
+    SIGNS = (
+        ("OFF", lambda f: f.client.message(f.binding.topics[1] + "/set", dict(state="OFF"))),
+        ("TOGGLE", lambda f: f.client.message(f.binding.topics[1] + "/set", dict(state="TOGGLE"))),
+        ("ON", lambda f: f.client.message(f.binding.topics[1] + "/set", dict(state="ON"))),
+        ("brightness", lambda f: f.client.message(f.binding.topics[1] + "/set", dict(brightness=30))),
+        ("colour", lambda f: f.client.message(f.binding.topics[1] + "/set/color_temp", b"370")),
+        ("unreadable command", lambda f: f.client.message(f.binding.topics[1] + "/set", b"\xff")),
+        ("report OFF", lambda f: f.observation("up", on=False)),
+        ("report OFF taken for our own", lambda f: f.observation("up", on=False)),
+        ("unreadable report", lambda f: f.client.message(f.binding.topics[0], b"\xff")),
+        ("oversized report", lambda f: f.client.message(f.binding.topics[0], b" " * 4097)),
+        ("own look", lambda f: f.call("set_power", True, colour=dict(ct=427))),
+        ("Stop", lambda f: f.adapter.cancel()),
+        ("lamp lost and back", lambda f: [f.client.message(f.binding.topics[0] + "/availability", state)
+                                          for state in (b"offline", b"online")]),
+    )
+
+    def test_any_foreign_sign_since_the_replaced_reading_keeps_an_older_request_refused(self):
+        # OPS-1086: a refused Start is harmless, lamps that come back on after
+        # somebody turned them off are not.
+        def renew(f):
+            f.adapter._subscribe(f.client)
+            self.assertEqual(f.adapter.truth().state, "ready")
+        settings = PlaySettings(program="rainbow", brightness=37, round=24)
+        for reviewed in (False, True):
+            for running in (False, True):
+                for name, sign in (("nothing", lambda f: None), *self.SIGNS,
+                                   *(() if running else [("report ON", lambda f: f.observation("up"))])):
+                    for moment in ("before the request", "before the renewal", "after the renewal"):
+                        with self.subTest(reviewed=reviewed, running=running, sign=name, moment=moment):
+                            f = self.f = Fixture(self, recovery_profile=reviewed).ready()
+                            f.clock.advance(6)
+                            if name == "report OFF taken for our own":
+                                self.assertIsNone(f.call("set_power", False).error)
+                            if running:
+                                self.assertIsNone(f.call("apply_step", settings, 0, start=True).error)
+                            renew(f)
+                            f.clock.advance(1.5)
+                            if running:  # the programme's own frame and its reports
+                                self.assertIsNone(f.call("apply_step", settings, .1).error)
+                                f.observation("up")
+                                f.observation("down")
+                            if moment == "before the request":
+                                sign(f)
+                            f.clock.advance(.02)
+                            at = f.clock()
+                            f.clock.advance(.02)
+                            if moment == "before the renewal":
+                                sign(f)
+                            f.clock.advance(.02)
+                            renew(f)
+                            f.clock.advance(.02)
+                            if moment == "after the renewal":
+                                sign(f)
+                                if name == "lamp lost and back":
+                                    renew(f)
+                            self.assertEqual(self.request_states(at), {("ready", True, None)} if name == "nothing"
+                                             else {("offline", False, "device-unreachable")})
+                            if name.endswith("our own"):
+                                self.assertEqual(f.foreign, 0)  # refused although nobody was recognised
+
+    def test_diverging_report_of_a_reviewed_run_keeps_an_older_request_refused(self):
+        frame = ColourFrame(0, PlaySettings(), (Sample("up", dict(ct=370)), Sample("down", dict(ct=370))))
+        for diverging in (False, True):
+            with self.subTest(diverging=diverging):
+                f = self.f = Fixture(self).ready()
+                self.assertIsNone(f.call("apply_colours", frame, start=True).error)
+                f.adapter._subscribe(f.client)
+                f.clock.advance(10)  # the frame has settled: reports must match it
+                at = f.clock()
+                f.clock.advance(.02)
+                f.client.message(f.binding.topics[0], dict(state="ON", brightness=20 if diverging else
+                    f.client.calls[-2][1]["brightness"], color_mode="color_temp", color_temp=370))
+                self.assertEqual(f.foreign, int(diverging))
+                f.adapter._subscribe(f.client)
+                self.assertEqual(self.request_states(at), {("offline", False, "device-unreachable")} if diverging
+                                 else {("ready", True, None)})
+
+    def test_replayed_retained_messages_of_a_renewal_are_no_foreign_sign(self):
+        # The broker repeats these after every SUBSCRIBE, so after every renewal.
+        f = self.f
+        def replay():
+            for topic in f.binding.topics:
+                f.client.message(topic + "/availability", dict(state="online"), retain=True)
+                f.client.message(topic + "/set", dict(state="OFF"), retain=True)
+            f.observation("up", on=False, retain=True)
+        replay()
+        f.clock.advance(10)
+        f.adapter._subscribe(f.client)
+        replay()
+        f.clock.advance(10)
+        at = f.clock()
+        f.clock.advance(.02)
+        f.adapter._subscribe(f.client)
+        replay()
+        self.assertEqual(self.request_states(at), {("ready", True, None)})
 
     def test_newer_look_or_outside_off_keeps_the_strict_refusal_of_an_older_request(self):
         for name in ("own look", "outside OFF"):
