@@ -123,7 +123,9 @@ Additional reader fixtures:
   spatial Start with 400 layout-size-limit, house with refused/size-limit.
 - `cache-stale` retains typed stale caches and refuses dependent Start with
   503 cache-stale (house refused/cache-stale). `deadline-exceeded` simulates an
-  expired control request before acceptance, giving 503 deadline-exceeded.
+  expired control request before acceptance, giving 503 deadline-exceeded; an
+  A13 conditional Start whose first comparison mismatches still gives 409 stale
+  (see the fault table below).
 - After saving `mode:direct,fallback:true`, `active-fallback` selects the
   synthetic eligible HA route before dispatch: active=home-assistant,
   reason=direct-unavailable. It never retries an ambiguous command. Status
@@ -162,7 +164,7 @@ an application error word or production route.
 | `ha-unbound` | On selected HA: state unsupported, paired=false, reachable=false, active=null, blocked=ha-unbound; connection reason keeps its ordinary configured/direct-unavailable/null value. Control/pairing/HA selection or fallback=true: 400 ha-unbound; house refused/ha-unbound. Direct output remains under its ordinary truth. |
 | `layout-size-limit` | Layout unavailable/size-limit, null payload; spatial=false. Spatial Start: 400 layout-size-limit; house refused/size-limit. Effects and off keep ordinary rules. |
 | `cache-stale` | Typed stale layout/effects; required spatial/list Start: 503 cache-stale; house refused/cache-stale. Offline-independent settings/looks retain their rules. |
-| `deadline-exceeded` | Expired single-light Start/Stop/effect/pairing: 503 deadline-exceeded. Native house output returns per-member refused/device-unreachable; pure accepted scene intent need not dispatch immediately. No stale or busy word. |
+| `deadline-exceeded` | Expired single-light Start/Stop/effect/pairing: 503 deadline-exceeded. An expired A13 conditional Start whose first comparison mismatches: 409 stale; with an equal tuple: 503 deadline-exceeded. Native house output returns per-member refused/device-unreachable; pure accepted scene intent need not dispatch immediately. No busy word, and no stale word except that A13 mismatch. |
 | `active-fallback` | Eligible saved fallback selects active=home-assistant, connection reason=direct-unavailable, transport=ha-rest, layout unsupported/home-assistant, spatial=false. No fault-specific error; ineligible/owned direct work stays on its route and follows ordinary device-unreachable refusal. |
 | `colour-frame` | A fixed CT370 complete receipt with ordered samples, hash and interval=1 on the selected visible program; pendant has up/down and online lamp receipts. Listed-only: 400 listed-only. Required invalid/orientation layout: 400 unsupported; unavailable/size-limit: 400 layout-size-limit; stale cache: 503 cache-stale; ordinary truth/dispatch guards still apply. Capture capacity: 400 size-limit. |
 | `library-pending` | library_pending=true in status/house/targets over the committed revision; no fault-specific error and no candidate publication. Cleared by none or reset. |
@@ -189,6 +191,24 @@ success timestamps or cache failure state; GET never refreshes.
 Large advances coalesce unobservable intermediate ticks, retaining the final
 observation of each surface, the complete 60-second read window and exact timer
 boundaries. Due observations and quarantine reconciliation are never skipped.
+An A13 conditional Start's final step applies the addressed light's due timer
+end as the producer does and leaves its look, coloured at expiry, as an engine
+intent. The fake's synthetic engine drain sends that look once, after the POST
+or at the next tick if the light is busy, under the controller permit and the
+generation fence, without retry; a later Start supersedes it. While such a
+look is queued, advance never skips its tick.
+
+**Limit.** Keyed Starts (`expect_playback`) are not supported concurrently with a
+`/__fake/control` advance or reset: send each request only after the previous one
+has answered. If they overlap, the fake runs them one after the other, in either
+order. If the control action goes first, the Start is answered from the state and
+clock it left, so its times and its answer (200, 409 `stale`, 503
+`deadline-exceeded`, or 400 `bad-request` after a reset) can differ from an
+ordinary Start's. Production is not affected: the
+producer has no control actions, and a Start that meets a device end it has not
+applied yet is answered as an ordinary Start; a later status can show that end
+with reason `foreign` (contract §11 A13).
+
 Reset clears fake runtime/capture/operation history only. Disk faults exercise
 real file-fsync/replace/directory-fsync in an isolated private temporary directory
 and repair the prior committed image after refusal.
@@ -227,7 +247,9 @@ colour evaluator or claim queued colour delivery. The shared v2 engine must be
 merged to drive evaluated colour frames and pendant receipts beyond the explicit
 fixed QA fixture. `APIv3.take_intents()` gives
 the latest unsent scene per light with generation, captured recipe/settings,
-unrounded phase, route and layout revision. The engine rechecks generation,
+unrounded phase, route and layout revision, and removes what it returns. A
+timer look left by an A13 conditional Start's final step is neither returned
+nor removed; it stays for that light's own engine step. The engine rechecks generation,
 route, caches and guards before dispatch and completion; consuming an intent
 is not a handoff. Native effects/default/off
 use the memory adapters now. The stand-in library has no production migration,

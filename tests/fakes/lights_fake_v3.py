@@ -6,6 +6,7 @@ See docs/fake-v3.md for scope, integration limits and the QA protocol.
 """
 
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
 import importlib.util
@@ -402,8 +403,12 @@ class Runtime:
             # Observations in an idle interval have no intermediate consumer.
             # Keep the last observation of each surface plus the complete read
             # retention window before the next timer/end. Never skip due work
-            # or reconciliation, whose first eligible tick matters.
-            if not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry):
+            # or reconciliation, whose first eligible tick matters. A13: a look
+            # a keyed Start's final step left queued (its light was busy) is due
+            # work too. Keyed Starts never overlap this (control_permit), and
+            # only they create such a look, in the current api.intents.
+            if (not self.due and not any(entry.adapter.snapshot().quarantine for entry in self.registry)
+                    and not self.a13_look_queued()):
                 timers = [self.clock().mono + p["ends_at"] - self.clock().wall
                           for p in self.api.playbacks.values() if p["running"] and p["ends_at"] is not None]
                 cutoff = min([end] + timers) - 60
@@ -432,6 +437,13 @@ class Runtime:
         self.clock.advance(end - self.clock().mono)
         self.timers()
 
+    def a13_look_queued(self):
+        """A13: whether a timer look a keyed Start's final step left is queued
+        in the current api.intents for its light's current generation."""
+        api = self.api
+        return any("timer_look" in intent and intent["generation"] == api.generations[lid]
+                   for lid, intent in list(api.intents.items()))
+
     def timers(self):
         self.drain_intents()
         with self.api.lock:
@@ -454,29 +466,48 @@ class Runtime:
         No curve evaluator: colour scenes stay as accepted engine intents. Busy
         owners stay due without making a library request wait for transport.
         """
-        for entry in self.registry:
+        # One fixture for the whole drain (a concurrent reset replaces self.api
+        # and self.registry): its API and that API's own registry, so permits,
+        # lock, dispatch and looks stay one fixture's.
+        api = self.api
+        for entry in api.registry:
             adapter = entry.adapter
-            permit = self.api.controller_permits[adapter.config.credential_owner]
+            permit = api.controller_permits[adapter.config.credential_owner]
             if not permit.acquire(blocking=False):
                 continue
             try:
                 with adapter._admission:
                     if adapter._transport_busy or adapter._look_waiters:
                         continue
-                if not self.api.lock.acquire(blocking=False):
+                if not api.lock.acquire(blocking=False):
                     continue
                 try:
                     lid = adapter.config.light
-                    self.api.collect_house_intents(light=lid)
-                    self.api.update_effect_brightness(lid)
+                    intent = api.intents.get(lid)
+                    if intent and "timer_look" in intent:
+                        # A13: the look a conditional Start's final step left,
+                        # coloured at expiry; once, generation-fenced, no retry.
+                        del api.intents[lid]
+                        if intent["generation"] == api.generations[lid]:
+                            try:
+                                api.preflight(lid, stop=True)
+                                brightness = api.look_brightness(lid)  # under api.lock, as Runtime.paint()
+                                api.dispatch(lid, lambda context: adapter.set_power(
+                                    intent["timer_look"] == "default", colour=intent["colour"]
+                                    if intent["timer_look"] == "default" else None, stop=True,
+                                    **brightness, context=context))
+                            except AdapterError:
+                                pass  # no retry/replay
+                    api.collect_house_intents(light=lid)
+                    api.update_effect_brightness(lid)
                     if (adapter.config.adapter == "lametric-sky" and adapter.route == "direct"
-                            and self.api.playbacks[lid]["running"] and adapter._sky_restore is not None):
+                            and api.playbacks[lid]["running"] and adapter._sky_restore is not None):
                         try:
-                            self.api.dispatch(lid, lambda context: adapter.resume_display(context=context))
+                            api.dispatch(lid, lambda context: adapter.resume_display(context=context))
                         except AdapterError as error:
-                            self.api.fail_playback(lid, error.word)
+                            api.fail_playback(lid, error.word)
                 finally:
-                    self.api.lock.release()
+                    api.lock.release()
             finally:
                 permit.release()
 
@@ -578,18 +609,27 @@ class Runtime:
     def handle(self, request):
         path = request.get("path")
         if path not in ("/__fake/control", "/__fake/capture"):
+            keyed = False
             if request.get("method") == "POST" and path in ("/api/start", "/api/stop", "/api/effects/play", "/api/pairing/start"):
                 try:
-                    light = parse_body(request.get("body", b"{}"), empty=True).get("light", "pendant")
-                    if "deadline-exceeded" in self.faults.get(light, set()) and not self.registry.get(light).config.adapter.listed_only:
+                    body = parse_body(request.get("body", b"{}"), empty=True)
+                    light = body.get("light", "pendant")
+                    keyed = path == "/api/start" and "expect_playback" in body
+                    if "expect_playback" in body and not isinstance(light, str):
+                        pass  # A13: the API refuses it (400), consuming its counter
+                    elif ("deadline-exceeded" in self.faults.get(light, set())
+                            and not self.registry.get(light).config.adapter.listed_only):
                         request = dict(request, received_at=self.clock().mono - 3)
                 except AdapterError:
                     pass
-            reply = self.api.handle(request)
-            if request.get("method") == "POST":
-                # The engine may advance now, but the reply remains the API's
-                # commit-time snapshot. A subsequent GET sees this dispatch.
-                self.drain_intents()
+            # A13: a keyed Start never overlaps a control action (advance or
+            # reset): it holds control_permit across the API and its drain.
+            with (self.control_permit if keyed else nullcontext()):
+                reply = self.api.handle(request)
+                if request.get("method") == "POST":
+                    # The engine may advance now, but the reply remains the API's
+                    # commit-time snapshot. A subsequent GET sees this dispatch.
+                    self.drain_intents()
             return reply
         headers = self.api._boundary(request)
         if not headers:
