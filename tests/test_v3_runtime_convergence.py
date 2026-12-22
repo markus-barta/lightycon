@@ -149,6 +149,184 @@ class RuntimeConvergence(unittest.TestCase):
             self.assertEqual(status["now"]["sent"], adapter.pendant_snapshot()["sent"])
             self.assertEqual(status["now"], status["lights"][0]["playback"]["now"])
 
+    def post_during(self, runtime, event, path="/api/start", **value):
+        """A pendant action; `event` lands after its request time, before its check."""
+        actions = runtime.api._actions
+        def waited(*args, **kwargs):
+            self.clock.advance(.02)
+            event()
+            self.clock.advance(.02)
+            return actions(*args, **kwargs)
+        with patch.object(runtime.api, "_actions", waited):
+            return self.post(runtime, path, light="pendant", **value)
+
+    def test_start_during_a_health_renewal_is_accepted(self):
+        # OPS-1086: this was refused with 503 mqtt-disconnected, and the same
+        # moment let a settings change end the running programme.
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        self.clock.advance(10)
+        requested, renewed = self.clock().mono, []
+        def renewal():
+            renewed.append(adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True)))
+        code, value = self.post_during(runtime, renewal)
+        self.assertIsNone(renewed[0].error)
+        self.assertGreater(adapter.observe().direct_health, requested)
+        self.assertEqual((code, value.get("running")), (200, True), value)
+        runtime.paint("pendant")
+        self.assertEqual([payload["state"] for _, payload, _ in mqtt.clients[-1].calls], ["ON", "ON"])
+        for topic in adapter._binding.topics:  # the lamps report what they were just sent
+            mqtt.clients[-1].message(topic, dict(state="ON", brightness=93))
+        self.clock.advance(10)
+        code, value = self.post_during(runtime, renewal, "/api/settings", brightness=40)
+        self.assertIsNone(renewed[1].error)
+        self.assertEqual((code, value["running"], value["lights"][0]["state"]), (200, True, "ready"))
+        # A slider in motion: our own earlier change is no reason to refuse the next.
+        self.clock.advance(5)
+        self.assertTrue(self.post(runtime, "/api/settings", light="pendant", brightness=45)[1]["running"])
+        self.clock.advance(5)
+        code, value = self.post_during(runtime, renewal, "/api/settings", brightness=50)
+        self.assertIsNone(renewed[2].error)
+        self.assertEqual((code, value["running"]), (200, True))
+
+    def test_start_is_still_refused_when_the_lamp_was_lost_meanwhile(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        client, topic = mqtt.clients[-1], adapter._binding.topics[0] + "/availability"
+        def disconnected():
+            adapter._on_disconnect(client, None)
+        def reconnected():
+            adapter._on_disconnect(client, None)
+            client.connect()
+        def lamp_offline():
+            client.message(topic, b"offline")
+            adapter._subscribe(client)
+            client.message(topic, b"offline")
+        def lamp_returned():
+            client.message(topic, b"offline")
+            client.message(topic, b"online")
+            adapter._subscribe(client)
+        for event in (disconnected, reconnected, lamp_offline, lamp_returned):
+            with self.subTest(event=event.__name__):
+                client.message(topic, b"online")
+                client.connect()
+                self.clock.advance(10)
+                runtime.scheduler.work("pendant")
+                self.assertEqual(adapter.truth().state, "ready")
+                self.assertEqual(self.post_during(runtime, event), (503, dict(error="mqtt-disconnected")))
+                self.assertFalse(runtime.api.playbacks["pendant"]["running"])
+                runtime.paint("pendant")
+                self.assertEqual(client.calls, [])
+
+    def test_pending_start_never_relights_lamps_changed_by_somebody_else(self):
+        # OPS-1086, the review's sequences: a programme runs and an older action
+        # still waits for its check; somebody else changes the lamps meanwhile.
+        for name, suffix, payload in (("wall switch", "", dict(state="OFF", brightness=93)),
+                                      ("OFF", "/set", dict(state="OFF")), ("TOGGLE", "/set", dict(state="TOGGLE")),
+                                      ("brightness", "/set", dict(brightness=30))):
+            for path, value, reply in (("/api/start", {}, (503, dict(error="mqtt-disconnected"))),
+                                       ("/api/settings", dict(brightness=40), None)):
+                for renewal_first in (False, True):
+                    with self.subTest(event=name, path=path, renewal_first=renewal_first):
+                        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+                        try:
+                            client, topics = mqtt.clients[-1], adapter._binding.topics
+                            self.assertEqual(self.post(runtime, "/api/start", light="pendant")[0], 200)
+                            for _ in range(2):
+                                runtime.paint("pendant")
+                                for topic in topics:
+                                    client.message(topic, dict(state="ON", brightness=93))
+                                self.clock.advance(6)
+                                adapter._subscribe(client)
+                            self.assertTrue(adapter._owned and runtime.api.playbacks["pendant"]["running"])
+                            sent = len(client.calls)
+                            def changed():
+                                if renewal_first:
+                                    adapter._subscribe(client)
+                                    self.clock.advance(.02)
+                                client.message(topics[0] + suffix, payload)
+                                if not renewal_first:
+                                    self.clock.advance(.02)
+                                    adapter._subscribe(client)
+                            code, body = self.post_during(runtime, changed, path, **value)
+                            self.assertEqual(adapter.truth().state, "ready")  # only the older request is refused
+                            if reply:
+                                self.assertEqual((code, body), reply)
+                            runtime.process_events()
+                            self.assertFalse(runtime.api.playbacks["pendant"]["running"])
+                            runtime.paint("pendant")
+                            self.assertEqual(client.calls[sent:], [])
+                        finally:
+                            runtime.close()  # its state directory has one owner
+
+    def test_every_way_to_switch_off_works_during_a_health_renewal(self):
+        # OPS-1086: ending our own run is no foreign change, and even a foreign
+        # change is no reason to leave a lamp on. Only a warm look, which could
+        # light a lamp somebody turned off, still needs an undisturbed one.
+        def press(runtime, look, event):
+            return self.post_during(runtime, event, "/api/stop", look=look)[0]
+        def checked(runtime, event):  # at the last moment before the check
+            preflight = runtime.api.preflight
+            def late(*args, **kwargs):
+                event()
+                return preflight(*args, **kwargs)
+            return patch.object(runtime.api, "preflight", late)
+        def timer(runtime, look, event):
+            self.assertTrue(self.post(runtime, "/api/settings", light="pendant", duration=1, end=look)[1]["running"])
+            runtime.api.playbacks["pendant"]["ends_at"] = self.clock().wall
+            with checked(runtime, event):
+                runtime.paint("pendant")
+            return 200
+        def settled_timer(runtime, look, event):
+            runtime.api.playbacks["pendant"]["settings"]["end"] = look
+            runtime.api.playbacks["pendant"]["ends_at"] = self.clock().wall
+            with runtime.api.lock:
+                runtime.api._settle_timer("pendant", self.clock())
+            with checked(runtime, event):
+                runtime.paint("pendant")
+            return 200
+        def house(runtime, look, event):
+            preflight, late = runtime.api.house._preflight, [event]
+            def checked(*args):
+                if late:
+                    late.pop()()
+                return preflight(*args)
+            with patch.object(runtime.api.house, "_preflight", checked):
+                return self.post(runtime, "/api/house/stop", look=look)[0]
+        for way in (press, timer, settled_timer, house):
+            for look in ("off", "default"):
+                for change in (None, dict(state="OFF"), dict(brightness=30)):
+                    with self.subTest(way=way.__name__, look=look, change=change):
+                        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+                        try:
+                            client = mqtt.clients[-1]
+                            if way is house:
+                                self.assertEqual(self.post(runtime, "/api/lights/participation",
+                                                           light="pendant", enabled=True)[0], 200)
+                                self.assertEqual(self.post(runtime, "/api/house/start", program="rainbow")[0], 200)
+                            else:
+                                self.assertEqual(self.post(runtime, "/api/start", light="pendant")[0], 200)
+                            runtime.paint("pendant")
+                            self.clock.advance(6)
+                            adapter._subscribe(client)
+                            self.clock.advance(6)
+                            sent = len(client.calls)
+                            self.assertGreater(sent, 0)
+                            def renewal():
+                                self.clock.advance(.02)
+                                if change:
+                                    client.message(adapter._binding.topics[0] + "/set", change)
+                                adapter._subscribe(client)
+                                self.clock.advance(.02)
+                            code = way(runtime, look, renewal)
+                            states = [payload["state"] for _, payload, _ in client.calls[sent:]]
+                            if look == "off":
+                                self.assertEqual((code, states), (200, ["OFF", "OFF"]))
+                            elif change is None:
+                                self.assertEqual((code, states), (200, ["ON", "ON"]))
+                            else:
+                                self.assertEqual(states, [])
+                        finally:
+                            runtime.close()
+
     def test_pendant_recovery_file_uses_storage_clock_with_arbitrary_adapter_origin(self):
         self.clock = ManualClock(wall=1800000000, mono=37)
         # Separate the storage clock's origin without freezing process-wide

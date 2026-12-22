@@ -383,6 +383,9 @@ does not establish freshness.
 Hue also emits value-free `hue-guard-lapse reason=...` warnings, limited to once
 per reason/minute per bridge. They distinguish event loss causes, safe adapter
 error words (or other failure classes), auth, epoch races and cancelled fences.
+A quiet bridge's idle reconnect that recovers at once, stops no output of ours
+and finds nobody else in control is logged at INFO only, which the service does
+not print by default.
 A superseded area reply gets one fresh
 GET within its original budget; empty SSE keepalives do not invalidate the guard.
 
@@ -1142,7 +1145,9 @@ Start scope timeout without changing it; the foreign probe retains its one-secon
 scope. `elapsed_seconds` measures the Start call; `outcome` records `accepted`,
 `rejected`, `unclassified-reply`, `invalid-reply`, `no-reply` or
 `unconfirmed`, and `exception` retains only the exception class name on failure
-(also when no reply was returned). These are value-free diagnostics: resource
+(also when no reply was returned). `invalid_reply` is present, and true, only
+for a returned value that failed production validation. These are value-free
+diagnostics: resource
 and application IDs, authority values, raw bodies and other body values are
 omitted. Keys survive only if they match `^[a-z_][a-z0-9_]{0,23}$`, contain no
 known authority value, no hex run of six or more characters, no run of four or

@@ -2184,7 +2184,7 @@ class Runtime:
                     api.clear(lid, at, "timer", look)
                     self.engine.pop(lid, None)
                     try:
-                        api.preflight(lid, stop=True, at=at)
+                        api.preflight(lid, stop=True, off=look == "off", at=at)
                         options = {"owner_intent": False} if "owner_intent" in inspect.signature(adapter.set_power).parameters else {}
                         options.update(api.look_brightness(lid))
                         api.dispatch(lid, lambda context: adapter.set_power(look == "default", stop=True, **options,
@@ -2198,7 +2198,7 @@ class Runtime:
                     self.engine.pop(lid, None)
                     if intent["generation"] == api.generations[lid]:
                         try:
-                            api.preflight(lid, stop=True, at=at)
+                            api.preflight(lid, stop=True, off=intent["timer_look"] == "off", at=at)
                             options = {"owner_intent": False} if "owner_intent" in inspect.signature(adapter.set_power).parameters else {}
                             options.update(api.look_brightness(lid))
                             api.dispatch(lid, lambda context: adapter.set_power(intent["timer_look"] == "default", **options,

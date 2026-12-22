@@ -308,7 +308,15 @@ output. Control refuses `mqtt-disconnected` when disconnected, under the shared
 ordered truth (including quarantine). Periodic health requires an actual fresh
 broker SUBACK (reaffirming the same subscriptions); `is_connected()` alone never
 renews the 30-second success clock. A skipped/expired observation retains its
-old success time and stays due under the polling floor. Disconnect and lamp
+old success time and stays due under the polling floor. A request is judged by
+its own captured time. A renewal that lands before its check is newer than that
+time; the reading it replaced then still counts, for its own 30 seconds, but only
+if nothing happened since that reading: no `/set` from another sender, no lamp
+report except ON during our own running programme, no loss or return of a lamp or
+the broker, no look or correction. Otherwise the older request stays refused, so
+it cannot relight lamps somebody turned off. The controller ending or replanning
+its own run is no such change. Off (Stop, house stop, end of a timer) is always
+safe and is judged by the present health instead. Disconnect and lamp
 availability offline pause output without a foreign end, preserving the v2 run.
 The controller retains its run/settings and resumes with a fresh first frame
 after connectivity, subscriptions and lamp health recover; queued old frames
@@ -976,19 +984,24 @@ original deadline, shared REST budget and caller fence. A second race, cancelled
 command, failed read or exhausted deadline still refuses; reconnect never replays
 commands. `hue-guard-lapse reason=...` WARNING diagnostics emit at most once per
 reason/minute per bridge, after releasing the bridge lock, without endpoints,
-payloads or exception messages:
+payloads or exception messages. A quiet bridge ends its stream with `events-idle`
+about every two minutes. That is only an INFO `hue-guard-lapse reason=events-idle
+recovered` if nothing was lost: no stream or command of ours was stopped, and the
+area read right after it shows every bound area known and under nobody else's
+control. It has its own minute, so that it never holds back a warning:
 
 | Reason | Meaning |
 | --- | --- |
-| `events-eof` / `events-idle` | Event transport reached EOF / its idle timeout. |
+| `events-eof` | Event transport reached EOF. |
+| `events-idle` | An open stream reached its idle timeout between two events, and output of ours was stopped, the area read after it failed, or an area is unknown or controlled by somebody else. A timeout before the stream is open or within an event is a `read-failed:` reason. |
 | `events-stale` | Event continuity was lost without a more specific cause. |
 | `events-malformed` | Nonempty invalid JSON, malformed framing or an invalid event envelope/update. |
 | `events-replayed` | Duplicate/replayed event ID. |
 | `area-unknown` | An event references an unobserved area that may overlap. |
 | `auth` | Missing application key or authentication refusal. |
 | `epoch-changed` | An area read was superseded; this can describe a race recovered by the bounded reread. |
-| `fence-cancelled` | A `sync-unknown` refusal with the caller fence cancelled. |
-| `read-failed:<error.word>` | Safe `AdapterError` word, e.g. `device-unreachable`, `sync-unknown` or `deadline-exceeded`. |
+| `fence-cancelled` | A read refused because its caller fence was cancelled, before or after the reply. |
+| `read-failed:<error.word>` | Safe `AdapterError` word, e.g. `device-unreachable` (also a stream open answered with another status than 200), `sync-unknown` or `deadline-exceeded`. |
 | `read-failed:<ExceptionClass>` | Non-adapter failure class; the exception value is excluded. |
 
 CLIP light echoes correlate against at most 256 converted
