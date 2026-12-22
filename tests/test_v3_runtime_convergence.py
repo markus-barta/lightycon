@@ -257,6 +257,76 @@ class RuntimeConvergence(unittest.TestCase):
                         finally:
                             runtime.close()  # its state directory has one owner
 
+    def test_every_way_to_switch_off_works_during_a_health_renewal(self):
+        # OPS-1086: ending our own run is no foreign change, and even a foreign
+        # change is no reason to leave a lamp on. Only a warm look, which could
+        # light a lamp somebody turned off, still needs an undisturbed one.
+        def press(runtime, look, event):
+            return self.post_during(runtime, event, "/api/stop", look=look)[0]
+        def checked(runtime, event):  # at the last moment before the check
+            preflight = runtime.api.preflight
+            def late(*args, **kwargs):
+                event()
+                return preflight(*args, **kwargs)
+            return patch.object(runtime.api, "preflight", late)
+        def timer(runtime, look, event):
+            self.assertTrue(self.post(runtime, "/api/settings", light="pendant", duration=1, end=look)[1]["running"])
+            runtime.api.playbacks["pendant"]["ends_at"] = self.clock().wall
+            with checked(runtime, event):
+                runtime.paint("pendant")
+            return 200
+        def settled_timer(runtime, look, event):
+            runtime.api.playbacks["pendant"]["settings"]["end"] = look
+            runtime.api.playbacks["pendant"]["ends_at"] = self.clock().wall
+            with runtime.api.lock:
+                runtime.api._settle_timer("pendant", self.clock())
+            with checked(runtime, event):
+                runtime.paint("pendant")
+            return 200
+        def house(runtime, look, event):
+            preflight, late = runtime.api.house._preflight, [event]
+            def checked(*args):
+                if late:
+                    late.pop()()
+                return preflight(*args)
+            with patch.object(runtime.api.house, "_preflight", checked):
+                return self.post(runtime, "/api/house/stop", look=look)[0]
+        for way in (press, timer, settled_timer, house):
+            for look in ("off", "default"):
+                for change in (None, dict(state="OFF"), dict(brightness=30)):
+                    with self.subTest(way=way.__name__, look=look, change=change):
+                        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+                        try:
+                            client = mqtt.clients[-1]
+                            if way is house:
+                                self.assertEqual(self.post(runtime, "/api/lights/participation",
+                                                           light="pendant", enabled=True)[0], 200)
+                                self.assertEqual(self.post(runtime, "/api/house/start", program="rainbow")[0], 200)
+                            else:
+                                self.assertEqual(self.post(runtime, "/api/start", light="pendant")[0], 200)
+                            runtime.paint("pendant")
+                            self.clock.advance(6)
+                            adapter._subscribe(client)
+                            self.clock.advance(6)
+                            sent = len(client.calls)
+                            self.assertGreater(sent, 0)
+                            def renewal():
+                                self.clock.advance(.02)
+                                if change:
+                                    client.message(adapter._binding.topics[0] + "/set", change)
+                                adapter._subscribe(client)
+                                self.clock.advance(.02)
+                            code = way(runtime, look, renewal)
+                            states = [payload["state"] for _, payload, _ in client.calls[sent:]]
+                            if look == "off":
+                                self.assertEqual((code, states), (200, ["OFF", "OFF"]))
+                            elif change is None:
+                                self.assertEqual((code, states), (200, ["ON", "ON"]))
+                            else:
+                                self.assertEqual(states, [])
+                        finally:
+                            runtime.close()
+
     def test_pendant_recovery_file_uses_storage_clock_with_arbitrary_adapter_origin(self):
         self.clock = ManualClock(wall=1800000000, mono=37)
         # Separate the storage clock's origin without freezing process-wide

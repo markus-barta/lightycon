@@ -716,7 +716,7 @@ class PendantTests(unittest.TestCase):
         ("unreadable report", lambda f: f.client.message(f.binding.topics[0], b"\xff")),
         ("oversized report", lambda f: f.client.message(f.binding.topics[0], b" " * 4097)),
         ("own look", lambda f: f.call("set_power", True, colour=dict(ct=427))),
-        ("Stop", lambda f: f.adapter.cancel()),
+        ("Stop", lambda f: f.call("set_power", False, stop=True)),
         ("lamp lost and back", lambda f: [f.client.message(f.binding.topics[0] + "/availability", state)
                                           for state in (b"offline", b"online")]),
     )
@@ -730,7 +730,8 @@ class PendantTests(unittest.TestCase):
         settings = PlaySettings(program="rainbow", brightness=37, round=24)
         for reviewed in (False, True):
             for running in (False, True):
-                for name, sign in (("nothing", lambda f: None), *self.SIGNS,
+                for name, sign in (("nothing", lambda f: None),
+                                   ("nothing but the controller's own end", lambda f: f.adapter.cancel()), *self.SIGNS,
                                    *(() if running else [("report ON", lambda f: f.observation("up"))])):
                     for moment in ("before the request", "before the renewal", "after the renewal"):
                         with self.subTest(reviewed=reviewed, running=running, sign=name, moment=moment):
@@ -760,7 +761,7 @@ class PendantTests(unittest.TestCase):
                                 sign(f)
                                 if name == "lamp lost and back":
                                     renew(f)
-                            self.assertEqual(self.request_states(at), {("ready", True, None)} if name == "nothing"
+                            self.assertEqual(self.request_states(at), {("ready", True, None)} if name.startswith("nothing")
                                              else {("offline", False, "device-unreachable")})
                             if name.endswith("our own"):
                                 self.assertEqual(f.foreign, 0)  # refused although nobody was recognised

@@ -897,8 +897,10 @@ class APIv3:
         # Adapter snapshots must be invalidated at the same generation boundary.
         self.local_result(self.registry.get(light).adapter.cancel())
 
-    def preflight(self, light, *, effect=None, scene=None, stop=False, at=None, owner_intent=False):
-        at = at or self.clock()
+    def preflight(self, light, *, effect=None, scene=None, stop=False, off=False, at=None, owner_intent=False):
+        # Off is always the safe direction. The adapter judges it by its own
+        # present time, whatever was renewed or changed since `at` (OPS-1086).
+        at = None if off else at or self.clock()
         entry = self.registry.require_control(light)
         adapter = entry.adapter
         if not stop and callable(getattr(adapter, "check_start", None)):
@@ -1681,7 +1683,7 @@ class APIv3:
             self.clear(light, at, "user", look)
             if self.house:
                 self.house.detach(light)
-            self.preflight(light, stop=True, at=at, owner_intent=True)
+            self.preflight(light, stop=True, off=look == "off", at=at, owner_intent=True)
             self._check_deadline(deadline)
             prefs = self._playback(light, at)
             colour = prefs["favourites"][int(prefs["chosen"]) - 1]["colour"]

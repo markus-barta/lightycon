@@ -313,8 +313,10 @@ its own captured time. A renewal that lands before its check is newer than that
 time; the reading it replaced then still counts, for its own 30 seconds, but only
 if nothing happened since that reading: no `/set` from another sender, no lamp
 report except ON during our own running programme, no loss or return of a lamp or
-the broker, no cancellation, no look or correction. Otherwise the older request
-stays refused, so it cannot relight lamps somebody turned off. Disconnect and lamp
+the broker, no look or correction. Otherwise the older request stays refused, so
+it cannot relight lamps somebody turned off. The controller ending or replanning
+its own run is no such change. Off (Stop, house stop, end of a timer) is always
+safe and is judged by the present health instead. Disconnect and lamp
 availability offline pause output without a foreign end, preserving the v2 run.
 The controller retains its run/settings and resumes with a fresh first frame
 after connectivity, subscriptions and lamp health recover; queued old frames

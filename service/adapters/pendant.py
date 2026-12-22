@@ -405,9 +405,9 @@ class PendantAdapter:
                 or generation is not None and generation != self._generation or self._closed):
             raise AdapterError("deadline-exceeded")
 
-    def _cancel(self, *, keep_ownership=False):
+    def _cancel(self, *, keep_ownership=False, own=False):
         self._generation += 1
-        self._disturbed += 1
+        self._disturbed += not own
         self._receipt = self._sent = None
         if not keep_ownership or self._profile is not None:
             self._owned = False
@@ -548,7 +548,9 @@ class PendantAdapter:
         with self._lock:
             if self.config.listed_only:
                 return self._result("not-sent", error="listed-only")
-            self._cancel(keep_ownership=keep_ownership)
+            # The controller ends or replans its own run, often for the very
+            # request whose check follows. What somebody changed counts itself.
+            self._cancel(keep_ownership=keep_ownership, own=True)
             return self._result(cancelled=True)
 
     def frame_handoff(self, *, cancel=False):

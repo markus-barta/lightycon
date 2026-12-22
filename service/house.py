@@ -455,10 +455,12 @@ class House:
         adapter = entry.adapter
         if look is None and callable(getattr(adapter, "check_start", None)):
             adapter.check_start()
-        truth = self.read_truth(light, at=at)
+        # As in APIv3.preflight: off is judged by the adapter's present time.
+        judged = None if look == "off" else at
+        truth = self.read_truth(light, at=judged)
         if truth.state != "ready":
             raise AdapterError(truth.connection["blocked"] or "device-unreachable")
-        caps = adapter.capabilities(at=at)
+        caps = adapter.capabilities(at=judged)
         layout_revision = None
         if look is not None:
             if not caps.on_off or look == "default" and not caps.colour:
