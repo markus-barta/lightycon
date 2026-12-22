@@ -200,10 +200,11 @@ look is queued, advance never skips its tick.
 
 **Limit.** Keyed Starts (`expect_playback`) are not supported concurrently with a
 `/__fake/control` advance or reset: send each request only after the previous one
-has answered. If they overlap, the fake runs them one after the other and answers
-the Start from the state and clock the control action left, so its times and its
-answer (200, 409 `stale`, 503 `deadline-exceeded`, or 400 `bad-request` after a
-reset) can differ from an ordinary Start's. Production is not affected: the
+has answered. If they overlap, the fake runs them one after the other, in either
+order. If the control action goes first, the Start is answered from the state and
+clock it left, so its times and its answer (200, 409 `stale`, 503
+`deadline-exceeded`, or 400 `bad-request` after a reset) can differ from an
+ordinary Start's. Production is not affected: the
 producer has no control actions, and a Start that meets a device end it has not
 applied yet is answered as an ordinary Start; a later status can show that end
 with reason `foreign` (contract §11 A13).
