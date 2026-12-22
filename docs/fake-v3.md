@@ -196,10 +196,18 @@ end as the producer does and leaves its look, coloured at expiry, as an engine
 intent. The fake's synthetic engine drain sends that look once, after the POST
 or at the next tick if the light is busy, under the controller permit and the
 generation fence, without retry; a later Start supersedes it. While such a
-look is queued, advance never skips its tick. A keyed Start never overlaps a
-control action in the fake: it holds the control permit across its request and
-the drain after it, so an advance or a reset waits for it, and it waits for
-them. Requests without the key never take that permit.
+look is queued, advance never skips its tick.
+
+**Limit.** Keyed Starts (`expect_playback`) are not supported concurrently with a
+`/__fake/control` advance or reset: send each request only after the previous one
+has answered. If they overlap, the fake runs them one after the other and answers
+the Start from the state and clock the control action left, so its times and its
+answer (200, 409 `stale`, 503 `deadline-exceeded`, or 400 `bad-request` after a
+reset) can differ from an ordinary Start's. Production is not affected: the
+producer has no control actions, and a Start that meets a device end it has not
+applied yet is answered as an ordinary Start; a later status can show that end
+with reason `foreign` (contract §11 A13).
+
 Reset clears fake runtime/capture/operation history only. Disk faults exercise
 real file-fsync/replace/directory-fsync in an isolated private temporary directory
 and repair the prior committed image after refusal.
