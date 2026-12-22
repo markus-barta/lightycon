@@ -317,6 +317,9 @@ class PendantAdapter:
         self._generation = self._ordinal = self._epoch = 0
         self._operation_generation = 0
         self._obs = RouteObservation(selected="direct")
+        # OPS-1086: the health reading that the latest renewal replaced, and
+        # whether the current one was taken with no lamp known to be offline.
+        self._health_before, self._health_sound = None, False
         self._client = self._sub_mid = None
         self._submitting = False
         self._early_suback = None
@@ -448,15 +451,31 @@ class PendantAdapter:
             return deepcopy(AdapterSnapshot(self.observe(), self._generation, self._quarantine,
                                             self._reconciliation, tuple(self._records)))
 
+    def _observe_at(self, at):
+        """Health as a request saw it that captured its time before this check.
+
+        A renewal can land in between; its reading is newer than the request.
+        The reading it replaced then still counts, for its own 30 seconds, but
+        only if nothing else happened since the request: any loss of health has
+        already dropped both readings, and a newer look or another sender's OFF
+        keeps the strict refusal (OPS-1086).
+        """
+        obs = self.observe()
+        if (obs.direct_health is not None and obs.direct_health > at.mono
+                and max(self._last_look, *self._foreign_off_at.values()) <= at.mono):
+            obs = replace(obs, direct_health=self._health_before)
+        return obs
+
     def truth(self, *, at=None):
         with self._lock:
-            return connection_truth(self.config, self.observe(), at or self.clock())
+            at = at or self.clock()
+            return connection_truth(self.config, self._observe_at(at), at)
 
     def owner_intent_truth(self, *, at=None):
         """Pure A10 admission only. The full-state dispatch performs clearance."""
         with self._lock:
             at = at or self.clock()
-            obs = self.observe()
+            obs = self._observe_at(at)
             if self._no_profile_recoverable(at):
                 obs = replace(obs, ambiguous=False)
             return connection_truth(self.config, obs, at)
@@ -849,6 +868,9 @@ class PendantAdapter:
                      and all(type(getattr(r, "value", r)) is int and getattr(r, "value", r) == 0 for r in reasons))
             self._ready = valid
             self._validation_refused = not valid
+            # Every loss clears direct_health, so this is an unbroken reading.
+            self._health_before = self._obs.direct_health if self._health_sound else None
+            self._health_sound = "offline" not in self._lamps.values()
             self._obs = replace(self._obs, direct_paired=valid, checked_at=self.clock().wall,
                                 direct_health=self.clock().mono if valid else None)
             if not valid:

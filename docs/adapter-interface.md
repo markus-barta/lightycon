@@ -308,7 +308,11 @@ output. Control refuses `mqtt-disconnected` when disconnected, under the shared
 ordered truth (including quarantine). Periodic health requires an actual fresh
 broker SUBACK (reaffirming the same subscriptions); `is_connected()` alone never
 renews the 30-second success clock. A skipped/expired observation retains its
-old success time and stays due under the polling floor. Disconnect and lamp
+old success time and stays due under the polling floor. A request is judged by
+its own captured time. A renewal that lands before its check is newer than that
+time; the reading it replaced then still counts, for its own 30 seconds. After a
+loss of health, a newer look or another sender's OFF or TOGGLE `/set`, the older
+request stays refused. Disconnect and lamp
 availability offline pause output without a foreign end, preserving the v2 run.
 The controller retains its run/settings and resumes with a fresh first frame
 after connectivity, subscriptions and lamp health recover; queued old frames

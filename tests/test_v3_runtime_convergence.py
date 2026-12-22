@@ -149,6 +149,60 @@ class RuntimeConvergence(unittest.TestCase):
             self.assertEqual(status["now"]["sent"], adapter.pendant_snapshot()["sent"])
             self.assertEqual(status["now"], status["lights"][0]["playback"]["now"])
 
+    def post_during(self, runtime, event, path="/api/start", **value):
+        """A pendant action; `event` lands after its request time, before its check."""
+        actions = runtime.api._actions
+        def waited(*args, **kwargs):
+            self.clock.advance(.02)
+            event()
+            self.clock.advance(.02)
+            return actions(*args, **kwargs)
+        with patch.object(runtime.api, "_actions", waited):
+            return self.post(runtime, path, light="pendant", **value)
+
+    def test_start_during_a_health_renewal_is_accepted(self):
+        # OPS-1086: this was refused with 503 mqtt-disconnected, and the same
+        # moment let a settings change end the running programme.
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        self.clock.advance(10)
+        requested, renewed = self.clock().mono, []
+        def renewal():
+            renewed.append(adapter.refresh("health", context=DispatchContext(self.clock().mono + 3, lambda: True)))
+        code, value = self.post_during(runtime, renewal)
+        self.assertIsNone(renewed[0].error)
+        self.assertGreater(adapter.observe().direct_health, requested)
+        self.assertEqual((code, value.get("running")), (200, True), value)
+        runtime.paint("pendant")
+        self.assertEqual([payload["state"] for _, payload, _ in mqtt.clients[-1].calls], ["ON", "ON"])
+        self.clock.advance(10)
+        code, value = self.post_during(runtime, renewal, "/api/settings", brightness=40)
+        self.assertIsNone(renewed[1].error)
+        self.assertEqual((code, value["running"], value["lights"][0]["state"]), (200, True, "ready"))
+
+    def test_start_is_still_refused_when_the_lamp_was_lost_meanwhile(self):
+        runtime, adapter, mqtt = self.pendant_runtime(recovery_profile=False)
+        client, topic = mqtt.clients[-1], adapter._binding.topics[0] + "/availability"
+        def disconnected():
+            adapter._on_disconnect(client, None)
+        def reconnected():
+            adapter._on_disconnect(client, None)
+            client.connect()
+        def lamp_offline():
+            client.message(topic, b"offline")
+            adapter._subscribe(client)
+            client.message(topic, b"offline")
+        for event in (disconnected, reconnected, lamp_offline):
+            with self.subTest(event=event.__name__):
+                client.message(topic, b"online")
+                client.connect()
+                self.clock.advance(10)
+                runtime.scheduler.work("pendant")
+                self.assertEqual(adapter.truth().state, "ready")
+                self.assertEqual(self.post_during(runtime, event), (503, dict(error="mqtt-disconnected")))
+                self.assertFalse(runtime.api.playbacks["pendant"]["running"])
+                runtime.paint("pendant")
+                self.assertEqual(client.calls, [])
+
     def test_pendant_recovery_file_uses_storage_clock_with_arbitrary_adapter_origin(self):
         self.clock = ManualClock(wall=1800000000, mono=37)
         # Separate the storage clock's origin without freezing process-wide
