@@ -196,6 +196,70 @@ class HueGuardLivenessTests(HueFixture, unittest.TestCase):
                 self.assertEqual(len(logs.output), 1)
                 self.assertIn("reason=" + reason, logs.output[0])
 
+    def pump_lost(self, bridge, reason):
+        """One pump whose stream ends with this transport reason; the log records."""
+        with patch.object(bridge._transport, "events", side_effect=hue._EventStreamError(reason)):
+            with self.assertLogs(hue.__name__, level="INFO") as logs:
+                bridge.pump_events(limit=1)
+        return [(record.levelname, record.getMessage()) for record in logs.records]
+
+    def test_quiet_bridge_idle_reconnect_that_recovers_is_information_only(self):
+        # OPS-1023: about 28 of these an hour are normal on a quiet bridge.
+        _, adapter, bridge = self.bound()
+        for _ in range(28):
+            self.clock.advance(125)
+            epoch, generation = bridge._guard_epoch, adapter._generation
+            self.assertEqual(self.pump_lost(bridge, "events-idle"),
+                             [("INFO", "hue-guard-lapse reason=events-idle recovered")])
+            # Only the log level is new: the loss still cancels and invalidates.
+            self.assertGreater(adapter._generation, generation)
+            self.assertGreater(bridge._guard_epoch, epoch + 1)  # loss, then the read
+            self.assertFalse(bridge._events_healthy)
+            self.assertTrue(adapter.observe().guard_known)
+
+    def test_idle_end_of_a_bridge_that_does_not_answer_still_warns(self):
+        _, adapter, bridge = self.bound()
+        # Right after a recovered one: information never uses up the warning.
+        self.assertEqual([level for level, _ in self.pump_lost(bridge, "events-idle")], ["INFO"])
+        with patch.object(bridge._transport, "request", side_effect=hue.AdapterError("device-unreachable")):
+            self.clock.advance(1)
+            self.assertEqual(self.pump_lost(bridge, "events-idle"), [
+                ("WARNING", "hue-guard-lapse reason=read-failed:device-unreachable"),
+                ("WARNING", "hue-guard-lapse reason=events-idle")])
+        self.assertFalse(adapter.observe().guard_known)
+
+    def test_every_other_stream_loss_warns_even_if_the_area_read_recovers(self):
+        _, adapter, bridge = self.bound()
+        for reason in ("events-eof", "events-malformed", "auth", "read-failed:TimeoutError",
+                       "read-failed:device-unreachable"):
+            with self.subTest(reason=reason):
+                self.clock.advance(1)
+                self.assertEqual(self.pump_lost(bridge, reason),
+                                 [("WARNING", "hue-guard-lapse reason=" + reason)])
+                self.assertTrue(adapter.observe().guard_known)
+
+    def test_fence_cancelled_after_the_reply_is_not_logged_as_a_deadline(self):
+        _, _, bridge = self.bound()
+        read, state = bridge._read, []
+        def cancelled_after_reply(*args, **kwargs):
+            areas = read(*args, **kwargs)
+            state.append("cancelled")
+            return areas
+        def fence():
+            # The log word must not need the fence again after its refusal.
+            self.assertNotIn("refused", state)
+            if "cancelled" in state:
+                state.append("refused")
+                return False
+            return True
+        with patch.object(bridge, "_read", side_effect=cancelled_after_reply):
+            with self.assertLogs(hue.__name__, level="WARNING") as logs:
+                with self.assertRaises(hue.AdapterError) as failure:
+                    bridge._read_areas(self.context().deadline, fence=fence)
+        self.assertEqual(state, ["cancelled", "refused"])
+        self.assertEqual(failure.exception.word, "deadline-exceeded")  # the caller's word is unchanged
+        self.assertEqual([r.getMessage() for r in logs.records], ["hue-guard-lapse reason=fence-cancelled"])
+
     def test_missing_event_key_logs_auth_and_invalidates_guard(self):
         _, adapter, bridge = self.bound()
         epoch, generation = bridge._guard_epoch, adapter._generation
@@ -313,7 +377,7 @@ class HueSSELivenessTests(unittest.TestCase):
     def test_transport_timeout_and_adapter_failures_keep_value_free_reasons(self):
         with HueTLSFake() as fake:
             transport = self.transport(fake)
-            for error, reason in ((TimeoutError("synthetic-private-timeout"), "events-idle"),
+            for error, reason in ((TimeoutError("synthetic-private-timeout"), "read-failed:TimeoutError"),
                                   (hue.AdapterError("device-unreachable"), "read-failed:device-unreachable")):
                 with self.subTest(reason=reason):
                     with patch.object(transport, "_connection", side_effect=error):
@@ -321,6 +385,34 @@ class HueSSELivenessTests(unittest.TestCase):
                             list(transport.events())
                     self.assertEqual(failure.exception.word, "sync-unknown")
                     self.assertEqual(failure.exception.reason, reason)
+
+    def test_only_an_open_silent_stream_is_idle(self):
+        read = hue._DeadlineReader._read1
+        # The class name of a header timeout is http.client's cleanup error.
+        for opened, reason in ((True, "events-idle"), (False, "read-failed:")):
+            def silent(reader, size):
+                if (reader._idle_timeout is not None) is opened:
+                    raise TimeoutError()
+                return read(reader, size)
+            with self.subTest(opened=opened), HueTLSFake() as fake:
+                transport = self.transport(fake)
+                with patch.object(hue._DeadlineReader, "_read1", silent):
+                    with self.assertRaises(hue.AdapterError) as failure:
+                        list(transport.events())
+                self.assertTrue(failure.exception.reason.startswith(reason), failure.exception.reason)
+
+    def test_refused_stream_open_is_a_read_failure_not_a_malformed_event(self):
+        for status, content_type, reason in (
+                ("503 Service Unavailable", "text/event-stream", "read-failed:device-unreachable"),
+                ("404 Not Found", "application/json", "read-failed:device-unreachable"),
+                ("200 OK", "application/json", "events-malformed"),
+                ("403 Forbidden", "application/json", "auth")):
+            with self.subTest(status=status, content_type=content_type), HueTLSFake() as fake:
+                transport = self.transport(fake)
+                fake.status, fake.content_type = status, content_type
+                with self.assertRaises(hue.AdapterError) as failure:
+                    list(transport.events())
+                self.assertEqual((failure.exception.word, failure.exception.reason), ("sync-unknown", reason))
 
     def test_hi_comments_and_empty_frames_are_not_bad_json_or_guard_authority(self):
         with HueTLSFake() as fake:

@@ -280,6 +280,7 @@ class HueTLSFake:
     def __init__(self):
         self.payload = b'{"errors":[],"data":[]}'
         self.content_type = "application/json"
+        self.status = "200 OK"
         self.chunked = False
         self.server_names = []
         self.before_read = None
@@ -374,7 +375,7 @@ class HueTLSFake:
                         break
 
             def makefile(self, mode):
-                header = b"HTTP/1.1 200 OK\r\nContent-Type: " + fake.content_type.encode() + b"\r\n"
+                header = f"HTTP/1.1 {fake.status}\r\nContent-Type: {fake.content_type}\r\n".encode()
                 if fake.chunked:
                     header += b"Transfer-Encoding: chunked\r\n\r\n"
                     body = b""

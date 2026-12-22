@@ -824,6 +824,7 @@ class HueHTTPS:
         replay is treated as fresh authority; dispatch always rechecks by REST.
         """
         connection, response, socket_guard, completed = None, None, None, False
+        streaming = False
         try:
             key = application_key if application_key is not None else self._key()
             if key is None:
@@ -836,12 +837,15 @@ class HueHTTPS:
             response = connection.getresponse()
             if response.status in (401, 403):
                 raise _EventStreamError("auth")
-            if response.status != 200 or response.getheader("Content-Type", "").split(";")[0] != "text/event-stream":
+            if response.status != 200:
+                raise AdapterError("device-unreachable")  # a refused open carries no event to be malformed
+            if response.getheader("Content-Type", "").split(";")[0] != "text/event-stream":
                 raise ValueError()
             if not _number(idle_timeout, 1, 120):
                 raise ValueError()
             if isinstance(getattr(response, "fp", None), _DeadlineReader):
                 response.fp.stream_mode(idle_timeout)
+            streaming = True
             data, event_id, size = [], None, 0
             while True:
                 line = response.readline(MAX_RAW_BYTES + 1)
@@ -872,7 +876,9 @@ class HueHTTPS:
         except ValueError:
             raise _EventStreamError("events-malformed") from None
         except Exception as error:
-            reason = ("events-idle" if isinstance(error, TimeoutError) else
+            # Only an open stream can be idle. A timeout before that is a bridge
+            # that does not answer.
+            reason = ("events-idle" if streaming and isinstance(error, TimeoutError) else
                       "read-failed:" + (error.word if isinstance(error, AdapterError) else type(error).__name__))
             raise _EventStreamError(reason) from None
         finally:
@@ -1641,9 +1647,15 @@ class HueBridge:
         # SSE loss or another complete observation can supersede an in-flight
         # reply. Discard it and try one NEW collection read in the ORIGINAL
         # budget. Never reuse that reply or override a cancelled command fence.
+        cancelled = False
+        def watched():
+            nonlocal cancelled
+            current = fence()
+            cancelled = not current
+            return current
         for attempt in range(2):
             try:
-                return self._read_areas_once(deadline, fence=fence, with_epoch=with_epoch)
+                return self._read_areas_once(deadline, fence=watched, with_epoch=with_epoch)
             except _GuardEpochChanged:
                 current = fence()
                 self._warn_lapse("epoch-changed" if current else "fence-cancelled")
@@ -1651,7 +1663,7 @@ class HueBridge:
                     raise AdapterError("sync-unknown") from None
             except AdapterError as error:
                 reason = ("auth" if error.word == "not-paired" else
-                          "fence-cancelled" if error.word == "sync-unknown" and not fence() else
+                          "fence-cancelled" if cancelled else
                           "read-failed:" + error.word)
                 self._warn_lapse(reason)
                 raise
@@ -1746,15 +1758,21 @@ class HueBridge:
         if not known or not adapter._current(token):
             raise AdapterError("sync-unknown")
 
-    def _warn_lapse(self, reason):
+    def _warn_lapse(self, reason, *, recovered=False):
         # One value-free diagnostic per reason/minute, shared by bridge jobs.
+        # A recovered lapse is information and has its own minute: it must
+        # never hold back the warning for a real loss.
         try:
             with self._lock:
                 now = self.clock().mono
-                if now < self._lapse_after.get(reason, -math.inf):
+                if now < self._lapse_after.get((reason, recovered), -math.inf):
                     return
-                self._lapse_after[reason] = now + 60
-            logging.getLogger(__name__).warning("hue-guard-lapse reason=%s", reason)
+                self._lapse_after[reason, recovered] = now + 60
+            logger = logging.getLogger(__name__)
+            if recovered:
+                logger.info("hue-guard-lapse reason=%s recovered", reason)
+            else:
+                logger.warning("hue-guard-lapse reason=%s", reason)
         except Exception:
             pass  # diagnostics must not interrupt cancellation or guard recovery
 
@@ -1767,8 +1785,11 @@ class HueBridge:
             self._cancel_all()
         # Local cancellation never releases the remote lease. Its existence is
         # not permission to resume after a reconnect or a fresh guard read.
+        # Under the lock nothing is logged or notified: ingest_event, the only
+        # such caller, does both after releasing it.
         if not self._lock._is_owned():
-            self._warn_lapse(reason)
+            if reason != "events-idle":  # pump_events logs it with its outcome
+                self._warn_lapse(reason)
             for adapter in self._adapters:
                 self._notify_cancellation(adapter)
 
@@ -1921,11 +1942,17 @@ class HueBridge:
                       "auth" if isinstance(error, AdapterError) and error.word == "not-paired" else
                       "read-failed:" + (error.word if isinstance(error, AdapterError) else type(error).__name__))
             self.event_lost(reason=reason)
+        # A quiet bridge ends its stream like this about every two minutes. That
+        # is worth a warning only if the bridge does not answer now either.
+        recovered = False
         try:
             self._read_areas(self.clock().mono + 2)
+            recovered = True
         except AdapterError:
             pass  # scheduler retries under the shared budgets, no cancel/replay
         finally:
+            if reason == "events-idle":
+                self._warn_lapse(reason, recovered=recovered)
             for adapter in self._adapters:
                 self._notify_cancellation(adapter)
 

@@ -601,6 +601,28 @@ class Commissioning(Fixture, unittest.TestCase):
                     self.assertEqual(self.library.sessions, [])
                     self.assertEqual(self.model.commands, [])
 
+    def test_malformed_area_is_a_check_finding_only_in_the_checks_own_read(self):
+        # OPS-1023: adapter calls keep the production refusal word.
+        bridge = check._CheckBridge(self.model, clock=self.model.clock, wait=self.model.clock.advance)
+        self.addCleanup(bridge.close)
+        own = SimpleNamespace(clock=self.model.clock, adapter=SimpleNamespace(
+            bridge=bridge, binding=self.model.binding), observe_own=lambda area: None)
+        self.assertEqual(check.Check.areas(own)["id"], self.model.binding.area)
+        self.model.area()["channels"] = [None]
+        self.model.clock.advance(1)
+        with self.assertRaises(hue.AdapterError) as failure:
+            bridge._read_areas(self.model.clock().mono + 1)
+        self.assertEqual(failure.exception.word, "bad-request")
+        self.model.clock.advance(1)
+        with self.assertRaises(check.Refused) as refused:
+            check.Check.areas(own)
+        self.assertEqual(refused.exception.args, ("binding-mismatch",))
+        # No parsed collection: an unreadable bridge is never a binding finding.
+        self.model.clock.advance(1)
+        with patch.object(self.model, "request", side_effect=hue.AdapterError("bad-request")):
+            with self.assertRaises(hue.AdapterError):
+                check.Check.areas(own)
+
     def test_foreign_sent_start_without_reply_fails_with_preserved_owner(self):
         self.foreign()
         original = self.model.request

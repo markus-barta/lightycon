@@ -58,7 +58,9 @@ def start_reply(reply, area, private):
     Descriptions mask quoted/bracketed substrings and everything after 'of',
     'for', 'named', 'by', 'von' or 'from'. Possessives mask the whole description.
     Whitespace tokens containing addresses, hostnames, emails or identifiers
-    are masked in linear passes, as are known authority values. Plain words remain.
+    are masked in linear passes, as are known authority values. A run of 12 or more
+    letters counts as an identifier, so long plain words ("configuration") are
+    masked too; shorter plain words remain.
     Depth, node, entry, text and serialized-size limits bound hostile replies.
     Non-JSON wire bodies arrive from HueHTTPS as None; never reread the wire.
     """
@@ -170,22 +172,16 @@ class _CheckTransport:
 
 
 class _CheckBridge(hue.HueBridge):
-    """Keep production guard invalidation, then distinguish parsed anomalies."""
+    """Note whether the latest area read parsed; production words are unchanged."""
+    area_read_succeeded = False
 
     def _read(self, kind, *args, **kwargs):
+        if kind == "entertainment_configuration":
+            self.area_read_succeeded = False
         resources = super()._read(kind, *args, **kwargs)
         if kind == "entertainment_configuration":
-            self._area_read_succeeded = True
+            self.area_read_succeeded = True
         return resources
-
-    def _read_areas(self, *args, **kwargs):
-        self._area_read_succeeded = False
-        try:
-            return super()._read_areas(*args, **kwargs)
-        except AdapterError as error:
-            if self._area_read_succeeded and error.word == "bad-request":
-                raise Refused("binding-mismatch") from None
-            raise
 
 
 class _CheckStream(hue_stream.HueEntertainment):
@@ -495,7 +491,14 @@ class Check:
 
     def areas(self, deadline=None):
         bridge, binding = self.adapter.bridge, self.adapter.binding
-        areas = bridge._read_areas(deadline if deadline is not None else self.clock().mono + 1)
+        try:
+            areas = bridge._read_areas(deadline if deadline is not None else self.clock().mono + 1)
+        except AdapterError as error:
+            # Only here: a parsed collection with a malformed area is a finding
+            # of this check. Adapter calls keep the production refusal.
+            if bridge.area_read_succeeded and error.word == "bad-request":
+                raise Refused("binding-mismatch") from None
+            raise
         area = areas.get(binding.area)
         if area is None:
             raise Refused("binding-mismatch")

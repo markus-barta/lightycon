@@ -976,19 +976,23 @@ original deadline, shared REST budget and caller fence. A second race, cancelled
 command, failed read or exhausted deadline still refuses; reconnect never replays
 commands. `hue-guard-lapse reason=...` WARNING diagnostics emit at most once per
 reason/minute per bridge, after releasing the bridge lock, without endpoints,
-payloads or exception messages:
+payloads or exception messages. A quiet bridge ends its stream with `events-idle`
+about every two minutes; if the area read right after it succeeds, that is only
+an INFO `hue-guard-lapse reason=events-idle recovered`, with its own minute so
+that it never holds back a warning:
 
 | Reason | Meaning |
 | --- | --- |
-| `events-eof` / `events-idle` | Event transport reached EOF / its idle timeout. |
+| `events-eof` | Event transport reached EOF. |
+| `events-idle` | An open stream reached its idle timeout and the area read after it failed. A timeout before the stream is open is a `read-failed:` reason. |
 | `events-stale` | Event continuity was lost without a more specific cause. |
 | `events-malformed` | Nonempty invalid JSON, malformed framing or an invalid event envelope/update. |
 | `events-replayed` | Duplicate/replayed event ID. |
 | `area-unknown` | An event references an unobserved area that may overlap. |
 | `auth` | Missing application key or authentication refusal. |
 | `epoch-changed` | An area read was superseded; this can describe a race recovered by the bounded reread. |
-| `fence-cancelled` | A `sync-unknown` refusal with the caller fence cancelled. |
-| `read-failed:<error.word>` | Safe `AdapterError` word, e.g. `device-unreachable`, `sync-unknown` or `deadline-exceeded`. |
+| `fence-cancelled` | A read refused because its caller fence was cancelled, before or after the reply. |
+| `read-failed:<error.word>` | Safe `AdapterError` word, e.g. `device-unreachable` (also a stream open answered with another status than 200), `sync-unknown` or `deadline-exceeded`. |
 | `read-failed:<ExceptionClass>` | Non-adapter failure class; the exception value is excluded. |
 
 CLIP light echoes correlate against at most 256 converted
